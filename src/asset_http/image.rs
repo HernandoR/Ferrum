@@ -96,7 +96,7 @@ fn exif_orientation(segment: &[u8]) -> Option<u16> {
     };
     let ifd = tiff.get(offset as usize..)?;
     let entries = short(ifd.get(..2)?.try_into().ok()?);
-    for entry in ifd[2..].chunks_exact(12).take(entries.into()) {
+    for entry in ifd[2..].as_chunks::<12>().0.iter().take(entries.into()) {
         if short([entry[0], entry[1]]) == 0x0112 {
             return Some(short([entry[8], entry[9]]));
         }

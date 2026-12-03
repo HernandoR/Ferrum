@@ -166,7 +166,7 @@ fn sweep_pending(state: &AppState, now: i64) {
     const HOUR: i64 = 3_600_000;
     if state
         .attachment_sweep_ms
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             (last == 0 || now - last >= HOUR / 4).then_some(now)
         })
         .is_err()

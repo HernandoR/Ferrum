@@ -156,7 +156,7 @@ async fn branch_commits(input: &Value) -> Result<Value, Value> {
     )
     .await?;
     let fields: Vec<_> = log.split_terminator('\0').collect();
-    let commits: Vec<_> = fields.chunks_exact(3).take(100).map(|c| json!({"sha":c[0],"subject":c[1].chars().take(300).collect::<String>(),"committedAt":c[2]})).collect();
+    let commits: Vec<_> = fields.as_chunks::<3>().0.iter().take(100).map(|[sha, subject, committed_at]| json!({"sha":sha,"subject":subject.chars().take(300).collect::<String>(),"committedAt":committed_at})).collect();
     Ok(json!({"commits":commits,"truncated":fields.len() > 300}))
 }
 

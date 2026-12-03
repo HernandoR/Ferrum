@@ -119,25 +119,37 @@ async fn admit(
     state: &AppState,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
-) -> Result<Admitted, Response> {
+) -> Result<Admitted, Box<Response>> {
     if headers.contains_key("origin") {
-        return Err(refusal(StatusCode::FORBIDDEN, "origin_not_allowed"));
+        return Err(Box::new(refusal(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+        )));
     }
     let Some(client) = mcp_client(state, headers) else {
-        return Err(refusal(StatusCode::UNAUTHORIZED, "unauthorized"));
+        return Err(Box::new(refusal(StatusCode::UNAUTHORIZED, "unauthorized")));
     };
     if !client.peer_link {
-        return Err(refusal(StatusCode::FORBIDDEN, "not_a_link_session"));
+        return Err(Box::new(refusal(
+            StatusCode::FORBIDDEN,
+            "not_a_link_session",
+        )));
     }
     if !state.linked_environments_enabled() {
-        return Err(refusal(StatusCode::FORBIDDEN, "linked_environments_off"));
+        return Err(Box::new(refusal(
+            StatusCode::FORBIDDEN,
+            "linked_environments_off",
+        )));
     }
     let Some(thread_id) = params.get("thread").filter(|t| !t.is_empty()) else {
-        return Err(refusal(StatusCode::BAD_REQUEST, "invalid_request"));
+        return Err(Box::new(refusal(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )));
     };
     let store = state.store.read().await;
     if !store.threads.contains_key(thread_id) {
-        return Err(refusal(StatusCode::NOT_FOUND, "thread_not_found"));
+        return Err(Box::new(refusal(StatusCode::NOT_FOUND, "thread_not_found")));
     }
     Ok(Admitted {
         thread_id: thread_id.clone(),
@@ -170,7 +182,7 @@ async fn stream(
 ) -> Response {
     let admitted = match admit(&state, &headers, &params).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = link_principal();
     let input = json!({"threadId": admitted.thread_id, "acceptBoundedSnapshot": true});
@@ -279,7 +291,7 @@ async fn history(
 ) -> Response {
     let admitted = match admit(&state, &headers, &params).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(cursor) = params.get("cursor").filter(|c| !c.is_empty()) else {
         return refusal(StatusCode::BAD_REQUEST, "invalid_request");
@@ -321,7 +333,7 @@ async fn item(
 ) -> Response {
     let admitted = match admit(&state, &headers, &params).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(item_id) = params.get("item").filter(|i| !i.is_empty()) else {
         return refusal(StatusCode::BAD_REQUEST, "invalid_request");

@@ -127,8 +127,8 @@ fn wave(pcm: &[u8]) -> Result<Vec<u8>, SpeechError> {
     bytes.extend(16u16.to_le_bytes());
     bytes.extend(b"data");
     bytes.extend((size as u32).to_le_bytes());
-    for chunk in pcm.chunks_exact(4) {
-        let sample = f32::from_le_bytes(chunk.try_into().unwrap());
+    for &chunk in pcm.as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes(chunk);
         if !(-1.0..=1.0).contains(&sample) {
             return Err(SpeechError::Invalid("invalid_audio"));
         }
