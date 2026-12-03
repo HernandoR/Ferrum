@@ -254,6 +254,7 @@ async fn run_cli(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    #[cfg(unix)]
     let pid = child.id();
     if let Some(mut input) = child.stdin.take() {
         let text = stdin.to_owned();

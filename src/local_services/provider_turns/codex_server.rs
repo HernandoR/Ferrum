@@ -190,6 +190,7 @@ pub(crate) struct AppServer {
     timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     idle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exited: watch::Receiver<Option<Option<std::process::ExitStatus>>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pid: Option<u32>,
     /// Where the frames to and from the process are recorded, and the
     /// thread each belongs to.

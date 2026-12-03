@@ -299,8 +299,7 @@ fn executable_in_root(
     }
     // Permissions follow links, so only change the mode once the real path is known to be inside.
     if make_executable {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
+        set_executable_mode(&real);
     }
     if !std::fs::metadata(&real).is_ok_and(|m| m.is_file()) || !is_executable(&real) {
         return Err(invalid(
@@ -309,6 +308,16 @@ fn executable_in_root(
     }
     Ok(real)
 }
+
+#[cfg(unix)]
+fn set_executable_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+}
+
+/// Windows has no execute bit: a file is runnable by its extension.
+#[cfg(not(unix))]
+fn set_executable_mode(_path: &Path) {}
 
 /// `acquireInstallLock`: an exclusive lock file, taken over once stale.
 async fn acquire_lock(lock: &Path) -> Result<(), AcpError> {

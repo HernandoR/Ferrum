@@ -198,7 +198,7 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::os::unix::fs::symlink(&target, &link)
+            symlink(&target, &link)
         })();
         if linked.is_err() {
             tracing::warn!("Antigravity user skills are not linked into the profile.");
@@ -206,6 +206,21 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+#[cfg(unix)]
 fn make_private_dir(directory: &Path) -> Result<(), Failure> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -216,6 +231,13 @@ fn make_private_dir(directory: &Path) -> Result<(), Failure> {
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| {
         Failure::detail("The Antigravity profile directory permissions could not be set.")
     })
+}
+
+/// Windows has no mode bits: the directory inherits its parent's ACL.
+#[cfg(not(unix))]
+fn make_private_dir(directory: &Path) -> Result<(), Failure> {
+    std::fs::create_dir_all(directory)
+        .map_err(|_| Failure::detail("The Antigravity profile directory could not be created."))
 }
 
 /// `prepareAntigravityProfile`: Antigravity's private home, its settings,

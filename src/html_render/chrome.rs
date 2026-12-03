@@ -666,6 +666,7 @@ impl Browser {
     }
 }
 
+#[cfg(unix)]
 fn signal_name(signal: i32) -> String {
     match signal {
         libc::SIGKILL => "SIGKILL",
