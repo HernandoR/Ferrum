@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// kind is unknown; `desktop_managed` marks a desktop-owned server.
 /// The reference's migration head, as its descriptor reports it. The native
 /// build checks it against the pinned ledger (`statev2::supported_head`).
-pub const DATABASE_MIGRATION: i64 = 119;
+pub const DATABASE_MIGRATION: i64 = 121;
 
 pub fn descriptor(
     environment_id: &str,
