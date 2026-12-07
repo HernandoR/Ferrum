@@ -236,6 +236,7 @@ impl AppState {
             settings.git = crate::workspace::GitTools {
                 gh: self.issues.lock().await.gh.clone(),
                 text_generation: self.provider_command.clone(),
+                generator: None,
             };
         }
         if matches!(method, "vcs.refreshStatus" | "subscribeVcsStatus") {

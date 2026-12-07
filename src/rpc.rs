@@ -574,7 +574,11 @@ async fn run_call(
     }
     if method == "git.runStackedAction" {
         let (tx, mut events) = mpsc::channel(1);
-        let tools = state.workspace_settings(method).await.git;
+        let mut tools = state.workspace_settings(method).await.git;
+        tools.generator = Some(crate::title_generation::git_text::generator(
+            state,
+            params["projectId"].as_str().unwrap_or_default(),
+        ));
         let workflow = state.workspace.stacked_action(params, &tools, tx);
         let forward = async {
             while let Some(batch) = events.recv().await {
