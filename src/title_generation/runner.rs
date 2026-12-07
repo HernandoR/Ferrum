@@ -59,6 +59,10 @@ pub(crate) enum OutputKind {
     Title,
     /// `{branch}` (`generateBranchName`).
     Branch,
+    /// `{subject, body, branch}` (`generateCommitMessage`).
+    CommitMessage,
+    /// `{title, body}` (`generatePrContent`).
+    PullRequest,
 }
 
 impl OutputKind {
@@ -66,6 +70,8 @@ impl OutputKind {
         match self {
             OutputKind::Title => super::prompt::OUTPUT_SCHEMA,
             OutputKind::Branch => super::prompt::BRANCH_OUTPUT_SCHEMA,
+            OutputKind::CommitMessage => super::prompt::COMMIT_MESSAGE_OUTPUT_SCHEMA,
+            OutputKind::PullRequest => super::prompt::PULL_REQUEST_OUTPUT_SCHEMA,
         }
     }
 
@@ -77,8 +83,25 @@ impl OutputKind {
                 value["branch"].as_str()?;
                 Some(value.clone())
             }
+            OutputKind::CommitMessage => {
+                value["subject"].as_str()?;
+                optional_string(value, "body")?;
+                optional_string(value, "branch")?;
+                Some(value.clone())
+            }
+            OutputKind::PullRequest => {
+                value["title"].as_str()?;
+                optional_string(value, "body")?;
+                Some(value.clone())
+            }
         }
     }
+}
+
+/// `Some` when `value[key]` is absent or a string: a field a provider
+/// without structured output may leave out.
+fn optional_string(value: &Value, key: &str) -> Option<()> {
+    (value[key].is_null() || value[key].is_string()).then_some(())
 }
 
 fn option_string(selection: &Value, id: &str) -> Option<String> {
@@ -1081,6 +1104,16 @@ pub(crate) async fn generate_branch_name(
 ) -> Result<String, String> {
     let output = generate(state, settings, request).await?;
     Ok(output["branch"].as_str().unwrap_or_default().to_owned())
+}
+
+/// `TextGeneration.generateCommitMessage` / `generatePrContent`: the decoded
+/// output object of the selected provider, or the error's detail.
+pub(crate) async fn generate_git_text(
+    state: &crate::AppState,
+    settings: &Value,
+    request: Request<'_>,
+) -> Result<Value, String> {
+    generate(state, settings, request).await
 }
 
 /// The routed text generation: the decoded output of the provider that

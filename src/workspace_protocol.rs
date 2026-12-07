@@ -424,6 +424,7 @@ impl From<WireGitTools> for crate::workspace::GitTools {
         Self {
             gh: tools.gh.into(),
             text_generation: tools.text_generation,
+            generator: None,
         }
     }
 }
