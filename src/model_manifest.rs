@@ -1,26 +1,14 @@
-//! The provider model manifest, as `ModelManifest.ts` keeps it in the
-//! reference server: a bundled copy, refreshed from the upstream repository
-//! with a TTL, a retry backoff and an on-disk cache under the state directory.
-//! Claude's model list in the config snapshot is derived from it.
-//!
-//! Decoding, the catalog transformation and the refresh decisions are
-//! host-free; reading the network, the cache file and the clock goes through
-//! [`ManifestHost`].
+//! The provider model manifest: the copy bundled with this build, decoded once.
+//! It is the model catalog and sets Claude's launch options. The reference
+//! server (`ModelManifest.ts`) also refreshes it from upstream's `main` branch
+//! and caches that copy on disk; this fork does not, so no upstream file can
+//! change the catalog or the launch options at run time. A new catalog ships
+//! with a new build.
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
-pub(crate) const MODEL_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json";
-pub(crate) const MANIFEST_TTL_MS: i64 = 60 * 60 * 1000;
-/// GitHub's raw CDN caches about this long, so a shorter window buys nothing.
-pub(crate) const MANIFEST_ON_DEMAND_TTL_MS: i64 = 5 * 60 * 1000;
-/// Failed fetches back off so offline reads do not each wait on the network.
-pub(crate) const MANIFEST_RETRY_MS: i64 = 5 * 60 * 1000;
-pub(crate) const FETCH_TIMEOUT_MS: u64 = 10_000;
 const MODEL_NEW_BADGE_DURATION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// The cache file's name in the state directory.
-pub(crate) const CACHE_FILE: &str = "model-manifest.json";
 
 /// The manifest shipped with this build, a copy of the pinned reference's.
 pub(crate) static BUNDLED: LazyLock<Arc<Value>> = LazyLock::new(|| {
@@ -379,14 +367,6 @@ fn parse_date_ms(value: &str) -> Option<i64> {
         .map(|d| d.midnight().assume_utc().unix_timestamp() * 1000)
 }
 
-/// A missing or unparsable `updatedAt` ranks below any dated manifest.
-pub(crate) fn updated_at_ms(manifest: &Value) -> i64 {
-    manifest["updatedAt"]
-        .as_str()
-        .and_then(parse_date_ms)
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // Catalogs
 
@@ -683,201 +663,6 @@ pub(crate) fn claude_models(manifest: &Value, now_ms: i64) -> Vec<Value> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Refresh
-
-/// What the refresh needs from its host.
-pub(crate) trait ManifestHost: Send + Sync {
-    fn now_ms(&self) -> i64;
-    /// GET the manifest URL with the fetch timeout: the JSON body on a 2xx
-    /// reply, otherwise `None`.
-    fn fetch(&self) -> impl std::future::Future<Output = Option<Value>> + Send;
-    fn read_cache(&self) -> Option<String>;
-    /// Write the cache atomically; failures are ignored.
-    fn write_cache(&self, contents: &str);
-    /// The `enableProviderUpdateChecks` setting; `None` when settings can't
-    /// be read.
-    fn update_checks_enabled(&self) -> Option<bool>;
-}
-
-struct State {
-    manifest: Arc<Value>,
-    fetched_at_ms: Option<i64>,
-    last_attempt_ms: Option<i64>,
-    disk_loaded: bool,
-}
-
-/// The process's manifest: [`current`](Self::current) never waits on the
-/// network; the refreshes run one at a time.
-pub(crate) struct ModelManifest<H> {
-    host: H,
-    state: Mutex<State>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
-
-impl<H: ManifestHost> ModelManifest<H> {
-    pub(crate) fn new(host: H) -> Self {
-        Self {
-            host,
-            state: Mutex::new(State {
-                manifest: BUNDLED.clone(),
-                fetched_at_ms: None,
-                last_attempt_ms: None,
-                disk_loaded: false,
-            }),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    fn ensure_disk_cache_loaded(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.disk_loaded {
-            return;
-        }
-        state.disk_loaded = true;
-        let Some(cache) = self
-            .host
-            .read_cache()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
-            return;
-        };
-        let (Some(fetched_at), Some(manifest)) =
-            (cache["fetchedAtMs"].as_f64(), decode(&cache["manifest"]))
-        else {
-            return;
-        };
-        // An older cache never overrides a newer bundled manifest.
-        if updated_at_ms(&BUNDLED) > updated_at_ms(&manifest) {
-            return;
-        }
-        state.manifest = Arc::new(manifest);
-        state.fetched_at_ms = Some(fetched_at as i64);
-    }
-
-    pub(crate) fn current(&self) -> Arc<Value> {
-        self.ensure_disk_cache_loaded();
-        self.state.lock().unwrap().manifest.clone()
-    }
-
-    async fn refresh_with(&self, force: bool, ttl_ms: i64) -> Arc<Value> {
-        let _guard = self.refresh_lock.lock().await;
-        self.ensure_disk_cache_loaded();
-        let now = self.host.now_ms();
-        // Future timestamps expire after a clock rollback; the cache crosses restarts.
-        let within = |since: Option<i64>, window: i64| {
-            since.is_some_and(|since| now >= since && now - since < window)
-        };
-        {
-            let mut state = self.state.lock().unwrap();
-            if !force && within(state.fetched_at_ms, ttl_ms) {
-                return state.manifest.clone();
-            }
-            if !force && within(state.last_attempt_ms, MANIFEST_RETRY_MS) {
-                return state.manifest.clone();
-            }
-            if self.host.update_checks_enabled() == Some(false) {
-                return state.manifest.clone();
-            }
-            state.last_attempt_ms = Some(now);
-        }
-        let fetched = self.host.fetch().await.and_then(|raw| decode(&raw));
-        let mut state = self.state.lock().unwrap();
-        // A stale CDN copy is rejected like a stale cache.
-        let Some(fetched) = fetched.filter(|f| updated_at_ms(f) >= updated_at_ms(&state.manifest))
-        else {
-            return state.manifest.clone();
-        };
-        state.manifest = Arc::new(fetched);
-        state.fetched_at_ms = Some(now);
-        let contents = json!({"fetchedAtMs": now, "manifest": &*state.manifest}).to_string();
-        self.host.write_cache(&contents);
-        state.manifest.clone()
-    }
-
-    /// TTL-gated refresh, as provider checks start it.
-    pub(crate) async fn refresh(&self) -> Arc<Value> {
-        self.refresh_with(false, MANIFEST_TTL_MS).await
-    }
-
-    /// Ignore the TTL and the backoff, as `refreshModels` does.
-    pub(crate) async fn force_refresh(&self) -> Arc<Value> {
-        self.refresh_with(true, MANIFEST_TTL_MS).await
-    }
-
-    /// For a person looking at the model list: tolerates far less staleness.
-    pub(crate) async fn refresh_on_demand(&self) -> Arc<Value> {
-        self.refresh_with(false, MANIFEST_ON_DEMAND_TTL_MS).await
-    }
-}
-
-/// The host for the full server: reqwest, the state directory and the
-/// settings file.
-#[cfg(feature = "native")]
-pub(crate) struct NativeHost {
-    pub(crate) cache_path: std::path::PathBuf,
-    pub(crate) settings: Arc<crate::settings::Settings>,
-    pub(crate) http: reqwest::Client,
-}
-
-#[cfg(feature = "native")]
-impl NativeHost {
-    pub(crate) fn new(
-        state_dir: &std::path::Path,
-        settings: Arc<crate::settings::Settings>,
-    ) -> Self {
-        Self {
-            cache_path: state_dir.join(CACHE_FILE),
-            settings,
-            http: reqwest::Client::new(),
-        }
-    }
-}
-
-#[cfg(feature = "native")]
-impl ManifestHost for NativeHost {
-    fn now_ms(&self) -> i64 {
-        crate::platform::now_ms()
-    }
-
-    fn fetch(&self) -> impl std::future::Future<Output = Option<Value>> + Send {
-        let request = self
-            .http
-            .get(MODEL_MANIFEST_URL)
-            .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS));
-        async move {
-            let response = request.send().await.ok()?.error_for_status().ok()?;
-            response.json::<Value>().await.ok()
-        }
-    }
-
-    fn read_cache(&self) -> Option<String> {
-        std::fs::read_to_string(&self.cache_path).ok()
-    }
-
-    fn write_cache(&self, contents: &str) {
-        let Some(dir) = self.cache_path.parent() else {
-            return;
-        };
-        let write = || -> std::io::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            std::io::Write::write_all(&mut file, contents.as_bytes())?;
-            file.persist(&self.cache_path).map_err(|e| e.error)?;
-            Ok(())
-        };
-        let _ = write();
-    }
-
-    fn update_checks_enabled(&self) -> Option<bool> {
-        let settings = self.settings.internal().ok()?;
-        Some(
-            settings["enableProviderUpdateChecks"]
-                .as_bool()
-                .unwrap_or(true),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -901,7 +686,6 @@ mod tests {
     }
 
     use super::*;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering as AtomicOrdering};
 
     fn fixture(updated_at: &str, fast_mode: bool) -> Value {
         let mut descriptors = vec![
@@ -1006,122 +790,5 @@ mod tests {
             serde_json::to_string(&models).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
-    }
-
-    struct FakeHost {
-        now: AtomicI64,
-        reply: Mutex<Option<Value>>,
-        fetches: AtomicUsize,
-        cache: Mutex<Option<String>>,
-        checks: Option<bool>,
-    }
-
-    impl FakeHost {
-        fn new(reply: Option<Value>) -> Self {
-            Self {
-                now: AtomicI64::new(NOV_20),
-                reply: Mutex::new(reply),
-                fetches: AtomicUsize::new(0),
-                cache: Mutex::new(None),
-                checks: Some(true),
-            }
-        }
-        fn advance(&self, ms: i64) {
-            self.now.fetch_add(ms, AtomicOrdering::SeqCst);
-        }
-        fn fetches(&self) -> usize {
-            self.fetches.load(AtomicOrdering::SeqCst)
-        }
-    }
-
-    impl ManifestHost for FakeHost {
-        fn now_ms(&self) -> i64 {
-            self.now.load(AtomicOrdering::SeqCst)
-        }
-        fn fetch(&self) -> impl std::future::Future<Output = Option<Value>> + Send {
-            self.fetches.fetch_add(1, AtomicOrdering::SeqCst);
-            let reply = self.reply.lock().unwrap().clone();
-            async move { reply }
-        }
-        fn read_cache(&self) -> Option<String> {
-            self.cache.lock().unwrap().clone()
-        }
-        fn write_cache(&self, contents: &str) {
-            *self.cache.lock().unwrap() = Some(contents.to_owned());
-        }
-        fn update_checks_enabled(&self) -> Option<bool> {
-            self.checks
-        }
-    }
-
-    const MINUTE: i64 = 60 * 1000;
-
-    #[tokio::test]
-    async fn refresh_honours_ttl_backoff_and_cache() {
-        let newer = fixture("2099-01-01T00:00:00Z", true);
-        let store = ModelManifest::new(FakeHost::new(Some(newer.clone())));
-        assert_eq!(store.current(), *BUNDLED);
-        // The first refresh fetches, adopts the newer manifest and caches it.
-        assert_eq!(store.refresh().await["updatedAt"], "2099-01-01T00:00:00Z");
-        assert_eq!(store.host.fetches(), 1);
-        let cache: Value = serde_json::from_str(&store.host.read_cache().unwrap()).unwrap();
-        assert_eq!(cache["fetchedAtMs"], NOV_20);
-        assert_eq!(cache["manifest"]["updatedAt"], "2099-01-01T00:00:00Z");
-        // Within the TTL nothing is fetched; on demand allows five minutes.
-        store.host.advance(10 * MINUTE);
-        store.refresh().await;
-        assert_eq!(store.host.fetches(), 1);
-        store.refresh_on_demand().await;
-        assert_eq!(store.host.fetches(), 2);
-        // A forced refresh always fetches.
-        store.force_refresh().await;
-        assert_eq!(store.host.fetches(), 3);
-        // After the TTL a failing fetch keeps the manifest and backs off.
-        *store.host.reply.lock().unwrap() = None;
-        store.host.advance(61 * MINUTE);
-        assert_eq!(store.refresh().await["updatedAt"], "2099-01-01T00:00:00Z");
-        assert_eq!(store.host.fetches(), 4);
-        store.host.advance(MINUTE);
-        store.refresh().await;
-        assert_eq!(store.host.fetches(), 4);
-        store.host.advance(5 * MINUTE);
-        store.refresh().await;
-        assert_eq!(store.host.fetches(), 5);
-    }
-
-    #[tokio::test]
-    async fn cache_and_fetch_never_downgrade() {
-        // A cache older than the bundled manifest is ignored.
-        let host = FakeHost::new(Some(fixture("2000-01-01T00:00:00Z", false)));
-        *host.cache.lock().unwrap() = Some(
-            json!({"fetchedAtMs": NOV_20, "manifest": fixture("2000-01-01T00:00:00Z", false)})
-                .to_string(),
-        );
-        let store = ModelManifest::new(host);
-        assert_eq!(store.current(), *BUNDLED);
-        // So is an older fetched copy, and nothing is written.
-        store.host.cache.lock().unwrap().take();
-        store.refresh().await;
-        assert_eq!(store.host.fetches(), 1);
-        assert!(store.host.read_cache().is_none());
-
-        // A fresh newer cache is used without fetching.
-        let host = FakeHost::new(None);
-        *host.cache.lock().unwrap() = Some(
-            json!({"fetchedAtMs": NOV_20 - MINUTE, "manifest": fixture("2099-01-01T00:00:00Z", false)}).to_string(),
-        );
-        let store = ModelManifest::new(host);
-        assert_eq!(store.current()["updatedAt"], "2099-01-01T00:00:00Z");
-        store.refresh().await;
-        assert_eq!(store.host.fetches(), 0);
-    }
-
-    #[tokio::test]
-    async fn update_checks_setting_disables_fetch() {
-        let mut host = FakeHost::new(Some(fixture("2099-01-01T00:00:00Z", false)));
-        host.checks = Some(false);
-        let store = ModelManifest::new(host);
-        assert_eq!(store.force_refresh().await, *BUNDLED);
-        assert_eq!(store.host.fetches(), 0);
     }
 }

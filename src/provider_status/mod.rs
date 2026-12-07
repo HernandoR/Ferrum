@@ -433,7 +433,7 @@ fn instances(state: &AppState, settings: &Value) -> Vec<Instance> {
         |_| None,
         settings,
         &Value::Null,
-        &state.model_manifest.current(),
+        &crate::model_manifest::BUNDLED,
         |_, row| row,
     );
     rows.as_array()
@@ -487,7 +487,7 @@ async fn check_instance(
     if !instance.enabled {
         return CheckOutcome::Skipped;
     }
-    let manifest = state.model_manifest.current();
+    let manifest = crate::model_manifest::BUNDLED.clone();
     let env = base_env(&instance.environment);
     let draft = match instance.driver.as_str() {
         "claudeAgent" => {
@@ -630,7 +630,7 @@ fn pending_row(state: &AppState, settings: &Value, instance_id: &str) -> Value {
         |_| None,
         settings,
         &Value::Null,
-        &state.model_manifest.current(),
+        &crate::model_manifest::BUNDLED,
         |_, row| row,
     )
     .as_array()
@@ -695,7 +695,7 @@ pub(crate) async fn refresh_models(
         if row["enabled"] != true || row["installed"] != true {
             continue;
         }
-        let manifest = state.model_manifest.current();
+        let manifest = crate::model_manifest::BUNDLED.clone();
         let env = base_env(&instance.environment);
         let refreshed = antigravity_text::refresh_catalog(
             &service.base_dir,
@@ -1154,10 +1154,6 @@ pub(crate) async fn run(state: Arc<AppState>) {
     if state.provider_status.is_disabled() {
         return;
     }
-    // The first checks read the model catalog the startup manifest fetch
-    // brings (the refresh is serialized and TTL-gated, so this only waits for
-    // that fetch), as the reference's first checks do.
-    let _ = tokio::time::timeout(Duration::from_secs(5), state.model_manifest.refresh()).await;
     tokio::spawn(publish_watched_catalogs(state.clone()));
     let mut seen: HashMap<String, Value> = HashMap::new();
     let mut last_settings = Value::Null;
@@ -1190,7 +1186,7 @@ pub(crate) async fn run(state: Arc<AppState>) {
         }
         let sources = (
             state.settings.source_revisions(),
-            state.model_manifest.current(),
+            crate::model_manifest::BUNDLED.clone(),
         );
         let now = tokio::time::Instant::now();
         let due = enabled_ids.iter().any(|id| {
@@ -1349,7 +1345,7 @@ async fn publish_watched_catalogs(state: Arc<AppState>) {
         let row = match service.opencode.watched_catalog(&instance_id) {
             Some(catalog) => apply_compatibility(
                 opencode::with_watched_catalog(checked, &instance.config, &catalog),
-                &state.model_manifest.current(),
+                &crate::model_manifest::BUNDLED,
             ),
             None => checked,
         };

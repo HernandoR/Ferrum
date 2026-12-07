@@ -230,7 +230,7 @@ async fn rewind_provider(
         };
         let Ok(Some((provider, env))) = crate::provider_state::thread_provider_turn(
             &settings,
-            &state.model_manifest.current(),
+            &crate::model_manifest::BUNDLED,
             &store,
             &effect.thread_id,
             &state.oauth,

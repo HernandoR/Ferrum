@@ -75,9 +75,6 @@ pub struct AppState {
     pub(crate) provider_install_states: Mutex<HashMap<String, serde_json::Value>>,
     pub(crate) provider_auth_states: Mutex<HashMap<String, serde_json::Value>>,
     pub(crate) project_clones: Arc<crate::project_clone::Tracker>,
-    /// The provider model manifest, refreshed from upstream.
-    pub(crate) model_manifest:
-        Arc<crate::model_manifest::ModelManifest<crate::model_manifest::NativeHost>>,
     /// The provider CLIs' status checks.
     pub(crate) provider_status: crate::provider_status::ProviderStatus,
     /// Client activity leases and host power, which gate background work.
@@ -433,9 +430,6 @@ impl AppState {
             provider_install_states: Mutex::new(HashMap::new()),
             provider_auth_states: Mutex::new(HashMap::new()),
             project_clones: Arc::default(),
-            model_manifest: Arc::new(crate::model_manifest::ModelManifest::new(
-                crate::model_manifest::NativeHost::new(&paths.state_dir, settings.clone()),
-            )),
             provider_status,
             background: Default::default(),
             runtime: Arc::default(),
@@ -565,7 +559,7 @@ impl crate::orchestration::CommandHost for AppState {
                         let store = self.store.read().await;
                         crate::provider_state::thread_provider_turn(
                             &settings,
-                            &self.model_manifest.current(),
+                            &crate::model_manifest::BUNDLED,
                             &store,
                             &run.thread_id,
                             &self.oauth,
@@ -703,7 +697,7 @@ impl crate::orchestration::CommandHost for AppState {
                         let launched = crate::provider_status::antigravity_text::turn_launch(
                             base_dir,
                             state_dir,
-                            &self.model_manifest.current(),
+                            &crate::model_manifest::BUNDLED,
                             &turn.instance_id,
                             &config,
                             &base,
@@ -1599,17 +1593,6 @@ where
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
-    // Refresh the model manifest now and then on the provider-check cadence;
-    // each refresh is TTL-gated, so most ticks read nothing.
-    let manifest = state.model_manifest.clone();
-    let manifest_refresh = tokio::spawn(async move {
-        let period =
-            std::time::Duration::from_millis(crate::model_manifest::MANIFEST_RETRY_MS as u64);
-        loop {
-            manifest.refresh().await;
-            tokio::time::sleep(period).await;
-        }
-    });
     // T3 Connect: run the stored managed tunnel's relay client while this server listens.
     let policy = &state.settings.policy;
     let endpoint = crate::managed_endpoint::ManagedEndpointRuntime::open(
@@ -1731,7 +1714,6 @@ where
         .devices
         .stop_ssh_hosts(&state.local.data_dir)
         .await;
-    manifest_refresh.abort();
     secret_sweep.abort();
     if let Some(startup) = endpoint_startup {
         startup.abort();

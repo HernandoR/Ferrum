@@ -879,7 +879,7 @@ async fn run_claude(
     request: &Request<'_>,
     selection: &Value,
 ) -> Result<Value, String> {
-    let manifest = state.model_manifest.current();
+    let manifest = crate::model_manifest::BUNDLED.clone();
     // Titles run in an empty directory, so the CLI reads nothing of the project.
     let workdir = tempfile::Builder::new()
         .prefix("t3code-claude-title-")
@@ -1152,7 +1152,7 @@ async fn generate(
             let text = crate::provider_status::antigravity_text::generate_text(
                 base_dir,
                 state_dir,
-                &state.model_manifest.current(),
+                &crate::model_manifest::BUNDLED,
                 &instance_id,
                 &instance["config"],
                 &env,
