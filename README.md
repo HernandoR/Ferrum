@@ -225,7 +225,7 @@ Local stand-ins provided to both servers:
 - **Provider release lookups (`provider_status_parity.py`):** Fake `npm`/`mise` on `PATH` and a loopback HTTPS proxy (`scripts/fake_https_proxy.py`) with a test CA trusted via `NODE_EXTRA_CA_CERTS`.
 - **Preview browser:** Pinned `chrome-headless-shell` linked to the Playwright headless shell so nothing downloads.
 
-Targets that remain refused (and are handled identically by both servers): model-manifest refresh from `raw.githubusercontent.com` (both keep the bundled copy), the reference's Codex/maintenance/Muse Code update checks (`registry.npmjs.org`, `api.meta.ai`), and any host `gh`/`az` CLI requests.
+Targets that remain refused (and are handled identically by both servers): the reference's model-manifest refresh from `raw.githubusercontent.com` (it keeps its bundled copy; Ferrum never fetches the manifest and uses the same bundled copy), the reference's Codex/maintenance/Muse Code update checks (`registry.npmjs.org`, `api.meta.ai`), and any host `gh`/`az` CLI requests.
 
 ### Contract and client-call inventories
 

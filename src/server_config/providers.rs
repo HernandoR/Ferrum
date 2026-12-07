@@ -84,7 +84,7 @@ pub(crate) fn list(state: &crate::AppState, settings: &Value, options: &Value) -
         |_| None,
         settings,
         options,
-        &state.model_manifest.current(),
+        &crate::model_manifest::BUNDLED,
         |id, row| {
             let driver = row["driver"].as_str().unwrap_or("").to_owned();
             state

@@ -223,10 +223,10 @@ def login_shell():
 
 # Every server a suite starts sends its HTTP(S) through this loopback proxy, which forwards
 # nothing: it records each target and refuses it, so no parity run reaches a real host. Loopback
-# fakes are exempt (NO_PROXY). Both servers otherwise fetch the upstream model manifest from
-# raw.githubusercontent.com at start-up and have no switch for it; refused, both keep the bundled
-# copy, which is the same file (contracts/model-manifest.json is the reference's), so what the
-# suites compare does not change.
+# fakes are exempt (NO_PROXY). The reference otherwise fetches the upstream model manifest from
+# raw.githubusercontent.com at start-up and has no switch for it; refused, it keeps its bundled
+# copy. Ferrum never fetches it and uses the same bundled file (contracts/model-manifest.json is
+# the reference's), so what the suites compare does not change.
 REFUSED = []
 _REFUSING_PROXY = None
 _REFUSING_PROXY_LOCK = threading.Lock()

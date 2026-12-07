@@ -2043,19 +2043,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         );
     }
     if method == "server.refreshProviders" {
-        // As `ws.ts`: a catalog-only refresh reads the manifest on demand, a
-        // model refresh forces it, and a provider check starts the TTL-gated one.
+        // The model manifest is the bundled copy, so a catalog-only refresh
+        // has nothing to read (`ws.ts` refreshes the manifest here).
         if params["modelCatalogOnly"] == true {
-            state.model_manifest.refresh_on_demand().await;
             return Reply::Success(json!({"providers":[]}));
-        }
-        if params["refreshModels"] == true {
-            state.model_manifest.force_refresh().await;
-        } else {
-            let manifest = state.model_manifest.clone();
-            tokio::spawn(async move {
-                manifest.refresh().await;
-            });
         }
         let instance_id = params["instanceId"].as_str();
         let cwd = params["cwd"].as_str();
