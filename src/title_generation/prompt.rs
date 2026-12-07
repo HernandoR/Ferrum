@@ -10,6 +10,10 @@ pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type
 
 /// JSON Schema of the branch name output (`{branch}`).
 pub const BRANCH_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#;
+/// `generateCommitMessage`'s output. Every field is required, as strict structured output wants.
+pub const COMMIT_MESSAGE_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"subject":{"type":"string"},"body":{"type":"string"},"branch":{"type":"string"}},"required":["subject","body","branch"],"additionalProperties":false}"#;
+/// `generatePrContent`'s output.
+pub const PULL_REQUEST_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"],"additionalProperties":false}"#;
 
 const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
 const EARLIER_CONTENT_TRUNCATION_MARKER: &str = "[Earlier content truncated]\n\n";

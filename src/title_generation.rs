@@ -7,6 +7,8 @@
 #[cfg(feature = "native")]
 pub(crate) mod branch;
 #[cfg(feature = "native")]
+pub(crate) mod git_text;
+#[cfg(feature = "native")]
 pub(crate) mod prompt;
 #[cfg(feature = "native")]
 pub(crate) mod runner;
