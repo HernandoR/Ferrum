@@ -100,6 +100,8 @@ mod background_policy;
 #[cfg(feature = "native")]
 pub mod browser_setup;
 #[cfg(feature = "native")]
+mod github_rate;
+#[cfg(feature = "native")]
 mod preview_browser;
 #[cfg(feature = "native")]
 mod preview_browser_host;
@@ -111,6 +113,8 @@ pub mod provider_http;
 pub mod provider_rpc;
 #[cfg(feature = "native")]
 mod provider_status;
+#[cfg(feature = "native")]
+mod pull_request_links;
 #[cfg(feature = "native")]
 pub mod pull_requests;
 #[cfg(feature = "native")]
