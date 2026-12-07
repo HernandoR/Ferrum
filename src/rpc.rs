@@ -817,6 +817,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if !crate::rpc_known(method) {
         return Reply::defect(format!("Unknown request tag: {method}"));
     }
+    if method == "pullRequests.refreshThreadLinks" {
+        if let Some(thread_id) = params["threadId"].as_str() {
+            crate::pull_request_links::refresh_thread(state, thread_id);
+        }
+        return Reply::Success(Value::Null);
+    }
     if method == "projects.mutate" {
         return match crate::projects::mutate(state, params).await {
             Ok(row) => Reply::Success(row),
@@ -2542,6 +2548,9 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         Some(result) => Some(result),
         None => provider_rpc::dispatch(state, method, params).await,
     };
+    if method == "pullRequests.detail" && matches!(result, Some(Ok(_))) {
+        crate::pull_request_links::refresh_after_detail(state, params);
+    }
     if let Some(result) = result {
         return match result {
             Ok(value) => Reply::Success(value),

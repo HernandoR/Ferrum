@@ -13,7 +13,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hmac::{Hmac, Mac};
 
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::Sha256;
 use std::{
     collections::HashMap,
@@ -454,65 +454,7 @@ impl crate::orchestration::CommandHost for AppState {
         let state = self.clone();
         crate::runtime::Runtime::spawn(
             &*self.runtime,
-            Box::pin(async move {
-                let mut query = serde_json::json!({
-                    "host": target["host"],
-                    "repository": target["repository"],
-                    "number": target["number"],
-                    "projectId": Value::Null,
-                    "allowStale": false,
-                });
-                {
-                    let store = state.store.read().await;
-                    let Some(thread) = store.threads.get(&thread_id) else {
-                        return;
-                    };
-                    query["projectId"] = serde_json::json!(thread.project_id);
-                }
-                let Some(Ok(summary)) =
-                    crate::provider_rpc::dispatch(&state, "pullRequests.summary", &query).await
-                else {
-                    return;
-                };
-                let mut snapshot = serde_json::Map::new();
-                for key in [
-                    "state",
-                    "title",
-                    "headBranch",
-                    "baseBranch",
-                    "isDraft",
-                    "updatedAt",
-                    "closedAt",
-                    "mergedAt",
-                    "author",
-                    "additions",
-                    "deletions",
-                    "changedFiles",
-                    "reviewDecision",
-                    "checksState",
-                    "mergeability",
-                    "rebaseRequired",
-                ] {
-                    if let Some(value) = summary.get(key) {
-                        snapshot.insert(key.to_owned(), value.clone());
-                    }
-                }
-                snapshot.insert(
-                    "syncedAt".into(),
-                    serde_json::json!(crate::auth_service::iso(crate::auth_service::now())),
-                );
-                let command = serde_json::json!({
-                    "type": "thread.pull-request-link.sync",
-                    "commandId": format!("server:pr-sync:{thread_id}:{}", crate::platform::uuid_v4()),
-                    "threadId": thread_id,
-                    "host": target["host"],
-                    "repository": target["repository"],
-                    "number": target["number"],
-                    "snapshot": snapshot,
-                    "stack": summary.get("stack").cloned().unwrap_or(Value::Null),
-                });
-                let _ = crate::dispatch_orchestration_command(state, command).await;
-            }),
+            Box::pin(crate::pull_request_links::sync(state, thread_id, target)),
         );
     }
     fn mutation_lock(&self) -> &Mutex<()> {
@@ -1590,6 +1532,7 @@ where
     }
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
     let eviction = tokio::spawn(crate::projection_eviction::run(state.clone()));
+    let pull_request_links = tokio::spawn(crate::pull_request_links::run(state.clone()));
     let scheduled_tasks = crate::scheduled_tasks::spawn(state.clone());
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
@@ -1707,6 +1650,7 @@ where
     };
     cleanup.abort();
     eviction.abort();
+    pull_request_links.abort();
     scheduled_tasks.abort();
     state.storage_cleanup.shutdown().await;
     // Stop what this server started on SSH device hosts, as the reference's host scopes do.

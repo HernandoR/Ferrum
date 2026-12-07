@@ -184,6 +184,9 @@ impl<'a> Github<'a> {
         accept: &str,
         body: Option<Value>,
     ) -> Result<Vec<u8>, RequestError> {
+        if !crate::github_rate::acquire(self.host).await {
+            return Err(Failure::RateLimit.into());
+        }
         let mut command = crate::login_shell::tokio_command(self.cli);
         command
             .current_dir(self.cwd)
@@ -246,6 +249,7 @@ impl<'a> Github<'a> {
             }
             let error = String::from_utf8_lossy(&stderr).to_lowercase();
             let kind = if error.contains("rate limit") || error.contains("http 429") {
+                crate::github_rate::limit_hit(self.host);
                 Failure::RateLimit
             } else if status.code() == Some(4)
                 || error.contains("gh auth login")
@@ -302,6 +306,14 @@ impl<'a> Github<'a> {
             .await?;
         let response: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
         if response["errors"].is_array() {
+            let limited = response["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|e| e["type"] == "RATE_LIMITED");
+            if limited {
+                crate::github_rate::limit_hit(self.host);
+            }
             return Err(RequestError {
                 kind: Failure::Refused,
                 http_status: None,
