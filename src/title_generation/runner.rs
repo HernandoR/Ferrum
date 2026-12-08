@@ -166,18 +166,20 @@ pub(crate) fn choose_selection(
     let instance_id = selection["instanceId"].as_str().unwrap_or_default();
     let model = selection["model"].as_str().unwrap_or_default();
     let selected = snapshots.iter().find(|p| p["instanceId"] == instance_id);
-    let unusable = selected.is_some_and(|p| {
-        p["enabled"] == true
-            && (p["supportsTextGeneration"] == false
-                || p["models"].as_array().is_some_and(|models| {
-                    models
-                        .iter()
-                        .find(|m| m["slug"] == model)
-                        .is_some_and(|m| m["supportsTextGeneration"] == false)
-                })
-                || (p["status"] == "error"
-                    && (p["installed"] != true || p["auth"]["status"] == "unauthenticated")))
-    });
+    let unusable =
+        !crate::orchestration::provider_instance_enabled(settings, project_id, instance_id)
+            || selected.is_some_and(|p| {
+                p["enabled"] != true
+                    || p["supportsTextGeneration"] == false
+                    || p["models"].as_array().is_some_and(|models| {
+                        models
+                            .iter()
+                            .find(|m| m["slug"] == model)
+                            .is_some_and(|m| m["supportsTextGeneration"] == false)
+                    })
+                    || (p["status"] == "error"
+                        && (p["installed"] != true || p["auth"]["status"] == "unauthenticated"))
+            });
     if !unusable && !exhausted_usage_window(selected, now_ms, model) {
         return selection;
     }
@@ -1289,5 +1291,37 @@ mod tests {
             Some("Not logged in")
         );
         assert_eq!(claude_error_result("plain"), None);
+    }
+
+    #[test]
+    fn commit_message_and_pull_request_outputs_accept_optional_fields_and_reject_wrong_types() {
+        assert_eq!(
+            decode_json_reply(OutputKind::CommitMessage, "P", r#"{"subject":"fix bug"}"#).unwrap()
+                ["subject"],
+            "fix bug"
+        );
+        assert_eq!(
+            decode_json_reply(
+                OutputKind::CommitMessage,
+                "P",
+                r#"{"subject":"fix bug","body":null,"branch":"fix/bug"}"#
+            )
+            .unwrap()["branch"],
+            "fix/bug"
+        );
+        assert!(decode_json_reply(
+            OutputKind::CommitMessage,
+            "P",
+            r#"{"subject":"fix bug","body":42}"#
+        )
+        .is_err());
+        assert_eq!(
+            decode_json_reply(OutputKind::PullRequest, "P", r#"{"title":"Add feature"}"#).unwrap()
+                ["title"],
+            "Add feature"
+        );
+        assert!(
+            decode_json_reply(OutputKind::PullRequest, "P", r#"{"body":"missing title"}"#).is_err()
+        );
     }
 }

@@ -575,9 +575,37 @@ async fn run_call(
     if method == "git.runStackedAction" {
         let (tx, mut events) = mpsc::channel(1);
         let mut tools = state.workspace_settings(method).await.git;
+        let project_id = {
+            let store = state.store.read().await;
+            params["threadId"]
+                .as_str()
+                .and_then(|id| store.threads.get(id))
+                .map(|thread| thread.project_id.clone())
+                .or_else(|| {
+                    params["projectId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    let cwd = params["cwd"].as_str().filter(|c| !c.is_empty())?;
+                    store
+                        .projects
+                        .values()
+                        .find(|project| {
+                            project.path == cwd
+                                && store
+                                    .project_rows
+                                    .get(&project.id)
+                                    .is_none_or(|row| row["deletedAt"].is_null())
+                        })
+                        .map(|project| project.id.clone())
+                })
+                .unwrap_or_default()
+        };
         tools.generator = Some(crate::title_generation::git_text::generator(
             state,
-            params["projectId"].as_str().unwrap_or_default(),
+            &project_id,
         ));
         let workflow = state.workspace.stacked_action(params, &tools, tx);
         let forward = async {

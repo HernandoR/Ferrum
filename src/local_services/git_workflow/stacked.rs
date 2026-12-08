@@ -755,7 +755,12 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
                             "The provider returned an empty commit subject.",
                         )
                     })?;
-                let suggestion = text["branch"].as_str().unwrap_or(&subject).to_owned();
+                let suggestion = text["branch"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&subject)
+                    .to_owned();
                 (
                     subject,
                     text["body"].as_str().unwrap_or("").trim().to_owned(),
@@ -830,7 +835,8 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
                 generate(tools, cwd, "generatePrContent", &format!("{log}\n\n{diff}")).await?;
             let title = text["title"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     manager(
                         cwd,
@@ -838,6 +844,7 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
                         "The provider returned an empty pull request title.",
                     )
                 })?;
+            let pr_body = text["body"].as_str().unwrap_or("").trim();
             g.start(
                 "pr",
                 if term == "PR" {
@@ -856,7 +863,7 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
                     "No unknown source control provider is registered.",
                 )
             })?;
-            let created=cli.json("POST",&format!("repos/{repo}/pulls"),Some(json!({"base":base,"head":branch,"title":title,"body":text["body"],"maintainer_can_modify":true}))).await.map_err(|e|github_error(e,"createChangeRequest",cwd,branch))?;
+            let created=cli.json("POST",&format!("repos/{repo}/pulls"),Some(json!({"base":base,"head":branch,"title":title,"body":pr_body,"maintainer_can_modify":true}))).await.map_err(|e|github_error(e,"createChangeRequest",cwd,branch))?;
             pr_step = json!({"status":"created"});
             if let Some(url) = created["html_url"].as_str() {
                 pr_step["url"] = json!(url);
