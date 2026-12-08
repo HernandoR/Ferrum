@@ -177,7 +177,7 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
         let linked = (|| -> std::io::Result<()> {
             if !target.exists() {
                 if std::fs::read_link(&link).is_ok() {
-                    std::fs::remove_file(&link)?;
+                    remove_symlink(&link)?;
                 }
                 return Ok(());
             }
@@ -193,7 +193,7 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
                 return Ok(());
             }
             if existing.is_some() {
-                std::fs::remove_file(&link)?;
+                remove_symlink(&link)?;
             }
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -204,6 +204,16 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
             tracing::warn!("Antigravity user skills are not linked into the profile.");
         }
     }
+}
+
+fn remove_symlink(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if std::fs::symlink_metadata(link)?.is_dir() {
+            return std::fs::remove_dir(link);
+        }
+    }
+    std::fs::remove_file(link)
 }
 
 #[cfg(unix)]
@@ -218,6 +228,14 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     } else {
         std::os::windows::fs::symlink_file(target, link)
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
