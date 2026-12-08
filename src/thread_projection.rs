@@ -296,7 +296,6 @@ pub(crate) fn scope_checkpoint_id(scope_id: &str, ordinal: u64) -> String {
     )
 }
 
-/// The id of a thread's checkpoint after `turn_count` turns.
 /// The prefix of the Git refs the reference keeps a checkpoint scope's
 /// snapshots under, one per ordinal (`checkpointRefForScopeOrdinal`).
 pub(crate) fn scope_checkpoint_ref_prefix(scope_id: &str) -> String {
@@ -330,6 +329,7 @@ fn stored_checkpoint_tree(checkpoint: &Value) -> String {
     checkpoint["ref"].as_str().unwrap_or_default().to_owned()
 }
 
+/// The id of a thread's checkpoint after `turn_count` turns.
 pub(crate) fn checkpoint_id(thread_id: &str, turn_count: u64) -> String {
     format!(
         "checkpoint:scope:{}:name:{turn_count}",
@@ -2574,6 +2574,37 @@ mod sender_note_tests {
         let stored = stored_checkpoints(&projection);
         assert_eq!(stored.len(), 2);
         assert!(stored.iter().all(|c| c.tree.is_empty() && !c.ready));
+
+        // Same for a missing repository-scope baseline checkpoint.
+        thread.repository_checkpoints = vec![crate::RepositoryCheckpoint {
+            repository_path: "/scratch/t1/repo".into(),
+            cwd: "/scratch/t1/repo".into(),
+            label: "repo".into(),
+            ordinal: 0,
+            run_ordinal: 0,
+            baseline: true,
+            missing: true,
+            tree: String::new(),
+            files: vec![],
+            captured_at: at(2),
+            stale: false,
+        }];
+        let projection = thread.full_projection();
+        let repo_scope_id = repository_scope_id("t1", "/scratch/t1/repo");
+        let repo_cp = projection["checkpoints"]
+            .as_array()
+            .expect("checkpoints")
+            .iter()
+            .find(|c| c["scopeId"] == repo_scope_id)
+            .expect("repository checkpoint");
+        assert_eq!(repo_cp["status"], "missing");
+        assert_eq!(
+            repo_cp["ref"],
+            format!("{}0", scope_checkpoint_ref_prefix(&repo_scope_id))
+        );
+        let stored_repo = stored_repository_checkpoints(&projection);
+        assert_eq!(stored_repo.len(), 1);
+        assert!(stored_repo[0].missing && stored_repo[0].tree.is_empty());
     }
 
     #[test]

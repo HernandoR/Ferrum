@@ -1061,7 +1061,7 @@ impl Store {
                         }
                     }
                     for checkpoint in &mut thread.repository_checkpoints {
-                        if checkpoint.ordinal > *target {
+                        if checkpoint.ordinal > *target && !checkpoint.missing {
                             checkpoint.stale = true;
                         }
                     }
