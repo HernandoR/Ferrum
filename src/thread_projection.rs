@@ -297,6 +297,39 @@ pub(crate) fn scope_checkpoint_id(scope_id: &str, ordinal: u64) -> String {
 }
 
 /// The id of a thread's checkpoint after `turn_count` turns.
+/// The prefix of the Git refs the reference keeps a checkpoint scope's
+/// snapshots under, one per ordinal (`checkpointRefForScopeOrdinal`).
+pub(crate) fn scope_checkpoint_ref_prefix(scope_id: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest as _, Sha256};
+    let key = hex::encode(&Sha256::digest(scope_id)[..16]);
+    format!(
+        "refs/t3/orchestration-v2/checkpoints/{}/ordinal/",
+        URL_SAFE_NO_PAD.encode(key)
+    )
+}
+
+/// A checkpoint's `ref`: its snapshot tree, or, when nothing was captured (a
+/// folder that is no Git repository), the ref the reference names it by. The
+/// contract's `CheckpointRef` is never empty, and a client refuses a thread
+/// whose projection holds an empty one.
+fn checkpoint_ref(tree: &str, scope_id: &str, ordinal: u64) -> String {
+    if tree.is_empty() {
+        format!("{}{ordinal}", scope_checkpoint_ref_prefix(scope_id))
+    } else {
+        tree.to_owned()
+    }
+}
+
+/// The snapshot tree a stored checkpoint names: none for a missing one, whose
+/// `ref` is only the reference's ref name (`checkpoint_ref`).
+fn stored_checkpoint_tree(checkpoint: &Value) -> String {
+    if checkpoint["status"] == "missing" {
+        return String::new();
+    }
+    checkpoint["ref"].as_str().unwrap_or_default().to_owned()
+}
+
 pub(crate) fn checkpoint_id(thread_id: &str, turn_count: u64) -> String {
     format!(
         "checkpoint:scope:{}:name:{turn_count}",
@@ -1254,7 +1287,7 @@ impl Thread {
                 .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count)),
             "ordinalWithinScope":checkpoint.turn_count,
             "appRunOrdinal":if checkpoint.turn_count == 0 {Value::Null} else {json!(checkpoint.turn_count)},
-            "ref":checkpoint.tree,
+            "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),
             "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
             "files":[],
             "capturedAt":iso(checkpoint.captured_at)
@@ -1910,7 +1943,7 @@ impl Thread {
                     .map(|previous| scope_checkpoint_id(&id, previous)),
                 "ordinalWithinScope": checkpoint.ordinal,
                 "appRunOrdinal": null,
-                "ref": checkpoint.tree,
+                "ref": checkpoint_ref(&checkpoint.tree, &id, checkpoint.ordinal),
                 "status": if checkpoint.stale {
                     "stale"
                 } else if checkpoint.missing {
@@ -2122,7 +2155,7 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
         .filter(root)
         .map(|checkpoint| crate::CheckpointRecord {
             turn_count: checkpoint["appRunOrdinal"].as_u64().unwrap_or(0),
-            tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
+            tree: stored_checkpoint_tree(checkpoint),
             cwd: scopes
                 .iter()
                 .find(|scope| scope["id"] == checkpoint["scopeId"])
@@ -2173,7 +2206,7 @@ fn stored_repository_checkpoints(projection: &Value) -> Vec<crate::RepositoryChe
                 run_ordinal: run.and_then(named_ordinal).unwrap_or(0),
                 baseline: checkpoint["runId"].is_null(),
                 missing: checkpoint["status"] == "missing",
-                tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
+                tree: stored_checkpoint_tree(checkpoint),
                 files: checkpoint["files"].as_array().cloned().unwrap_or_default(),
                 captured_at: iso_millis(&checkpoint["capturedAt"]),
                 stale: checkpoint["status"] == "stale",
@@ -2502,6 +2535,45 @@ mod sender_note_tests {
         }];
         let projection = thread.full_projection();
         assert_eq!(projection["checkpointScopes"][0]["createdAt"], iso(at(2)));
+    }
+
+    #[test]
+    fn a_checkpoint_never_captured_names_the_references_ref_and_reads_back_without_a_tree() {
+        let at = |seconds: u64| 1_795_000_000_000u64 + seconds * 1_000;
+        let run = uuid::Uuid::new_v4();
+        // A "No project" thread works in a scratch folder that is no Git repository.
+        let mut thread: crate::Thread = serde_json::from_value(json!({
+            "id": "t1", "project_id": "p1", "title": "T", "cwd": "/scratch/t1",
+            "status": "idle", "created_at": at(1),
+            "archived": false, "settled": false, "snoozed_until": null,
+            "pinned": false, "unread": false, "tags": [],
+            "messages": [{"id": "m1", "role": "user", "content": "hi", "created_at": at(1)}],
+            "runs": [{"id": run, "thread_id": "t1", "provider": "default", "status": "completed",
+                 "started_at": at(1), "finished_at": at(2), "error": null, "user_message_id": "m1",
+                 "driver": "claudeAgent"}]
+        }))
+        .expect("a thread");
+        let missing = |turn_count: u64| crate::CheckpointRecord {
+            turn_count,
+            tree: String::new(),
+            cwd: "/scratch/t1".into(),
+            captured_at: at(turn_count + 1),
+            ready: false,
+            stale: false,
+        };
+        thread.checkpoints = vec![missing(0), missing(1)];
+        let projection = thread.full_projection();
+        let checkpoints = projection["checkpoints"].as_array().expect("checkpoints");
+        assert_eq!(checkpoints.len(), 2);
+        let prefix = scope_checkpoint_ref_prefix(&checkpoint_scope_id("t1"));
+        for (ordinal, checkpoint) in checkpoints.iter().enumerate() {
+            assert_eq!(checkpoint["status"], "missing");
+            assert_eq!(checkpoint["ref"], format!("{prefix}{ordinal}"));
+        }
+        // Read back, the ref name is not taken for a snapshot tree.
+        let stored = stored_checkpoints(&projection);
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|c| c.tree.is_empty() && !c.ready));
     }
 
     #[test]
