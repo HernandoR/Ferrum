@@ -986,6 +986,8 @@ const NOT_YET_IN_THE_CONTROL_PLANE: &[&str] = &[
     "workspace.approveLayoutCommands",
     "server.getProviderRuntimeModeLimits",
     "workflows.about",
+    // Not3's refresh of a thread's linked pull requests; only the desktop server rereads them.
+    "pullRequests.refreshThreadLinks",
     // Added upstream after 052ca497 (pin moved to fd0331ca); not served anywhere yet.
     "agentFeedback.answerRequest",
     "peerLinks.names",
