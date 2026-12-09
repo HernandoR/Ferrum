@@ -792,6 +792,41 @@ async fn claude_turn_reports_a_crash() {
     assert_eq!(failure.code.as_deref(), Some("process_exited_nonzero"));
 }
 
+#[tokio::test]
+async fn claude_refusing_full_access_as_root_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let (events, exit) = run(fake_spec(
+        CLAUDE_AGENT,
+        "claude_root_refusal.json",
+        &log,
+        None,
+    ))
+    .await;
+    assert!(!exit.success && !exit.cancelled);
+    let (status, failure) = terminal(&events);
+    assert_eq!(status, TurnStatus::Failed);
+    let failure = failure.unwrap();
+    assert_eq!(
+        failure.message,
+        "Claude Code process exited with code 1 before it started. Claude Code refuses Full access when the server runs as root. Choose Approval required or Auto-accept edits for this thread, or, if this machine is a sandbox, set IS_SANDBOX=1 in the Claude provider's environment, then retry the turn."
+    );
+    assert_eq!(failure.code.as_deref(), Some("process_exited_nonzero"));
+}
+
+#[test]
+fn claude_startup_causes_are_read_from_stderr() {
+    use super::ClaudeStartupCause::*;
+    for (stderr, cause) in [
+        ("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons", RootBypassRefused),
+        ("Error: EPERM: operation not permitted, scandir '/Users/me/Desktop'", AccessDenied),
+        ("Operation not permitted", AccessDenied),
+        ("Error: something broke", Unknown),
+    ] {
+        assert_eq!(super::ClaudeStartupCause::from_stderr(stderr), cause, "{stderr}");
+    }
+}
+
 /// Runs a real CLI; set `T3_LIVE_PROVIDER` to `codex` or `claudeAgent` and
 /// `T3_LIVE_BINARY` to the program. Never run in CI: it calls a paid model.
 #[tokio::test]
