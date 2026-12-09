@@ -1,6 +1,4 @@
-#[cfg(any(windows, test))]
-use super::read;
-use super::{checked, checked_output, failure_context, lexical_path, run, Reply};
+use super::{checked, checked_output, failure_context, lexical_path, read, run, Reply};
 use serde_json::{json, Value};
 use std::{
     fs, io,
@@ -249,6 +247,7 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
                 "git worktree prune failed",
             )
             .await?;
+            forget_jj_workspace(cwd, &target).await;
             return Ok(Value::Null);
         }
     }
@@ -260,7 +259,31 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
     if target.exists() {
         let _ = remove_leftover_links(&target);
     }
+    forget_jj_workspace(cwd, &target).await;
     Ok(Value::Null)
+}
+
+/// jj keeps listing a workspace whose folder git removed. Best effort, in any
+/// colocated jj repository, so no workspace is stranded.
+async fn forget_jj_workspace(cwd: &str, target: &Path) {
+    let Some(common) = read(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    else {
+        return;
+    };
+    let common = PathBuf::from(common);
+    let common = common.canonicalize().unwrap_or(common);
+    let Some(root) = super::jj::colocated_root(&common) else {
+        return;
+    };
+    let target = target.to_path_buf();
+    let forgot = tokio::task::spawn_blocking(move || super::jj::forget_at(&root, &target)).await;
+    if let Ok(Err(error)) = forgot {
+        tracing::warn!(%error, "could not forget the jj workspace of a removed worktree");
+    }
 }
 
 #[cfg(test)]
