@@ -1202,42 +1202,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         );
     }
     if method == "server.getUsageSummary" {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let hostname = hostname::get()
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let host_id_path = state.paths.base_dir.join("usage-host-id");
-        let host = match tokio::fs::read_to_string(&host_id_path).await {
-            Ok(value) if !value.trim().is_empty() => value.trim().to_owned(),
-            _ => {
-                let _ = tokio::fs::write(&host_id_path, format!("{hostname}\n")).await;
-                hostname
-            }
+        return match crate::usage::summary(state, params).await {
+            Ok(summary) => Reply::Success(summary),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
-        let dirs = [
-            ("claude", home.join(".claude/projects")),
-            ("codex", home.join(".codex/sessions")),
-            ("grok", home.join(".grok/sessions")),
-            ("pi", home.join(".pi/agent/sessions")),
-            ("opencode", home.join(".local/share/opencode")),
-            ("antigravity", home.join(".gemini/antigravity")),
-            ("antigravity", home.join(".gemini/antigravity-cli")),
-            ("antigravity", home.join(".gemini/antigravity-ide")),
-            ("antigravity", home.join(".gemini/antigravity-backup")),
-            ("antigravity", home.join(".config/antigravity")),
-        ];
-        let scan_started = crate::platform::monotonic_ms();
-        let sources = dirs.into_iter().map(|(provider, path)| json!({
-            "fingerprint":{"hostId":host,"provider":provider,"resolvedHomePath":path,"volumeId":""},
-            "status":if path.exists(){"ok"}else{"missing"},"scannedFiles":0,"skippedFiles":0,"malformedRecords":0,"distinctSessions":0,
-            "message":if path.exists(){Value::Null}else{json!("No transcript directory on this environment.")}
-        })).collect::<Vec<_>>();
-        let read_at = crate::auth_service::iso(crate::auth_service::now());
-        return Reply::Success(
-            json!({"contractVersion":6,"readAt":read_at,"timeZone":params["timeZone"],"sinceDay":params["sinceDay"],"untilDay":params["untilDay"],"buckets":[],"sources":sources,"pricing":{"status":"fresh","source":"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json","fetchedAt":read_at,"knownModels":6246},"scanDurationMs":crate::platform::monotonic_ms() - scan_started}),
-        );
     }
     if method == "pullRequests.filterOptions"
         && !matches!(
@@ -2257,10 +2225,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Success(json!({"accepted":true,"snapshot":snapshot}));
     }
     if method == "server.refreshUsageRates" {
-        let fetched_at = crate::auth_service::iso(crate::auth_service::now());
-        return Reply::Success(
-            json!({"status":"fresh","source":"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json","fetchedAt":fetched_at,"knownModels":6244}),
-        );
+        return Reply::Success(crate::usage::refresh_rates(state).await);
     }
     if method == "peerLinks.link" {
         let input = match crate::peer_links::LinkInput::from_json(params) {
