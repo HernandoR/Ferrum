@@ -100,6 +100,8 @@ jobs:
         run: python3 scripts/check_parity_shards.py
       - name: Check the Performance workflow's daily gate
         run: scripts/perf_gate_test.sh
+      - name: Check the fork's contract additions apply to the generated contracts
+        run: python3 scripts/fork_additions.py --check
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference

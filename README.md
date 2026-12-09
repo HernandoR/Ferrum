@@ -230,6 +230,7 @@ Targets that remain refused (and are handled identically by both servers): the r
 ### Contract and client-call inventories
 
 - [`contracts/`](contracts/) lists the pinned upstream RPC/HTTP surface (`python3 scripts/update_contract_inventory.py /tmp/t3code-reference`).
+- [`contracts/fork-additions.json`](contracts/fork-additions.json) lists the Not3 fork's settings that the reference does not have. The inventory update adds them to the generated `contracts/settings.json` (`python3 scripts/fork_additions.py --check` confirms the committed file holds exactly them), and the settings parity comparisons remove them from Ferrum's answers. The fork adds `backgroundActivity.overrides.linkedPullRequestRefreshInterval`: milliseconds between rereads of every thread's linked pull requests (performance 2 min, balanced 5 min, battery saver 15 min; `0` turns the periodic reread off).
 - [`docs/client-call-inventory.md`](docs/client-call-inventory.md) lists every server call the client makes and its test coverage (`python3 scripts/update_client_call_inventory.py /tmp/t3code-reference`).
 
 ## Project layout and architecture

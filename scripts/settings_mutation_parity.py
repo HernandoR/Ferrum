@@ -10,6 +10,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from websockets.sync.client import connect
+from fork_additions import same_json
 from parity_harness import encode, managed_server, recv_frame
 
 
@@ -79,7 +80,7 @@ def comparator(sockets):
         for socket in sockets:
             socket.send(frame)
         packets=[recv_frame(socket, timeout=15) for socket in sockets]
-        if packets[0]!=packets[1]:
+        if not same_json(*packets):
             left,right=packets
             pos=next((i for i,(a,b) in enumerate(zip(left,right)) if a!=b),min(len(left),len(right)))
             raise AssertionError(f"{label}: frame mismatch at {pos}\noriginal: {left[pos:pos+240]}\nrust: {right[pos:pos+240]}")
@@ -133,7 +134,7 @@ def run_migration(original_command,rust_command):
             if cfg["projectSettingsOverrides"]["plain"]["defaultModelSelection"]["model"]!="test-model":
                 raise AssertionError("missing SQLite project model")
             saved=[(home/"userdata/settings.json").read_bytes() for home in homes]
-            if saved[0]!=saved[1]:
+            if not same_json(*saved):
                 raise AssertionError(f"migration settings.json bytes differ\noriginal: {saved[0]!r}\nrust: {saved[1]!r}")
             print("PASS migrated settings.json bytes")
 

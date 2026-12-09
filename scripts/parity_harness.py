@@ -19,6 +19,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from fork_additions import same_json
 from parity_gaps import Gaps
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -461,7 +462,7 @@ def check(fixture, servers, sockets):
         # A heartbeat fixture checks the keep-alive answer itself.
         heartbeat = fixture["frame"].get("_tag") in ("Ping", "Pong")
         values = [volatile_masked(recv_frame(ws, timeout=10, keep_alives=heartbeat)) for ws in sockets]
-        return values[0] == values[1], [repr(v)[:1600] for v in values]
+        return same_json(*values), [repr(v)[:1600] for v in values]
     responses = []
     for url, cookie in servers:
         headers = {"traceparent": TRACE, **fixture.get("headers", {})}

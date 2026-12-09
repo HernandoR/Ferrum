@@ -470,6 +470,43 @@ mod source_revision_tests {
     use std::{path::Path, sync::Arc};
 
     #[test]
+    fn the_fork_refresh_interval_override_is_kept_and_resolved() {
+        let documents = Arc::new(MemoryStore::new());
+        let settings = Settings::open_plane(Path::new("/plane"), documents, None).unwrap();
+        let custom = |overrides: serde_json::Value| {
+            serde_json::json!({"patch": {"backgroundActivity": {
+                "profile": "custom", "baseProfile": "balanced", "overrides": overrides}}})
+        };
+        let resolved = |settings: &Settings| {
+            crate::settings::mutations::resolved_background_activity(&settings.internal().unwrap())
+                ["linkedPullRequestRefreshInterval"]
+                .clone()
+        };
+        assert_eq!(resolved(&settings), 300_000);
+        let saved = settings
+            .update(
+                &custom(serde_json::json!({"linkedPullRequestRefreshInterval": 0})),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            saved["backgroundActivity"],
+            serde_json::json!({"schemaVersion": 1, "profile": "custom", "baseProfile": "balanced",
+                               "overrides": {"linkedPullRequestRefreshInterval": 0}})
+        );
+        assert_eq!(resolved(&settings), 0);
+        // Upstream values equal to another preset still collapse into it when the fork value
+        // is left at the base preset, as they do on the reference server.
+        let performance = serde_json::json!({
+            "automaticGitFetchInterval": 15_000, "providerHealthRefreshInterval": 60_000,
+            "hostPowerMonitorIdleInterval": 120_000, "pauseWhenHostLowPower": false,
+            "pauseWhenClientLowPower": false});
+        let saved = settings.update(&custom(performance), true).unwrap();
+        assert_eq!(saved["backgroundActivity"]["profile"], "performance");
+        assert_eq!(resolved(&settings), 120_000);
+    }
+
+    #[test]
     fn source_revisions_change_with_the_settings_or_a_secret() {
         let documents = Arc::new(MemoryStore::new());
         let dir = Path::new("/plane");

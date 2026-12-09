@@ -12,6 +12,7 @@ from time import monotonic, sleep
 
 from websockets.sync.client import connect
 
+from fork_additions import same_json
 from parity_harness import encode, managed_server, recv_frame
 from settings_syntax_parity import malformed_settings
 from managed_policy_parity import run_policy
@@ -40,7 +41,7 @@ def frame(ws, label, method, payload):
 
 def identical(label, originals):
     left, right = originals
-    if left != right:
+    if not same_json(left, right):
         i = next((i for i, pair in enumerate(zip(left, right)) if pair[0] != pair[1]),
                  min(len(left), len(right)))
         raise AssertionError(
