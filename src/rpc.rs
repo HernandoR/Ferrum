@@ -2208,11 +2208,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 // A CLI provider whose version probe failed reports unknown sign-in with its install hint.
                 (_, Some(_), false) => auth("unknown", None, None, install),
                 ("azure-devops", Some(executable), true) => azure_devops_auth(executable, &cwd),
-                ("github", _, _) => {
-                    let mut auth = auth("unauthenticated", None, host, auth_detail);
-                    auth["accounts"] = json!([]);
-                    auth
-                }
+                ("github", Some(executable), true) => github_auth(executable, &cwd),
                 ("bitbucket", _, _) => bitbucket_auth.clone(),
                 _ => auth("unknown", None, host, auth_detail),
             };
@@ -3828,6 +3824,139 @@ fn azure_devops_auth_from(exit_code: Option<i32>, stdout: &str, stderr: &str) ->
     json!({"status":"unknown","account":option(None),"host":option(Some("dev.azure.com")),"detail":option(Some("Azure CLI account status could not be parsed."))})
 }
 
+/// GitHub sign-in as `gh auth status --json hosts` reports it (gh 2.81.0 or newer).
+fn github_auth(executable: &str, cwd: &Path) -> Value {
+    let output = crate::login_shell::command(executable)
+        .args(["auth", "status", "--json", "hosts"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return json!({"status":"unknown","account":{"_tag":"None"},"host":{"_tag":"None"},"detail":{"_tag":"None"},"accounts":[]});
+    };
+    github_auth_from(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+fn github_auth_from(exit_code: Option<i32>, stdout: &str, stderr: &str) -> Value {
+    let option = |value: Option<&str>| {
+        value.map_or(
+            json!({"_tag":"None"}),
+            |value| json!({"_tag":"Some","value":value}),
+        )
+    };
+    let auth = |status: &str,
+                account: Option<&str>,
+                host: Option<&str>,
+                detail: Option<&str>,
+                accounts: &Value| {
+        json!({"status":status,"account":option(account),"host":option(host),"detail":option(detail),"accounts":accounts})
+    };
+    // `gh auth status` exits non-zero when any one host fails, so parse stdout before the code.
+    let parsed = serde_json::from_str::<Value>(stdout)
+        .ok()
+        .and_then(|v| v.get("hosts").and_then(Value::as_object).cloned());
+    if let Some(hosts) = parsed {
+        let entries: Vec<&Value> = hosts
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .collect();
+        let accounts: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let mut row = json!({
+                    "host": e["host"].as_str().unwrap_or_default(),
+                    "account": e["login"].as_str().unwrap_or_default(),
+                    "active": e["active"].as_bool().unwrap_or(false),
+                    "authenticated": e["state"] == "success",
+                });
+                if e["state"] != "success" {
+                    if let Some(error) = e["error"].as_str().filter(|s| !s.is_empty()) {
+                        row["error"] = json!(error);
+                    }
+                }
+                if let Some(source) = e["tokenSource"]
+                    .as_str()
+                    .filter(|s| s.contains("TOKEN") && !s.contains('/'))
+                {
+                    row["environmentVariable"] = json!(source);
+                }
+                row
+            })
+            .collect();
+        let accounts = Value::Array(accounts);
+        let rows = accounts.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let pick = |want_active: bool| {
+            rows.iter()
+                .find(|a| a["authenticated"] == true && (!want_active || a["active"] == true))
+        };
+        let chosen = rows
+            .iter()
+            .find(|a| {
+                a["authenticated"] == true && a["active"] == true && a["host"] == "github.com"
+            })
+            .or_else(|| pick(true))
+            .or_else(|| pick(false));
+        if let Some(chosen) = chosen {
+            return auth(
+                "authenticated",
+                chosen["account"].as_str(),
+                chosen["host"].as_str(),
+                None,
+                &accounts,
+            );
+        }
+        let failed = rows.iter().find(|a| a["active"] == true).or(rows.first());
+        return auth(
+            "unauthenticated",
+            None,
+            failed.and_then(|a| a["host"].as_str()),
+            Some(failed.and_then(|a| a["error"].as_str()).unwrap_or(
+                "Run `gh auth login` to authenticate GitHub CLI with an active account.",
+            )),
+            &accounts,
+        );
+    }
+    let combined = [stdout, stderr]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if exit_code != Some(0) && combined.contains("unknown flag: --json") {
+        return auth("unknown", None, None, Some("GitHub CLI is too old to report sign-in status. Update `gh` to 2.81.0 or newer and rescan."), &json!([]));
+    }
+    let detail = first_safe_auth_line(&combined);
+    if exit_code != Some(0) {
+        return auth(
+            "unauthenticated",
+            None,
+            None,
+            Some(
+                detail
+                    .as_deref()
+                    .unwrap_or("Run `gh auth login` to authenticate GitHub CLI."),
+            ),
+            &json!([]),
+        );
+    }
+    auth(
+        "unknown",
+        None,
+        None,
+        Some(
+            detail
+                .as_deref()
+                .unwrap_or("GitHub CLI auth status could not be parsed."),
+        ),
+        &json!([]),
+    )
+}
+
 /// The first non-blank line of CLI auth output that is not a token line.
 fn first_safe_auth_line(text: &str) -> Option<String> {
     static TOKEN_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -3867,6 +3996,46 @@ mod source_control_discovery_tests {
         let unparsed = azure_devops_auth_from(Some(0), "\n", "");
         assert_eq!(unparsed["status"], "unknown");
         assert_eq!(unparsed["host"]["value"], "dev.azure.com");
+    }
+
+    #[test]
+    fn github_auth_reads_gh_auth_status_json() {
+        let signed_in = github_auth_from(
+            Some(0),
+            r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"HernandoR","tokenSource":"/root/.config/gh/hosts.yml","scopes":"repo","gitProtocol":"ssh"}]}}"#,
+            "",
+        );
+        assert_eq!(signed_in["status"], "authenticated");
+        assert_eq!(signed_in["account"]["value"], "HernandoR");
+        assert_eq!(signed_in["host"]["value"], "github.com");
+        assert_eq!(signed_in["accounts"][0]["authenticated"], true);
+        assert!(signed_in["accounts"][0]
+            .get("environmentVariable")
+            .is_none());
+
+        let from_env = github_auth_from(
+            Some(0),
+            r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"ada","tokenSource":"GH_TOKEN"}]}}"#,
+            "",
+        );
+        assert_eq!(from_env["accounts"][0]["environmentVariable"], "GH_TOKEN");
+
+        let expired = github_auth_from(
+            Some(1),
+            r#"{"hosts":{"github.com":[{"state":"error","error":"The token in hosts.yml is invalid.","active":true,"host":"github.com","login":"ada","tokenSource":"/x/hosts.yml"}]}}"#,
+            "",
+        );
+        assert_eq!(expired["status"], "unauthenticated");
+        assert_eq!(
+            expired["detail"]["value"],
+            "The token in hosts.yml is invalid."
+        );
+
+        let signed_out = github_auth_from(Some(1), r#"{"hosts":{}}"#, "");
+        assert_eq!(signed_out["status"], "unauthenticated");
+
+        let too_old = github_auth_from(Some(1), "", "unknown flag: --json\n");
+        assert_eq!(too_old["status"], "unknown");
     }
 
     #[test]
