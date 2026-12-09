@@ -909,9 +909,12 @@ impl<'a> Attempt<'a> {
         let failure = if self.answered {
             claude_crashed(status)
         } else {
-            let eperm = self.cli.stderr_contains("EPERM")
-                || self.cli.stderr_contains("Operation not permitted");
-            super::claude_startup_exit(status, eperm)
+            // The CLI's stderr is logged only at debug level; a startup exit is
+            // the one time a user needs it in the server log.
+            let stderr = self.cli.stderr_tail();
+            tracing::warn!(target: "provider_turns", ?status, stderr = %stderr.trim_end(),
+                "Claude Code exited before it started");
+            super::claude_startup_exit(status, super::ClaudeStartupCause::from_stderr(&stderr))
         };
         Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable))
     }
