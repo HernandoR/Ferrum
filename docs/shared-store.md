@@ -170,15 +170,20 @@ A run can be continued only if it has all of these:
 
 **An existing database:**
 - Rust reads its ledger on a read-only connection first.
-- Rust opens the database only when the ledger is exactly the pinned one: ids 1–98 with
-  the pinned names.
+- Rust opens the database only when the ledger is the pinned reference's, with the
+  pinned names, optionally continued by the later migrations Rust accepts
+  (`LATER_MIGRATIONS` in `src/statev2.rs`). Newer T3 Code servers record those; each only
+  adds to the schema, and nothing Rust reads or writes depends on what it adds. Rust
+  never records them itself, so a newer T3 Code server still migrates a database Rust
+  created. `databaseMigration` in the environment descriptor is the newest head Rust
+  opens.
 - Otherwise Rust stops at start-up, changes nothing, and says what to do:
 
 | Ledger | What Rust tells the user |
 |---|---|
-| Older head | Start the matching reference once to upgrade the database. |
-| Newer head, or unknown ids | Use the newer server. |
-| Same ids, different names | Start the build that wrote the database. |
+| Older than the pinned reference's head | Start a reference that migrates it to that head or later once. |
+| Newer than the last later migration, or unknown ids | Use the newer server. |
+| Same ids, different names, or a missing id | Start the build that wrote the database. |
 
 **A missing database:** Rust creates one with the reference's schema at the pinned head.
 - The schema is `src/statev2/reference_schema.sql`. `scripts/update_statev2_schema.py`
@@ -186,6 +191,9 @@ A run can be continued only if it has all of these:
   empty file (`scripts/reference_statev2_schema.mjs`), then writes every schema object's
   stored text, in creation order, plus the ledger.
 - CI checks that the file is current (`--check`, in the "Check upstream inventory" step).
+- The later migrations Rust accepts are not in the file, so it stays the pinned
+  reference's output. When the pin moves to a reference that records one, its
+  `LATER_MIGRATIONS` entry is removed (a unit test fails until then).
 - Rust executes the file in one transaction, under the same pragmas, and seeds the
   metadata row. The resulting `sqlite_schema` is identical to the reference's, row for
   row. `scripts/shared_store_parity.py` compares the two, and checks that the reference
