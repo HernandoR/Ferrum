@@ -113,11 +113,11 @@ pub fn integration(
 }
 pub fn remove(path: &Path, force: bool) -> anyhow::Result<()> {
     let common = read(path, &["rev-parse", "--git-common-dir"])?;
-    let root = path.join(common).canonicalize()?;
-    let root = if root.file_name().is_some_and(|n| n == ".git") {
-        root.parent().unwrap()
+    let common = path.join(common).canonicalize()?;
+    let root = if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().unwrap()
     } else {
-        &root
+        &common
     };
     let mut args = vec![
         "-c",
@@ -135,5 +135,11 @@ pub fn remove(path: &Path, force: bool) -> anyhow::Result<()> {
         "git worktree remove: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
+    // jj keeps listing a workspace whose folder git removed. Best effort.
+    if let Some(jj_root) = crate::local_services::vcs::jj::colocated_root(&common) {
+        if let Err(error) = crate::local_services::vcs::jj::forget_at(&jj_root, path) {
+            tracing::warn!(%error, "could not forget the jj workspace of a cleaned-up worktree");
+        }
+    }
     Ok(())
 }

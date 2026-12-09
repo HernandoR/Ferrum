@@ -258,6 +258,12 @@ pub(super) async fn create(
             .await;
         }
     }
+    // A sparse checkout stays on git: jj would check out every file first.
+    if patterns.is_none() && add_jj_workspace(cwd, common, path, new.unwrap_or(name)).await {
+        // The workspace holds no git creation lock, so there is nothing to release.
+        pending.0.take();
+        return finish(path, submodules, &project).await;
+    }
     let workers = read(cwd, &["config", "--get", "checkout.workers"])
         .await
         .unwrap_or_else(|| "0".into());
@@ -291,6 +297,10 @@ pub(super) async fn create(
         }
         return Err(error);
     }
+    finish(path, submodules, &project).await
+}
+
+async fn finish(path: &str, submodules: Option<&str>, project: &Value) -> Result<(), Value> {
     if run(path, &["cat-file", "-e", "HEAD:.gitmodules"])
         .await
         .is_ok_and(|o| o.status.success())
@@ -304,4 +314,65 @@ pub(super) async fn create(
         .await;
     }
     Ok(())
+}
+
+/// In a colocated jj repository, creates the worktree as a jj workspace on the local
+/// branch `branch`, leaving git where `git worktree add` would. Returns false, with
+/// nothing left behind, when the caller should run `git worktree add` instead: no
+/// colocated jj, a jj too old, a ref that is not a local branch, or any jj failure.
+async fn add_jj_workspace(cwd: &str, common: &Path, path: &str, branch: &str) -> bool {
+    let Some(root) = super::jj::colocated_root(common) else {
+        return false;
+    };
+    // `git worktree add` gives other refs its own meaning (a detached HEAD, or a
+    // branch it creates to track a remote), so those stay on git.
+    let local = format!("refs/heads/{branch}");
+    let Some(commit) = read(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{local}^{{commit}}"),
+        ],
+    )
+    .await
+    else {
+        return false;
+    };
+    let existed = Path::new(path).exists();
+    let (job_common, target) = (common.to_path_buf(), PathBuf::from(path));
+    let added =
+        tokio::task::spawn_blocking(move || super::jj::add(&job_common, &target, &commit)).await;
+    let failure = match added {
+        Ok(Ok(false)) => return false,
+        Ok(Ok(true)) => match checked(
+            path,
+            "createWorktree.switch",
+            &["switch", "--quiet", branch],
+            "git switch failed in the new jj workspace",
+        )
+        .await
+        {
+            Ok(_) => return true,
+            Err(error) => error["detail"]
+                .as_str()
+                .unwrap_or("git switch failed")
+                .to_owned(),
+        },
+        Ok(Err(error)) => error,
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%path, %failure, "could not create a jj workspace; using git worktree add");
+    // Undo only what this call made: never a folder that was already there.
+    if !existed {
+        let target = PathBuf::from(path);
+        let undo = tokio::task::spawn_blocking(move || {
+            let _ = super::jj::forget_at(&root, &target);
+            let _ = std::fs::remove_dir_all(&target);
+        });
+        let _ = undo.await;
+        let _ = run(cwd, &["worktree", "prune"]).await;
+    }
+    false
 }
