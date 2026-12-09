@@ -40,6 +40,7 @@ import tempfile
 import time
 import urllib.request
 
+from fork_additions import without_fork_divergences
 from parity_harness import RELAY_TOOLS, encode, isolated_git_env, managed_server, path_without, run_concurrently, session_cookie, recv_frame
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -426,7 +427,7 @@ def main():
                view(results["rust"].get(name), modes.get(name, "value"))) for name in names]
     checks += [(name, original, rust) for (name, original), (_, rust) in zip(frames["original"], frames["rust"])]
     for name, original, rust in checks:
-        same = original is not None and original == rust
+        same = original is not None and without_fork_divergences(original) == without_fork_divergences(rust)
         # A client that never connects or a driver failure is never parity.
         if name in ("environment.initialSync", "driver") and (rust or {}).get("outcome") != "reply":
             same = False
