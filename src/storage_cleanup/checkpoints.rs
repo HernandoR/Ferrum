@@ -2,7 +2,6 @@
 //! from this database says nothing about refs owned by another T3 home.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rusqlite::{Connection, OpenFlags};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -45,10 +44,8 @@ fn targets(dir: &Path) -> anyhow::Result<BTreeMap<PathBuf, Prefixes>> {
             URL_SAFE_NO_PAD.encode(thread)
         )];
         if let Some(scope) = scope {
-            let key = hex::encode(&Sha256::digest(scope)[..16]);
-            prefixes.push(format!(
-                "refs/t3/orchestration-v2/checkpoints/{}/ordinal/",
-                URL_SAFE_NO_PAD.encode(key)
+            prefixes.push(crate::thread_projection::scope_checkpoint_ref_prefix(
+                &scope,
             ));
         }
         for i in 2..=4 {
