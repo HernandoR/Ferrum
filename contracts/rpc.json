@@ -1958,15 +1958,6 @@
   },
   {
     "group": "general",
-    "name": "pullRequestsRefreshThreadLinks",
-    "tag": "pullRequests.refreshThreadLinks",
-    "required": [
-      "threadId"
-    ],
-    "scope": "orchestration:read"
-  },
-  {
-    "group": "general",
     "name": "pullRequestsReportState",
     "tag": "pullRequests.reportState",
     "required": [

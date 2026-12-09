@@ -2,8 +2,6 @@
 //!
 //! A link reads its pull request when it is made. After that, its snapshot is reread:
 //!
-//! - when a thread's linked-items panel opens (`pullRequests.refreshThreadLinks`), for every
-//!   link in that thread;
 //! - when a pull request's detail is read, for every link in each thread that links it;
 //! - every [`PERIOD`], for every link in every unarchived thread.
 //!
@@ -297,16 +295,6 @@ pub(crate) fn refresh_after_detail(state: &Arc<crate::AppState>, opened: &Value)
     });
 }
 
-/// Rereads the pull requests linked to one thread, as its linked-items panel opens. Returns at
-/// once; the rereads run in the background.
-pub(crate) fn refresh_thread(state: &Arc<crate::AppState>, thread_id: &str) {
-    let state = state.clone();
-    let thread_id = thread_id.to_owned();
-    tokio::spawn(async move {
-        refresh(state, |id, _| id == thread_id).await;
-    });
-}
-
 /// Rereads every linked pull request every [`PERIOD`] until the server stops.
 pub(crate) async fn run(state: Arc<crate::AppState>) {
     tokio::time::sleep(FIRST_PASS_DELAY).await;
@@ -356,18 +344,6 @@ mod tests {
     fn leaves_threads_that_do_not_link_the_opened_pull_request() {
         let row = json!({"pullRequests": [link(2, Value::Null)]});
         assert!(due_links([("t1", "p", false, &row)], linking(&opened(1)), NOW).is_empty());
-    }
-
-    #[test]
-    fn opening_a_panel_rereads_only_its_thread() {
-        let row = json!({"pullRequests": [link(1, Value::Null)]});
-        let other = json!({"pullRequests": [link(2, Value::Null)]});
-        let due = due_links(
-            [("t1", "p", false, &row), ("t2", "p", false, &other)],
-            |id, _| id == "t1",
-            NOW,
-        );
-        assert_eq!(numbers(&due), vec![1]);
     }
 
     #[test]
