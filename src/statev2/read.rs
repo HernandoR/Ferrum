@@ -742,14 +742,19 @@ pub(crate) fn thread_window(
             .filter(|card| card["id"].as_str().is_some_and(|id| !kept.contains(id)))
             .collect()
     };
-    // Each message's first row, over every turn item (`sort_messages_by_turn_item_order`).
+    // Each message's first row, over the turn items a snapshot shows
+    // (`sort_messages_by_turn_item_order`): not input still waiting in the queue.
     let mut message_ordinals: HashMap<String, i64> = HashMap::new();
     {
         let mut statement = conn.prepare_cached(
             "SELECT json_extract(payload_json, '$.messageId'), ordinal
             FROM orchestration_v2_projection_turn_items
             WHERE thread_id = ?1 AND type IN ('user_message', 'assistant_message')
-              AND json_valid(payload_json)",
+              AND json_valid(payload_json)
+              AND NOT (type = 'user_message'
+                AND json_extract(payload_json, '$.inputIntent') = 'queued_turn'
+                AND run_id IN (SELECT run_id FROM orchestration_v2_projection_runs
+                               WHERE thread_id = ?1 AND status IN ('queued', 'cancelled')))",
         )?;
         let mut rows = statement.query([thread_id])?;
         while let Some(row) = rows.next()? {

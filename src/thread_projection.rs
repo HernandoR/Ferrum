@@ -1803,7 +1803,15 @@ fn stored_projection_owned(
     // it; a change made here adds its fields at the end of the stored record.
     let thread = ordered(APP_FIELDS, &projection["thread"]);
     projection["thread"] = thread;
-    sort_messages_by_turn_item_order(&mut projection, message_ordinals);
+    // In ordinal order, as the database reads them: a commit adds the records
+    // it creates after the stored ones, such as a resume fallback's handoff,
+    // which sits ahead of its run's prompt.
+    if let Some(items) = projection["turnItems"].as_array_mut() {
+        let ordinal = |item: &Value| item["ordinal"].as_i64();
+        if !items.is_sorted_by_key(ordinal) {
+            items.sort_by_key(ordinal);
+        }
+    }
     if wire {
         // As the reference's snapshot window reads them: without a rolled
         // back run's items or input still waiting in the queue. (Only when
@@ -1822,6 +1830,9 @@ fn stored_projection_owned(
             );
         }
     }
+    // Served, by the items a snapshot shows: a message still waiting in the
+    // queue sorts last, as `Thread::projection` and the reference serve it.
+    sort_messages_by_turn_item_order(&mut projection, message_ordinals);
     let visible = crate::projection_shell::visible_turn_items(&projection)
         .into_iter()
         .enumerate()
@@ -2445,6 +2456,116 @@ fn run_handoff(handoff: &Value) -> bool {
 #[cfg(test)]
 mod stored_tests {
     use super::*;
+
+    /// Serves `thread` as a restart does: from the records the database
+    /// holds of it, not from its typed state.
+    fn served_from_records(thread: &Thread) -> Value {
+        wire_projection(&thread.id, &thread.full_projection())
+    }
+
+    fn timeline(projection: &Value) -> Vec<(u64, String, i64)> {
+        projection["visibleTurnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["position"].as_u64().unwrap(),
+                    row["item"]["id"].as_str().unwrap().to_owned(),
+                    row["item"]["ordinal"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn message_ids(projection: &Value) -> Vec<String> {
+        projection["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A thread whose first run a restart cut off, with a message queued
+    /// behind it, held, and the cut-off run's continuation after it, each
+    /// run with its provider's answer.
+    fn restarted_with_a_queued_message() -> Thread {
+        const FIRST: &str = "6f1c1a52-8c4a-4d3e-9a0e-2b8f3c1d7e01";
+        const QUEUED: &str = "7a2d2b63-9d5b-4e4f-8b1f-3c9f4d2e8f12";
+        const CONTINUATION: &str = "8b3e3c74-ae6c-4f50-9c20-4da05e3f9023";
+        let mut store = crate::Store::default();
+        let mut id = 0;
+        let mut apply = |event: Value| {
+            id += 1;
+            let record: crate::ServerEvent = serde_json::from_value(
+                json!({"id": id, "at": 1_700_000_000_000u64 + id * 1000, "event": event}),
+            )
+            .unwrap();
+            store.apply_record(&record);
+        };
+        let message = |id: &str, text: &str| json!({"id": id, "role": "user", "content": text, "created_at": 1_700_000_000_000u64});
+        let run = |id: &str, status: &str, message: &str| {
+            json!({"type": "RunStarted", "data": {"id": id, "thread_id": "t", "provider": "default",
+                "status": status, "started_at": 1_700_000_001_000u64, "finished_at": null,
+                "error": null, "user_message_id": message, "driver": "codex"}})
+        };
+        let answer = |run: &str, item: &str, text: &str| {
+            json!({"type": "RunProvider", "data": {"run_id": run, "thread_id": "t",
+                "event": {"type": "turn_item.updated", "item": {"id": item,
+                    "type": "assistant_message", "status": "completed", "text": text}}}})
+        };
+        apply(json!({"type": "ThreadCreated", "data": {
+            "id": "t", "project_id": "p", "title": "T", "cwd": "/tmp", "status": "idle",
+            "messages": [], "runs": [], "created_at": 1_700_000_000_000u64, "archived": false,
+            "settled": false, "snoozed_until": null, "pinned": false, "unread": false, "tags": []}}));
+        apply(
+            json!({"type": "MessageAdded", "data": {"thread_id": "t", "message": message("m1", "first")}}),
+        );
+        apply(run(FIRST, "running", "m1"));
+        apply(answer(FIRST, "a1", "working on it"));
+        apply(
+            json!({"type": "MessageAdded", "data": {"thread_id": "t", "message": message("m2", "and then this")}}),
+        );
+        apply(run(QUEUED, "queued", "m2"));
+        apply(
+            json!({"type": "RunFinished", "data": {"run_id": FIRST, "thread_id": "t",
+            "status": "cancelled", "error": null}}),
+        );
+        apply(
+            json!({"type": "MessageAdded", "data": {"thread_id": "t", "message": message("m3", "continue")}}),
+        );
+        apply(run(CONTINUATION, "running", "m3"));
+        apply(answer(CONTINUATION, "a2", "done"));
+        store.threads.remove("t").unwrap()
+    }
+
+    #[test]
+    fn a_restarted_thread_serves_its_held_queued_message_last() {
+        let thread = restarted_with_a_queued_message();
+        let before = thread.projection();
+        let after = served_from_records(&thread);
+        let messages = message_ids(&before);
+        assert_eq!(
+            messages.last().map(String::as_str),
+            Some("m2"),
+            "{messages:?}"
+        );
+        assert_eq!(message_ids(&after), messages);
+        assert_eq!(timeline(&after), timeline(&before));
+    }
+
+    #[test]
+    fn a_stored_threads_items_are_served_in_ordinal_order() {
+        let mut stored = restarted_with_a_queued_message().full_projection();
+        let before = timeline(&wire_projection("t", &stored));
+        // A commit adds the records it creates after the stored ones: here
+        // an item that sits ahead of its run's prompt.
+        let items = stored["turnItems"].as_array_mut().unwrap();
+        let first = items.remove(0);
+        items.push(first);
+        assert_eq!(timeline(&wire_projection("t", &stored)), before);
+    }
 
     #[test]
     fn a_stored_thread_gets_the_typed_state_to_run_and_continue_turns() {

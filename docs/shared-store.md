@@ -259,6 +259,12 @@ add tables to it. So:
   - The thread's shell row is derived from those records the way the reference derives
     it. `src/projection_shell.rs` ports `threadShellFromProjection` and the turn-item
     visibility rule.
+  - Its turn items are served in ordinal order, as the database reads them, although a
+    commit adds the records it creates after the stored ones (a resume fallback's
+    recovered context sits ahead of its run's prompt). Its messages are ordered by the
+    turn items a snapshot shows, so a message held in the queue sorts last, as for a
+    thread served from its typed state. Since Rust's own threads take this path after a
+    restart (2.2), both rules are what keep a restart from reordering a thread.
 - **Start-up reads such threads lazily** (`src/stored_projection.rs`). A home's turn
   items and nodes can run to many gigabytes, so start-up reads only each thread's slim
   records, with one query per table, the tables read at once on connections of their own
