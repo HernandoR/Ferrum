@@ -22,6 +22,7 @@ pub(crate) mod html;
 mod issues;
 #[allow(unused_imports)]
 pub(crate) use issues::{parse_jira_issue_url, JiraIssueLink};
+mod mcp_servers;
 mod projects;
 mod pull_requests;
 mod secrets;
@@ -597,7 +598,7 @@ pub(super) async fn thread_caller<S: McpHost>(
 pub(super) fn needs_caller(name: &str) -> bool {
     !matches!(
         name,
-        "t3_project_list" | "t3_project_read" | "t3_environment_read"
+        "t3_project_list" | "t3_project_read" | "t3_environment_read" | "t3_mcp_servers_read"
     )
 }
 
@@ -1048,6 +1049,8 @@ async fn call_tool<S: McpHost>(
         "t3_environment_preferences_update" => {
             projects::preferences_update(host, caller, args).await
         }
+        "t3_mcp_servers_read" => mcp_servers::read(host, args).await,
+        "t3_mcp_server_update" => mcp_servers::update(host, caller, args).await,
         "t3_worktree_list" => projects::worktree_list(host, caller, args).await,
         "t3_theme_read" => theme::read(host, args).await,
         "t3_theme_set" => theme::set(host, caller, args).await,
@@ -3033,7 +3036,8 @@ fn remote_check(caller: &Caller, name: &str, args: &Value) -> Result<(), Refusal
         | "t3_project_update"
         | "t3_project_delete"
         | "t3_project_clone"
-        | "t3_environment_preferences_update" => {
+        | "t3_environment_preferences_update"
+        | "t3_mcp_server_update" => {
             caller.refuse_read_only()?;
             if caller.limits() != ("full-access", "default") {
                 return Err(failure("capability_denied", FULL_ACCESS_REQUIRED));
@@ -3055,9 +3059,10 @@ pub(super) async fn forward<S: McpHost>(
     args: &Value,
     target: &str,
 ) -> Outcome {
-    if !TOOLS
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
+    if !matches!(name, "t3_mcp_servers_read" | "t3_mcp_server_update")
+        && !TOOLS
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
     {
         return Err(Refusal::Rpc(-32602, format!("Tool '{name}' not found")));
     }

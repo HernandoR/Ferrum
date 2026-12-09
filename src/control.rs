@@ -228,6 +228,55 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
                 .map_err(|_| ())
         })
     }
+    fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
+        self.settings.mcp_tools_settings()
+    }
+    fn check_mcp_server_writable(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.settings
+            .check_mcp_server_writable(project_id, name)
+            .map_err(|err| {
+                let code = if err["operation"] == "write-managed-setting" {
+                    "capability_denied"
+                } else {
+                    "orchestration_error"
+                };
+                let msg = err["cause"]["message"]
+                    .as_str()
+                    .unwrap_or("The operation could not be completed.")
+                    .to_owned();
+                (code, msg)
+            })
+    }
+    fn save_mcp_server(
+        self: &Arc<Self>,
+        _thread_id: Option<String>,
+        project_id: Option<String>,
+        name: String,
+        config: Option<Value>,
+    ) -> crate::mcp_oauth::HostFuture<Result<Value, (&'static str, String)>> {
+        let plane = self.clone();
+        Box::pin(async move {
+            plane
+                .settings
+                .update_mcp_server(project_id.as_deref(), &name, config.as_ref())
+                .map_err(|err| {
+                    let code = if err["operation"] == "write-managed-setting" {
+                        "capability_denied"
+                    } else {
+                        "orchestration_error"
+                    };
+                    let msg = err["cause"]["message"]
+                        .as_str()
+                        .unwrap_or("The operation could not be completed.")
+                        .to_owned();
+                    (code, msg)
+                })
+        })
+    }
     #[cfg(feature = "native")]
     fn peer_links_listed(
         self: &Arc<Self>,

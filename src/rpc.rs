@@ -347,6 +347,9 @@ async fn run_call(
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
     }
+    if let Some(reply) = crate::mcp_gateway::dispatch_rpc(state, method, params).await {
+        return reply;
+    }
     let send = |values| async {
         if let Ok(permit) = window.acquire().await {
             permit.forget();

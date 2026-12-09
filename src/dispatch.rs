@@ -18,6 +18,69 @@ const PROJECTS_MUTATE_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "proj
 const DEVICE_ACTION_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "setAppearance", ... } | { readonly "type": "setTextSize", ... } | { readonly "type": "setToggle", ... } | { readonly "type": "setLiquidGlass", ... } | { readonly "type": "setColorFilter", ... } | { readonly "type": "setOrientation", ... } | { readonly "type": "setLocation", ... } | { readonly "type": "clearLocation", ... } | { readonly "type": "setPermission", ... } | { readonly "type": "openUrl", ... } | { readonly "type": "launchApp", ... } | { readonly "type": "terminateApp", ... } | { readonly "type": "shake", ... } | { readonly "type": "sendPush", ... }"#;
 const ORCHESTRATION_DISPATCH_COMMAND_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "thread.stop", ... } | { readonly "type": "thread.create", ... } | { readonly "type": "thread.archive", ... } | { readonly "type": "thread.guest-share.close", ... } | { readonly "type": "thread.guest-message.dismiss", ... } | { readonly "type": "thread.unarchive", ... } | { readonly "type": "thread.delete", ... } | { readonly "type": "thread.settle", ... } | { readonly "type": "thread.auto-settle", ... } | { readonly "type": "thread.unsettle", readonly "reason": "user", ... } | { readonly "type": "thread.snooze", ... } | { readonly "type": "thread.unsnooze", readonly "reason": "user", ... } | { readonly "type": "thread.auto-settle.set", ... } | { readonly "type": "thread.pin", ... } | { readonly "type": "thread.unpin", ... } | { readonly "type": "thread.tag.set", ... } | { readonly "type": "thread.pin.reorder", ... } | { readonly "type": "thread.active.reorder", ... } | { readonly "type": "thread.visit", ... } | { readonly "type": "thread.mark-unread", ... } | { readonly "type": "thread.metadata.update", ... } | { readonly "type": "thread.pull-request.link", ... } | { readonly "type": "thread.pull-request.unlink", ... } | { readonly "type": "thread.pull-request-link.sync", ... } | { readonly "type": "thread.issue.link", ... } | { readonly "type": "thread.issue.unlink", ... } | { readonly "type": "thread.pull-request.watch", ... } | { readonly "type": "thread.pull-request.sync", ... } | { readonly "type": "thread.title.regeneration.complete", ... } | { readonly "type": "thread.runtime-mode.set", ... } | { readonly "type": "thread.interaction-mode.set", ... } | { readonly "type": "thread.model-selection.set", ... } | { readonly "type": "provider-session.detach", ... } | { readonly "type": "message.dispatch", ... } | { readonly "type": "prepared-run.release", ... } | { readonly "type": "notification.delivery.accept", ... } | { readonly "type": "prepared-run.progress", ... } | { readonly "type": "prepared-run.fail", ... } | { readonly "type": "prepared-run.retry", ... } | { readonly "type": "subagent.stop", ... } | { readonly "type": "run.interrupt", ... } | { readonly "type": "queued-message.promote-to-steer", ... } | { readonly "type": "queue.resume", ... } | { readonly "type": "queued-run.start", ... } | { readonly "type": "queued-run.reorder", ... } | { readonly "type": "queued-run.cancel", ... } | { readonly "type": "queued-run.edit", ... } | { readonly "type": "runtime-request.respond", ... } | { readonly "type": "thread.user-input.dismiss", ... } | { readonly "type": "checkpoint.rollback", ... } | { readonly "type": "thread.fork", ... } | { readonly "type": "thread.merge_back", ... } | { readonly "type": "delegated_task.request", ... } | { readonly "type": "delegated_task.wake-policy", ... } | { readonly "type": "delegated_task.completion-delivery.acknowledge", ... } | { readonly "type": "delegated_task.completion-delivery.dispose", ... } | { readonly "type": "thread.created.record", ... } | { readonly "type": "provider.switch", ... }"#;
 
+const EXTRA_RPC_CONTRACTS: &[crate::contracts::RpcContract] = &[
+    crate::contracts::RpcContract {
+        scope: "orchestration:read",
+        group: "mcpGateway",
+        required: Some(&[]),
+        tag: "mcpGateway.servers",
+    },
+    crate::contracts::RpcContract {
+        scope: "orchestration:read",
+        group: "mcpGateway",
+        required: Some(&[]),
+        tag: "mcpGateway.serverIcons",
+    },
+    crate::contracts::RpcContract {
+        scope: "providers:manage",
+        group: "mcpGateway",
+        required: Some(&["server"]),
+        tag: "mcpGateway.signIn.start",
+    },
+    crate::contracts::RpcContract {
+        scope: "providers:manage",
+        group: "mcpGateway",
+        required: Some(&["server", "callbackUrl"]),
+        tag: "mcpGateway.signIn.complete",
+    },
+    crate::contracts::RpcContract {
+        scope: "providers:manage",
+        group: "mcpGateway",
+        required: Some(&["server"]),
+        tag: "mcpGateway.signOut",
+    },
+    crate::contracts::RpcContract {
+        scope: "orchestration:read",
+        group: "tools",
+        required: Some(&[]),
+        tag: "tools.list",
+    },
+    crate::contracts::RpcContract {
+        scope: "providers:manage",
+        group: "tools",
+        required: Some(&[]),
+        tag: "tools.agentMcpServers",
+    },
+];
+
+fn trimmed_non_blank_defect(value: &Value, field: &str, max_len: Option<usize>) -> Option<String> {
+    let Some(text) = value.as_str() else {
+        return Some(format!("Expected string\n  at [\"{field}\"]"));
+    };
+    let trimmed = crate::settings::schema::trim(text);
+    if trimmed.is_empty() {
+        return Some(format!("Expected a non-blank string\n  at [\"{field}\"]"));
+    }
+    if let Some(max) = max_len {
+        if trimmed.encode_utf16().count() > max {
+            return Some(format!(
+                "Expected a value with a length of at most {max}\n  at [\"{field}\"]"
+            ));
+        }
+    }
+    None
+}
+
 /// Checks a request before dispatch. On success returns the decoded
 /// payload for methods whose payload is decoded here (`server.updateSettings`
 /// and `server.checkSecretSource`), to use in place of `params`.
@@ -102,7 +165,11 @@ pub(crate) fn check(
         None
     };
     let params = decoded.as_ref().unwrap_or(params);
-    if let Some(contract) = RPC_CONTRACTS.iter().find(|c| c.tag == method) {
+    if let Some(contract) = RPC_CONTRACTS
+        .iter()
+        .chain(EXTRA_RPC_CONTRACTS.iter())
+        .find(|c| c.tag == method)
+    {
         let command_fields = (method == "orchestration.dispatchCommand")
             .then(|| {
                 params["type"]
@@ -139,6 +206,38 @@ pub(crate) fn check(
             return Err(Reply::Failure(
                 json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {required_scope}."),"requiredScope":legacy,"requiredPermission":required_scope}}),
             ));
+        }
+    }
+    if method == "orchestration.dispatchCommand"
+        && (params["type"] == "thread.tool-overrides.set"
+            || (params["type"] == "thread.create" && params.get("toolOverrides").is_some()))
+    {
+        if let Err(defect) = crate::mcp_gateway::validate_tool_overrides(&params["toolOverrides"]) {
+            return Err(Reply::defect(defect));
+        }
+    }
+    if matches!(
+        method,
+        "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut"
+    ) {
+        if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
+            return Err(Reply::defect(defect));
+        }
+    }
+    if method == "mcpGateway.signIn.complete" {
+        if let Some(defect) =
+            trimmed_non_blank_defect(&params["callbackUrl"], "callbackUrl", Some(16_384))
+        {
+            return Err(Reply::defect(defect));
+        }
+    }
+    if method == "tools.list" {
+        for field in ["threadId", "projectId"] {
+            if let Some(value) = params.get(field) {
+                if let Some(defect) = trimmed_non_blank_defect(value, field, None) {
+                    return Err(Reply::defect(defect));
+                }
+            }
         }
     }
     if let Some(defect) = checkpoint_diff_schema_defect(method, params) {

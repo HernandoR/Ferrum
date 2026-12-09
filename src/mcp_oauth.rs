@@ -234,6 +234,42 @@ pub trait McpHost: AuthHost {
     fn update_settings(self: &Arc<Self>, _patch: Value) -> HostFuture<Result<(), ()>> {
         Box::pin(async { Err(()) })
     }
+    /// MCP server and skill settings (`mcpGatewayEnabled`, `mcpServers`,
+    /// `disabledSkills`, `projectSettingsOverrides`).
+    fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
+        Ok(json!({
+            "mcpGatewayEnabled": false,
+            "mcpServers": {},
+            "disabledSkills": [],
+            "projectSettingsOverrides": {},
+        }))
+    }
+    /// Checks managed-policy write locks for an MCP server before executing
+    /// side effects such as consuming one-time `secretRef`s.
+    fn check_mcp_server_writable(
+        &self,
+        _project_id: Option<&str>,
+        _name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        Ok(())
+    }
+    /// Adds, replaces (`Some(config)`), or removes (`None`) an MCP server entry
+    /// at the environment or project level, returning the materialized
+    /// `mcp_tools_settings` on success or `(code, message)` on failure.
+    fn save_mcp_server(
+        self: &Arc<Self>,
+        _thread_id: Option<String>,
+        _project_id: Option<String>,
+        _name: String,
+        _config: Option<Value>,
+    ) -> HostFuture<Result<Value, (&'static str, String)>> {
+        Box::pin(async {
+            Err((
+                "orchestration_error",
+                "The operation could not be completed.".to_owned(),
+            ))
+        })
+    }
     /// `vcs.listRefs` for `input` (`query`, `cursor`, `limit`, `refKind`, ...)
     /// in a thread's `worktreePath` while it exists, else its project's
     /// `workspaceRoot`.

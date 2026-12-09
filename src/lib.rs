@@ -63,6 +63,7 @@ pub mod login_shell;
 pub mod machine_kind;
 #[cfg(feature = "native")]
 pub mod managed_endpoint;
+pub(crate) mod mcp_gateway;
 pub mod mcp_oauth;
 mod model_manifest;
 #[cfg(feature = "native")]

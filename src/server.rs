@@ -39,6 +39,7 @@ pub struct AppState {
     pub(crate) startup_recovery: crate::startup_trace::RecoverySummary,
     pub(crate) environment_id: String,
     pub oauth: mcp_oauth::OAuth,
+    pub(crate) mcp_gateway: crate::mcp_gateway::McpGatewayService,
     /// Links from this environment to others.
     pub(crate) peer_links: crate::peer_links::PeerLinks,
     /// MCP sessions with linked environments.
@@ -311,6 +312,8 @@ impl AppState {
         let log: Box<dyn event_log::EventLog + Send> =
             Box::new(event_log::NdjsonLog::open(dir.join("events.jsonl"))?);
         let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?;
+        let mcp_gateway =
+            crate::mcp_gateway::McpGatewayService::new(paths.secrets.clone(), documents.clone());
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
         let scheduled_database = Arc::new(Mutex::new(scheduled_database));
         control.scheduled_database = Some(scheduled_database.clone());
@@ -411,6 +414,7 @@ impl AppState {
             startup_recovery,
             environment_id: environment_http::identity(&dir)?,
             oauth,
+            mcp_gateway,
             peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets),
             peer_mcp: Default::default(),
             link_answers: Default::default(),
@@ -2280,6 +2284,62 @@ impl mcp_oauth::McpHost for AppState {
                 .update(&serde_json::json!({ "patch": patch }), false)
                 .map(|_| ())
                 .map_err(|_| ())
+        })
+    }
+    fn mcp_tools_settings(&self) -> anyhow::Result<serde_json::Value> {
+        self.settings.mcp_tools_settings()
+    }
+    fn check_mcp_server_writable(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.settings
+            .check_mcp_server_writable(project_id, name)
+            .map_err(|err| {
+                let code = if err["operation"] == "write-managed-setting" {
+                    "capability_denied"
+                } else {
+                    "orchestration_error"
+                };
+                let msg = err["cause"]["message"]
+                    .as_str()
+                    .unwrap_or("The operation could not be completed.")
+                    .to_owned();
+                (code, msg)
+            })
+    }
+    fn save_mcp_server(
+        self: &Arc<Self>,
+        _thread_id: Option<String>,
+        project_id: Option<String>,
+        name: String,
+        config: Option<serde_json::Value>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, (&'static str, String)>> {
+        let state = self.clone();
+        Box::pin(async move {
+            if let Some(pid) = project_id {
+                state
+                    .settings
+                    .update_mcp_server(Some(&pid), &name, config.as_ref())
+                    .map_err(|err| {
+                        let code = if err["operation"] == "write-managed-setting" {
+                            "capability_denied"
+                        } else {
+                            "orchestration_error"
+                        };
+                        let msg = err["cause"]["message"]
+                            .as_str()
+                            .unwrap_or("The operation could not be completed.")
+                            .to_owned();
+                        (code, msg)
+                    })
+            } else {
+                state
+                    .mcp_gateway
+                    .save_server(&state, &name, config.as_ref())
+                    .await
+            }
         })
     }
     fn theme_read(
