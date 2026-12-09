@@ -198,12 +198,47 @@ impl TurnItems {
 }
 
 /// The programs git workflows run besides git itself: the GitHub CLI, and
-/// the command that drafts commit messages and pull request descriptions
-/// (empty for the default).
+/// what drafts commit messages and pull request descriptions.
+///
+/// `generator`, when present, is the control plane's text generation: it
+/// runs the provider the user selected in settings. It does not cross a
+/// process boundary, so a remote workspace falls back to `text_generation`,
+/// the command to run (empty for the default, `codex exec`).
 #[derive(Clone, Debug, Default)]
 pub struct GitTools {
     pub gh: PathBuf,
     pub text_generation: Vec<String>,
+    pub generator: Option<GitTextGenerator>,
+}
+
+/// What a git workflow asks the text generator to draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitTextKind {
+    /// `{subject, body, branch}` (`generateCommitMessage`).
+    CommitMessage,
+    /// `{title, body}` (`generatePrContent`).
+    PullRequest,
+}
+
+/// Drafts git text with the provider selected in settings. The reply is the
+/// decoded JSON object, or the reason it failed.
+pub trait GitTextGenerate: Send + Sync {
+    fn generate(
+        &self,
+        cwd: String,
+        kind: GitTextKind,
+        prompt: String,
+    ) -> WorkspaceFuture<'static, Result<Value, String>>;
+}
+
+/// A shared [`GitTextGenerate`].
+#[derive(Clone)]
+pub struct GitTextGenerator(pub std::sync::Arc<dyn GitTextGenerate>);
+
+impl std::fmt::Debug for GitTextGenerator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitTextGenerator")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

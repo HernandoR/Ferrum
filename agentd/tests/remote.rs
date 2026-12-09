@@ -209,6 +209,7 @@ async fn git_workflows_answer_like_the_local_workspace() {
     let tools = GitTools {
         gh: "gh-not-installed".into(),
         text_generation: vec![],
+        generator: None,
     };
     let input = json!({"cwd": s.root, "reference": "not-a-pull-request"});
     assert_eq!(

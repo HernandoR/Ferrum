@@ -59,6 +59,10 @@ pub(crate) enum OutputKind {
     Title,
     /// `{branch}` (`generateBranchName`).
     Branch,
+    /// `{subject, body, branch}` (`generateCommitMessage`).
+    CommitMessage,
+    /// `{title, body}` (`generatePrContent`).
+    PullRequest,
 }
 
 impl OutputKind {
@@ -66,6 +70,8 @@ impl OutputKind {
         match self {
             OutputKind::Title => super::prompt::OUTPUT_SCHEMA,
             OutputKind::Branch => super::prompt::BRANCH_OUTPUT_SCHEMA,
+            OutputKind::CommitMessage => super::prompt::COMMIT_MESSAGE_OUTPUT_SCHEMA,
+            OutputKind::PullRequest => super::prompt::PULL_REQUEST_OUTPUT_SCHEMA,
         }
     }
 
@@ -77,8 +83,25 @@ impl OutputKind {
                 value["branch"].as_str()?;
                 Some(value.clone())
             }
+            OutputKind::CommitMessage => {
+                value["subject"].as_str()?;
+                optional_string(value, "body")?;
+                optional_string(value, "branch")?;
+                Some(value.clone())
+            }
+            OutputKind::PullRequest => {
+                value["title"].as_str()?;
+                optional_string(value, "body")?;
+                Some(value.clone())
+            }
         }
     }
+}
+
+/// `Some` when `value[key]` is absent or a string: a field a provider
+/// without structured output may leave out.
+fn optional_string(value: &Value, key: &str) -> Option<()> {
+    (value[key].is_null() || value[key].is_string()).then_some(())
 }
 
 fn option_string(selection: &Value, id: &str) -> Option<String> {
@@ -143,18 +166,20 @@ pub(crate) fn choose_selection(
     let instance_id = selection["instanceId"].as_str().unwrap_or_default();
     let model = selection["model"].as_str().unwrap_or_default();
     let selected = snapshots.iter().find(|p| p["instanceId"] == instance_id);
-    let unusable = selected.is_some_and(|p| {
-        p["enabled"] == true
-            && (p["supportsTextGeneration"] == false
-                || p["models"].as_array().is_some_and(|models| {
-                    models
-                        .iter()
-                        .find(|m| m["slug"] == model)
-                        .is_some_and(|m| m["supportsTextGeneration"] == false)
-                })
-                || (p["status"] == "error"
-                    && (p["installed"] != true || p["auth"]["status"] == "unauthenticated")))
-    });
+    let unusable =
+        !crate::orchestration::provider_instance_enabled(settings, project_id, instance_id)
+            || selected.is_some_and(|p| {
+                p["enabled"] != true
+                    || p["supportsTextGeneration"] == false
+                    || p["models"].as_array().is_some_and(|models| {
+                        models
+                            .iter()
+                            .find(|m| m["slug"] == model)
+                            .is_some_and(|m| m["supportsTextGeneration"] == false)
+                    })
+                    || (p["status"] == "error"
+                        && (p["installed"] != true || p["auth"]["status"] == "unauthenticated"))
+            });
     if !unusable && !exhausted_usage_window(selected, now_ms, model) {
         return selection;
     }
@@ -1084,6 +1109,16 @@ pub(crate) async fn generate_branch_name(
     Ok(output["branch"].as_str().unwrap_or_default().to_owned())
 }
 
+/// `TextGeneration.generateCommitMessage` / `generatePrContent`: the decoded
+/// output object of the selected provider, or the error's detail.
+pub(crate) async fn generate_git_text(
+    state: &crate::AppState,
+    settings: &Value,
+    request: Request<'_>,
+) -> Result<Value, String> {
+    generate(state, settings, request).await
+}
+
 /// The routed text generation: the decoded output of the provider that
 /// `TextGeneration` picks for the request's selection.
 async fn generate(
@@ -1257,5 +1292,37 @@ mod tests {
             Some("Not logged in")
         );
         assert_eq!(claude_error_result("plain"), None);
+    }
+
+    #[test]
+    fn commit_message_and_pull_request_outputs_accept_optional_fields_and_reject_wrong_types() {
+        assert_eq!(
+            decode_json_reply(OutputKind::CommitMessage, "P", r#"{"subject":"fix bug"}"#).unwrap()
+                ["subject"],
+            "fix bug"
+        );
+        assert_eq!(
+            decode_json_reply(
+                OutputKind::CommitMessage,
+                "P",
+                r#"{"subject":"fix bug","body":null,"branch":"fix/bug"}"#
+            )
+            .unwrap()["branch"],
+            "fix/bug"
+        );
+        assert!(decode_json_reply(
+            OutputKind::CommitMessage,
+            "P",
+            r#"{"subject":"fix bug","body":42}"#
+        )
+        .is_err());
+        assert_eq!(
+            decode_json_reply(OutputKind::PullRequest, "P", r#"{"title":"Add feature"}"#).unwrap()
+                ["title"],
+            "Add feature"
+        );
+        assert!(
+            decode_json_reply(OutputKind::PullRequest, "P", r#"{"body":"missing title"}"#).is_err()
+        );
     }
 }
