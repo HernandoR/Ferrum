@@ -149,7 +149,7 @@ impl Workspace for LocalWorkspace {
                             input,
                             &self.data_dir,
                             settings["worktreesDirectory"].as_str().unwrap_or_default(),
-                            settings["worktreeSubmodules"].as_str(),
+                            crate::local_services::vcs::worktree::WorktreeSettings::of(&settings),
                         )
                         .await,
                 )

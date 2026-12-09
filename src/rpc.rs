@@ -766,6 +766,11 @@ async fn add_task_folder_repository(state: &AppState, params: &Value) -> Reply {
         project_root.as_deref(),
         params["repositoryPath"].as_str().unwrap_or_default(),
         from_origin,
+        // Submodules here follow only the repository's t3.json, as they did before.
+        crate::local_services::vcs::worktree::WorktreeSettings {
+            submodules: None,
+            ..crate::local_services::vcs::worktree::WorktreeSettings::of(&settings)
+        },
     )
     .await;
     match added {
@@ -2161,7 +2166,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         };
         let command_row = |kind: &str, label: &str, executable: &str, install: &str| {
             let (version, detail) = probe(executable);
-            json!({"kind":kind,"implemented":kind == "git","label":label,"executable":executable,"status":if version.is_some(){"available"}else{"missing"},"version":version.filter(|v| !v.is_empty()).map_or(json!({"_tag":"None"}),|v|json!({"_tag":"Some","value":v})),"installHint":install,"detail":detail})
+            json!({"kind":kind,"implemented":matches!(kind, "git" | "jj"),"label":label,"executable":executable,"status":if version.is_some(){"available"}else{"missing"},"version":version.filter(|v| !v.is_empty()).map_or(json!({"_tag":"None"}),|v|json!({"_tag":"Some","value":v})),"installHint":install,"detail":detail})
         };
         let mut vcs = vec![command_row(
             "git",
@@ -2169,14 +2174,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             "git",
             "Install Git from https://git-scm.com/downloads or with your package manager.",
         )];
-        let mut jj_row = command_row(
+        // Not3 fork: worktrees can be jj workspaces, turned on by `enableJujutsu`.
+        vcs.push(command_row(
             "jj",
             "Jujutsu",
             "jj",
             "Install Jujutsu with `brew install jj` or from https://github.com/jj-vcs/jj.",
-        );
-        jj_row["implemented"] = json!(false);
-        vcs.push(jj_row);
+        ));
         // Bitbucket has no CLI: its sign-in is what its API says (`probeAuth`).
         let bitbucket_auth = crate::bitbucket_credential::probe_auth().await;
         let provider = |kind: &str,

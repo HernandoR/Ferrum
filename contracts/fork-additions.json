@@ -4,6 +4,10 @@
     {
       "path": ["backgroundActivity", "overrides", "linkedPullRequestRefreshInterval"],
       "like": "automaticGitFetchInterval"
+    },
+    {
+      "path": ["enableJujutsu"],
+      "like": "ghqCloneLayout"
     }
   ]
 }

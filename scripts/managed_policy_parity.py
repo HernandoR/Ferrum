@@ -14,6 +14,7 @@ import time
 
 from websockets.sync.client import connect
 
+from fork_additions import same_json
 from parity_harness import encode, free_port, http, managed_server, mask_port, server_env, recv_frame
 
 def exercise(prefix, root, policy_path, seed, signing):
@@ -104,7 +105,7 @@ def run_policy(original_command,rust_command):
             shutil.rmtree(root)
         for name,expected in outputs[0].items():
             actual=outputs[1][name]
-            if expected!=actual:
+            if expected!=actual and not (isinstance(expected,(str,bytes)) and same_json(expected,actual)):
                 index=next((i for i,(a,b) in enumerate(zip(expected,actual)) if a!=b),min(len(expected),len(actual)))
                 raise AssertionError((name,index,expected[max(0,index-30):index+180],actual[max(0,index-30):index+180]))
             print("PASS",name)

@@ -507,6 +507,46 @@ mod source_revision_tests {
     }
 
     #[test]
+    fn the_fork_jujutsu_switch_is_saved_and_read_back() {
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+        let jujutsu = |settings: &Settings| settings.internal().unwrap()["enableJujutsu"].clone();
+        let on_disk = || {
+            let bytes = documents.read(&dir.join("settings.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["enableJujutsu"].clone()
+        };
+        assert_eq!(jujutsu(&settings), false);
+
+        let saved = settings
+            .update(&serde_json::json!({"patch": {"enableJujutsu": true}}), true)
+            .unwrap();
+        assert_eq!(saved["enableJujutsu"], true);
+        assert_eq!(on_disk(), true);
+        let reopened = Settings::open_plane(dir, documents.clone(), None).unwrap();
+        assert_eq!(jujutsu(&reopened), true);
+
+        reopened
+            .update(
+                &serde_json::json!({"patch": {"enableJujutsu": false}}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(jujutsu(&reopened), false);
+        assert_eq!(
+            on_disk(),
+            serde_json::Value::Null,
+            "the default is not written"
+        );
+        assert!(reopened
+            .update(
+                &serde_json::json!({"patch": {"enableJujutsu": "yes"}}),
+                true
+            )
+            .is_err());
+    }
+
+    #[test]
     fn source_revisions_change_with_the_settings_or_a_secret() {
         let documents = Arc::new(MemoryStore::new());
         let dir = Path::new("/plane");

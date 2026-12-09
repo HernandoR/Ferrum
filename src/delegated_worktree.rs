@@ -598,7 +598,7 @@ async fn run(
                 preparation.start_from_origin,
                 (&start_ref, &base_ref_name),
                 &parent,
-                settings["worktreeSubmodules"].as_str(),
+                crate::local_services::vcs::worktree::WorktreeSettings::of(&settings),
             )
             .await?;
             crate::task_folders::put(&state.local.data_dir, &folder)
