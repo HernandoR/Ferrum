@@ -263,7 +263,7 @@ just jj-init   # needs jj 0.46 or newer; safe to run again
 
 The recipe runs `jj git init --colocate` in the main checkout (from a git worktree too) and
 tracks the default branch's remote bookmark. Ferrum creates new worktrees of a colocated
-repository as jj workspaces when the server setting `enableJujutsu` is on.
+repository as jj workspaces while the server setting `enableJujutsu` is on, its default.
 
 ## About the name
 
