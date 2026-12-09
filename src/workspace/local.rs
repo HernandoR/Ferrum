@@ -801,11 +801,7 @@ async fn capture_git_tree_without(cwd: &str, excluded: &[String]) -> Option<Stri
     drop(index);
     let _ = tokio::fs::remove_file(&index_path).await;
     let index_text = index_path.to_str()?.to_owned();
-    let mut command = crate::login_shell::tokio_command("git");
-    command
-        .args(["-C", cwd.to_str()?, "read-tree", "HEAD"])
-        .env("GIT_INDEX_FILE", &index_text);
-    if !command.status().await.ok()?.success() {
+    if !seed_scratch_index(cwd.to_str()?, &index_path, excluded).await {
         let _ = tokio::fs::remove_file(&index_path).await;
         return None;
     }
@@ -833,6 +829,78 @@ async fn capture_git_tree_without(cwd: &str, excluded: &[String]) -> Option<Stri
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Fills the scratch index at `index` with `HEAD`'s entries for `cwd`.
+///
+/// It starts from a copy of the checkout's own index when it can. That index
+/// caches each file's stat data, so the `git add -A` that follows rereads only
+/// files that changed. An index read from `HEAD` has no stat data, so `git add`
+/// rereads and hashes every tracked file: about 20 s for 3,000 files and over
+/// 200 s for 33,000 on a network filesystem such as Lustre, against 2 to 25 s
+/// from the copy. The copy also keeps sparse-checkout `skip-worktree` entries,
+/// so files left out of the checkout are not recorded as deleted. `excluded`
+/// paths go back to `HEAD`, as they are in an index read from `HEAD`.
+///
+/// Anything that fails on the copy (no `HEAD` yet, no index, a split index)
+/// falls back to `git read-tree HEAD`.
+async fn seed_scratch_index(cwd: &str, index: &Path, excluded: &[String]) -> bool {
+    if copy_checkout_index(cwd, index, excluded).await {
+        return true;
+    }
+    let _ = tokio::fs::remove_file(index).await;
+    crate::login_shell::tokio_command("git")
+        .args(["-C", cwd, "read-tree", "HEAD"])
+        .env("GIT_INDEX_FILE", index)
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+async fn copy_checkout_index(cwd: &str, index: &Path, excluded: &[String]) -> bool {
+    // Without a commit there is nothing to read from `HEAD`, as before.
+    let head = crate::login_shell::tokio_command("git")
+        .args([
+            "-C",
+            cwd,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
+        ])
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await;
+    if !head.is_ok_and(|output| output.status.success()) {
+        return false;
+    }
+    let Ok(located) = crate::login_shell::tokio_command("git")
+        .args(["-C", cwd, "rev-parse", "--git-path", "index"])
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let located = String::from_utf8_lossy(&located.stdout).trim().to_owned();
+    if located.is_empty() {
+        return false;
+    }
+    // `--git-path` answers relative to `cwd` unless the git dir is elsewhere.
+    let own = Path::new(cwd).join(located);
+    if tokio::fs::copy(&own, index).await.is_err() {
+        return false;
+    }
+    if excluded.is_empty() {
+        return true;
+    }
+    crate::login_shell::tokio_command("git")
+        .args(["-C", cwd, "reset", "--quiet", "HEAD", "--"])
+        .args(excluded.iter().map(|path| format!(":(literal){path}")))
+        .env("GIT_INDEX_FILE", index)
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -886,6 +954,102 @@ mod nested_repository_tests {
         let listed = entries(&cwd, &tree).await;
         assert!(!listed.contains("vendor/lib"), "{listed}");
         assert!(listed.contains("modules/sub"), "{listed}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The tree a scratch index read from `HEAD` gives, as captures were taken
+    /// before they started from the checkout's own index.
+    fn tree_from_head(dir: &Path, excluded: &[&str]) -> String {
+        let index = dir.join(".git/reference-index");
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run(&["read-tree", "HEAD"]);
+        let exclusions: Vec<String> = excluded
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        let mut add = vec!["add", "-A", "--", "."];
+        add.extend(exclusions.iter().map(String::as_str));
+        run(&add);
+        let tree = run(&["write-tree"]);
+        std::fs::remove_file(&index).ok();
+        tree
+    }
+
+    /// A repository whose working copy differs from `HEAD` in every way a
+    /// capture records, with some of it staged in its own index.
+    fn changed_repository() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("t3-capture-{}", crate::platform::uuid_v4()));
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::create_dir_all(root.join("kept")).unwrap();
+        git(&root, &["init", "-q"]);
+        for (path, text) in [
+            ("modified.txt", "a\n"),
+            ("deleted.txt", "b\n"),
+            ("staged.txt", "c\n"),
+            ("dir/nested.txt", "d\n"),
+            ("kept/left-out.txt", "e\n"),
+            (".gitignore", "ignored.txt\n"),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "init"]);
+        std::fs::write(root.join("modified.txt"), "a2\n").unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("staged.txt"), "c2\n").unwrap();
+        std::fs::write(root.join("added.txt"), "f\n").unwrap();
+        git(&root, &["add", "staged.txt", "added.txt"]);
+        // Staged, then changed again: the capture takes the working copy.
+        std::fs::write(root.join("staged.txt"), "c3\n").unwrap();
+        std::fs::write(root.join("dir/untracked.txt"), "g\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "h\n").unwrap();
+        std::fs::write(root.join("kept/left-out.txt"), "e2\n").unwrap();
+        git(&root, &["add", "kept/left-out.txt"]);
+        root
+    }
+
+    #[tokio::test]
+    async fn a_capture_from_the_checkout_index_matches_one_read_from_head() {
+        let root = changed_repository();
+        let cwd = root.display().to_string();
+        let own_index = std::fs::read(root.join(".git/index")).unwrap();
+
+        let tree = capture_git_tree(&cwd).await.unwrap();
+        assert_eq!(tree, tree_from_head(&root, &[]));
+        let listed = entries(&cwd, &tree).await;
+        assert!(listed.contains("added.txt"), "{listed}");
+        assert!(listed.contains("dir/untracked.txt"), "{listed}");
+        assert!(!listed.contains("deleted.txt"), "{listed}");
+        assert!(!listed.contains("ignored.txt"), "{listed}");
+
+        // A path left out keeps `HEAD`'s content, not what the checkout staged.
+        let excluded = ["kept".to_owned()];
+        let tree = capture_git_tree_without(&cwd, &excluded).await.unwrap();
+        assert_eq!(tree, tree_from_head(&root, &["kept"]));
+
+        // The checkout's own index is read, never written.
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), own_index);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_a_commit_has_no_capture() {
+        let root = std::env::temp_dir().join(format!("t3-unborn-{}", crate::platform::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("file.txt"), "x\n").unwrap();
+        git(&root, &["add", "file.txt"]);
+        assert_eq!(capture_git_tree(&root.display().to_string()).await, None);
         std::fs::remove_dir_all(&root).ok();
     }
 }
