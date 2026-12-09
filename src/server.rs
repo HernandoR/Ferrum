@@ -1009,6 +1009,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             require_session,
         ))
+        // Public voice callbacks and single-purpose audio stream tokens carry
+        // their own proof and bypass environment session authentication.
+        .merge(provider_http::public_routes())
         // Hook credentials are carried in the URL. The public webhook route
         // must bypass the environment session middleware above.
         .route("/api/hooks/:hook_id/:token", any(webhook_handler))
@@ -1430,6 +1433,27 @@ pub(crate) async fn require_session(
                 .find(|scope| !session.has(scope))
             {
                 return access_http::scope_error(&parts.headers, scope);
+            }
+        }
+        return next
+            .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
+    }
+    if request.uri().path().starts_with("/api/voice/cloud/")
+        && request.uri().path().ends_with("/key")
+    {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            if body
+                .get("key")
+                .is_some_and(crate::settings::secrets::reference)
+                && !session.has("providers:manage")
+            {
+                return access_http::scope_error(&parts.headers, "providers:manage");
             }
         }
         return next
