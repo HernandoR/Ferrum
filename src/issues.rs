@@ -9,6 +9,8 @@ use std::{collections::BTreeSet, path::Path};
 pub struct IssueService {
     pub(crate) gh: std::path::PathBuf,
     tracker_file: std::path::PathBuf,
+    #[cfg(test)]
+    pub(crate) jira_transport_origin: Option<String>,
 }
 
 impl IssueService {
@@ -16,10 +18,13 @@ impl IssueService {
         Self {
             gh: "gh".into(),
             tracker_file: dir.join("issue-trackers.json"),
+            #[cfg(test)]
+            jira_transport_origin: None,
         }
     }
 }
 
+mod jira;
 mod linear;
 mod planning;
 mod reads;
@@ -81,7 +86,17 @@ pub(crate) async fn project_scopes(state: &AppState) -> Reply {
     for p in projects {
         let binding = &config["bindings"][&p.id];
         if binding["tracker"] == "linear" {
-            scopes.push(json!({"projectId":p.id,"tracker":"linear","host":"linear.app","scope":binding["scope"]}));
+            for scope in trackers::binding_scopes(binding) {
+                scopes.push(
+                    json!({"projectId":p.id,"tracker":"linear","host":"linear.app","scope":scope}),
+                );
+            }
+        } else if binding["tracker"] == "jira" {
+            for scope in trackers::binding_scopes(binding) {
+                scopes.push(
+                    json!({"projectId":p.id,"tracker":"jira","host":jira::HOST,"scope":scope}),
+                );
+            }
         }
         if let Some(scope) = github_remote(&p).await {
             scopes.push(
@@ -104,6 +119,9 @@ async fn run(state: &AppState, cli: &Path, op: &str, input: &Value) -> Reply {
     let project = project(state, input).await.ok_or_else(unsupported)?;
     if input["tracker"] == "linear" {
         return linear::run(state, &project, op, input).await;
+    }
+    if input["tracker"] == "jira" {
+        return Box::pin(jira::run(state, &project, op, input)).await;
     }
     let remote = github_remote(&project).await.ok_or_else(unsupported)?;
     if input["tracker"] != "github"
@@ -191,6 +209,9 @@ async fn run(state: &AppState, cli: &Path, op: &str, input: &Value) -> Reply {
     }
     if op == "comment" && input["body"].as_str().is_none_or(|b| b.trim().is_empty()) {
         return Err(error(op, "A comment needs some text."));
+    }
+    if op == "comment" && input["audience"].as_str() == Some("internal") {
+        return Err(error(op, "This tracker does not support internal notes."));
     }
     if op == "update" && fields.as_object().is_none_or(|f| f.is_empty()) {
         return Err(error(op, "Nothing to change."));
@@ -346,13 +367,22 @@ fn summary(v: &Value) -> Option<Value> {
     )
 }
 async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
+    let excluded: BTreeSet<&str> = input["excludeProjectIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let mut projects = state
         .store
         .read()
         .await
         .projects
         .values()
-        .filter(|p| input["projectId"].as_str().is_none_or(|s| s == p.id))
+        .filter(|p| {
+            input["projectId"].as_str().is_none_or(|s| s == p.id)
+                && !excluded.contains(p.id.as_str())
+        })
         .cloned()
         .collect::<Vec<_>>();
     projects.sort_by_key(|p| (p.created_at, p.id.clone()));
@@ -370,71 +400,165 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     let mut linear_accounts: Vec<String> = Vec::new();
     let mut linear_unusable: std::collections::HashMap<String, String> = Default::default();
     let mut linear_usable = false;
+    let mut jira_count = 0;
+    let mut jira_accounts: Vec<String> = Vec::new();
+    let mut jira_unusable: std::collections::HashMap<String, String> = Default::default();
+    let mut jira_usable = false;
     let mut host_order = Vec::new();
     let mut total = 0;
     let mut host_error = None;
     for p in projects {
-        if cfg["bindings"][&p.id]["tracker"] == "linear" {
-            let scope = cfg["bindings"][&p.id]["scope"].as_str().unwrap_or("");
+        let gh_scope = github_remote(&p).await;
+        let binding = &cfg["bindings"][&p.id];
+        let standalone_scopes = if matches!(binding["tracker"].as_str(), Some("linear" | "jira")) {
+            trackers::binding_scopes(binding)
+        } else {
+            Vec::new()
+        };
+        let multi_scope = standalone_scopes.len() + usize::from(gh_scope.is_some()) > 1;
+        if binding["tracker"] == "linear" {
             linear_count += 1;
             if !host_order.contains(&"linear.app") {
                 host_order.push("linear.app");
             }
-            // `listCursorKey`: an added account's scopes keep cursors of their own.
-            let key = match cfg["bindings"][&p.id]["accountId"].as_str() {
-                None => format!("linear.app {}", scope.to_lowercase()),
-                Some(id) => format!("linear.app {id}/{}", scope.to_lowercase()),
-            };
-            if input["host"]
-                .as_str()
-                .is_none_or(|h| h.trim().eq_ignore_ascii_case("linear.app"))
-                && seen.insert(key.clone())
-            {
-                scopes.push(
-                    json!({"projectId":p.id,"tracker":"linear","host":"linear.app","scope":scope}),
-                );
-                let account = linear::viewer_key(&cfg["bindings"][&p.id]);
-                if !linear_accounts.contains(&account) {
-                    linear_accounts.push(account.clone());
-                }
-                let cursor = &input["cursors"][&key];
-                if input.get("cursors").is_none() || !cursor.is_null() {
-                    match linear::page(&cfg, &p, scope, input, cursor, &mut viewers).await {
-                        Ok(page) => {
-                            linear_usable = true;
-                            entries
-                                .extend(page["entries"].as_array().into_iter().flatten().cloned());
-                            if !page["cursor"].is_null() {
-                                next[&key] = page["cursor"].clone();
+            for scope in standalone_scopes {
+                // `listCursorKey`: an added account's scopes keep cursors of their own.
+                let key = match binding["accountId"].as_str() {
+                    None => format!("linear.app {}", scope.to_lowercase()),
+                    Some(id) => format!("linear.app {id}/{}", scope.to_lowercase()),
+                };
+                if input["host"]
+                    .as_str()
+                    .is_none_or(|h| h.trim().eq_ignore_ascii_case("linear.app"))
+                    && seen.insert(key.clone())
+                {
+                    scopes.push(
+                        json!({"projectId":p.id,"tracker":"linear","host":"linear.app","scope":scope}),
+                    );
+                    let account = linear::viewer_key(binding);
+                    if !linear_accounts.contains(&account) {
+                        linear_accounts.push(account.clone());
+                    }
+                    let cursor = &input["cursors"][&key];
+                    if input.get("cursors").is_none() || !cursor.is_null() {
+                        match linear::page(&cfg, &p, scope, input, cursor, &mut viewers).await {
+                            Ok(page) => {
+                                linear_usable = true;
+                                entries.extend(
+                                    page["entries"].as_array().into_iter().flatten().cloned(),
+                                );
+                                if !page["cursor"].is_null() {
+                                    next[&key] = page["cursor"].clone();
+                                }
+                            }
+                            Err(e) => {
+                                if !cursor.is_null() {
+                                    next[&key] = cursor.clone();
+                                }
+                                let message = if e["reason"] == "unauthenticated" {
+                                    let detail = e["cause"]["message"]
+                                        .as_str()
+                                        .and_then(|m| m.split_once(": "))
+                                        .map(|(_, s)| s)
+                                        .unwrap_or("Linear rejected the API key.");
+                                    linear_unusable.insert(account.clone(), detail.to_owned());
+                                    detail
+                                } else {
+                                    linear_usable = true;
+                                    e["detail"]
+                                        .as_str()
+                                        .unwrap_or("The issue tracker request failed.")
+                                };
+                                let title = if multi_scope {
+                                    format!("{} ({scope})", p.name)
+                                } else {
+                                    p.name.clone()
+                                };
+                                errors.push(
+                                    json!({"projectId":p.id,"projectTitle":title,"message":message}),
+                                );
                             }
                         }
-                        Err(e) => {
-                            if !cursor.is_null() {
-                                next[&key] = cursor.clone();
+                    }
+                }
+            }
+        } else if binding["tracker"] == "jira" {
+            jira_count += 1;
+            if !host_order.contains(&jira::HOST) {
+                host_order.push(jira::HOST);
+            }
+            for scope in standalone_scopes {
+                let key = match binding["accountId"].as_str() {
+                    None => format!("{} {}", jira::HOST, scope.to_lowercase()),
+                    Some(id) => format!("{} {id}/{}", jira::HOST, scope.to_lowercase()),
+                };
+                if input["host"]
+                    .as_str()
+                    .is_none_or(|h| h.trim().eq_ignore_ascii_case(jira::HOST))
+                    && seen.insert(key.clone())
+                {
+                    scopes.push(
+                        json!({"projectId":p.id,"tracker":"jira","host":jira::HOST,"scope":scope}),
+                    );
+                    let account = jira::viewer_key(binding);
+                    if !jira_accounts.contains(&account) {
+                        jira_accounts.push(account.clone());
+                    }
+                    let cursor = &input["cursors"][&key];
+                    if input.get("cursors").is_none() || !cursor.is_null() {
+                        match Box::pin(jira::page(
+                            state,
+                            &cfg,
+                            &p,
+                            scope,
+                            input,
+                            cursor,
+                            &mut viewers,
+                        ))
+                        .await
+                        {
+                            Ok(page) => {
+                                jira_usable = true;
+                                entries.extend(
+                                    page["entries"].as_array().into_iter().flatten().cloned(),
+                                );
+                                if !page["cursor"].is_null() {
+                                    next[&key] = page["cursor"].clone();
+                                }
                             }
-                            let message = if e["reason"] == "unauthenticated" {
-                                let detail = e["cause"]["message"]
-                                    .as_str()
-                                    .and_then(|m| m.split_once(": "))
-                                    .map(|(_, s)| s)
-                                    .unwrap_or("Linear rejected the API key.");
-                                linear_unusable.insert(account.clone(), detail.to_owned());
-                                detail
-                            } else {
-                                linear_usable = true;
-                                e["detail"]
-                                    .as_str()
-                                    .unwrap_or("The issue tracker request failed.")
-                            };
-                            errors.push(
-                                json!({"projectId":p.id,"projectTitle":p.name,"message":message}),
-                            );
+                            Err(e) => {
+                                if !cursor.is_null() {
+                                    next[&key] = cursor.clone();
+                                }
+                                let message = if e["reason"] == "unauthenticated" {
+                                    let detail = e["cause"]["message"]
+                                        .as_str()
+                                        .and_then(|m| m.split_once(": "))
+                                        .map(|(_, s)| s)
+                                        .unwrap_or("Jira rejected the email or API token.");
+                                    jira_unusable.insert(account.clone(), detail.to_owned());
+                                    detail
+                                } else {
+                                    jira_usable = true;
+                                    e["detail"]
+                                        .as_str()
+                                        .unwrap_or("The issue tracker request failed.")
+                                };
+                                let title = if multi_scope {
+                                    format!("{} ({scope})", p.name)
+                                } else {
+                                    p.name.clone()
+                                };
+                                errors.push(
+                                    json!({"projectId":p.id,"projectTitle":title,"message":message}),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        let Some(scope) = github_remote(&p).await else {
+        let Some(scope) = gh_scope else {
             continue;
         };
         total += 1;
@@ -496,7 +620,12 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
             if matches!(f, Failure::Missing | Failure::Auth) {
                 host_error = Some(msg)
             }
-            errors.push(json!({"projectId":p.id,"projectTitle":p.name,"message":msg}));
+            let title = if multi_scope {
+                format!("{} ({scope})", p.name)
+            } else {
+                p.name.clone()
+            };
+            errors.push(json!({"projectId":p.id,"projectTitle":title,"message":msg}));
         }
     }
     if total > 0 {
@@ -511,9 +640,59 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         .then(|| linear_unusable[&linear_accounts[0]].clone());
         trackers.push(json!({"tracker":"linear","host":"linear.app","projectCount":linear_count,"capabilities":capabilities(),"configured":linear_error.is_none(),"detail":linear_error}));
     }
+    if jira_count > 0 {
+        let jira_error = (!jira_usable
+            && !jira_accounts.is_empty()
+            && jira_accounts.iter().all(|a| jira_unusable.contains_key(a)))
+        .then(|| jira_unusable[&jira_accounts[0]].clone());
+        trackers.push(json!({"tracker":"jira","host":jira::HOST,"projectCount":jira_count,"capabilities":jira::capabilities(),"configured":jira_error.is_none(),"detail":jira_error}));
+    }
     trackers.sort_by_key(|t| host_order.iter().position(|h| t["host"] == *h));
-    entries.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+    let sort_field = if input["sort"] == "created" {
+        "createdAt"
+    } else {
+        "updatedAt"
+    };
+    sort_entries(&mut entries, sort_field);
     Ok(
         json!({"viewers":viewers,"trackers":trackers,"entries":entries,"errors":errors,"nextCursors":next,"scopes":scopes}),
     )
+}
+
+fn parse_sort_time(value: Option<&str>) -> Option<i128> {
+    let raw = value?;
+    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(time::OffsetDateTime::unix_timestamp_nanos)
+}
+
+fn sort_entries(entries: &mut [Value], sort_field: &str) {
+    entries.sort_by(|a, b| {
+        let a_str = a[sort_field].as_str();
+        let b_str = b[sort_field].as_str();
+        let a_time = parse_sort_time(a_str).unwrap_or(i128::MIN);
+        let b_time = parse_sort_time(b_str).unwrap_or(i128::MIN);
+        b_time.cmp(&a_time).then_with(|| b_str.cmp(&a_str))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_millisecond_and_second_rfc3339_timestamps_chronologically() {
+        let mut entries = vec![
+            json!({"key": "gh-older", "updatedAt": "2026-07-02T10:00:00Z"}),
+            json!({"key": "jira-newer", "updatedAt": "2026-07-02T10:00:00.500Z"}),
+            json!({"key": "offset-newest", "updatedAt": "2026-07-02T12:00:01+02:00"}),
+            json!({"key": "unparseable", "updatedAt": "not-a-timestamp"}),
+        ];
+        sort_entries(&mut entries, "updatedAt");
+        let keys: Vec<&str> = entries.iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            vec!["offset-newest", "jira-newer", "gh-older", "unparseable"]
+        );
+    }
 }

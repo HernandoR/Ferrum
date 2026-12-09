@@ -19,6 +19,8 @@ pub(crate) use devices::format_device_error;
 mod forge;
 pub(crate) mod html;
 mod issues;
+#[allow(unused_imports)]
+pub(crate) use issues::{parse_jira_issue_url, JiraIssueLink};
 mod projects;
 mod pull_requests;
 mod secrets;

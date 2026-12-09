@@ -25,6 +25,8 @@ pub(crate) use tools::is_served_tool;
 pub(crate) use tools::pull_request_host;
 pub(crate) use tools::unserved_tool_names;
 pub(crate) use tools::{answer_matches, card_command, resume_remote_followers};
+#[allow(unused_imports)]
+pub(crate) use tools::{parse_jira_issue_url, JiraIssueLink};
 mod transport;
 use axum::{
     extract::{rejection::JsonRejection, OriginalUri, Query, State},

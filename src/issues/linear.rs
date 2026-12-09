@@ -298,9 +298,9 @@ pub(super) async fn run(state: &AppState, p: &Project, op: &str, input: &Value) 
         return Err(unsupported());
     }
     let scope = trimmed(&input["scope"]).unwrap_or("");
-    let writable = binding["scope"]
-        .as_str()
-        .is_some_and(|t| t.eq_ignore_ascii_case(scope));
+    let writable = super::trackers::binding_scopes(binding)
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(scope));
     if !matches!(op, "detail" | "comments" | "candidates" | "templates") && !writable {
         return Err(
             json!({"_tag":"IssueOperationError","operation":op,"detail":"This issue belongs to a repository outside the selected project and cannot be changed from here.","reason":"read-only"}),
@@ -379,6 +379,9 @@ pub(super) async fn run(state: &AppState, p: &Project, op: &str, input: &Value) 
         "comment" => {
             if trimmed(&input["body"]).is_none() {
                 return Err(error(op, "A comment needs some text."));
+            }
+            if input["audience"].as_str() == Some("internal") {
+                return Err(error(op, "This tracker does not support internal notes."));
             }
             let issue = api.issue(scope, key, op, false).await?;
             api.mutate(
