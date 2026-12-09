@@ -39,9 +39,14 @@ pub fn run(command: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
+    let tool_exposure = std::env::var("T3_ACP_MCP_TOOL_EXPOSURE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
     let endpoint = Endpoint {
         url: endpoint,
         authorization,
+        tool_exposure,
         client: reqwest::Client::new(),
         session: Mutex::default(),
     };
@@ -56,6 +61,7 @@ pub fn run(command: &str, args: &[String]) -> i32 {
 struct Endpoint {
     url: String,
     authorization: String,
+    tool_exposure: Option<String>,
     client: reqwest::Client,
     /// `mcp-session-id` and `mcp-protocol-version`, once known.
     session: Mutex<(Option<String>, Option<String>)>,
@@ -74,6 +80,9 @@ impl Endpoint {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .header("authorization", &self.authorization);
+        if let Some(exposure) = &self.tool_exposure {
+            request = request.header("t3-tool-exposure", exposure);
+        }
         if let Some(session) = &session {
             request = request.header("mcp-session-id", session);
         }

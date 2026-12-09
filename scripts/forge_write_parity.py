@@ -188,9 +188,13 @@ def bitbucket_requests(label, requests):
             size = 7
         elif ends == ["7", "conflicts", "diffstat", "diffstat", "repositories", "statuses"]:
             size = 6
+        elif ([r["method"] for r in requests[i:i + 3]] == ["GET", "GET", "GET"]
+              and {r["path"].rsplit("/", 1)[-1] for r in requests[i:i + 3]}
+              == {"7", "user", "members"}):
+            size = 3
         elif ([r["method"] for r in requests[i:i + 2]] == ["GET", "GET"]
               and {r["path"].rsplit("/", 1)[-1] for r in requests[i:i + 2]}
-              in ({"example-repo", "branching-model"}, {"7", "members"})):
+              in ({"example-repo", "branching-model"}, {"7", "members"}, {"7", "user"})):
             size = 2
         else:
             size = 1

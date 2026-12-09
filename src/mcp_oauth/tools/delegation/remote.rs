@@ -46,7 +46,9 @@ fn terminal_status(status: &str) -> &'static str {
 fn refusal_code(refusal: &Refusal) -> Option<(&'static str, String)> {
     match refusal {
         Refusal::Failure(code, message) => Some((code, message.clone())),
-        Refusal::Text(message) => Some(("orchestration_error", message.clone())),
+        Refusal::Text(message) | Refusal::Tagged(_, message) => {
+            Some(("orchestration_error", message.clone()))
+        }
         Refusal::Rpc(_, message) => Some(("orchestration_error", message.clone())),
     }
 }
@@ -483,6 +485,52 @@ async fn stop_there<S: McpHost>(
         .await
 }
 
+/// Stops the task there (`stopTaskThere`): a follow-up whose run is still queued
+/// shares the thread with other runs, so only that run is cancelled; otherwise
+/// stops the whole thread as [`stop_there`] does.
+async fn stop_task_there<S: McpHost>(
+    host: &Arc<S>,
+    follow: &Follow,
+    remote: &Value,
+    key: &str,
+    reason: Option<&str>,
+) -> Outcome {
+    let Some(run_id) = remote["runId"].as_str().filter(|id| !id.is_empty()) else {
+        return stop_there(host, follow, remote, key, reason).await;
+    };
+    let environment = remote["environmentId"].as_str().unwrap_or_default();
+    let thread = remote["threadId"].as_str().unwrap_or_default();
+    let queued = follow
+        .call(
+            host,
+            environment,
+            "t3_thread_read",
+            json!({"threadId": thread, "limit": 1, "runLimit": 50}),
+        )
+        .await
+        .ok()
+        .is_some_and(|read| {
+            records(&read, "recentRuns")
+                .iter()
+                .any(|run| run["runId"] == run_id && run["status"] == "queued")
+        });
+    if queued {
+        let mut args = json!({
+            "threadId": thread,
+            "runId": run_id,
+            "clientRequestId": format!("{key}:{thread}"),
+        });
+        if let Some(reason) = reason {
+            args["reason"] = json!(reason);
+        }
+        follow
+            .call(host, environment, "t3_thread_interrupt", args)
+            .await
+    } else {
+        stop_there(host, follow, remote, key, reason).await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// `complete`: records the task's result (or that nothing is left to stop there), then lets
 /// the parent read it. A report refused because the task already has its result is done.
@@ -761,7 +809,7 @@ async fn follow_once<S: McpHost>(
                 None => count,
                 Some(run) => format!("{count}:{run}"),
             };
-            match stop_there(host, &follow, &remote, &key, None).await {
+            match stop_task_there(host, &follow, &remote, &key, None).await {
                 Ok(_) => {}
                 Err(Refusal::Failure(
                     "runtime_mode_escalation_denied" | "interaction_mode_escalation_denied",
@@ -1222,7 +1270,7 @@ pub(super) async fn cancel<S: McpHost>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(task_id.to_owned());
-    let unstopped = stop_there(host, &follow, remote, &key, reason)
+    let unstopped = stop_task_there(host, &follow, remote, &key, reason)
         .await
         .err()
         .and_then(|refusal| refusal_code(&refusal).map(|(_, message)| message));

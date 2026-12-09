@@ -14,6 +14,7 @@ struct Snapshot {
     live: Vec<Value>,
     deleted: Vec<Value>,
     projects: Vec<Value>,
+    pending_settle_scripts: HashSet<String>,
 }
 
 fn absolute(path: &str) -> PathBuf {
@@ -202,6 +203,11 @@ fn worktree_candidates(
             "Thread is running or has pending work"
         } else if terminal_blocks(state, &canonical) {
             "Open terminal"
+        } else if thread["id"]
+            .as_str()
+            .is_some_and(|id| snapshot.pending_settle_scripts.contains(id))
+        {
+            "Settle script is queued"
         } else {
             let activity = policy::activity(thread);
             let eligibility = Eligibility::new(thread, deleted, activity, None, &rules, now);
@@ -354,6 +360,7 @@ pub(super) fn clean(state: Arc<AppState>, settings: Value, now: i64) -> Vec<Valu
         live: vec![],
         deleted: vec![],
         projects: vec![],
+        pending_settle_scripts: HashSet::new(),
     };
     let store = state.control.store.blocking_read();
     snapshot.live = store.threads.values().map(|t| t.shell()).collect();
@@ -374,6 +381,13 @@ pub(super) fn clean(state: Arc<AppState>, settings: Value, now: i64) -> Vec<Valu
                     .any(|row| row["id"] == project["id"])
                 {
                     snapshot.projects.push(project);
+                }
+            }
+        }
+        if let Ok(mut query) = conn.prepare("SELECT thread_id FROM pending_settle_scripts") {
+            if let Ok(rows) = query.query_map([], |row| row.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    snapshot.pending_settle_scripts.insert(id);
                 }
             }
         }

@@ -34,6 +34,7 @@ pub struct TerminalService {
     /// This manager's id, new each process: a client that sees it change drops
     /// the terminals it knew (upstream #38998).
     manager_id: Arc<str>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Default for TerminalService {
     fn default() -> Self {
@@ -43,6 +44,7 @@ impl Default for TerminalService {
             metadata: broadcast::channel(512).0,
             logs: None,
             manager_id: uuid::Uuid::new_v4().to_string().into(),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }
@@ -363,8 +365,13 @@ impl TerminalService {
         let pid = child.process_id();
         let killer = child.clone_killer();
         drop(pty.slave);
+        let gen = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let session_generation = format!("{}:{gen}", self.manager_id);
         let snapshot = Arc::new(Mutex::new(
-            json!({"threadId":thread,"terminalId":id,"cwd":cwd,"worktreePath":input["worktreePath"],"status":"running","pid":pid,"supportsConditionalWrites":true,"history":history,"exitCode":null,"exitSignal":null,"label":label(id),"updatedAt":timestamp(),"sequence":1,"cols":grid.cols,"rows":grid.rows}),
+            json!({"threadId":thread,"terminalId":id,"cwd":cwd,"worktreePath":input["worktreePath"],"status":"running","pid":pid,"supportsConditionalWrites":true,"history":history,"exitCode":null,"exitSignal":null,"label":label(id),"updatedAt":timestamp(),"sequence":1,"sessionGeneration":session_generation,"cols":grid.cols,"rows":grid.rows}),
         ));
         let meta = self.metadata.clone();
         let _ = meta.send(json!({"type":"upsert","terminal":summary(&snapshot.lock().unwrap())}));

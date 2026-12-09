@@ -119,7 +119,8 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE scheduled_tasks
-             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,updated_at=?2
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+                 pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
              WHERE task_id=?1 AND enabled=1 AND next_run_at IS NOT NULL
                AND next_run_at <= ?2 AND last_run_status <> 'running'",
             params![id, now],
@@ -140,7 +141,8 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE scheduled_tasks
-             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,updated_at=?2
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+                 pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
              WHERE task_id=?1 AND last_run_status <> 'running'",
             params![id, now],
         )?;
@@ -154,6 +156,7 @@ impl Database {
 
     /// Records the outcome of a claimed dispatch. The timestamp guard prevents
     /// a late provider failure from overwriting a newer run or a recreated row.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete(
         &mut self,
         id: &str,
@@ -162,15 +165,53 @@ impl Database {
         status: &str,
         error: Option<&str>,
         next_run_at: Option<&str>,
+        pending_outcome: Option<(&str, &str)>,
     ) -> anyhow::Result<bool> {
+        let (pending_thread, pending_message) = pending_outcome.unzip();
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET updated_at=?3,next_run_at=?4,last_run_status=?5,last_run_error=?6,
+                 pending_outcome_thread_id=?7,pending_outcome_message_id=?8,
                  run_count=run_count+1
              WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
-            params![id, started_at, completed_at, next_run_at, status, error],
+            params![
+                id,
+                started_at,
+                completed_at,
+                next_run_at,
+                status,
+                error,
+                pending_thread,
+                pending_message,
+            ],
         )?;
         Ok(changed != 0)
+    }
+
+    pub fn clear_pending_outcome(&mut self, id: &str, message_id: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET pending_outcome_thread_id=NULL, pending_outcome_message_id=NULL
+             WHERE task_id=?1 AND pending_outcome_message_id=?2",
+            params![id, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_outcomes(&self) -> anyhow::Result<Vec<(String, String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id
+             FROM scheduled_tasks
+             WHERE pending_outcome_message_id IS NOT NULL
+               AND pending_outcome_thread_id IS NOT NULL
+               AND last_run_at IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn record_failure(
@@ -381,6 +422,7 @@ mod tests {
                 "succeeded",
                 None,
                 Some("2026-01-01T00:03:01.000Z"),
+                None,
             )
             .unwrap());
         let stored = db.get("due").unwrap().unwrap();

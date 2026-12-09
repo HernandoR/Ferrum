@@ -2174,6 +2174,28 @@ impl DeviceService {
                     .or(boot["id"].as_str())
                     .unwrap_or(id)
                     .to_owned();
+                if device["platform"] == "android"
+                    && device["physical"] != true
+                    && booted_id.starts_with("emulator-")
+                {
+                    let (stdout, _, code) = ctx
+                        .run(
+                            "adb",
+                            &["-s", &booted_id, "shell", "getprop", "sys.boot_completed"],
+                            Some(Duration::from_secs(10)),
+                        )
+                        .await;
+                    if code == 0 && stdout.trim() == "1" {
+                        let _ = hub_client(Duration::from_secs(10))
+                            .get(format!(
+                                "{origin}/vendor/serve-emu/health?device={}",
+                                crate::thread_projection::uri_component(&booted_id)
+                            ))
+                            .bearer_auth(&ctx.hub.token)
+                            .send()
+                            .await;
+                    }
+                }
                 let refreshed = list_hub(&ctx).await?;
                 let platform_incomplete = device["platform"]
                     .as_str()
@@ -4820,10 +4842,23 @@ impl DeviceService {
                             ),
                         )
                     })?;
-                    let devices: Vec<Value> =
+                    let mut devices: Vec<Value> =
                         by_platform.iter().flatten().flatten().cloned().collect();
-                    // A platform with nothing to offer is usually its workers reconnecting.
-                    let keep = !devices.is_empty()
+                    let phones = match simlock::request(&gateway, &token, "GET", "/v1/status", None)
+                        .await
+                        .ok()
+                        .and_then(|status| simlock::status_phones(&status))
+                    {
+                        Some(list) => {
+                            devices.extend(list);
+                            true
+                        }
+                        None => false,
+                    };
+                    // A platform with nothing to offer is usually its workers reconnecting; phones
+                    // are extra and a listing without them is returned but not cached either.
+                    let keep = phones
+                        && !devices.is_empty()
                         && by_platform
                             .iter()
                             .all(|entry| entry.as_ref().is_none_or(|d| !d.is_empty()));
@@ -4835,10 +4870,20 @@ impl DeviceService {
                 .await
             }
         };
+        let leased_platforms: Vec<String> = self
+            .with_simlock(host_id, |host| {
+                host.leases
+                    .values()
+                    .map(|lease| lease.platform.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let platforms = match &result {
             Ok(devices) => ["ios", "android"]
                 .map(|platform| {
-                    if devices.iter().any(|d| d["platform"] == platform) {
+                    if devices.iter().any(|d| d["platform"] == platform)
+                        || leased_platforms.iter().any(|p| p == platform)
+                    {
                         json!({"platform": platform, "available": true})
                     } else {
                         json!({
@@ -4959,7 +5004,7 @@ impl DeviceService {
                 "name": lease.name,
                 "version": lease.version,
                 "booted": true,
-                "physical": false,
+                "physical": lease.physical,
             })
         }));
         Ok(HubListResult {
@@ -5037,7 +5082,7 @@ impl DeviceService {
                 "diagnostics": simlock::truncate(reason, 1_997),
             })
         };
-        let Some((platform, model)) = simlock::parse_catalog_id(&device_id) else {
+        let Some((platform, model, os_version)) = simlock::parse_catalog_id(&device_id) else {
             return Err(boot_error(
                 "This Simlock device is no longer leased. Open it again from the list.",
             ));
@@ -5113,11 +5158,15 @@ impl DeviceService {
                 )
                 .await
                 .map_err(|reason| Self::simlock_unavailable(&config, reason))?;
+                let mut open_args = vec!["open", "--platform", &platform, "--device", &model];
+                if let Some(os) = os_version.as_deref() {
+                    open_args.extend(["--physical", "--os", os]);
+                }
                 simlock::agent_device(
                     &cli,
                     &session,
                     &config_path,
-                    &["open", "--platform", &platform, "--device", &model],
+                    &open_args,
                     Some(&install_directory),
                     simlock::OPEN_TIMEOUT,
                 )
@@ -5139,6 +5188,7 @@ impl DeviceService {
                 let lease = Lease {
                     lease_id: record.clone(),
                     platform: platform.clone(),
+                    physical: device["physical"] == true,
                     name: model.clone(),
                     version: device["version"].as_str().unwrap_or_default().to_owned(),
                     session: session.clone(),

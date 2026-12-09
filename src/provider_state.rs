@@ -565,6 +565,9 @@ impl ProviderState {
                 }
             }
             ProviderEvent::TurnItem { item } => {
+                let mut item = item.clone();
+                crate::tool_output_images::strip_unserved_provider_item(&mut item);
+                let item = &item;
                 match record
                     .items
                     .iter_mut()

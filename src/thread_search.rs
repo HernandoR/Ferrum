@@ -123,8 +123,8 @@ struct Hit {
 /// everywhere and counts the user's picks; an agent's looks in one project,
 /// leaves out the threads its title matches already list, and ignores picks.
 #[derive(Default)]
-struct Scope<'a> {
-    project: Option<&'a str>,
+struct Scope {
+    project_ids: Option<String>,
     excluded: Vec<String>,
     no_picks: bool,
 }
@@ -192,7 +192,10 @@ fn messages(
         stmt.parameter_index(":excluded")?.unwrap(),
         json!(scope.excluded).to_string(),
     )?;
-    stmt.raw_bind_parameter(stmt.parameter_index(":project")?.unwrap(), scope.project)?;
+    stmt.raw_bind_parameter(
+        stmt.parameter_index(":project_ids")?.unwrap(),
+        scope.project_ids.as_deref(),
+    )?;
     if indexed {
         let fts = q
             .long
@@ -302,7 +305,7 @@ pub(crate) fn search_agent_threads(
     let (candidates, mut titles) = older::active(&tx, &q, project, now)?;
     titles.truncate(limit);
     let scope = Scope {
-        project,
+        project_ids: project.map(|p| json!([p]).to_string()),
         excluded: titles
             .iter()
             .filter_map(|t| t["threadId"].as_str().map(str::to_owned))
@@ -335,6 +338,10 @@ pub(crate) fn search_threads(dir: &Path, input: &Value) -> anyhow::Result<Value>
     let tx = conn.transaction()?;
     let q = Query::new(input["query"].as_str().unwrap_or_default());
     let now = crate::platform::now_ms();
+    let project_ids = input
+        .get("projectIds")
+        .and_then(Value::as_array)
+        .map(|ids| Value::Array(ids.clone()).to_string());
     let hits = if input["titlesOnly"] == true {
         vec![]
     } else {
@@ -343,7 +350,10 @@ pub(crate) fn search_threads(dir: &Path, input: &Value) -> anyhow::Result<Value>
             &q,
             input["limit"].as_u64().unwrap_or(50) as usize,
             now,
-            &Scope::default(),
+            &Scope {
+                project_ids,
+                ..Scope::default()
+            },
         )?
     };
     let mut result = json!({});

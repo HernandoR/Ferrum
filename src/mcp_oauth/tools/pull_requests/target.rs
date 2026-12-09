@@ -2,7 +2,7 @@ use super::*;
 use url::{Position, Url};
 
 const INVALID: &str =
-    "This is not a recognised pull request URL. Pass repository and number instead.";
+    "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.";
 
 fn canonical(host: &str, repository: &str) -> (String, String) {
     let host = host.trim().to_lowercase();
@@ -74,10 +74,13 @@ pub(super) fn parse(raw: &str) -> Option<Value> {
 
 pub(super) fn resolve(args: &Value, identity: &Value) -> Outcome {
     if let Some(raw) = args["url"].as_str() {
-        return parse(raw).ok_or_else(|| message(INVALID));
+        return parse(raw).ok_or_else(|| tagged("PullRequestUrlInvalidError", INVALID));
     }
     let (Some(repo), Some(number)) = (args["repository"].as_str(), args["number"].as_u64()) else {
-        return Err(message("Pass either url, or both repository and number."));
+        return Err(tagged(
+            "PullRequestTargetIncompleteError",
+            "Pass either url, or both repository and number.",
+        ));
     };
     let project_host = identity["canonicalKey"]
         .as_str()
@@ -85,7 +88,10 @@ pub(super) fn resolve(args: &Value, identity: &Value) -> Outcome {
         .map(|v| v.0)
         .filter(|_| identity["provider"].is_string());
     let host = args["host"].as_str().or(project_host).ok_or_else(|| {
-        message("This thread's project has no recognised remote. Pass host or url.")
+        tagged(
+            "PullRequestHostRequiredError",
+            "This thread's project has no recognised remote. Pass host or url.",
+        )
     })?;
     let (host, repository) = canonical(host, repo);
     let kind = match host.as_str() {
@@ -104,7 +110,8 @@ pub(super) fn resolve(args: &Value, identity: &Value) -> Outcome {
         Some("gitlab") => "-/merge_requests",
         Some("forgejo" | "gitcafe") => "pulls",
         Some("azure-devops") => "pullrequest",
-        _ => return Err(message(
+        _ => return Err(tagged(
+            "PullRequestUrlUnavailableError",
             "This thread's project is on a host with no known pull request URL shape. Pass url.",
         )),
     };

@@ -1,6 +1,9 @@
-pub(crate) use crate::rpc_protocol::SOCKET_FRAME_PARTS_QUERY_PARAM;
 use crate::rpc_protocol::{
     js_template_string, request_key, split_socket_frame, Reply, SOCKET_FRAME_PART_BYTES,
+};
+pub(crate) use crate::rpc_protocol::{
+    parse_socket_ack_window, MAX_SOCKET_ACK_WINDOW, SOCKET_ACK_WINDOW_QUERY_PARAM,
+    SOCKET_FRAME_PARTS_QUERY_PARAM,
 };
 use crate::runtime::Runtime;
 use crate::subscription::{scheduled_public_task, thread_projection_error};
@@ -102,6 +105,7 @@ struct PendingCall {
     interrupt: oneshot::Sender<()>,
     window: Arc<Semaphore>,
     capacity: usize,
+    ack_credit: usize,
 }
 
 pub async fn session(
@@ -110,7 +114,9 @@ pub async fn session(
     principal: crate::auth_service::Session,
     references: bool,
     frame_parts: bool,
+    ack_window: usize,
 ) {
+    let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
     state.auth.socket_presence(&principal.id, true);
     let invalidated = state.auth.invalidated(&principal);
@@ -140,8 +146,13 @@ pub async fn session(
                 match request["_tag"].as_str() {
                     Some("Ping") => json!({"_tag":"Pong"}),
                     Some("Ack") => {
-                        if let Some(call) = request_key(&request["requestId"]).and_then(|key|pending.get(&key)) {
-                            if call.window.available_permits() < call.capacity { call.window.add_permits(1); }
+                        if let Some(call) = request_key(&request["requestId"]).and_then(|key| pending.get(&key)) {
+                            let credit = call
+                                .ack_credit
+                                .min(call.capacity.saturating_sub(call.window.available_permits()));
+                            if credit > 0 {
+                                call.window.add_permits(credit);
+                            }
                         }
                         continue
                     }
@@ -161,13 +172,28 @@ pub async fn session(
                         };
                         if pending.contains_key(&key) { continue; }
                         let method = request["tag"].as_str().unwrap_or("undefined").to_owned();
-                        let capacity = match method.as_str() {
-                            "terminal.observe"|"terminal.attach"|"orchestration.subscribeThread"|"peerLinks.subscribeThread"|"orchestration.subscribeShell"|"subscribeServerConfig" => 8,
-                            _ => 1,
+                        let (capacity, ack_credit) = match method.as_str() {
+                            // Byte-windowed terminal streams stay 1-for-1 on Ack.
+                            "terminal.observe" | "terminal.attach" => (8, 1),
+                            "orchestration.subscribeThread"
+                            | "peerLinks.subscribeThread"
+                            | "orchestration.subscribeShell"
+                            | "subscribeServerConfig" => (8, ack_window),
+                            // With windowed Acks negotiated, count-window every stream so batched Acks never stall.
+                            _ if ack_window > 1 => (8, ack_window),
+                            _ => (1, 1),
                         };
-                        let window=Arc::new(Semaphore::new(capacity));
+                        let window = Arc::new(Semaphore::new(capacity));
                         let (interrupt, rx) = oneshot::channel();
-                        pending.insert(key.clone(), PendingCall{interrupt,window:window.clone(),capacity});
+                        pending.insert(
+                            key.clone(),
+                            PendingCall {
+                                interrupt,
+                                window: window.clone(),
+                                capacity,
+                                ack_credit,
+                            },
+                        );
                         let state = state.clone();
                         let principal=principal.clone();
                         let chunks=chunks.clone();
@@ -423,7 +449,73 @@ async fn run_call(
     ) {
         let stream = method.ends_with("Stream");
         let worker_state = state.clone();
-        let input = params.clone();
+        let mut input = params.clone();
+        if input.get("skills").is_none() {
+            let thread_id = input["threadId"].as_str().unwrap_or_default();
+            let (cwd, thread_instance) = {
+                let store = state.store.read().await;
+                match store.threads.get(thread_id) {
+                    Some(thread) => {
+                        let cwd = thread.row["worktreePath"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                store
+                                    .project_rows
+                                    .get(&thread.project_id)
+                                    .and_then(|p| p["workspaceRoot"].as_str())
+                                    .map(str::to_owned)
+                            });
+                        let instance = thread.row["modelSelection"]["instanceId"]
+                            .as_str()
+                            .or_else(|| thread.row["providerInstanceId"].as_str())
+                            .map(str::to_owned);
+                        (cwd, instance)
+                    }
+                    None => (None, None),
+                }
+            };
+            let target_instance = input["providerInstanceId"]
+                .as_str()
+                .map(str::to_owned)
+                .or(thread_instance);
+            if let Some(target_instance) = target_instance {
+                if let Ok(settings) = state.settings.client(false) {
+                    let providers =
+                        crate::server_config::providers::list(state, &settings, &json!({}));
+                    if let Some(provider) = providers
+                        .as_array()
+                        .and_then(|list| list.iter().find(|p| p["instanceId"] == target_instance))
+                    {
+                        let workspace_skills = cwd.as_deref().and_then(|cwd| {
+                            provider["workspaceSnapshots"]
+                                .as_array()
+                                .and_then(|snaps| snaps.iter().find(|s| s["cwd"] == cwd))
+                                .and_then(|s| s["skills"].as_array())
+                        });
+                        let raw_skills = workspace_skills
+                            .or_else(|| provider["skills"].as_array())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let skills: Vec<Value> = raw_skills
+                            .iter()
+                            .take(1_000)
+                            .filter_map(|skill| {
+                                let name: String =
+                                    skill["name"].as_str()?.chars().take(200).collect();
+                                let mut entry = json!({"name": name});
+                                if let Some(display) = skill["displayName"].as_str() {
+                                    let display: String = display.chars().take(200).collect();
+                                    entry["displayName"] = json!(display);
+                                }
+                                Some(entry)
+                            })
+                            .collect();
+                        input["skills"] = Value::Array(skills);
+                    }
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let job = tokio::task::spawn_blocking(move || {
             crate::thread_search::find_thread(
@@ -1267,28 +1359,121 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 hostname
             }
         };
-        let dirs = [
-            ("claude", home.join(".claude/projects")),
-            ("codex", home.join(".codex/sessions")),
-            ("grok", home.join(".grok/sessions")),
-            ("pi", home.join(".pi/agent/sessions")),
-            ("opencode", home.join(".local/share/opencode")),
-            ("antigravity", home.join(".gemini/antigravity")),
-            ("antigravity", home.join(".gemini/antigravity-cli")),
-            ("antigravity", home.join(".gemini/antigravity-ide")),
-            ("antigravity", home.join(".gemini/antigravity-backup")),
-            ("antigravity", home.join(".config/antigravity")),
+        let settings = state.settings.internal().unwrap_or_else(|_| json!({}));
+        let instances = settings["providerInstances"].as_object();
+        let drivers: [(&str, &str, &str, Vec<PathBuf>); 7] = [
+            (
+                "claudeAgent",
+                "claudeAgent",
+                "claude",
+                vec![home.join(".claude/projects")],
+            ),
+            (
+                "codex",
+                "codex",
+                "codex",
+                vec![home.join(".codex/sessions")],
+            ),
+            ("pi", "pi", "pi", vec![home.join(".pi/agent/sessions")]),
+            (
+                "opencode",
+                "opencode",
+                "opencode",
+                vec![home.join(".local/share/opencode")],
+            ),
+            ("muse", "muse", "muse", vec![]),
+            (
+                "antigravity",
+                "antigravity",
+                "antigravity",
+                vec![
+                    home.join(".gemini/antigravity"),
+                    home.join(".gemini/antigravity-cli"),
+                    home.join(".gemini/antigravity-ide"),
+                    home.join(".gemini/antigravity-backup"),
+                    home.join(".config/antigravity"),
+                ],
+            ),
+            ("cursor", "cursor", "cursor", vec![]),
         ];
         let scan_started = crate::platform::monotonic_ms();
-        let sources = dirs.into_iter().map(|(provider, path)| json!({
-            "fingerprint":{"hostId":host,"provider":provider,"resolvedHomePath":path,"volumeId":""},
-            "status":if path.exists(){"ok"}else{"missing"},"scannedFiles":0,"skippedFiles":0,"malformedRecords":0,"distinctSessions":0,
-            "message":if path.exists(){Value::Null}else{json!("No transcript directory on this environment.")}
-        })).collect::<Vec<_>>();
+        let mut sources = Vec::new();
+        let mut access_requests = Vec::new();
+        for (driver, default_id, provider, paths) in drivers {
+            let mut entries: Vec<(String, Value)> = instances
+                .into_iter()
+                .flatten()
+                .filter(|(_, inst)| inst["driver"] == driver)
+                .map(|(id, inst)| (id.clone(), inst.clone()))
+                .collect();
+            if !entries.iter().any(|(id, _)| id == default_id) {
+                entries.push((default_id.to_owned(), json!({"driver": driver})));
+            }
+            let default_enabled = matches!(driver, "codex" | "claudeAgent");
+            for (instance_id, inst) in entries {
+                let enabled = inst["enabled"].as_bool().unwrap_or(default_enabled);
+                if !enabled {
+                    continue;
+                }
+                match inst.get("usageAccess").and_then(Value::as_str) {
+                    Some("allowed") => {
+                        for path in &paths {
+                            sources.push(json!({
+                                "fingerprint":{"hostId":host,"provider":provider,"resolvedHomePath":path,"volumeId":""},
+                                "status":if path.exists(){"ok"}else{"missing"},"scannedFiles":0,"skippedFiles":0,"malformedRecords":0,"distinctSessions":0,
+                                "message":if path.exists(){Value::Null}else{json!("No transcript directory on this environment.")}
+                            }));
+                        }
+                    }
+                    None => {
+                        access_requests.push(json!({
+                            "instanceId": instance_id,
+                            "driver": driver,
+                            "provider": provider,
+                            "paths": paths,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let read_at = crate::auth_service::iso(crate::auth_service::now());
-        return Reply::Success(
-            json!({"contractVersion":6,"readAt":read_at,"timeZone":params["timeZone"],"sinceDay":params["sinceDay"],"untilDay":params["untilDay"],"buckets":[],"sources":sources,"pricing":{"status":"fresh","source":"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json","fetchedAt":read_at,"knownModels":6246},"scanDurationMs":crate::platform::monotonic_ms() - scan_started}),
-        );
+        let resolution = params["resolution"].as_str().unwrap_or("day");
+        let since_time = params.get("sinceTime").cloned().unwrap_or(Value::Null);
+        let until_time = params.get("untilTime").cloned().unwrap_or(Value::Null);
+        let model_filter = params.get("modelFilter").cloned().unwrap_or(Value::Null);
+        let revision_payload = json!([
+            6,
+            params["timeZone"],
+            params["sinceDay"],
+            params["untilDay"],
+            resolution,
+            since_time,
+            until_time,
+            model_filter,
+            []
+        ])
+        .to_string();
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest as _, Sha256};
+        let revision = URL_SAFE_NO_PAD.encode(Sha256::digest(revision_payload.as_bytes()));
+        let mut summary = json!({
+            "contractVersion": 6,
+            "readAt": read_at,
+            "timeZone": params["timeZone"],
+            "sinceDay": params["sinceDay"],
+            "untilDay": params["untilDay"],
+            "buckets": [],
+            "sources": sources,
+            "pricing": {"status":"fresh","source":"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json","fetchedAt":read_at,"knownModels":6246},
+            "scanDurationMs": crate::platform::monotonic_ms() - scan_started,
+            "accessRequests": access_requests,
+            "revision": revision,
+        });
+        if let Some(filter) = params.get("modelFilter").filter(|v| !v.is_null()) {
+            summary["modelFilter"] = filter.clone();
+        }
+        return Reply::Success(summary);
     }
     if method == "pullRequests.filterOptions"
         && !matches!(
@@ -1308,16 +1493,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         && params.get("instanceId").is_some()
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             return Reply::Failure(
                 json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"consume-reset-credit","detail":"Provider instance not found."}}),
@@ -1354,16 +1544,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         )
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             let operation = match method {
                 "provider.auth.start" => "start",
@@ -1383,7 +1578,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 _ => "unknown",
             };
             let detail = if method.starts_with("provider.install.") {
-                "Managed installation is not available for this provider instance."
+                "Installation is not available for this provider instance."
             } else {
                 "This provider instance is no longer available."
             };
@@ -1415,7 +1610,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     "install"
                 };
                 return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Managed installation is not available for this provider instance."}}),
+                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Installation is not available for this provider instance."}}),
                 );
             }
             if driver == "codex" {

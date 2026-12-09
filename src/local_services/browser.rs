@@ -557,11 +557,119 @@ fn jpeg(frame: &Value) -> Option<Vec<u8>> {
     STANDARD.decode(frame["data"].as_str()?).ok()
 }
 
-async fn capture_still(
-    cdp: &mut Cdp,
-    sequence: &mut u64,
-    quality: u64,
-) -> Result<(u64, Instant), ()> {
+fn jpeg_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if len < 2 || i + len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && len >= 7
+        {
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u64;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u64;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        i += len;
+    }
+    None
+}
+
+const SHRINK_IMAGE: &str = r#"async function (encoded, mimeType, width, height, quality) {
+  const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
+  // Namespaced, as an XML document's createElement makes a plain element with no getContext.
+  const canvas = document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+  const prefix = "data:" + mimeType + ";base64,";
+  const url = quality === undefined ? canvas.toDataURL(mimeType) : canvas.toDataURL(mimeType, quality);
+  return url.slice(prefix.length);
+}"#;
+
+enum StillState {
+    Capture {
+        id: u64,
+        deadline: Instant,
+    },
+    FrameTree {
+        id: u64,
+        encoded: String,
+        fallback: Vec<u8>,
+        width: u64,
+        height: u64,
+        deadline: Instant,
+    },
+    IsolatedWorld {
+        id: u64,
+        encoded: String,
+        fallback: Vec<u8>,
+        width: u64,
+        height: u64,
+        deadline: Instant,
+    },
+    Shrink {
+        id: u64,
+        fallback: Vec<u8>,
+        deadline: Instant,
+    },
+}
+
+impl StillState {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Capture { id, .. }
+            | Self::FrameTree { id, .. }
+            | Self::IsolatedWorld { id, .. }
+            | Self::Shrink { id, .. } => *id,
+        }
+    }
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Capture { deadline, .. }
+            | Self::FrameTree { deadline, .. }
+            | Self::IsolatedWorld { deadline, .. }
+            | Self::Shrink { deadline, .. } => *deadline,
+        }
+    }
+    fn fallback(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Capture { .. } => None,
+            Self::FrameTree { fallback, .. }
+            | Self::IsolatedWorld { fallback, .. }
+            | Self::Shrink { fallback, .. } => Some(fallback),
+        }
+    }
+}
+
+async fn capture_still(cdp: &mut Cdp, sequence: &mut u64, quality: u64) -> Result<StillState, ()> {
     let id = command(
         cdp,
         sequence,
@@ -569,7 +677,10 @@ async fn capture_still(
         json!({"format":"jpeg","quality":quality}),
     )
     .await?;
-    Ok((id, Instant::now() + Duration::from_secs(2)))
+    Ok(StillState::Capture {
+        id,
+        deadline: Instant::now() + Duration::from_secs(2),
+    })
 }
 
 async fn deadline(at: Option<Instant>) {
@@ -751,10 +862,170 @@ async fn stream(
                 if e["id"] == start && !live {
                     request_still = true;
                 }
-                if still.is_some_and(|(id, _)| e["id"] == id) {
-                    still=None;
-                    if let Some(bytes)=jpeg(&e["result"]){
-                        frames.offer(&mut socket,Frame{bytes,ack:FrameAck::Still}).await?;
+                if still.as_ref().is_some_and(|s| e["id"] == s.id()) {
+                    let state = still.take().unwrap();
+                    match state {
+                        StillState::Capture { deadline, .. } => {
+                            if let Some(encoded) = e["result"]["data"].as_str() {
+                                if let Ok(bytes) = STANDARD.decode(encoded) {
+                                    let shrunk = if !page.dialog.pending() {
+                                        jpeg_size(&bytes).filter(|&(bw, bh)| bw > w || bh > h)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((bw, bh)) = shrunk {
+                                        let now = Instant::now();
+                                        let shrink_deadline =
+                                            deadline.min(now + Duration::from_millis(500));
+                                        if shrink_deadline > now {
+                                            let scale = (w as f64 / bw as f64)
+                                                .min(h as f64 / bh as f64);
+                                            let target_w =
+                                                ((bw as f64 * scale).round() as u64).max(1);
+                                            let target_h =
+                                                ((bh as f64 * scale).round() as u64).max(1);
+                                            let id = command(
+                                                &mut cdp,
+                                                &mut sequence,
+                                                "Page.getFrameTree",
+                                                json!({}),
+                                            )
+                                            .await?;
+                                            still = Some(StillState::FrameTree {
+                                                id,
+                                                encoded: encoded.to_owned(),
+                                                fallback: bytes,
+                                                width: target_w,
+                                                height: target_h,
+                                                deadline: shrink_deadline,
+                                            });
+                                        } else {
+                                            frames
+                                                .offer(
+                                                    &mut socket,
+                                                    Frame {
+                                                        bytes,
+                                                        ack: FrameAck::Still,
+                                                    },
+                                                )
+                                                .await?;
+                                        }
+                                    } else {
+                                        frames
+                                            .offer(
+                                                &mut socket,
+                                                Frame {
+                                                    bytes,
+                                                    ack: FrameAck::Still,
+                                                },
+                                            )
+                                            .await?;
+                                    }
+                                }
+                            }
+                        }
+                        StillState::FrameTree {
+                            encoded,
+                            fallback,
+                            width,
+                            height,
+                            deadline,
+                            ..
+                        } => {
+                            if let Some(frame_id) = e["result"]["frameTree"]["frame"]["id"].as_str()
+                            {
+                                let id = command(
+                                    &mut cdp,
+                                    &mut sequence,
+                                    "Page.createIsolatedWorld",
+                                    json!({"frameId":frame_id,"worldName":"t3-preview-screenshot"}),
+                                )
+                                .await?;
+                                still = Some(StillState::IsolatedWorld {
+                                    id,
+                                    encoded,
+                                    fallback,
+                                    width,
+                                    height,
+                                    deadline,
+                                });
+                            } else {
+                                frames
+                                    .offer(
+                                        &mut socket,
+                                        Frame {
+                                            bytes: fallback,
+                                            ack: FrameAck::Still,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                        }
+                        StillState::IsolatedWorld {
+                            encoded,
+                            fallback,
+                            width,
+                            height,
+                            deadline,
+                            ..
+                        } => {
+                            if let Some(ctx) = e["result"]["executionContextId"].as_u64() {
+                                let q = ((quality as f64) / 100.0).clamp(0.01, 1.0);
+                                let id = command(
+                                    &mut cdp,
+                                    &mut sequence,
+                                    "Runtime.callFunctionOn",
+                                    json!({
+                                        "functionDeclaration": SHRINK_IMAGE,
+                                        "executionContextId": ctx,
+                                        "arguments": [
+                                            {"value": encoded},
+                                            {"value": "image/jpeg"},
+                                            {"value": width},
+                                            {"value": height},
+                                            {"value": q},
+                                        ],
+                                        "awaitPromise": true,
+                                        "returnByValue": true,
+                                    }),
+                                )
+                                .await?;
+                                still = Some(StillState::Shrink {
+                                    id,
+                                    fallback,
+                                    deadline,
+                                });
+                            } else {
+                                frames
+                                    .offer(
+                                        &mut socket,
+                                        Frame {
+                                            bytes: fallback,
+                                            ack: FrameAck::Still,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                        }
+                        StillState::Shrink { fallback, .. } => {
+                            let bytes = if e["result"].get("exceptionDetails").is_none() {
+                                e["result"]["result"]["value"]
+                                    .as_str()
+                                    .and_then(|s| STANDARD.decode(s).ok())
+                                    .unwrap_or(fallback)
+                            } else {
+                                fallback
+                            };
+                            frames
+                                .offer(
+                                    &mut socket,
+                                    Frame {
+                                        bytes,
+                                        ack: FrameAck::Still,
+                                    },
+                                )
+                                .await?;
+                        }
                     }
                 }
                 if e["id"]==document{
@@ -796,7 +1067,11 @@ async fn stream(
                     _=>{}
                 }
             }
-            _ = deadline(still.map(|(_, timeout)| timeout)) => still = None,
+            _ = deadline(still.as_ref().map(StillState::deadline)) => {
+                if let Some(bytes) = still.take().and_then(StillState::fallback) {
+                    frames.offer(&mut socket, Frame { bytes, ack: FrameAck::Still }).await?;
+                }
+            }
             _=deadline(settle)=>{
                 settle=None;
                 request_still |= overlap;

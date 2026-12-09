@@ -11,7 +11,7 @@ client:
 Pages are read the way the client reads them: older pages until no history is left, and a jump
 to an older entry (`throughEntryId`), first with `view=conversation` and then without a view.
 
-Each server runs on its own fresh home with the same steps. A thread gets 34 user turns, each sent
+Each server runs on its own fresh home with the same steps. A thread gets 54 user turns, each sent
 once the one before it has settled. No provider CLI is on PATH, so each turn is the user's message
 and the error its failed run records.
 
@@ -44,10 +44,7 @@ from peer_link_history_parity import THREAD, cursor, rows, seed
 RECORDS = ("runs", "attempts", "nodes", "subagents", "providerSessions", "providerThreads", "providerTurns",
            "plans", "checkpoints", "contextHandoffs", "runtimeRequests", "messages")
 # Known differences, by check: each must still differ.
-_STARTED = ("A window's nodes are ordered by start, then id (`getThreadSnapshotWindow`). Each turn here fails before "
-            "a provider starts: the reference leaves its run, attempt and root node unstarted (startedAt null), so "
-            "it orders them by id, while Rust records the failure's time as their start and orders them by time.")
-XFAIL = {"getThreadProjection: nodes": _STARTED, "after a restart: getThreadProjection: nodes": _STARTED}
+XFAIL = {}
 # What the web client asks of subscribeThread, less compact ids.
 CLIENT_OPTIONS = {"requestCompletionMarker": True, "acceptBoundedSnapshot": True, "acceptDeferredWork": True,
                   "acceptCompactTurnItems": True, "acceptDedupedBodies": True}

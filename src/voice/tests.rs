@@ -87,15 +87,14 @@ fn mp3_frame(marker: u8) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn phase1_ci_compatibility_gates_v0115_fields() {
-    const { assert!(!INCLUDE_V0115_VOICE_FIELDS) };
+async fn v0115_voice_fields_are_included() {
+    const { assert!(INCLUDE_V0115_VOICE_FIELDS) };
     let dir = tempdir().unwrap();
     let state = test_state(dir.path()).await;
     let app = router(state.clone());
     let token = mint_token(&state, &["orchestration:operate", "settings:write"]).await;
 
-    // Store an ElevenLabs key and verify it persists, while GET /api/voice/cloud/keys
-    // still omits "elevenlabs" when INCLUDE_V0115_VOICE_FIELDS is false.
+    // Store an ElevenLabs key and verify it persists and appears in GET /api/voice/cloud/keys.
     let (status, _, _) = send_req(
         &app,
         Method::POST,
@@ -117,15 +116,17 @@ async fn phase1_ci_compatibility_gates_v0115_fields() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let keys: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(keys, json!({"openai":false,"xai":false,"openrouter":false}));
-    assert!(keys.get("elevenlabs").is_none());
+    assert_eq!(
+        keys,
+        json!({"openai":false,"xai":false,"openrouter":false,"elevenlabs":true})
+    );
 
-    // GET /api/voice/status must omit modelLoadState while INCLUDE_V0115_VOICE_FIELDS is false.
+    // GET /api/voice/status includes modelLoadState in v0.1.15.
     let (status, _, body) =
         send_req(&app, Method::GET, "/api/voice/status", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let st: Value = serde_json::from_slice(&body).unwrap();
-    assert!(st.get("modelLoadState").is_none());
+    assert!(st.get("modelLoadState").is_some());
 }
 
 #[tokio::test]
@@ -1660,19 +1661,14 @@ async fn round1_regression_concurrent_elevenlabs_key_writes_leave_no_stale_sibli
         h.await.unwrap();
     }
 
-    let bin_exists = state
-        .paths
-        .secrets
-        .join("voice-cloud-elevenlabs.bin")
-        .exists();
-    let ref_exists = state
-        .paths
-        .secrets
-        .join("voice-cloud-elevenlabs.ref.json")
-        .exists();
-    assert_ne!(
-        bin_exists, ref_exists,
-        "exactly one elevenlabs secret file should exist after concurrent writes"
+    assert!(state.voice.elevenlabs_configured().unwrap());
+    let stored = state.settings.get_speech_key("elevenlabs").unwrap();
+    assert!(
+        stored
+            .as_str()
+            .is_some_and(|s| s.starts_with("el-literal-"))
+            || stored == reference,
+        "unexpected elevenlabs stored credential after concurrent writes: {stored}"
     );
 }
 

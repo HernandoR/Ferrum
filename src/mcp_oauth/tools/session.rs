@@ -12,7 +12,17 @@ const DIRECT_TOOLS: [&str; 4] = [
     "task_status",
     "tool_search",
 ];
+/// What a `deferred-proxy` client lists (static core set + `tool_call`).
+const PROXY_DIRECT_TOOLS: [&str; 5] = [
+    "orchestrator_capabilities",
+    "delegate_task",
+    "task_status",
+    "tool_search",
+    "tool_call",
+];
 const MAX_RESULTS: usize = 10;
+/// Antigravity caps inline MCP tool results around 10 KB; stay comfortably under it.
+const MAX_PROXY_SCHEMA_BYTES: usize = 8_000;
 /// Sessions that ended are never reported, so only the newest are kept.
 const MAX_SESSIONS: usize = 256;
 
@@ -25,8 +35,14 @@ fn loaded() -> std::sync::MutexGuard<'static, indexmap::IndexMap<String, HashSet
 }
 
 /// Whether a deferring provider session lists `tool` (`McpToolExposure.isListed`).
-pub(super) fn is_listed(session: &str, tool: &str) -> bool {
-    DIRECT_TOOLS.contains(&tool) || loaded().get(session).is_some_and(|t| t.contains(tool))
+pub(super) fn is_listed(session: &str, tool: &str, mode: ToolExposureMode) -> bool {
+    match mode {
+        ToolExposureMode::DeferredProxy => PROXY_DIRECT_TOOLS.contains(&tool),
+        ToolExposureMode::Deferred => {
+            DIRECT_TOOLS.contains(&tool) || loaded().get(session).is_some_and(|t| t.contains(tool))
+        }
+        ToolExposureMode::Full => true,
+    }
 }
 
 fn load(session: &str, names: &[String]) {
@@ -50,16 +66,38 @@ fn thread_scope(caller: &Caller) -> Result<&super::super::ThreadScope, Refusal> 
 }
 
 /// `tool_search`: tools whose name or description match the query's words,
-/// best first, which the session lists from then on.
-pub(super) fn tool_search(caller: &Caller, a: &Value) -> Outcome {
+/// best first. In `deferred` mode, loads them into the session's listed set;
+/// in `deferred-proxy` mode, returns inline `inputSchema`s within the 8 KB
+/// budget without mutating the listed set.
+pub(super) fn tool_search<S: McpHost>(
+    host: &S,
+    caller: &Caller,
+    a: &Value,
+    mode: ToolExposureMode,
+    forge: bool,
+) -> Outcome {
     let scope = thread_scope(caller)?;
     let query = required(a, "query")?.to_lowercase();
-    let terms: Vec<&str> = query
+    let mut terms: Vec<&str> = query
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
         .filter(|t| !t.is_empty())
         .collect();
+    if mode == ToolExposureMode::DeferredProxy
+        && terms
+            .iter()
+            .any(|term| matches!(*term, "remind" | "reminder" | "reminders"))
+    {
+        terms.push("schedule_task");
+    }
     let mut scored: Vec<(usize, &Value)> = SERVED_TOOLS
         .iter()
+        .filter(|(tool, listed)| {
+            let name = tool["name"].as_str().unwrap_or_default();
+            name != "tool_search"
+                && name != "tool_call"
+                && (forge || listed != "hiddenWithoutForge")
+                && visible_to(host, &caller.granted, listed)
+        })
         .map(|(tool, _)| tool)
         .map(|tool| {
             let name = tool["name"].as_str().unwrap_or_default().to_lowercase();
@@ -87,10 +125,46 @@ pub(super) fn tool_search(caller: &Caller, a: &Value) -> Outcome {
         .collect();
     // A stable sort keeps registration order among equal scores, as the reference's does.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    let found: Vec<Value> = scored
+    let matched: Vec<&Value> = scored
         .into_iter()
         .take(MAX_RESULTS)
-        .map(|(_, tool)| json!({"name": tool["name"], "description": tool["description"].as_str().unwrap_or_default()}))
+        .map(|(_, tool)| tool)
+        .collect();
+    if mode == ToolExposureMode::DeferredProxy {
+        let mut results: Vec<Value> = Vec::new();
+        for tool in matched {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let description = tool["description"].as_str().unwrap_or_default();
+            let with_schema = json!({
+                "name": name,
+                "description": description,
+                "inputSchema": tool["inputSchema"],
+            });
+            results.push(with_schema);
+            if json!({"tools": &results}).to_string().len() <= MAX_PROXY_SCHEMA_BYTES {
+                continue;
+            }
+            results.pop();
+            let compact = json!({"name": name, "description": description});
+            results.push(compact);
+            if json!({"tools": &results}).to_string().len() <= MAX_PROXY_SCHEMA_BYTES {
+                continue;
+            }
+            results.pop();
+            if results.is_empty() {
+                let truncated: String = description.chars().take(200).collect();
+                results.push(json!({
+                    "name": name,
+                    "description": format!("{truncated} (Truncated: exceeds response budget.)"),
+                }));
+            }
+            break;
+        }
+        return Ok(json!({"tools": results}));
+    }
+    let found: Vec<Value> = matched
+        .into_iter()
+        .map(|tool| json!({"name": tool["name"], "description": tool["description"].as_str().unwrap_or_default()}))
         .collect();
     if !found.is_empty() {
         let names: Vec<String> = found

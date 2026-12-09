@@ -5,6 +5,7 @@
 //! models with their reasoning levels and the slash commands. A signed-in
 //! account then has its usage read from `~/.grok/auth.json` and xAI's
 //! billing endpoint (`readGrokAccount`).
+#![allow(dead_code)]
 use super::{
     acp::AcpSession, compact_slash_command, maintenance, models_from_settings, now_iso, probe_env,
     probe_timeout, run_cli, unavailable_usage, CommandResult, Draft, ProcessEnv, RunError,

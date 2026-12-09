@@ -284,6 +284,9 @@ fn mcp_html(bytes: &[u8]) -> String {
     let index = BOOTSTRAP_PREFIX.find(&html).unwrap().end();
     html.insert_str(index, include_str!("mcp_cookie.html"));
     // Bind the host's private port to this document before application scripts execute.
-    html.insert_str(index, r#"<script>(function(){var host=window.parent,port=new MessageChannel(),own=port.port1;own.onmessage=function(event){var data=event.data;if(!data)return;if("alive" in data)own.postMessage({alive:data.alive});else window.dispatchEvent(new MessageEvent("message",{data:data.message,origin:data.origin,source:host}));};host.postMessage({t3:"t3-mcp-app-document"},"*",[port.port2]);})();</script>"#);
+    html.insert_str(
+        index,
+        "<script>(function(){\nvar host=window.parent,channel=new MessageChannel(),port=channel.port1,live=true;\nvar post=port.postMessage.bind(port),close=port.close.bind(port);\n// document.open() clears document listeners even when the Document object survives.\nvar check=new Event(\"t3-mcp-app-document-check\"),confirmed=false;\nvar checkDocument=document.dispatchEvent.bind(document);\ndocument.addEventListener(check.type,function(event){if(event===check)confirmed=true;},true);\ndocument.currentScript.remove();\nfunction stop(){\n  if(!live)return;\n  live=false;\n  post({closed:true});\n  close();\n}\nwindow.addEventListener(\"pagehide\",function(event){\n  if(event.isTrusted)stop();\n},true);\nport.onmessage=function(event){\n  var data=event.data;\n  if(!live||!data)return;\n  confirmed=false;\n  checkDocument(check);\n  if(!confirmed){stop();return;}\n  if(\"alive\" in data)post({alive:data.alive});\n  else window.dispatchEvent(new MessageEvent(\"message\",{data:data.message,origin:data.origin,source:host}));\n};\nhost.postMessage({t3:\"t3-mcp-app-document\",proof:null},\"*\",[channel.port2]);\n})();</script>",
+    );
     html
 }

@@ -16,18 +16,38 @@ pub(crate) struct Policy {
     pub max_user_turns: Option<usize>,
     pub max_items: usize,
     pub max_turn_items: usize,
+    pub max_raw_turns: usize,
     pub max_encoded_bytes: usize,
+    pub trim_unmatched_turn: bool,
 }
 
 pub(crate) const PAGE_POLICY: Policy = Policy {
     max_user_turns: Some(10),
     max_items: 75,
     max_turn_items: 500,
+    max_raw_turns: 150,
     max_encoded_bytes: 1_048_576,
+    trim_unmatched_turn: true,
 };
-/// `OLDER_THREAD_USER_TURN_LIMIT`: older pages allow twice the turns of a snapshot.
-const OLDER_USER_TURN_LIMIT: usize = 20;
-const MAX_RAW_TURNS: usize = 150;
+/// `OLDER_THREAD_USER_TURN_LIMIT`: older pages allow forty user turns.
+const OLDER_USER_TURN_LIMIT: usize = 40;
+const OLDER_PAGE_POLICY: Policy = Policy {
+    max_user_turns: Some(OLDER_USER_TURN_LIMIT),
+    max_items: 150,
+    max_turn_items: 1_000,
+    max_raw_turns: 300,
+    max_encoded_bytes: 2 * 1_048_576,
+    trim_unmatched_turn: false,
+};
+/// `THREAD_HISTORY_JUMP_PAGE_POLICY`: a page jumping back to `throughEntryId`.
+const JUMP_PAGE_POLICY: Policy = Policy {
+    max_user_turns: None,
+    max_items: 4_000,
+    max_turn_items: 4_000,
+    max_raw_turns: usize::MAX,
+    max_encoded_bytes: 8 * 1_048_576,
+    trim_unmatched_turn: false,
+};
 const CURSOR_MAX_LENGTH: usize = 4_096;
 
 /// `ThreadHistoryCursorPayload`.
@@ -37,12 +57,17 @@ pub(crate) struct Cursor {
     pub st: String,
     pub si: String,
     pub p: u64,
+    pub o: Option<u64>,
     pub inclusive: bool,
 }
 
 /// `encodeThreadHistoryCursor`: the payload as compact JSON, base64url without padding.
-pub(crate) fn encode_cursor(seq: u64, st: &str, si: &str, p: u64) -> String {
-    URL_SAFE_NO_PAD.encode(json!({"v":1,"seq":seq,"st":st,"si":si,"p":p}).to_string())
+pub(crate) fn encode_cursor(seq: u64, st: &str, si: &str, p: u64, ordinal: Option<u64>) -> String {
+    let mut payload = json!({"v":1,"seq":seq,"st":st,"si":si,"p":p});
+    if let Some(o) = ordinal {
+        payload["o"] = json!(o);
+    }
+    URL_SAFE_NO_PAD.encode(payload.to_string())
 }
 
 /// An inclusive cursor (`inclusive: true`): a deferred work group's, at its last row's ordinal.
@@ -67,6 +92,10 @@ pub(crate) fn decode_cursor(cursor: &str) -> Option<Cursor> {
     if value["v"] != 1 {
         return None;
     }
+    let o = match value.get("o") {
+        None => None,
+        Some(v) => Some(v.as_u64()?),
+    };
     let inclusive = match value.get("inclusive") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -77,6 +106,7 @@ pub(crate) fn decode_cursor(cursor: &str) -> Option<Cursor> {
         st: text("st")?,
         si: text("si")?,
         p: value["p"].as_u64()?,
+        o,
         inclusive,
     })
 }
@@ -168,7 +198,7 @@ fn select_older(
         if !selected.is_empty()
             && (selected.len() >= max_items
                 || turn_limit
-                    .is_some_and(|limit| user_turns >= limit || raw_turns >= MAX_RAW_TURNS))
+                    .is_some_and(|limit| user_turns >= limit || raw_turns >= policy.max_raw_turns))
         {
             break;
         }
@@ -185,9 +215,9 @@ fn select_older(
             raw_turns += 1;
         }
     }
-    // Inside a turn longer than the window, no selected row starts a user turn; later pages see
-    // only such rows and use `max_items`, so this one does too.
-    if user_turns == 0 {
+    // Inside a turn longer than a cold-open window, no selected row starts a user turn.
+    // The snapshot query uses `max_items` there, so cold-open selection trims to match.
+    if user_turns == 0 && policy.trim_unmatched_turn {
         selected.truncate(policy.max_items);
     }
     selected.reverse();
@@ -200,11 +230,15 @@ fn select_older(
     });
     let has_more = oldest_index.is_some_and(|index| index > 0);
     let next_cursor = oldest.filter(|_| has_more).map(|oldest| {
+        let ordinal = (oldest["visibility"] == "local")
+            .then(|| item(oldest)["ordinal"].as_u64())
+            .flatten();
         encode_cursor(
             seq,
             oldest["sourceThreadId"].as_str().unwrap_or_default(),
             oldest["sourceItemId"].as_str().unwrap_or_default(),
             position(oldest),
+            ordinal,
         )
     });
     (
@@ -221,6 +255,21 @@ fn cursor_end(rows: &[Value], cursor: &Cursor) -> usize {
             && row["sourceItemId"].as_str() == Some(cursor.si.as_str())
     }) {
         return index + usize::from(cursor.inclusive);
+    }
+    if let Some(ordinal) = cursor.o {
+        return rows
+            .iter()
+            .position(|row| {
+                row["visibility"] == "local"
+                    && row["sourceThreadId"].as_str() == Some(cursor.st.as_str())
+                    && item(row)["ordinal"].as_u64().is_some_and(|o| {
+                        o > ordinal
+                            || (o == ordinal
+                                && row["sourceItemId"].as_str().unwrap_or_default()
+                                    >= cursor.si.as_str())
+                    })
+            })
+            .unwrap_or(rows.len());
     }
     rows.iter()
         .position(|row| {
@@ -299,13 +348,10 @@ pub(crate) enum WorkMode {
     Work,
 }
 
-/// `olderHistoryPagePolicy`: older pages allow twice a snapshot's turns, and a targeted page
-/// widens further so it reaches its entry.
+/// `olderHistoryPagePolicy`: older pages use `OLDER_PAGE_POLICY`, and a targeted page
+/// uses `JUMP_PAGE_POLICY` so it reaches its entry.
 fn older_policy(rows: &[Value], cursor: &Cursor, through_entry_id: Option<&str>) -> Policy {
-    let policy = Policy {
-        max_user_turns: Some(OLDER_USER_TURN_LIMIT),
-        ..PAGE_POLICY
-    };
+    let policy = OLDER_PAGE_POLICY;
     let Some(target) = through_entry_id else {
         return policy;
     };
@@ -327,12 +373,8 @@ fn older_policy(rows: &[Value], cursor: &Cursor, through_entry_id: Option<&str>)
         .count();
     let extra = usize::from(!is_user_turn(item(&rows[index])));
     Policy {
-        max_user_turns: Some(
-            (OLDER_USER_TURN_LIMIT * 2).min(OLDER_USER_TURN_LIMIT.max(turns + extra)),
-        ),
-        max_items: policy.max_items * 2,
-        max_turn_items: policy.max_turn_items * 2,
-        ..policy
+        max_user_turns: Some(turns + extra),
+        ..JUMP_PAGE_POLICY
     }
 }
 
@@ -388,7 +430,7 @@ pub(crate) fn history_page(
                 return None;
             }
             let rows = work.work_rows(&indexed, start, end);
-            policy = PAGE_POLICY;
+            policy = OLDER_PAGE_POLICY;
             select_older(&rows, rows.len(), seq, policy, &|_| 0)
         }
     };
@@ -750,8 +792,8 @@ fn snapshot_read_with(
         None
     } else if user_turns.len() >= limit {
         Some(user_turns[user_turns.len() - limit])
-    } else if anchors.len() >= MAX_RAW_TURNS + 2 {
-        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
+    } else if anchors.len() >= PAGE_POLICY.max_raw_turns + 2 {
+        Some(anchors[anchors.len() - (PAGE_POLICY.max_raw_turns + 2)])
     } else {
         None
     };
@@ -1301,8 +1343,8 @@ pub(crate) fn window_anchors(inputs: &[Value], window: Window) -> (Option<&Value
     let anchors: Vec<usize> = (0..items.len()).filter(|&i| starts[i]).collect();
     let boundary = if user_turns.len() >= limit {
         Some(user_turns[user_turns.len() - limit])
-    } else if anchors.len() >= MAX_RAW_TURNS + 2 {
-        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
+    } else if anchors.len() >= PAGE_POLICY.max_raw_turns + 2 {
+        Some(anchors[anchors.len() - (PAGE_POLICY.max_raw_turns + 2)])
     } else {
         None
     };
@@ -1439,14 +1481,20 @@ mod tests {
 
     #[test]
     fn a_cursor_reads_back_as_the_reference_writes_it() {
-        let cursor = encode_cursor(135, "thread:t", "turn-item:message:message%3A2", 4);
+        let cursor = encode_cursor(135, "thread:t", "turn-item:message:message%3A2", 4, None);
         // The reference's cursor for the same row, from a live run.
         assert_eq!(
             cursor,
             "eyJ2IjoxLCJzZXEiOjEzNSwic3QiOiJ0aHJlYWQ6dCIsInNpIjoidHVybi1pdGVtOm1lc3NhZ2U6bWVzc2FnZSUzQTIiLCJwIjo0fQ"
         );
         let decoded = decode_cursor(&cursor).unwrap();
-        assert_eq!((decoded.seq, decoded.p, decoded.inclusive), (135, 4, false));
+        assert_eq!(
+            (decoded.seq, decoded.p, decoded.o, decoded.inclusive),
+            (135, 4, None, false)
+        );
+        let with_ordinal =
+            encode_cursor(135, "thread:t", "turn-item:message:message%3A2", 4, Some(9));
+        assert_eq!(decode_cursor(&with_ordinal).unwrap().o, Some(9));
         assert!(decode_cursor("not-a-cursor").is_none());
         assert!(decode_cursor("").is_none());
         assert!(decode_cursor(&"a".repeat(5000)).is_none());
@@ -1496,19 +1544,19 @@ mod tests {
 
     #[test]
     fn a_page_reads_the_turns_before_its_cursor() {
-        let rows = turns(30);
+        let rows = turns(50);
         // The snapshot's cursor: before the newest ten turns.
-        let cursor = encode_cursor(9, "thread:t", "item:40", 40);
+        let cursor = encode_cursor(9, "thread:t", "item:80", 80, None);
         let page =
             history_page(&rows, &[], "thread:t", &cursor, 9, PageOptions::default()).unwrap();
         let items = page["items"].as_array().unwrap();
-        // Older pages allow twenty user turns.
-        assert_eq!(items.len(), 40);
+        // Older pages allow forty user turns.
+        assert_eq!(items.len(), 80);
         assert_eq!(items[0]["sourceItemId"], "item:0");
         assert_eq!(items[0]["position"], 0);
         assert_eq!(page["hasMoreHistory"], false);
         assert_eq!(page["nextCursor"], Value::Null);
-        let cursor = encode_cursor(9, "thread:t", "item:50", 50);
+        let cursor = encode_cursor(9, "thread:t", "item:90", 90, None);
         let page =
             history_page(&rows, &[], "thread:t", &cursor, 9, PageOptions::default()).unwrap();
         assert_eq!(page["items"][0]["sourceItemId"], "item:10");
@@ -1520,12 +1568,12 @@ mod tests {
 
     #[test]
     fn an_interrupt_result_brings_its_request() {
-        let mut rows = turns(25);
+        let mut rows = turns(45);
         rows[5]["item"]["type"] = json!("run_interrupt_request");
         rows[5]["item"]["runId"] = json!("run:x");
-        rows[45]["item"]["type"] = json!("run_interrupt_result");
-        rows[45]["item"]["runId"] = json!("run:x");
-        let cursor = encode_cursor(1, "thread:t", "item:48", 48);
+        rows[85]["item"]["type"] = json!("run_interrupt_result");
+        rows[85]["item"]["runId"] = json!("run:x");
+        let cursor = encode_cursor(1, "thread:t", "item:88", 88, None);
         let page =
             history_page(&rows, &[], "thread:t", &cursor, 1, PageOptions::default()).unwrap();
         assert_eq!(page["items"][0]["sourceItemId"], "item:5");

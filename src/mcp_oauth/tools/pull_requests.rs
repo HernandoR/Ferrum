@@ -23,18 +23,25 @@ fn cursor_decode(value: &Value) -> Result<Option<Value>, Refusal> {
     let Some(raw) = value.as_str() else {
         return Ok(None);
     };
-    let bytes = URL_SAFE_NO_PAD
-        .decode(raw)
-        .map_err(|_| message("The list could not be carried on from where it left off."))?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| message("The list could not be carried on from where it left off."))
+    let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| {
+        tagged(
+            "PullRequestCursorInvalidError",
+            "The list could not be carried on from where it left off.",
+        )
+    })?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+        tagged(
+            "PullRequestCursorInvalidError",
+            "The list could not be carried on from where it left off.",
+        )
+    })
 }
 
 fn require_pull_requests(caller: &Caller) -> Result<(), Refusal> {
     if caller.granted.thread.is_none() {
-        return Err(message(
-            "MCP credential does not grant the pull-requests capability.",
+        return Err(Refusal::Tagged(
+            "McpCapabilityUnavailableError",
+            "MCP credential does not grant the pull-requests capability.".into(),
         ));
     }
     Ok(())
@@ -81,8 +88,12 @@ fn branch_target(row: &Value) -> Option<Value> {
 async fn resolved_target<S: McpHost>(host: &Arc<S>, row: &Value, args: &Value) -> Outcome {
     let project = project_for(host, row).await;
     let input = if args["number"].is_null() {
-        branch_target(row)
-            .ok_or_else(|| message("This thread has no pull request for its branch."))?
+        branch_target(row).ok_or_else(|| {
+            tagged(
+                "PullRequestBranchHasNoneError",
+                "This thread has no pull request for its branch.",
+            )
+        })?
     } else {
         args.clone()
     };
@@ -140,8 +151,13 @@ async fn agent_list<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value) ->
         .await;
     let listed = match listed {
         Some(Ok(value)) => value,
-        Some(Err(error)) => return Err(message(provider_message(&error))),
-        None => return Err(message(provider_message(&Value::Null))),
+        Some(Err(error)) => return Err(tagged("PullRequestForgeError", provider_message(&error))),
+        None => {
+            return Err(tagged(
+                "PullRequestForgeError",
+                provider_message(&Value::Null),
+            ))
+        }
     };
     let entries = rows(&listed["entries"]).iter().map(|entry| json!({
         "number":entry["number"],"title":entry["title"],"url":entry["url"],"author":entry["author"]["login"].as_str().or_else(|| entry["author"].as_str()),"headBranch":entry["headBranch"],"baseBranch":entry["baseBranch"],"state":entry["state"],"isDraft":entry["isDraft"],"reviewDecision":entry.get("reviewDecision").cloned().unwrap_or(Value::Null),"checksState":entry.get("checksState").cloned().unwrap_or(Value::Null),"updatedAt":entry["updatedAt"]
@@ -150,7 +166,10 @@ async fn agent_list<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value) ->
         if let Some(link) = visible(&row).first() {
             let repository = link["repository"].as_str().unwrap_or_default();
             if !repository.is_empty() {
-                return Err(message(format!("{repository} could not be read.")));
+                return Err(tagged(
+                    "PullRequestForgeError",
+                    format!("{repository} could not be read."),
+                ));
             }
         }
     }
@@ -177,8 +196,13 @@ async fn agent_read<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value) ->
         .await;
     let detail = match detail {
         Some(Ok(value)) => value,
-        Some(Err(error)) => return Err(message(provider_message(&error))),
-        None => return Err(message(provider_message(&Value::Null))),
+        Some(Err(error)) => return Err(tagged("PullRequestForgeError", provider_message(&error))),
+        None => {
+            return Err(tagged(
+                "PullRequestForgeError",
+                provider_message(&Value::Null),
+            ))
+        }
     };
     let include = args["include"].as_array().cloned().unwrap_or_default();
     let activity = match host
@@ -186,7 +210,7 @@ async fn agent_read<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value) ->
         .await
     {
         Some(Ok(value)) => Some(value),
-        Some(Err(error)) => return Err(message(provider_message(&error))),
+        Some(Err(error)) => return Err(tagged("PullRequestForgeError", provider_message(&error))),
         None => None,
     };
     let checks = rows(&detail["checks"]);
@@ -272,8 +296,13 @@ async fn agent_logs<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value) ->
         .await;
     let logs = match logs {
         Some(Ok(value)) => value,
-        Some(Err(error)) => return Err(message(provider_message(&error))),
-        None => return Err(message(provider_message(&Value::Null))),
+        Some(Err(error)) => return Err(tagged("PullRequestForgeError", provider_message(&error))),
+        None => {
+            return Err(tagged(
+                "PullRequestForgeError",
+                provider_message(&Value::Null),
+            ))
+        }
     };
     Ok(
         json!({"host":target["host"],"repository":target["repository"],"number":target["number"],"url":target["url"],"checks":logs}),
@@ -472,9 +501,17 @@ async fn watch<S: McpHost>(
     let mut checks_state = Value::Null;
     if watching {
         if row["lineage"]["relationshipToParent"] == "subagent" {
-            return Err(message("This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead."));
+            return Err(tagged(
+                "PullRequestWatchFromSubagentError",
+                "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.",
+            ));
         }
-        let merged = || message("The pull request is merged, so there is nothing to watch.");
+        let merged = || {
+            tagged(
+                "PullRequestWatchFailedError",
+                "The pull request is merged, so there is nothing to watch.",
+            )
+        };
         if existing.is_some_and(|l| l["snapshot"]["state"] == "merged") {
             return Err(merged());
         }
@@ -489,9 +526,14 @@ async fn watch<S: McpHost>(
                 Some(Ok(summary)) if summary["state"] == "merged" => return Err(merged()),
                 Some(Ok(summary)) => checks_state = summary["checksState"].clone(),
                 Some(Err(e)) if e["_tag"] != "PullRequestOperationError" => {
-                    return Err(message(provider_message(&e)))
+                    return Err(tagged("PullRequestForgeError", provider_message(&e)))
                 }
-                None => return Err(message(provider_message(&Value::Null))),
+                None => {
+                    return Err(tagged(
+                        "PullRequestForgeError",
+                        provider_message(&Value::Null),
+                    ))
+                }
                 _ => {}
             }
         }
@@ -577,7 +619,7 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
         );
         let mut target = match resolved {
             Ok(t) => t,
-            Err(Refusal::Text(reason)) if write => {
+            Err(Refusal::Text(reason) | Refusal::Tagged(_, reason)) if write => {
                 guides.push(json!({"host":input["host"].as_str().unwrap_or(""),"repository":input["repository"].as_str().unwrap_or(""),"number":input["number"].as_u64().unwrap_or(0),"url":input["url"].as_str().unwrap_or(""),"outcome":"failed","detail":reason}));
                 continue;
             }
@@ -585,7 +627,7 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
         };
         let own = matching(&known, &target);
         let missing=format!("No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.",target["repository"].as_str().unwrap_or(""));
-        let result =
+        let result: Result<Value, (&'static str, String)> =
             if let Some(project) = own.or(preferred.filter(|_| !write)) {
                 let mut params = fields(&target, &["host", "repository", "number"]);
                 params["projectId"] = project["id"].clone();
@@ -594,8 +636,11 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                         .as_bool()
                         .unwrap_or(false)
                 {
-                    Err("Review guides are off. Turn them on in Settings → Source control & issues."
-                    .to_owned())
+                    Err((
+                        "PullRequestGuideFailedError",
+                        "Review guides are off. Turn them on in Settings → Source control & issues."
+                            .to_owned(),
+                    ))
                 } else if write {
                     match host
                         .provider_dispatch("pullRequests.generateReviewGuide".into(), params)
@@ -609,10 +654,10 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                                     Some("provider-unsupported" | "repository-without-project")
                                 ) =>
                         {
-                            Err(missing)
+                            Err(("PullRequestProjectNotFoundError", missing))
                         }
-                        Some(Err(e)) => Err(provider_message(&e)),
-                        None => Err(provider_message(&Value::Null)),
+                        Some(Err(e)) => Err(("PullRequestForgeError", provider_message(&e))),
+                        None => Err(("PullRequestForgeError", provider_message(&Value::Null))),
                     }
                 } else {
                     match host
@@ -624,15 +669,15 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                             "run": null,
                             "currentHeadSha": detail["headSha"],
                         })),
-                        Some(Err(e)) => Err(provider_message(&e)),
-                        None => Err(provider_message(&Value::Null)),
+                        Some(Err(e)) => Err(("PullRequestForgeError", provider_message(&e))),
+                        None => Err(("PullRequestForgeError", provider_message(&Value::Null))),
                     }
                 }
             } else {
-                Err(missing)
+                Err(("PullRequestProjectNotFoundError", missing))
             };
         if !write {
-            let data = result.map_err(message)?;
+            let data = result.map_err(|(tag, msg)| tagged(tag, msg))?;
             for k in ["guide", "run", "currentHeadSha"] {
                 target[k] = data[k].clone();
             }
@@ -652,7 +697,7 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                 };
                 target["detail"] = Value::Null;
             }
-            Err(detail) => {
+            Err((_, detail)) => {
                 target["outcome"] = json!("failed");
                 target["detail"] = json!(detail);
             }

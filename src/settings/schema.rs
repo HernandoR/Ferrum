@@ -163,6 +163,19 @@ impl Node {
                 path,
             )
         };
+        if self.has("trimmedStrings") {
+            let values = v.as_array().ok_or_else(error)?;
+            let out = values
+                .iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| json!(s))
+                })
+                .collect();
+            return Ok(Value::Array(out));
+        }
         let input = if let Some(id) = self.source {
             // Effect checks a transformation's entire input before its target.
             // Preserve its decoded fields (including defaults and trimmed keys).

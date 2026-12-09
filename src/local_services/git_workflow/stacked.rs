@@ -349,7 +349,6 @@ async fn commit(
     }
     let cwd = g.cwd;
     let mut add = vec!["add", "-A"];
-    let mut keep_conflicts = false;
     if !paths.is_empty() {
         for (file, operation) in [
             ("MERGE_HEAD", "merge"),
@@ -368,34 +367,7 @@ async fn commit(
                 );
             }
         }
-        let unmerged = checked(
-            cwd,
-            "commit.unmergedPaths",
-            &[
-                "-c",
-                "diff.relative=false",
-                "diff",
-                "--cached",
-                "--name-only",
-                "--diff-filter=U",
-                "-z",
-            ],
-            "Could not inspect conflicts.",
-        )
-        .await?;
-        keep_conflicts = unmerged
-            .split_terminator('\0')
-            .any(|s| !paths.contains(&format!(":(top,literal){s}")));
-        if !keep_conflicts {
-            // Reset index entries only. Restricting the pathspec keeps operation state intact.
-            checked(
-                cwd,
-                "commit.reset",
-                &["reset", "--quiet", "--", ":(top)"],
-                "Could not reset staged changes.",
-            )
-            .await?;
-        }
+        // Keep unrelated staged entries intact; `--only` commits just the selected paths.
         add.push("--");
         add.extend(paths.iter().map(String::as_str));
     } else {
@@ -426,11 +398,15 @@ async fn commit(
         }
     }
     checked(cwd, "commit.add", &add, "git add failed").await?;
-    let mut args = vec!["commit", "-m", subject];
+    let mut args = Vec::new();
+    if !paths.is_empty() {
+        args.extend(["-c", "core.abbrev=no"]);
+    }
+    args.extend(["commit", "-m", subject]);
     if !body.is_empty() {
         args.extend(["-m", body]);
     }
-    if keep_conflicts {
+    if !paths.is_empty() {
         args.extend(["--only", "--"]);
         args.extend(paths.iter().map(String::as_str));
     }

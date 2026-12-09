@@ -604,8 +604,9 @@ pub(super) fn quick_start_on(
         format!("  {}  # restarts the app; Expo dev clients connect to their Metro, --metro-port <port> picks it", run("open <bundle-or-package-id> --relaunch")),
         format!("  {}", run("open <bundle-or-package-id> <deep-link-url>")),
         format!("  {}  # accessibility tree with @eN refs", run("snapshot -i")),
-        format!("  {}", run("press @e3 --settle")),
-        format!("  {}", run("fill @e5 \"text\" --settle")),
+        // Refs are quoted because PowerShell reads a bare @e3 as a splat and passes no argument.
+        format!("  {}", run("press \"@e3\" --settle")),
+        format!("  {}", run("fill \"@e5\" \"text\" --settle")),
         format!("  {}", run("alert accept")),
         format!("  {}  # also text-size, permission grant <name>", run("settings appearance dark")),
         format!(

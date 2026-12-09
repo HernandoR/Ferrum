@@ -65,11 +65,11 @@ fn notice(card: &Value, outcome: &Value) -> (String, Value) {
     match outcome["linkStatus"].as_str() {
         Some("linked") => {
             let label = outcome["linkedLabel"].as_str().unwrap_or(&target).to_owned();
+            let linked_id = outcome["linkedEnvironmentId"].as_str().unwrap_or_default();
             (
                 format!(
-                    "The user linked {label} with {} access. Pass environmentId {} to act there.",
+                    "The user linked {label} with {} access. Pass environmentId {linked_id} to act there: to run a task there and report back in this conversation, use delegate_task with target.environmentId {linked_id}. Use t3_thread_handoff only when the user asks to move this conversation there.",
                     outcome["linkedAccess"].as_str().unwrap_or_default(),
-                    outcome["linkedEnvironmentId"].as_str().unwrap_or_default()
                 ),
                 notification("completed", format!("Linked {label}")),
             )
@@ -258,7 +258,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "The user linked vps with auto access. Pass environmentId env-1 to act there."
+            "The user linked vps with auto access. Pass environmentId env-1 to act there: to run a task there and report back in this conversation, use delegate_task with target.environmentId env-1. Use t3_thread_handoff only when the user asks to move this conversation there."
         );
         assert_eq!(notification["summary"], "Linked vps");
         let (text, notification) = notice(&json!({}), &json!({"linkStatus": "declined"}));

@@ -907,7 +907,7 @@ fn signed_out_message(config_dir: Option<&Path>, cwd: &Path) -> String {
         None => String::new(),
     };
     format!(
-        "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine{configuration}, then start a new thread. For API-key authentication, check this instance's configured credentials."
+        "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine{configuration}, then start a new thread. For API-key authentication, check this instance's configured credentials."
     )
 }
 
@@ -1066,6 +1066,7 @@ async fn capabilities(
     env: &ProcessEnv,
     cwd: &Path,
     timeout: Duration,
+    usage_access: bool,
 ) -> Result<Capabilities, ProbeError> {
     {
         let caches = service
@@ -1092,9 +1093,16 @@ async fn capabilities(
             ..Default::default()
         };
     }
+    let read_org = || {
+        if usage_access {
+            read_organization_id(config, env)
+        } else {
+            None
+        }
+    };
     match result {
         Ok(mut caps) => {
-            caps.workspace_id = read_organization_id(config, env);
+            caps.workspace_id = read_org();
             cache.fresh = caps.usage.is_some().then(|| (caps.clone(), Instant::now()));
             cache.last_good = Some(caps.clone());
             Ok(caps)
@@ -1102,7 +1110,7 @@ async fn capabilities(
         Err(error) => {
             cache.fresh = None;
             match cache.last_good.take() {
-                Some(mut last) if read_organization_id(config, env) == last.workspace_id => {
+                Some(mut last) if read_org() == last.workspace_id => {
                     last.usage = None;
                     last.usage_checked_at = None;
                     Ok(last)
@@ -1117,7 +1125,12 @@ async fn capabilities(
 /// the slash commands of a capability probe run there (without usage or
 /// settings). A folder that no longer exists is not probed; a failed probe
 /// leaves the commands pending.
-pub(super) async fn folder_scan(config: &Value, env: &ProcessEnv, cwd: &str) -> super::FolderScan {
+pub(super) async fn folder_scan(
+    config: &Value,
+    env: &ProcessEnv,
+    cwd: &str,
+    machine_commands: &[Value],
+) -> super::FolderScan {
     let resolved = process_env(env);
     let skills = super::claude_skills::discover(config, Path::new(cwd), &resolved);
     let binary = expand_home(
@@ -1151,7 +1164,7 @@ pub(super) async fn folder_scan(config: &Value, env: &ProcessEnv, cwd: &str) -> 
     commands.extend(
         caps.as_ref()
             .map(|c| c.commands.clone())
-            .unwrap_or_default(),
+            .unwrap_or_else(|| machine_commands.to_vec()),
     );
     super::FolderScan {
         skills,
@@ -1187,6 +1200,7 @@ fn invalidate(service: &ProviderStatus, instance_id: &str) {
 // The check
 
 /// `checkClaudeProviderStatus` for an enabled instance.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn check(
     service: &ProviderStatus,
     instance_id: &str,
@@ -1194,6 +1208,7 @@ pub(super) async fn check(
     env: &ProcessEnv,
     state_dir: &Path,
     manifest: &Value,
+    usage_access: bool,
 ) -> Draft {
     let checked_at = now_iso();
     let catalog = catalog(manifest);
@@ -1266,7 +1281,7 @@ pub(super) async fn check(
     let update_required_models = update_required(&catalog, version.as_deref());
     let upgrade = upgrade_message(&catalog, version.as_deref(), None);
     let caps_timeout = probe_timeout("claude", CAPABILITIES_TIMEOUT_MS, &resolved);
-    let key = json!({"config": config, "binary": binary});
+    let key = json!({"config": config, "binary": binary, "usageAccess": usage_access});
     let probed = capabilities(
         service,
         instance_id,
@@ -1276,6 +1291,7 @@ pub(super) async fn check(
         &claude,
         state_dir,
         caps_timeout,
+        usage_access,
     )
     .await;
     let caps = probed.as_ref().ok();
@@ -1297,7 +1313,8 @@ pub(super) async fn check(
         provider_models(built_in, custom),
         caps.map(|c| c.effort_caps.as_slice()).unwrap_or(&[]),
     );
-    let skills = super::claude_skills::discover(config, state_dir, &resolved);
+    // Skills are scanned per project when a composer asks (`probeClaudeWorkspaceSnapshot`), not at startup.
+    let skills = Vec::new();
     let mut commands = vec![compact_slash_command()];
     commands.extend(caps.map(|c| c.commands.clone()).unwrap_or_default());
     let slash_commands = dedupe_commands(commands);
@@ -1332,7 +1349,7 @@ pub(super) async fn check(
         invalidate(service, instance_id);
         let config_dir = claude.get("CLAUDE_CONFIG_DIR").map(PathBuf::from);
         let message = match config_dir {
-            None => "Claude Code is not authenticated. Run `claude auth login` and try again."
+            None => "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."
                 .to_owned(),
             Some(dir) => {
                 signed_out_message(Some(&dir), &absolute(&state_dir.display().to_string()))
@@ -1372,12 +1389,14 @@ pub(super) async fn check(
             caps.usage_checked_at.as_deref().unwrap_or(&checked_at),
         ),
     };
-    // A subscription's reset credits, when its usage could be read.
+    // A subscription's reset credits, when its usage could be read and usage access is allowed.
     let mut usage = usage;
     let subscribed = caps.account["subscriptionType"]
         .as_str()
         .is_some_and(|s| !s.is_empty());
-    if let (true, None, Some(version)) = (subscribed, usage.get("unavailable"), &version) {
+    if let (true, true, None, Some(version)) =
+        (usage_access, subscribed, usage.get("unavailable"), &version)
+    {
         if let Some(credits) =
             super::claude_credits::read(&config_dir(config, &resolved), version).await
         {

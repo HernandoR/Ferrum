@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The server version the reference reports to Codex.
-const SERVER_VERSION: &str = "0.1.13";
+const SERVER_VERSION: &str = "0.1.15";
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -78,6 +78,7 @@ pub(super) async fn run(
         responses,
         runtime_mode: provider.runtime_mode().to_owned(),
         pending: HashMap::new(),
+        pending_steers: HashMap::new(),
         file_changes: HashMap::new(),
         subagents: Default::default(),
         stopped: false,
@@ -221,6 +222,9 @@ struct Session {
     runtime_mode: String,
     /// Requests waiting for the user, by request id.
     pending: HashMap<String, Pending>,
+    /// Steers sent to Codex (`turn/steer`) whose userMessage has not been
+    /// confirmed yet, by clientUserMessageId (`message_id -> rpc_id`).
+    pending_steers: HashMap<String, u64>,
     /// Each file change item's changes by path, for approval prompts.
     file_changes: HashMap<String, Value>,
     /// The native subagents the turn spawned, by their child thread.
@@ -610,11 +614,14 @@ impl Session {
             Some(thread) => thread,
             None => {
                 // Codex tags a delegated child's MCP calls with thread_source
-                // "subagent", as the reference starts it (`isDelegatedTaskThread`).
+                // "subagent", and user threads with "user" (`isDelegatedTaskThread`).
                 let mut params = thread_params;
-                if provider.app_thread_id.starts_with("thread:delegated-task:") {
-                    params["threadSource"] = json!("subagent");
-                }
+                params["threadSource"] =
+                    if provider.app_thread_id.starts_with("thread:delegated-task:") {
+                        json!("subagent")
+                    } else {
+                        json!("user")
+                    };
                 self.request("thread/start", params).await?
             }
         };
@@ -1019,21 +1026,39 @@ impl Session {
     }
 
     /// `turn/steer`: `text` joins the running turn as the user's input.
-    /// Its reply does not matter; the turn's items report what it did.
-    async fn steer(&mut self, text: &str) {
+    /// Registered as pending until Codex echoes `clientUserMessageId` on a
+    /// `userMessage` item (or rejects the steer RPC).
+    async fn steer(&mut self, message_id: &str, text: &str) {
         let (Some(thread_id), Some(turn_id)) = (self.thread_id.clone(), self.turn_id.clone())
         else {
             return;
         };
         let id = self.cli.next_id();
-        let _ = self
+        self.pending_steers.insert(message_id.to_owned(), id);
+        self.sink.send(ProviderEvent::SteerUpdated {
+            message_id: message_id.to_owned(),
+            status: "pending".into(),
+            untaken: false,
+            unread_notice_after: None,
+        });
+        let written = self
             .cli
             .write(&json!({"id": id, "method": "turn/steer", "params": {
+                "clientUserMessageId": message_id,
                 "expectedTurnId": turn_id,
                 "input": [{"type": "text", "text": text}],
                 "threadId": thread_id,
             }}))
-            .await;
+            .await
+            .is_ok();
+        if !written && self.pending_steers.remove(message_id).is_some() {
+            self.sink.send(ProviderEvent::SteerUpdated {
+                message_id: message_id.to_owned(),
+                status: "completed".into(),
+                untaken: true,
+                unread_notice_after: None,
+            });
+        }
     }
 
     async fn interrupt(&mut self) {
@@ -1233,11 +1258,25 @@ impl Session {
 
     async fn handle(&mut self, message: Value) {
         let Some(method) = message["method"].as_str() else {
-            // A child's model, which nothing waits for.
+            // A child's model, which nothing waits for, or a rejected turn/steer.
             if let Some(id) = message["id"].as_u64() {
                 if let Some((native, resumed)) = self.child_reads.remove(&id) {
                     self.child_selection(native, resumed, &message["result"])
                         .await;
+                } else if message.get("error").is_some() {
+                    if let Some(message_id) = self
+                        .pending_steers
+                        .iter()
+                        .find_map(|(msg_id, rpc_id)| (*rpc_id == id).then(|| msg_id.clone()))
+                    {
+                        self.pending_steers.remove(&message_id);
+                        self.sink.send(ProviderEvent::SteerUpdated {
+                            message_id,
+                            status: "completed".into(),
+                            untaken: true,
+                            unread_notice_after: None,
+                        });
+                    }
                 }
             }
             return; // A reply to a request nobody waits for.
@@ -1286,6 +1325,18 @@ impl Session {
             }
             "item/started" | "item/completed" => {
                 let native = &params["item"];
+                if native["type"] == "userMessage" {
+                    if let Some(client_id) = native["clientId"].as_str() {
+                        if self.pending_steers.remove(client_id).is_some() {
+                            self.sink.send(ProviderEvent::SteerUpdated {
+                                message_id: client_id.to_owned(),
+                                status: "completed".into(),
+                                untaken: false,
+                                unread_notice_after: None,
+                            });
+                        }
+                    }
+                }
                 // Only new model output proves recovery; an item's end can
                 // arrive while Codex still retries.
                 if method == "item/started"
@@ -1595,7 +1646,7 @@ impl Session {
     /// Answer a pending request with the user's response.
     async fn respond(&mut self, response: RuntimeResponse) {
         if let Some(text) = &response.steer {
-            return self.steer(text).await;
+            return self.steer(&response.id, text).await;
         }
         let Some(pending) = self.pending.remove(&response.id) else {
             return;
@@ -2013,6 +2064,7 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         // Code Mode runs a blocking wait as a nested call the model keeps
         // polling; a direct-only registration makes it a plain tool call.
         let mut direct = server;
+        direct["http_headers"]["t3-direct-tools"] = json!("1");
         direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
         direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
         config["mcp_servers.t3-code-direct"] = direct;
@@ -2024,19 +2076,19 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
     thread_params
 }
 
-/// Rewinds the provider thread the turn of `spec` would resume by its last `num_turns` turns,
-/// as the reference's rollback does (`revertCodexThread`): `thread/read` (its history must be
-/// paginated), `thread/resume` when Codex no longer has it loaded, then `thread/turns/list`
-/// newest first for the turns to drop and `thread/revert` before the oldest of them. Nothing
-/// is sent for no turns. On the turns' shared app-server, started if it has none.
+/// Rewinds the provider thread the turn of `spec` would resume, as the reference's rollback does
+/// (`revertCodexThreadAfterTurn` / `revertCodexThreadFromKnownTurns`): `thread/read` (its history
+/// must be paginated), `thread/resume` when Codex no longer has it loaded, then `thread/turns/list`
+/// newest first until the kept turn (or all known reverted turns) and `thread/revert` before the
+/// oldest dropped turn. Nothing is sent for no turns.
 pub(super) async fn rollback(
     servers: &std::sync::Arc<super::codex_server::Registry>,
     spec: &TurnSpec,
     provider: &ProviderTurn,
-    num_turns: u32,
+    rewind: &crate::workspace::ProviderRewind,
     log: &crate::local_services::provider_event_log::ProviderEventLog,
 ) -> Result<(), String> {
-    if num_turns == 0 {
+    if rewind.turns == 0 {
         return Ok(());
     }
     let thread = provider
@@ -2044,6 +2096,16 @@ pub(super) async fn rollback(
         .clone()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "The provider thread has no Codex thread to roll back.".to_owned())?;
+    let known_reverted: std::collections::HashSet<String> = rewind
+        .later
+        .iter()
+        .filter_map(|id| id.as_ref().cloned())
+        .collect();
+    if rewind.target_ref.is_none() && known_reverted.is_empty() {
+        return Err(format!(
+            "Cannot roll back Codex thread {thread}: no recorded native turn IDs are available for the turns being removed."
+        ));
+    }
     let mut cli = super::codex_server::acquire(servers, spec, provider, log)
         .map_err(|error| format!("Failed to spawn Codex App Server process: {error}"))?;
     let server = cli.server.clone();
@@ -2072,34 +2134,67 @@ pub(super) async fn rollback(
         params["excludeTurns"] = json!(true);
         call(&mut cli, "thread/resume", params).await?;
     }
-    let mut remaining = num_turns;
-    let mut before = None;
-    let mut cursor = Value::Null;
-    let mut visited = Vec::new();
-    while remaining > 0 {
-        if visited.contains(&cursor) {
-            return Err("Thread history pagination repeated a cursor.".into());
+    let before = if let Some(kept_turn_id) = rewind.target_ref.as_deref() {
+        let mut oldest_reverted: Option<String> = None;
+        let mut cursor = Value::Null;
+        let mut visited = Vec::new();
+        let limit = rewind.turns.saturating_add(1).min(100);
+        'pages: loop {
+            if visited.contains(&cursor) {
+                return Err("Thread history pagination repeated a cursor.".into());
+            }
+            visited.push(cursor.clone());
+            let page = call(
+                &mut cli,
+                "thread/turns/list",
+                json!({"threadId": thread, "cursor": cursor, "limit": limit,
+                    "sortDirection": "desc", "itemsView": "summary"}),
+            )
+            .await?;
+            for turn in page["data"].as_array().into_iter().flatten() {
+                if turn["id"].as_str() == Some(kept_turn_id) {
+                    break 'pages oldest_reverted;
+                }
+                oldest_reverted = turn["id"].as_str().map(str::to_owned);
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                return Err(format!(
+                    "Turn {kept_turn_id} is not in Codex thread {thread}."
+                ));
+            }
         }
-        visited.push(cursor.clone());
-        let page = call(
-            &mut cli,
-            "thread/turns/list",
-            json!({"threadId": thread, "cursor": cursor, "limit": remaining.min(100),
-                "sortDirection": "desc", "itemsView": "summary"}),
-        )
-        .await?;
-        for turn in page["data"].as_array().into_iter().flatten() {
-            before = turn["id"].as_str().map(str::to_owned);
-            remaining -= 1;
-            if remaining == 0 {
+    } else {
+        let mut remaining = known_reverted;
+        let mut before = None;
+        let mut cursor = Value::Null;
+        let mut visited = Vec::new();
+        while !remaining.is_empty() {
+            if visited.contains(&cursor) {
+                return Err("Thread history pagination repeated a cursor.".into());
+            }
+            visited.push(cursor.clone());
+            let page = call(
+                &mut cli,
+                "thread/turns/list",
+                json!({"threadId": thread, "cursor": cursor, "limit": 100,
+                    "sortDirection": "desc", "itemsView": "summary"}),
+            )
+            .await?;
+            for turn in page["data"].as_array().into_iter().flatten() {
+                if let Some(id) = turn["id"].as_str() {
+                    if remaining.remove(id) {
+                        before = Some(id.to_owned());
+                    }
+                }
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
                 break;
             }
         }
-        cursor = page["nextCursor"].clone();
-        if cursor.is_null() {
-            break;
-        }
-    }
+        before
+    };
     match before {
         Some(before) => call(
             &mut cli,

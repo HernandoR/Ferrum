@@ -41,9 +41,53 @@ pub(crate) type Failure = (&'static str, String);
 
 const LINKED_ENVIRONMENTS_OFF_THERE: &str =
     "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.";
-const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
 const NO_LONGER_ACCEPTED: &str =
     "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
+const NOTHING_SENT: &str =
+    "The call did not run there. Retry once in a moment; if it fails again, tell the user instead of retrying.";
+const OUTCOME_UNKNOWN: &str =
+    "The call may still have run there. Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown.";
+
+fn unreachable_failure(did_not_answer: &str) -> Failure {
+    (
+        "orchestration_error",
+        format!(
+            "{did_not_answer} It may be offline or asleep, or its address may have changed, and the call did not run there. Retrying right away rarely helps: go on with other work and try again later, or tell the user it is unreachable."
+        ),
+    )
+}
+
+fn session_not_started_failure() -> Failure {
+    (
+        "orchestration_error",
+        format!(
+            "The linked environment answered a reachability check, then did not start a session. It may be waking up or restarting. {NOTHING_SENT}"
+        ),
+    )
+}
+
+fn reply_lost_failure() -> Failure {
+    (
+        "orchestration_error",
+        format!(
+            "The connection to the linked environment dropped before its reply arrived. {OUTCOME_UNKNOWN}"
+        ),
+    )
+}
+
+fn gateway_failure(status: u16, tool_request_sent: bool) -> Failure {
+    let tail = if tool_request_sent {
+        OUTCOME_UNKNOWN
+    } else {
+        NOTHING_SENT
+    };
+    (
+        "orchestration_error",
+        format!(
+            "The linked environment's address answered HTTP {status} instead of T3 Code. That is usually a tunnel or proxy in front of it reporting that T3 Code there is down, restarting, or took too long. {tail}"
+        ),
+    )
+}
 
 /// How one attempt ended.
 enum Ended {
@@ -51,18 +95,30 @@ enum Ended {
     Refused(Failure),
     /// The link or the peer failed; the listing records why.
     Failed(Failure),
-    /// The connection failed or timed out; recorded with its own message.
-    Transport(String),
+    /// No address answered as this peer: reachability is checked live, so `last_error` stays clear.
+    Unreachable(String),
+    /// The handshake dropped or timed out before a tool request left.
+    SessionNotStarted,
+    /// A 5xx from a proxy/tunnel in front of the peer.
+    Gateway {
+        status: u16,
+        tool_request_sent: bool,
+    },
+    /// The connection failed after the tool request left.
+    ReplyLost,
 }
 
 impl From<reqwest::Error> for Ended {
-    fn from(error: reqwest::Error) -> Self {
-        Ended::Transport(error.to_string())
+    fn from(_: reqwest::Error) -> Self {
+        Ended::ReplyLost
     }
 }
 
 /// A peer link problem, as the agent that asked hears it.
 fn from_link_error(error: PeerLinkError) -> Failure {
+    if error.reason == "unreachable" {
+        return unreachable_failure(&error.message);
+    }
     let code = match error.reason {
         "unknown_link" => "invalid_request",
         "expired" | "incompatible" => "capability_denied",
@@ -149,7 +205,8 @@ impl PeerMcpClient {
                 }),
                 &[(MODE_LIMIT_HEADER, limit)],
             )
-            .await?;
+            .await
+            .map_err(|_| Ended::SessionNotStarted)?;
             let status = initialized.status().as_u16();
             let session = initialized
                 .headers()
@@ -162,6 +219,12 @@ impl PeerMcpClient {
                     LINKED_ENVIRONMENTS_OFF_THERE.into(),
                 )));
             }
+            if status >= 500 {
+                return Err(Ended::Gateway {
+                    status,
+                    tool_request_sent: false,
+                });
+            }
             let Some(session) = session.filter(|_| status == 200) else {
                 return Err(Ended::Failed(if status == 401 {
                     ("capability_denied", NO_LONGER_ACCEPTED.into())
@@ -172,7 +235,7 @@ impl PeerMcpClient {
                     )
                 }));
             };
-            Self::post(
+            let notified = Self::post(
                 links,
                 environment_id,
                 url,
@@ -184,13 +247,21 @@ impl PeerMcpClient {
                     ("mcp-protocol-version", PROTOCOL_VERSION),
                 ],
             )
-            .await?;
+            .await
+            .map_err(|_| Ended::SessionNotStarted)?;
+            let notified_status = notified.status().as_u16();
+            if notified_status >= 500 {
+                return Err(Ended::Gateway {
+                    status: notified_status,
+                    tool_request_sent: false,
+                });
+            }
             Ok(session)
         };
         // Only the handshake is bounded: a forwarded tool call may wait for minutes.
         tokio::time::timeout(crate::peer_links::probe_timeout(url), handshake)
             .await
-            .unwrap_or_else(|_| Err(Ended::Transport("The MCP handshake timed out.".into())))
+            .unwrap_or(Err(Ended::SessionNotStarted))
     }
 
     /// Calls `tool` in the linked environment `environment_id` with
@@ -221,10 +292,15 @@ impl PeerMcpClient {
                 links.record_outcome(environment_id, Some(&failure.1));
                 Err(failure)
             }
-            Err(Ended::Transport(message)) => {
-                links.record_outcome(environment_id, Some(&message));
-                Err(("orchestration_error", STOPPED_ANSWERING.into()))
-            }
+            // Listing checks reachability live now, so reachability/transport errors
+            // must not overwrite `last_error` and outlast the peer waking up.
+            Err(Ended::Unreachable(did_not_answer)) => Err(unreachable_failure(&did_not_answer)),
+            Err(Ended::SessionNotStarted) => Err(session_not_started_failure()),
+            Err(Ended::Gateway {
+                status,
+                tool_request_sent,
+            }) => Err(gateway_failure(status, tool_request_sent)),
+            Err(Ended::ReplyLost) => Err(reply_lost_failure()),
         }
     }
 
@@ -237,10 +313,13 @@ impl PeerMcpClient {
         limit: &str,
         sender: Option<&str>,
     ) -> Result<Value, Ended> {
-        let resolved = links
-            .resolve(environment_id)
-            .await
-            .map_err(|e| Ended::Failed(from_link_error(e)))?;
+        let resolved = links.resolve(environment_id).await.map_err(|e| {
+            if e.reason == "unreachable" {
+                Ended::Unreachable(e.message)
+            } else {
+                Ended::Failed(from_link_error(e))
+            }
+        })?;
         let key = format!("{environment_id} {}", resolved.url);
         let body = json!({
             "jsonrpc": "2.0",
@@ -314,6 +393,12 @@ impl PeerMcpClient {
                     LINKED_ENVIRONMENTS_OFF_THERE.into(),
                 )))
             }
+            status if status >= 500 => {
+                return Err(Ended::Gateway {
+                    status,
+                    tool_request_sent: true,
+                })
+            }
             status => {
                 return Err(Ended::Failed((
                     "orchestration_error",
@@ -344,7 +429,7 @@ impl PeerMcpClient {
         }
         let Some(result) = body.get("result").filter(|r| !r.is_null()) else {
             return Err(Ended::Failed((
-                "invalid_request",
+                "orchestration_error",
                 "The linked environment returned no result.".into(),
             )));
         };

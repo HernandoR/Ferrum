@@ -385,6 +385,9 @@ impl Settings {
                 safe["enablePreviewTunnel"] = json!(false);
                 safe["enableAgentBrowserAccess"] = json!(false);
                 safe["defaultRuntimeMode"] = json!("approval-required");
+                safe["providerDisplayNamesMigrated"] = json!(true);
+                safe["sidebarAutoSettleAfterDays"] = Value::Null;
+                safe["sidebarAutoSettleOnMerge"] = json!(false);
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,
@@ -490,35 +493,6 @@ impl Settings {
     }
     #[cfg(feature = "native")]
     pub(crate) fn set_speech_key(&self, kind: &str, key: &Value) -> Result<Value, Value> {
-        if kind == "elevenlabs" {
-            // While contracts/settings.json is pinned at v0.1.13 (2e830d77),
-            // `cloudSpeechCredentials` does not yet include `elevenlabs`, so persist
-            // it directly in `secrets_dir` with private permissions under `self.lock`.
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let ref_path = self.secrets_dir.join("voice-cloud-elevenlabs.ref.json");
-            let bin_path = self.secrets_dir.join("voice-cloud-elevenlabs.bin");
-            let remove_if_present = |path: &Path| match self.documents.remove(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            };
-            let io_err = |e: io::Error| self.io_failure(&e.into(), "write-file");
-            if secrets::reference(key) {
-                let bytes = serde_json::to_vec(key).map_err(|_| self.error("write-file"))?;
-                self.documents
-                    .write(&ref_path, &bytes, WriteMode::Private)
-                    .map_err(io_err)?;
-                remove_if_present(&bin_path).map_err(io_err)?;
-            } else if let Some(literal) = key.as_str().filter(|s| !s.is_empty()) {
-                self.documents
-                    .write(&bin_path, literal.as_bytes(), WriteMode::Private)
-                    .map_err(io_err)?;
-                remove_if_present(&ref_path).map_err(io_err)?;
-            } else {
-                remove_if_present(&bin_path).map_err(io_err)?;
-                remove_if_present(&ref_path).map_err(io_err)?;
-            }
-            return Ok(json!({}));
-        }
         self.update(
             &json!({"patch":{"cloudSpeechCredentials":{kind:key}}}),
             true,

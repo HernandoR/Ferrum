@@ -14,8 +14,8 @@ pub(super) fn rows(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-pub(super) fn message(text: impl Into<String>) -> Refusal {
-    Refusal::Text(text.into())
+pub(super) fn tagged(tag: &'static str, text: impl Into<String>) -> Refusal {
+    Refusal::Tagged(tag, text.into())
 }
 
 pub(super) async fn thread<S: McpHost>(
@@ -35,7 +35,14 @@ pub(super) async fn thread<S: McpHost>(
     let id = requested
         .or_else(|| caller.thread.as_ref().map(|t| t.id.as_str()))
         .ok_or_else(|| {
-            message("Pass threadId: this MCP client is not running inside a T3 thread.")
+            tagged(
+                if issue {
+                    "IssueThreadRequiredError"
+                } else {
+                    "PullRequestThreadRequiredError"
+                },
+                "Pass threadId: this MCP client is not running inside a T3 thread.",
+            )
         })?;
     let store = host.control_state().store.read().await;
     if let Ok(thread) = find_thread(&store, id) {
@@ -43,7 +50,7 @@ pub(super) async fn thread<S: McpHost>(
     }
     let missing = format!("Thread {id} was not found.");
     Err(if issue {
-        message(missing)
+        tagged("IssueThreadNotFoundError", missing)
     } else {
         threads::thread_not_found_hint(host, &store, caller, id, &missing)
     })
@@ -51,8 +58,9 @@ pub(super) async fn thread<S: McpHost>(
 
 pub(super) fn require_issues(caller: &Caller) -> Result<(), Refusal> {
     if caller.granted.thread.is_none() {
-        return Err(message(
-            "MCP credential does not grant the issues capability.",
+        return Err(Refusal::Tagged(
+            "McpCapabilityUnavailableError",
+            "MCP credential does not grant the issues capability.".into(),
         ));
     }
     Ok(())
@@ -75,12 +83,21 @@ pub(super) async fn dispatch<S: McpHost>(
     mut params: Value,
     error: &str,
 ) -> Result<(), Refusal> {
-    let id = thread["id"].as_str().ok_or_else(|| message(error))?;
+    let err_tag = if kind.contains("issue") {
+        "IssueLinkFailedError"
+    } else if kind.contains("unlink") {
+        "PullRequestUnlinkFailedError"
+    } else {
+        "PullRequestLinkFailedError"
+    };
+    let id = thread["id"]
+        .as_str()
+        .ok_or_else(|| tagged(err_tag, error))?;
     params["commandId"] = json!(format!("server:{tag}:{id}:{}", crate::platform::uuid_v4()));
     params["threadId"] = json!(id);
     params["type"] = json!(kind);
     host.dispatch(params)
         .await
         .map(|_| ())
-        .map_err(|_| message(error))
+        .map_err(|_| tagged(err_tag, error))
 }

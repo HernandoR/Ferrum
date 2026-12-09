@@ -49,9 +49,30 @@ async fn ref_snapshot(cwd: &str) -> Option<String> {
     let common = Path::new(common.trim());
     let shallow = std::fs::read_to_string(common.join("shallow")).unwrap_or_default();
     let stamp = worktree_stamp(common).await?;
+    let raw_refs = String::from_utf8_lossy(&refs.stdout);
+    let visible_refs = if raw_refs.contains("refs/t3/checkpoints/") {
+        let trailing = raw_refs.ends_with('\n');
+        let kept: Vec<&str> = raw_refs
+            .trim_end_matches('\n')
+            .split('\n')
+            .filter(|line| {
+                !line
+                    .split_once(' ')
+                    .is_some_and(|(_, r)| r.starts_with("refs/t3/checkpoints/"))
+            })
+            .collect();
+        if kept.is_empty() {
+            String::new()
+        } else if trailing {
+            format!("{}\n", kept.join("\n"))
+        } else {
+            kept.join("\n")
+        }
+    } else {
+        raw_refs.into_owned()
+    };
     Some(format!(
-        "{}\0{}\0{shallow}\0{stamp}",
-        String::from_utf8_lossy(&refs.stdout),
+        "{visible_refs}\0{}\0{shallow}\0{stamp}",
         String::from_utf8_lossy(&head.stdout),
     ))
 }

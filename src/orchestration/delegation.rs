@@ -1145,9 +1145,132 @@ pub(crate) async fn after_run<H: CommandHost>(state: Arc<H>, thread_id: &str) {
         tracing::warn!(%error, thread_id, "could not settle a delegated delivery");
     }
     resend_untaken_deliveries(state.clone(), thread_id).await;
+    requeue_unread_steers(state.clone(), thread_id).await;
     offer_delivery(state.clone(), thread_id).await;
     start_queued_wake(state.clone(), thread_id).await;
     state.settle_handoff(thread_id.to_owned());
+}
+
+/// `Orchestrator.requeueUnreadSteers`: when a run finishes (`completed` or
+/// `failed`, not stopped/cancelled) while user steers directed at it are still
+/// unconfirmed (`status == "pending"`) or untaken (`untaken == true`), requeue
+/// each steer as a follow-up `message.dispatch` (`queue_after_active`) so the
+/// user's message is not lost or stuck permanently pending.
+async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
+    struct UnreadSteer {
+        run_wire: String,
+        message_id: String,
+        text: String,
+        attachments: Value,
+        created_by: String,
+        creation_source: String,
+        scheduled_task_id: Option<String>,
+        sender_thread_id: Option<String>,
+        linked_sender: Option<Value>,
+    }
+    let unread: Vec<UnreadSteer> = {
+        let store = state.store.read().await;
+        let Some(thread) = store.threads.get(thread_id) else {
+            return;
+        };
+        let row = thread.stored_row();
+        if !row["archivedAt"].is_null() || !row["deletedAt"].is_null() {
+            return;
+        }
+        thread
+            .messages
+            .iter()
+            .filter(|m| m.role != crate::thread_projection::NOTIFICATION_ROLE)
+            .filter_map(|m| {
+                let steer = m.steer.as_ref()?;
+                let still_unread = steer["status"] == "pending" || steer["untaken"] == true;
+                if !still_unread {
+                    return None;
+                }
+                let run_wire = steer["runId"].as_str()?;
+                let source = thread.runs.iter().find(|r| r.wire_id() == run_wire)?;
+                // Only requeue for non-interrupted terminal runs (`completed` / `failed`);
+                // Stop cancels pending steers with a system_notice instead.
+                if !matches!(source.status.as_str(), "completed" | "failed") {
+                    return None;
+                }
+                if thread
+                    .runs
+                    .iter()
+                    .any(|r| r.user_message_id.as_deref() == Some(m.id.as_str()))
+                {
+                    return None;
+                }
+                let wire = m.wire.as_deref();
+                let attachments = wire
+                    .and_then(|w| w.get("attachments"))
+                    .filter(|a| a.is_array())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let created_by = wire
+                    .and_then(|w| w["createdBy"].as_str())
+                    .unwrap_or("user")
+                    .to_owned();
+                let creation_source = m
+                    .creation_source
+                    .clone()
+                    .or_else(|| {
+                        wire.and_then(|w| w["creationSource"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "web".to_owned());
+                let sender_thread_id = wire
+                    .and_then(|w| w["senderThreadId"].as_str())
+                    .map(str::to_owned);
+                let linked_sender = wire
+                    .and_then(|w| w.get("linkedSender"))
+                    .filter(|v| v.is_object())
+                    .cloned();
+                Some(UnreadSteer {
+                    run_wire: run_wire.to_owned(),
+                    message_id: m.id.clone(),
+                    text: m.content.clone(),
+                    attachments,
+                    created_by,
+                    creation_source,
+                    scheduled_task_id: m.scheduled_task_id.clone(),
+                    sender_thread_id,
+                    linked_sender,
+                })
+            })
+            .collect()
+    };
+    for steer in unread {
+        let mut command = json!({
+            "type": "message.dispatch",
+            "commandId": format!("command:unread-steer:{}:{}", steer.run_wire, steer.message_id),
+            "threadId": thread_id,
+            "messageId": steer.message_id,
+            "steerFollowUpOfRunId": steer.run_wire,
+            "text": steer.text,
+            "attachments": steer.attachments,
+            "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": steer.created_by,
+            "creationSource": steer.creation_source,
+        });
+        if let Some(task_id) = steer.scheduled_task_id {
+            command["scheduledTaskId"] = json!(task_id);
+        }
+        if let Some(sender) = steer.sender_thread_id {
+            command["senderThreadId"] = json!(sender);
+        }
+        if let Some(linked) = steer.linked_sender {
+            command["linkedSender"] = linked;
+        }
+        if let Err(error) = super::dispatch_orchestration_command(state.clone(), command).await {
+            tracing::warn!(
+                ?error,
+                thread_id,
+                message_id = %steer.message_id,
+                "could not requeue an unread steer"
+            );
+        }
+    }
 }
 
 /// A delegated delivery steered into a turn that ended before the steer
@@ -3234,5 +3357,151 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), ["read", "settled", "answered"]);
         // With no waiter, a run end lets nothing read.
         assert!(let_waiters_read("thread:test-waiter").await.is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn requeue_unread_steers_requeues_completed_and_failed_but_not_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        state
+            .commit(crate::Event::ProjectCreated(crate::Project {
+                id: "proj:steer".into(),
+                name: "Steer Test".into(),
+                path: workspace.display().to_string(),
+                created_at: crate::now(),
+            }))
+            .await
+            .unwrap();
+
+        for (case, status, expect_requeued) in [
+            ("completed", "completed", true),
+            ("failed", "failed", true),
+            ("interrupted", "interrupted", false),
+        ] {
+            let tid = format!("thread:steer-{case}");
+            super::super::dispatch_orchestration_command(
+                state.clone(),
+                json!({
+                    "type": "thread.create",
+                    "commandId": format!("cmd:thread:{case}"),
+                    "threadId": tid,
+                    "projectId": "proj:steer",
+                    "title": case,
+                    "modelSelection": {"instanceId": "codex", "model": "gpt-5"},
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "branch": null,
+                    "worktreePath": null,
+                    "createdAt": "2026-01-01T00:00:00.000Z"
+                }),
+            )
+            .await
+            .unwrap();
+            let run_id = Uuid::new_v4();
+            let run_wire = format!("run:{tid}:ordinal:1");
+            let run = crate::Run {
+                id: run_id,
+                thread_id: tid.clone(),
+                provider: "codex".into(),
+                status: status.into(),
+                started_at: crate::now(),
+                finished_at: Some(crate::now()),
+                error: (status == "failed").then(|| "boom".into()),
+                user_message_id: Some(format!("msg:initial:{case}")),
+                queue_held: false,
+                restart_cut: None,
+                restart_continuation_of: None,
+                requeued_at: None,
+                background_work: vec![],
+                continuation: None,
+                resend_owed: false,
+                resends: 0,
+                wire_id: Some(run_wire.clone()),
+                driver: Some("codex".into()),
+                model_selection: Some(Box::new(json!({"instanceId": "codex", "model": "gpt-5"}))),
+                output_schema: None,
+                fresh_context: false,
+                ordinal: Some(1),
+                cancelled_in_queue: false,
+                steering_restarts: 0,
+            };
+            state
+                .commit(crate::Event::RunQueued {
+                    message: crate::ConversationMessage {
+                        id: format!("msg:initial:{case}"),
+                        role: "user".into(),
+                        content: "initial".into(),
+                        created_at: crate::now(),
+                        ..Default::default()
+                    },
+                    run,
+                })
+                .await
+                .unwrap();
+            let steer_msg_id = format!("msg:steer:{case}");
+            state
+                .commit(crate::Event::MessageAdded {
+                    thread_id: tid.clone(),
+                    message: crate::ConversationMessage {
+                        id: steer_msg_id.clone(),
+                        role: "user".into(),
+                        content: "follow up steer".into(),
+                        created_at: crate::now(),
+                        steer: Some(Box::new(json!({
+                            "runId": run_wire,
+                            "status": "pending",
+                            "nodeId": "node:1",
+                            "providerThreadId": "pt:1",
+                            "providerTurnId": "turn:1",
+                        }))),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+
+            requeue_unread_steers(state.clone(), &tid).await;
+
+            let store = state.store.read().await;
+            let thread = &store.threads[&tid];
+            let follow_up_runs: Vec<_> = thread
+                .runs
+                .iter()
+                .filter(|r| r.user_message_id.as_deref() == Some(steer_msg_id.as_str()))
+                .collect();
+            let msg = thread
+                .messages
+                .iter()
+                .find(|m| m.id == steer_msg_id)
+                .unwrap();
+            if expect_requeued {
+                assert_eq!(
+                    follow_up_runs.len(),
+                    1,
+                    "{case}: expected pending steer to be requeued"
+                );
+                assert!(
+                    msg.steer.is_none(),
+                    "{case}: requeued message should no longer hold pending steer metadata"
+                );
+                assert_eq!(
+                    thread
+                        .messages
+                        .iter()
+                        .filter(|m| m.id == steer_msg_id)
+                        .count(),
+                    1,
+                    "{case}: requeued message should be upserted without duplication"
+                );
+            } else {
+                assert!(
+                    follow_up_runs.is_empty(),
+                    "{case}: interrupted run must not requeue unread steer"
+                );
+            }
+        }
     }
 }

@@ -4,12 +4,9 @@ use std::path::Path;
 use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
-/// Gates Jira Cloud's advertisement in `issueTrackers.list` and the `"fields": {}`
+/// Controls Jira Cloud's advertisement in `issueTrackers.list` and the `"fields": {}`
 /// property on Linear connection rows in `issueTrackers.list`/`issueTrackers.connect`.
-/// Main CI currently runs parity suites pinned to v0.1.13 (`2e830d77`), which assert
-/// that `issueTrackers.list` returns only Linear and that Linear connection rows omit
-/// `"fields": {}`. The v0.1.15 repin PR flips this constant to `true`.
-pub(crate) const ENABLE_JIRA_TRACKER: bool = false;
+pub(crate) const ENABLE_JIRA_TRACKER: bool = true;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredCredential {
@@ -806,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn enable_jira_tracker_defaults_to_false_for_phase_1_ci() {
-        const { assert!(!ENABLE_JIRA_TRACKER) };
+    fn enable_jira_tracker_is_enabled_for_v0115() {
+        const { assert!(ENABLE_JIRA_TRACKER) };
     }
 }

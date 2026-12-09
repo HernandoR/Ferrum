@@ -16,11 +16,9 @@ use std::{
 use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
 
-/// Gates v0.1.15 response fields added to existing v0.1.13 voice endpoints
-/// (`"elevenlabs"` in `GET /api/voice/cloud/keys` and `"modelLoadState"` in
-/// `GET /api/voice/status`) so pinned `2e830d77` parity suites stay green on
-/// `main` CI. The v0.1.15 repin PR flips this to `true`.
-pub(crate) const INCLUDE_V0115_VOICE_FIELDS: bool = false;
+/// Controls v0.1.15 response fields (`"elevenlabs"` in `GET /api/voice/cloud/keys`
+/// and `"modelLoadState"` in `GET /api/voice/status`).
+pub(crate) const INCLUDE_V0115_VOICE_FIELDS: bool = true;
 
 pub const MAX_PCM: usize = 16000 * 4 * 60 * 5;
 pub const MAX_OPTIONS: usize = 128000;

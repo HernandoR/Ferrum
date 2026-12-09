@@ -9,13 +9,16 @@ fn issue_error(e: Value) -> Refusal {
         _ => "Issues cannot be browsed for this project yet.",
     };
     if e["_tag"] == "IssueOperationError" {
-        message(format!(
-            "Issue operation {} failed: {}",
-            e["operation"].as_str().unwrap_or(""),
-            e["detail"].as_str().unwrap_or("")
-        ))
+        tagged(
+            "IssueOperationError",
+            format!(
+                "Issue operation {} failed: {}",
+                e["operation"].as_str().unwrap_or(""),
+                e["detail"].as_str().unwrap_or("")
+            ),
+        )
     } else {
-        message(unavailable)
+        tagged("IssueUnavailableError", unavailable)
     }
 }
 
@@ -33,16 +36,20 @@ fn project_scope(
     key: Option<&str>,
 ) -> Outcome {
     let id = id.ok_or_else(|| {
-        message("Pass projectId: this MCP client is not running inside a T3 thread.")
+        tagged(
+            "IssueProjectRequiredError",
+            "Pass projectId: this MCP client is not running inside a T3 thread.",
+        )
     })?;
     let owned: Vec<&Value> = rows(scopes)
         .iter()
         .filter(|s| s["projectId"] == id)
         .collect();
     if owned.is_empty() {
-        return Err(message(format!(
-            "Project {id} was not found or has no issue tracker."
-        )));
+        return Err(tagged(
+            "IssueProjectNotFoundError",
+            format!("Project {id} was not found or has no issue tracker."),
+        ));
     }
     if let Some(named) = named_scope.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(found) = owned.iter().find(|s| {
@@ -212,7 +219,10 @@ where
 {
     let Some(raw) = args["url"].as_str() else {
         let key = args["key"].as_str().ok_or_else(|| {
-            message("Pass either url, or key (with projectId when not running inside a T3 thread).")
+            tagged(
+                "IssueTargetIncompleteError",
+                "Pass either url, or key (with projectId when not running inside a T3 thread).",
+            )
         })?;
         let mut identity = project_scope(scopes, project, args["scope"].as_str(), Some(key))?;
         identity["key"] = json!(key);
@@ -221,8 +231,12 @@ where
             detail: None,
         });
     };
-    let invalid =
-        || message("Issue operation resolveUrl failed: This is not a recognised issue URL.");
+    let invalid = || {
+        tagged(
+            "IssueOperationError",
+            "Issue operation resolveUrl failed: This is not a recognised issue URL.",
+        )
+    };
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
     let parsed = parse_issue(&url).ok_or_else(invalid)?;
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
@@ -319,7 +333,8 @@ where
     }
     match failure {
         Some(err) => Err(issue_error(err)),
-        None => Err(message(
+        None => Err(tagged(
+            "IssueOperationError",
             "Issue operation resolveUrl failed: This issue URL does not belong to the connected workspace.",
         )),
     }
@@ -636,7 +651,7 @@ mod tests {
         );
         // Unknown scope produces exact IssueOperationError wording
         let err = match project_scope(&scopes, Some("p1"), Some("NOPE"), None) {
-            Err(Refusal::Text(msg)) => msg,
+            Err(Refusal::Text(msg) | Refusal::Tagged(_, msg)) => msg,
             _ => panic!("expected text refusal"),
         };
         assert_eq!(
@@ -708,7 +723,7 @@ mod tests {
         )
         .await
         {
-            Err(Refusal::Text(msg)) => msg,
+            Err(Refusal::Text(msg) | Refusal::Tagged(_, msg)) => msg,
             _ => panic!("expected text refusal"),
         };
         assert_eq!(
@@ -731,7 +746,7 @@ mod tests {
 
         // Different project lent its tracker and issue is non-writable -> refused.
         let err = match check_link_ownership(&lent_identity, &read_only, Some("group")) {
-            Err(Refusal::Text(msg)) => msg,
+            Err(Refusal::Text(msg) | Refusal::Tagged(_, msg)) => msg,
             _ => panic!("expected lent-tracker refusal"),
         };
         assert_eq!(

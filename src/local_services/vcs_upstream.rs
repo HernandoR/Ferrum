@@ -18,6 +18,7 @@ use std::{
 use tokio::sync::{watch, Semaphore};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const REMOTE_HEAD_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const FAILURE_BASE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -38,6 +39,7 @@ type Key = (PathBuf, String);
 #[derive(Default)]
 struct Refresh {
     fresh_until: Option<Instant>,
+    head_fresh_until: Option<Instant>,
     failures: u32,
     retry_at: Option<Instant>,
     running: Option<watch::Receiver<bool>>,
@@ -106,13 +108,51 @@ async fn fetch(common_dir: &Path, remote: &str) -> bool {
     }
 }
 
+async fn refresh_remote_head(common_dir: &Path, remote: &str) {
+    let fetch_cwd = if common_dir.file_name().is_some_and(|name| name == ".git") {
+        common_dir.parent().unwrap_or(common_dir)
+    } else {
+        common_dir
+    };
+    let mut command = crate::login_shell::tokio_command("git");
+    command
+        .current_dir(fetch_cwd)
+        .arg("--git-dir")
+        .arg(common_dir)
+        .args(["remote", "set-head", "--auto", "--", remote])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (name, value) in FETCH_ENV {
+        command.env(name, value);
+    }
+    let _ = tokio::time::timeout(JOIN_TIMEOUT, command.status()).await;
+}
+
 async fn run(key: Key, done: watch::Sender<bool>) {
     static PROCESSES: Semaphore = Semaphore::const_new(CONCURRENT_FETCHES);
     let succeeded = match PROCESSES.acquire().await {
         Ok(_permit) => fetch(&key.0, &key.1).await,
         Err(_) => false,
     };
-    if !succeeded {
+    if succeeded {
+        let should_refresh_head = {
+            let mut map = refreshes().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(key.clone()).or_default();
+            let now = Instant::now();
+            if entry.head_fresh_until.is_none_or(|until| now >= until) {
+                entry.head_fresh_until = Some(now + REMOTE_HEAD_REFRESH_INTERVAL);
+                true
+            } else {
+                false
+            }
+        };
+        if should_refresh_head {
+            refresh_remote_head(&key.0, &key.1).await;
+        }
+    } else {
         tracing::warn!(
             git_dir = %key.0.display(),
             remote = %key.1,

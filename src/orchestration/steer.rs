@@ -254,6 +254,7 @@ pub(super) async fn steer_with<H: CommandHost>(
                 message_id: command["messageId"].as_str().unwrap_or_default().to_owned(),
                 status: "completed".into(),
                 untaken: true,
+                unread_notice_after: None,
             },
             position: None,
         };

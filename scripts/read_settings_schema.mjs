@@ -76,6 +76,11 @@ function describe(ast) {
       (r) => Array.isArray(r) && r.length === 1 && r[0] === "foo",
     ],
     [
+      "trimmedStrings",
+      ["  foo  ", "", 32],
+      (r) => Array.isArray(r) && r.length === 1 && r[0] === "foo",
+    ],
+    [
       "environment",
       { name: "A", secret: { provider: "test", reference: "foo" } },
       (r) => r?.sensitive === true && r?.secret?.reference === "foo",

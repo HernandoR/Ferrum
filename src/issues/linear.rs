@@ -289,18 +289,24 @@ fn issue_fields(op: &str, scope: &Value, input: &Value) -> Reply {
 
 pub(super) async fn run(state: &AppState, p: &Project, op: &str, input: &Value) -> Reply {
     let cfg = record(state).await?;
-    let binding = &cfg["bindings"][&p.id];
-    if binding["tracker"] != "linear"
-        || input["host"]
-            .as_str()
-            .is_some_and(|h| !h.trim().eq_ignore_ascii_case("linear.app"))
+    if input["host"]
+        .as_str()
+        .is_some_and(|h| !h.trim().eq_ignore_ascii_case("linear.app"))
     {
         return Err(unsupported());
     }
+    let bound = &cfg["bindings"][&p.id];
+    let has_binding = bound["tracker"] == "linear";
+    let default_binding = json!({"tracker": "linear"});
+    let binding = if has_binding { bound } else { &default_binding };
     let scope = trimmed(&input["scope"]).unwrap_or("");
-    let writable = super::trackers::binding_scopes(binding)
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case(scope));
+    let writable = if has_binding {
+        super::trackers::binding_scopes(binding)
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(scope))
+    } else {
+        true
+    };
     if !matches!(op, "detail" | "comments" | "candidates" | "templates") && !writable {
         return Err(
             json!({"_tag":"IssueOperationError","operation":op,"detail":"This issue belongs to a repository outside the selected project and cannot be changed from here.","reason":"read-only"}),

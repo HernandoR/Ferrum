@@ -230,13 +230,101 @@ fn candidates(command: &str, env: &ProcessEnv) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `AntigravityInstallation.resolve`.
-pub(super) fn resolve_executable(
+/// `AntigravityInstallation.parseAntigravityCliVersion`.
+fn parse_cli_version(output: &str) -> Option<String> {
+    regex::Regex::new(r"^(?:v|agy_acp_server_)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
+        .unwrap()
+        .captures(output.trim())
+        .map(|c| c[1].to_owned())
+}
+
+fn is_withdrawn(manifest: &Value, version: &str) -> bool {
+    super::resolve_compatibility(&manifest["compatibility"], "antigravity", Some(version))
+        .or_else(|| {
+            super::resolve_compatibility(
+                &crate::model_manifest::BUNDLED["compatibility"],
+                "antigravity",
+                Some(version),
+            )
+        })
+        .is_some_and(|a| matches!(a["status"].as_str(), Some("broken" | "unsupported")))
+}
+
+fn serves_t3_code(version: &str) -> bool {
+    crate::model_manifest::parse_semver(version)
+        .is_none_or(|_| crate::model_manifest::compare_semver(version, "1.5.1").is_ge())
+}
+
+fn is_inside_managed_directory(managed: &Path, real_executable: &Path) -> bool {
+    let root = std::fs::canonicalize(managed).unwrap_or_else(|_| managed.to_path_buf());
+    real_executable.starts_with(&root)
+}
+
+async fn run_external_probe_command(
+    executable: &Path,
+    args: &[&str],
+    env: &ProcessEnv,
+) -> Option<String> {
+    let mut spawn_env = env.clone();
+    spawn_env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let output = super::run_collect(
+        &executable.display().to_string(),
+        &args,
+        &spawn_env,
+        &cwd,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    (output.code == 0).then_some(output.stdout)
+}
+
+/// `AntigravityInstallation.probeExternalVersion`.
+async fn probe_external_version(executable: &Path, env: &ProcessEnv) -> Option<(String, bool)> {
+    let stdout = run_external_probe_command(executable, &["--version"], env).await?;
+    let version = parse_cli_version(&stdout)?;
+    let supports_acp = run_external_probe_command(executable, &["acp", "--help"], env)
+        .await
+        .is_some();
+    Some((version, supports_acp))
+}
+
+struct ResolvedForCheck {
+    executable: Executable,
+    path_compatible: bool,
+}
+
+fn resolve_managed(
+    managed: &Path,
+    versions: &Path,
+    manifest: &Value,
+) -> Result<Option<Executable>, String> {
+    let active = managed.join("active.json");
+    if !active.exists() {
+        return Ok(None);
+    }
+    let record = read_record(&active)?;
+    let release = release_id(&record["releaseId"]).ok_or_else(read_failure)?;
+    let installed = completed_release(versions, release)?;
+    let version = installed.version.clone().unwrap_or_default();
+    if is_withdrawn(manifest, &version) {
+        return Err(format!(
+            "Antigravity {version} no longer works with this T3 Code release. Update it in Antigravity setup."
+        ));
+    }
+    Ok(Some(installed))
+}
+
+/// `AntigravityInstallation.resolve` for status checks, probing PATH `agy`
+/// binaries with `--version` and `acp --help` before falling back to managed.
+async fn resolve_for_check(
     base: &Path,
     binary_path: &str,
     env: &ProcessEnv,
     manifest: &Value,
-) -> Result<Executable, String> {
+) -> Result<ResolvedForCheck, String> {
     let (platform, arch) = target();
     let managed = base
         .join("tools")
@@ -247,7 +335,10 @@ pub(super) fn resolve_executable(
     if !override_path.is_empty() {
         for candidate in candidates(&override_path, env) {
             if let Some(selected) = from_external(&candidate, &versions)? {
-                return Ok(selected);
+                return Ok(ResolvedForCheck {
+                    executable: selected,
+                    path_compatible: false,
+                });
             }
         }
         return Err(
@@ -255,35 +346,58 @@ pub(super) fn resolve_executable(
                 .into(),
         );
     }
-    let active = managed.join("active.json");
-    if active.exists() {
-        let record = read_record(&active)?;
-        let release = release_id(&record["releaseId"]).ok_or_else(read_failure)?;
-        let installed = completed_release(&versions, release)?;
-        let version = installed.version.clone().unwrap_or_default();
-        let withdrawn =
-            super::resolve_compatibility(&manifest["compatibility"], "antigravity", Some(&version))
-                .or_else(|| {
-                    super::resolve_compatibility(
-                        &crate::model_manifest::BUNDLED["compatibility"],
-                        "antigravity",
-                        Some(&version),
-                    )
-                })
-                .is_some_and(|a| matches!(a["status"].as_str(), Some("broken" | "unsupported")));
-        if withdrawn {
-            return Err(format!(
-                "Antigravity {version} no longer works with this T3 Code release. Update it in Antigravity setup."
-            ));
+    let mut incompatible: Option<Executable> = None;
+    let mut unversioned: Option<Executable> = None;
+    for candidate in candidates("agy", env) {
+        if !is_executable_file(&candidate, None) {
+            continue;
         }
-        return Ok(installed);
+        let Ok(real) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if is_inside_managed_directory(&managed, &real) || !is_cli(&[&candidate, &real]) {
+            continue;
+        }
+        let Some((version, supports_acp)) = probe_external_version(&candidate, env).await else {
+            unversioned.get_or_insert(Executable {
+                version: None,
+                path: candidate,
+            });
+            continue;
+        };
+        let compatible = !is_withdrawn(manifest, &version) && serves_t3_code(&version);
+        if supports_acp && compatible {
+            return Ok(ResolvedForCheck {
+                executable: Executable {
+                    version: Some(version),
+                    path: candidate,
+                },
+                path_compatible: true,
+            });
+        }
+        if supports_acp || !compatible {
+            incompatible.get_or_insert(Executable {
+                version: Some(version),
+                path: candidate,
+            });
+        } else {
+            unversioned.get_or_insert(Executable {
+                version: None,
+                path: candidate,
+            });
+        }
     }
-    for command in ["agy"] {
-        for candidate in candidates(command, env) {
-            if let Some(selected) = from_external(&candidate, &versions)? {
-                return Ok(selected);
-            }
-        }
+    if let Some(installed) = resolve_managed(&managed, &versions, manifest)? {
+        return Ok(ResolvedForCheck {
+            executable: installed,
+            path_compatible: false,
+        });
+    }
+    if let Some(fallback) = incompatible.or(unversioned) {
+        return Ok(ResolvedForCheck {
+            executable: fallback,
+            path_compatible: false,
+        });
     }
     let supported =
         matches!(platform, "darwin" | "linux" | "win32") && matches!(arch, "x64" | "arm64");
@@ -292,6 +406,18 @@ pub(super) fn resolve_executable(
     } else {
         format!("Google does not publish an Antigravity runtime for {platform}-{arch}. Use a supported environment or a custom executable.")
     })
+}
+
+/// `AntigravityInstallation.resolve`.
+pub(super) async fn resolve_executable(
+    base: &Path,
+    binary_path: &str,
+    env: &ProcessEnv,
+    manifest: &Value,
+) -> Result<Executable, String> {
+    resolve_for_check(base, binary_path, env, manifest)
+        .await
+        .map(|resolved| resolved.executable)
 }
 
 /// `resolveAntigravityInstanceDirectories(...).profile`.
@@ -788,7 +914,7 @@ fn apply_catalog(models: &mut [Value], manifest: &Value) {
 /// sessions reported (`session`), as the reference's `applyCheck` updates
 /// its provider's draft.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check(
+pub(super) async fn check(
     config: &Value,
     env: &ProcessEnv,
     instance_id: &str,
@@ -796,25 +922,26 @@ pub(super) fn check(
     state_dir: &Path,
     manifest: &Value,
     session: Option<&Session>,
+    usage_access: bool,
 ) -> Draft {
     let auth = Auth::of(config);
     let checked_at = now_iso();
     let profile = profile_directory(state_dir, instance_id);
+    let binary_path = config["binaryPath"].as_str().unwrap_or("");
+    let (platform, arch) = target();
+    let supported =
+        matches!(platform, "darwin" | "linux" | "win32") && matches!(arch, "x64" | "arm64");
     let probe = match auth.config_issue() {
         Some(issue) => Err((issue.to_owned(), false)),
-        None => resolve_executable(
-            base,
-            config["binaryPath"].as_str().unwrap_or(""),
-            env,
-            manifest,
-        )
-        .map_err(|detail| {
-            let missing =
-                regex::Regex::new(r"(?i)not installed|missing|incomplete|does not publish")
-                    .unwrap()
-                    .is_match(&detail);
-            (detail, missing)
-        }),
+        None => resolve_for_check(base, binary_path, env, manifest)
+            .await
+            .map_err(|detail| {
+                let missing =
+                    regex::Regex::new(r"(?i)not installed|missing|incomplete|does not publish")
+                        .unwrap()
+                        .is_match(&detail);
+                (detail, missing)
+            }),
     };
     let base_auth = json!({"status": "unknown", "type": auth.method});
     let unchecked = if auth.uses_credentials() {
@@ -845,6 +972,10 @@ pub(super) fn check(
     } else {
         SIGN_IN_MESSAGE.to_owned()
     };
+    let setup = |path_compatible: bool| {
+        let can_install = supported && binary_path.trim().is_empty() && !path_compatible;
+        json!({"canAuthenticate": true, "canInstall": can_install})
+    };
     match probe {
         Err((detail, missing)) => {
             let message = if detail.trim().is_empty() {
@@ -853,6 +984,7 @@ pub(super) fn check(
                 detail.trim().to_owned()
             };
             let mut extra = vec![
+                ("setup", setup(false)),
                 ("supportsTextGeneration", json!(false)),
                 ("workspaceSnapshots", json!([])),
             ];
@@ -876,13 +1008,27 @@ pub(super) fn check(
                 checked_at,
                 message: Some(message),
                 models,
+                usage_limits: Some(Value::Null),
                 extra,
                 ..Default::default()
             }
         }
-        Ok(executable) => {
+        Ok(ResolvedForCheck {
+            executable,
+            path_compatible,
+        }) => {
             let supports_text = text_generation_available(&profile);
+            let checked_usage = || {
+                if auth.uses_credentials() {
+                    super::unavailable_usage(&checked_at, "unsupported", None)
+                } else if !usage_access {
+                    super::needs_usage_access(&checked_at)
+                } else {
+                    super::unavailable_usage(&checked_at, "unsupported", None)
+                }
+            };
             let Some((session, auth_value, models)) = account else {
+                let usage = checked_usage();
                 return Draft {
                     installed: true,
                     version: executable.version,
@@ -890,7 +1036,9 @@ pub(super) fn check(
                     auth: base_auth,
                     checked_at,
                     message: Some(unchecked),
+                    usage_limits: Some(usage),
                     extra: vec![
+                        ("setup", setup(path_compatible)),
                         ("supportsTextGeneration", json!(supports_text)),
                         ("workspaceSnapshots", json!([])),
                     ],
@@ -900,6 +1048,11 @@ pub(super) fn check(
             // A runtime found on PATH has no version until a session's
             // `initialize` names it.
             let version = executable.version.or_else(|| session.version.clone());
+            let usage = if session.signed_in {
+                checked_usage()
+            } else {
+                Value::Null
+            };
             Draft {
                 installed: true,
                 version,
@@ -916,7 +1069,9 @@ pub(super) fn check(
                 } else {
                     Vec::new()
                 },
+                usage_limits: Some(usage),
                 extra: vec![
+                    ("setup", setup(path_compatible)),
                     (
                         "supportsTextGeneration",
                         json!(supports_text && session.signed_in),

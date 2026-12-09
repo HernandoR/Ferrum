@@ -110,11 +110,12 @@ pub(crate) async fn handler(State(state): State<Arc<AppState>>, request: Request
         );
     }
     // Dialled before the upgrade, so a dead port fails the handshake rather
-    // than an open socket. Not 502: a proxy in front swaps an origin 502 for
-    // its own page.
+    // than an open socket. Desktop dials a dead port to check for a shared
+    // machine, and intrusion filters block on 403. Not 502: Cloudflare swaps
+    // an origin 502 for its own page.
     let Some(upstream) = dial(port).await else {
         return text(
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             &format!("Nothing accepted a connection on loopback port {port}."),
             Some(PORT_REFUSED_HEADER),
         );

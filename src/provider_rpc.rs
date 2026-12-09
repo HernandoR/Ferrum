@@ -503,7 +503,7 @@ esac
             .contains("contents/secret"));
 
         let voice = format!("http://{address}/api/voice");
-        let empty = br#"{"openai":false,"xai":false,"openrouter":false}"#;
+        let empty = br#"{"openai":false,"xai":false,"openrouter":false,"elevenlabs":false}"#;
         assert_eq!(
             client
                 .get(format!("{voice}/cloud/keys"))

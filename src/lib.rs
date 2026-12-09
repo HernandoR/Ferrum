@@ -91,6 +91,7 @@ mod thread_history;
 mod thread_launch;
 mod thread_projection;
 mod title_generation;
+mod tool_output_images;
 mod turn;
 mod wire_items;
 use orchestration::dispatch_orchestration_command;

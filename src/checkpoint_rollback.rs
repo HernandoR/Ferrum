@@ -81,6 +81,66 @@ fn turns_to_drop(thread: &crate::Thread, target: u64, native_thread: &str) -> u3
         .count() as u32
 }
 
+/// The native turn id of the target run on the thread's current Codex thread (`keptNativeTurnId`).
+fn codex_target_turn_id(
+    thread: &crate::Thread,
+    target: u64,
+    native_thread: &str,
+) -> Option<String> {
+    let run = thread
+        .runs
+        .get(usize::try_from(target).ok()?.checked_sub(1)?)?;
+    let record = thread.provider.runs.get(&run.id)?;
+    if record
+        .native_thread_id
+        .as_deref()
+        .is_some_and(|id| id != native_thread)
+    {
+        return None;
+    }
+    record
+        .native_turn_ref
+        .as_ref()
+        .and_then(|reference| reference["nativeId"].as_str())
+        .or(record.native_turn_id.as_deref())
+        .map(str::to_owned)
+}
+
+/// The native turn ids of the rolled-back Codex turns (`nativeTurnIds`).
+fn codex_later_turn_ids(
+    thread: &crate::Thread,
+    target: u64,
+    native_thread: &str,
+) -> Vec<Option<String>> {
+    thread
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(index, run)| {
+            *index as u64 + 1 > target
+                && matches!(
+                    run.status.as_str(),
+                    "completed" | "interrupted" | "failed" | "cancelled"
+                )
+        })
+        .filter_map(|(_, run)| thread.provider.runs.get(&run.id))
+        .filter(|record| {
+            record
+                .native_thread_id
+                .as_deref()
+                .is_none_or(|id| id == native_thread)
+        })
+        .filter_map(|record| {
+            record
+                .native_turn_ref
+                .as_ref()
+                .and_then(|reference| reference["nativeId"].as_str())
+                .or(record.native_turn_id.as_deref())
+                .map(|id| Some(id.to_owned()))
+        })
+        .collect()
+}
+
 /// The native turn an OpenCode conversation is cut before (`openCodeBoundaryAfterProviderTurn`):
 /// the first run after the target, on the thread's current native session, whose turn has a
 /// native ref.
@@ -144,6 +204,7 @@ fn pi_boundary(
     thread: &crate::Thread,
     target: u64,
     current_file: &str,
+    is_intermediate_baseline: bool,
 ) -> Result<Option<String>, String> {
     let file_of = |index: usize| {
         thread
@@ -176,10 +237,14 @@ fn pi_boundary(
     ) else {
         return unsupported("its session tree read for an uncaptured prompt");
     };
-    let target_file = usize::try_from(target)
-        .ok()
-        .and_then(|target| target.checked_sub(1))
-        .and_then(file_of);
+    let target_file = if is_intermediate_baseline {
+        None
+    } else {
+        usize::try_from(target)
+            .ok()
+            .and_then(|target| target.checked_sub(1))
+            .and_then(file_of)
+    };
     if file_of(index).is_some_and(|file| file != current_file)
         || target_file.is_some_and(|file| file != current_file)
     {
@@ -239,9 +304,22 @@ async fn rewind_provider(
             return Ok(crate::workspace::ProviderRewound::default());
         };
         let native = provider.resume.clone().unwrap_or_default();
+        // Intermediate baselines (`baseline: true && turn_count > 0`) target the
+        // start of the active provider thread (`type: "thread_start"`, `appRunOrdinal: 0`).
+        let is_intermediate_baseline = thread
+            .checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.turn_count == effect.target)
+            .is_some_and(|checkpoint| checkpoint.baseline && checkpoint.turn_count > 0);
         let rewind = match provider.driver.as_str() {
             crate::workspace::provider::CODEX => crate::workspace::ProviderRewind {
                 turns: turns_to_drop(thread, effect.target, &native),
+                target_ref: if is_intermediate_baseline {
+                    None
+                } else {
+                    codex_target_turn_id(thread, effect.target, &native)
+                },
+                later: codex_later_turn_ids(thread, effect.target, &native),
                 ..Default::default()
             },
             crate::workspace::provider::OPENCODE if runs_to_roll_back(thread, effect.target) => {
@@ -249,14 +327,20 @@ async fn rewind_provider(
                     // The turns to drop: something to send.
                     turns: 1,
                     boundary: opencode_boundary(thread, effect.target, &native),
-                    thread_start: effect.target == 0,
-                    target_ref: target_turn_ref(thread, effect.target),
+                    thread_start: effect.target == 0 || is_intermediate_baseline,
+                    target_ref: if is_intermediate_baseline {
+                        None
+                    } else {
+                        target_turn_ref(thread, effect.target)
+                    },
                     later: later_turn_refs(thread, effect.target, &native),
                 }
             }
             // Claude: from a turn on (the thread's start, a new session, is not ported yet).
             crate::workspace::provider::CLAUDE_AGENT
-                if effect.target > 0 && runs_to_roll_back(thread, effect.target) =>
+                if effect.target > 0
+                    && !is_intermediate_baseline
+                    && runs_to_roll_back(thread, effect.target) =>
             {
                 crate::workspace::ProviderRewind {
                     turns: 1,
@@ -265,10 +349,11 @@ async fn rewind_provider(
                 }
             }
             crate::workspace::provider::PI if runs_to_roll_back(thread, effect.target) => {
-                match pi_boundary(thread, effect.target, &native)? {
+                match pi_boundary(thread, effect.target, &native, is_intermediate_baseline)? {
                     Some(entry) => crate::workspace::ProviderRewind {
                         turns: 1,
                         boundary: Some(entry),
+                        thread_start: is_intermediate_baseline,
                         ..Default::default()
                     },
                     // No later turn names where the session goes on: nothing to fork.

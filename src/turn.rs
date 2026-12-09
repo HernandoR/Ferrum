@@ -293,6 +293,7 @@ pub(crate) async fn launch<H: TurnHost>(
     }
     let cwd = spec.cwd.clone();
     thread_start_baseline(&*host, &run.thread_id, &cwd).await;
+    let intermediate_baseline = run_intermediate_baseline(&*host, &run, &cwd).await;
     let repositories = repository_baselines(&*host, &run.thread_id).await;
     let result = match host.workspace().start_tracked_turn(spec, cancel).await {
         Ok(turn) => {
@@ -307,6 +308,7 @@ pub(crate) async fn launch<H: TurnHost>(
                 prepared_handoff.take(),
                 recovery,
                 repositories,
+                intermediate_baseline,
             )
             .await
         }
@@ -415,9 +417,39 @@ async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, cwd: &str
                 cwd: cwd.to_owned(),
                 captured_at: crate::now(),
                 stale: false,
+                baseline: true,
             },
         })
         .await;
+}
+
+/// Captures an intermediate baseline (`ordinalWithinScope = run.ordinal - 1`) before a run when
+/// earlier runs left no checkpoint at `run.ordinal - 1` (`captureRunBaseline`).
+async fn run_intermediate_baseline<H: TurnHost>(
+    host: &H,
+    run: &Run,
+    cwd: &str,
+) -> Option<(u64, Option<String>)> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let baseline_ordinal = {
+        let store = host.store.read().await;
+        let thread = store.threads.get(&run.thread_id)?;
+        let ordinal = thread.runs.iter().position(|r| r.id == run.id)? as u64 + 1;
+        let prev = ordinal.saturating_sub(1);
+        (prev > 0 && !thread.checkpoints.iter().any(|c| c.turn_count == prev)).then_some(prev)
+    }?;
+    let nested: Vec<String> = checkpoint_repositories(host, host.workspace(), &run.thread_id)
+        .await
+        .into_iter()
+        .map(|repository| repository.cwd)
+        .collect();
+    let tree = host
+        .workspace()
+        .capture_git_tree_excluding(cwd, &nested)
+        .await;
+    Some((baseline_ordinal, tree))
 }
 
 /// Each repository the thread checkpoints, captured as the run starts
@@ -575,7 +607,7 @@ async fn capture_found_repositories<H: TurnHost>(
 /// Record a turn started before a restart, picked up again with
 /// [`crate::workspace::RemoteWorkspace::resume_turn`].
 pub(crate) async fn resume<H: TurnHost>(host: Arc<H>, run: Run, cwd: String, turn: TurnItems) {
-    if let Err(error) = record(&host, &run, cwd, turn, None, None, Vec::new()).await {
+    if let Err(error) = record(&host, &run, cwd, turn, None, None, Vec::new(), None).await {
         fail(&*host, &run, error).await;
     }
 }
@@ -1177,6 +1209,7 @@ async fn commit_recovery<H: TurnHost>(
 /// Record `turn`'s events as `run`'s, acknowledging each once it is in the
 /// event log, so a workspace that keeps unacknowledged events redelivers
 /// the rest after a reconnect or a restart.
+#[allow(clippy::too_many_arguments)]
 async fn record<H: TurnHost>(
     owner: &Arc<H>,
     run: &Run,
@@ -1185,6 +1218,7 @@ async fn record<H: TurnHost>(
     mut pending_handoff: Option<crate::context_handoff::PreparedHandoff>,
     mut recovery: Option<crate::context_handoff::Recovery>,
     repositories: Vec<RepositoryBaseline>,
+    intermediate_baseline: Option<(u64, Option<String>)>,
 ) -> anyhow::Result<()> {
     let host: &H = owner;
     let done = |position: Option<StreamPosition>| {
@@ -1203,10 +1237,9 @@ async fn record<H: TurnHost>(
         .as_ref()
         .and_then(|prepared| prepared.native_thread_id.clone());
     let mut snapshots = Snapshots {
-        reads_first: run
-            .driver
-            .as_deref()
-            .is_some_and(crate::workspace::provider::is_acp),
+        reads_first: run.driver.as_deref().is_some_and(|driver| {
+            crate::workspace::provider::is_acp(driver) && driver != crate::workspace::provider::FX
+        }),
         ..Default::default()
     };
     loop {
@@ -1574,6 +1607,53 @@ async fn record<H: TurnHost>(
             futures_util::pin_mut!(wait);
             let _ = futures_util::future::select(stop, wait).await;
         }
+        // `requeueUnreadSteers`: when Stop ends a run that still has unconfirmed
+        // user steers, cancel each steer item and emit a system_notice.
+        let unread_steers: Vec<(String, u64)> = {
+            let store = host.store.read().await;
+            store
+                .threads
+                .get(&thread_id)
+                .and_then(|thread| {
+                    let index = thread.runs.iter().position(|r| r.id == run.id)?;
+                    let run_wire = run.wire_id();
+                    let after = thread
+                        .provider_records()
+                        .items
+                        .iter()
+                        .filter(|(i, _)| *i == index)
+                        .count() as u64;
+                    let pending: Vec<(String, u64)> = thread
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            m.role != crate::thread_projection::NOTIFICATION_ROLE
+                                && m.steer.as_ref().is_some_and(|s| {
+                                    s["runId"] == run_wire.as_str() && s["status"] == "pending"
+                                })
+                        })
+                        .map(|m| (m.id.clone(), after))
+                        .collect();
+                    Some(pending)
+                })
+                .unwrap_or_default()
+        };
+        for (message_id, after) in unread_steers {
+            let _ = host
+                .commit(Event::RunProvider {
+                    visible_text: None,
+                    run_id: run.id,
+                    thread_id: thread_id.clone(),
+                    event: ProviderEvent::SteerUpdated {
+                        message_id,
+                        status: "cancelled".into(),
+                        untaken: false,
+                        unread_notice_after: Some(after),
+                    },
+                    position: None,
+                })
+                .await;
+        }
     }
     if run_status == "completed" {
         if let Some(completed) = owner.clone().provider_run_completed(run) {
@@ -1593,7 +1673,11 @@ async fn record<H: TurnHost>(
                 // Later input may already be queued. The checkpoint belongs to this
                 // run's ordinal, including when its exit is replayed after a reconnect.
                 let ordinal = thread.runs.iter().position(|r| r.id == run.id)? as u64 + 1;
-                (!thread.checkpoints.iter().any(|c| c.turn_count == ordinal)).then_some(ordinal)
+                (!thread
+                    .checkpoints
+                    .iter()
+                    .any(|c| !c.is_baseline() && c.turn_count == ordinal))
+                .then_some(ordinal)
             });
         if let Some(turn_count) = turn_count {
             // Each nested repository the run changed first, then the root without them
@@ -1612,6 +1696,24 @@ async fn record<H: TurnHost>(
                 .workspace()
                 .capture_git_tree_excluding(&cwd, &nested)
                 .await;
+            if let Some((baseline_ordinal, baseline_tree)) = intermediate_baseline {
+                if baseline_ordinal + 1 == turn_count {
+                    let _ = host
+                        .commit(Event::CheckpointCaptured {
+                            thread_id: thread_id.clone(),
+                            checkpoint: CheckpointRecord {
+                                turn_count: baseline_ordinal,
+                                ready: baseline_tree.is_some(),
+                                tree: baseline_tree.unwrap_or_default(),
+                                cwd: cwd.clone(),
+                                captured_at: run.started_at,
+                                baseline: true,
+                                stale: false,
+                            },
+                        })
+                        .await;
+                }
+            }
             let _ = host
                 .commit(Event::CheckpointCaptured {
                     thread_id: thread_id.clone(),
@@ -1622,6 +1724,7 @@ async fn record<H: TurnHost>(
                         cwd,
                         captured_at: crate::now(),
                         stale: false,
+                        baseline: false,
                     },
                 })
                 .await;

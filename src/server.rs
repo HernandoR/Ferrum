@@ -1503,6 +1503,13 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
     let frame_parts = query
         .clone()
         .any(|(key, _)| key == rpc::SOCKET_FRAME_PARTS_QUERY_PARAM);
+    let ack_window = rpc::parse_socket_ack_window(
+        query
+            .clone()
+            .find(|(key, _)| key == rpc::SOCKET_ACK_WINDOW_QUERY_PARAM)
+            .map(|(_, value)| value)
+            .as_deref(),
+    );
     let compatible = query
         .clone()
         .find(|(key, _)| key == "orchestrationProtocol")
@@ -1529,7 +1536,14 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
     match WebSocketUpgrade::from_request(request, &state).await {
         Ok(upgrade) => upgrade
             .on_upgrade(move |socket| {
-                rpc::session(state, socket, principal, references, frame_parts)
+                rpc::session(
+                    state,
+                    socket,
+                    principal,
+                    references,
+                    frame_parts,
+                    ack_window,
+                )
             })
             .into_response(),
         Err(rejection) => rejection.into_response(),

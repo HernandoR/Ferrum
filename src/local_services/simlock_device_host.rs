@@ -65,6 +65,7 @@ impl SimlockConfig {
 pub(super) struct Lease {
     pub lease_id: String,
     pub platform: String,
+    pub physical: bool,
     pub name: String,
     pub version: String,
     pub session: String,
@@ -188,18 +189,101 @@ fn platform_version(platform: &str, runtime: Option<&str>) -> String {
     }
 }
 
-pub(super) fn catalog_id(platform: &str, model: &str) -> String {
-    format!("simlock:{platform}:{model}")
+pub(super) fn catalog_id(platform: &str, model: &str, os_version: Option<&str>) -> String {
+    match os_version {
+        Some(os) => format!(
+            "simlock:{platform}@{}:{model}",
+            super::agent_device::encode_uri_component(os)
+        ),
+        None => format!("simlock:{platform}:{model}"),
+    }
 }
 
 /// `parseCatalogId`.
-pub(super) fn parse_catalog_id(id: &str) -> Option<(String, String)> {
+pub(super) fn parse_catalog_id(id: &str) -> Option<(String, String, Option<String>)> {
     let rest = id.strip_prefix("simlock:")?;
-    let (platform, model) = rest.split_once(':')?;
-    if !matches!(platform, "ios" | "android") || model.is_empty() {
+    let (head, model) = rest.split_once(':')?;
+    if model.is_empty() {
         return None;
     }
-    Some((platform.to_owned(), model.to_owned()))
+    let (platform, os_version) = match head.split_once('@') {
+        Some((platform, encoded)) => (
+            platform,
+            Some(
+                percent_encoding::percent_decode_str(encoded)
+                    .decode_utf8()
+                    .ok()?
+                    .into_owned(),
+            ),
+        ),
+        None => (head, None),
+    };
+    if !matches!(platform, "ios" | "android") {
+        return None;
+    }
+    Some((platform.to_owned(), model.to_owned(), os_version))
+}
+
+/// `fetchPhones`'s decoding (`/v1/status`): enrolled phones and tablets a worker can lease now.
+pub(super) fn status_phones(status: &Value) -> Option<Vec<Value>> {
+    let obj = status.as_object()?;
+    let mut usable_workers = std::collections::HashSet::new();
+    if let Some(workers) = obj.get("workers") {
+        let workers = workers.as_array()?;
+        for worker in workers {
+            let id = worker["id"].as_str()?;
+            let connection = worker["connection"].as_str()?;
+            let drained = worker["drained"].as_bool()?;
+            if connection == "connected" && !drained {
+                usable_workers.insert(id.to_owned());
+            }
+        }
+    }
+    let mut phones = indexmap::IndexMap::<String, Value>::new();
+    if let Some(devices) = obj.get("devices") {
+        let devices = devices.as_array()?;
+        for device in devices {
+            let spec = device.get("spec")?.as_object()?;
+            let platform = spec.get("platform")?.as_str()?;
+            let model = spec.get("model")?.as_str()?;
+            let os_version = spec.get("osVersion")?.as_str()?;
+            let state = device["state"].as_str()?;
+            let physical = device["physical"].as_bool()?;
+            let class = match device.get("class") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let worker_id = match device.get("workerId") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            if !physical || !matches!(platform, "ios" | "android") {
+                continue;
+            }
+            if class.is_some_and(|kind| kind != "phone" && kind != "tablet") {
+                continue;
+            }
+            if !matches!(state, "ready" | "leased" | "reclaiming") {
+                continue;
+            }
+            if worker_id.is_some_and(|worker| !usable_workers.contains(worker)) {
+                continue;
+            }
+            let id = catalog_id(platform, model, Some(os_version));
+            phones.insert(
+                id.clone(),
+                json!({
+                    "id": id,
+                    "platform": platform,
+                    "name": model,
+                    "version": platform_version(platform, Some(os_version)),
+                    "booted": false,
+                    "physical": true,
+                }),
+            );
+        }
+    }
+    Some(phones.into_values().collect())
 }
 
 /// `fetchCatalog`'s decoding: the pool's models as devices, by platform
@@ -210,7 +294,7 @@ pub(super) fn catalog_devices(catalog: &Value) -> Option<Vec<Option<Vec<Value>>>
     for entry in platforms {
         let platform = entry["platform"].as_str()?;
         let runtimes = entry["modelRuntimes"].as_object()?;
-        if !matches!(platform, "ios" | "android") {
+        if !matches!(platform, "ios" | "android") || entry["virtualDevices"] == false {
             by_platform.push(None);
             continue;
         }
@@ -226,7 +310,7 @@ pub(super) fn catalog_devices(catalog: &Value) -> Option<Vec<Option<Vec<Value>>>
                 continue;
             }
             devices.push(json!({
-                "id": catalog_id(platform, model),
+                "id": catalog_id(platform, model, None),
                 "platform": platform,
                 "name": model,
                 "version": platform_version(platform, list.last().and_then(Value::as_str)),
@@ -385,7 +469,11 @@ mod tests {
         assert!(devices[2].is_none());
         assert_eq!(
             parse_catalog_id("simlock:android:Pixel 9"),
-            Some(("android".into(), "Pixel 9".into()))
+            Some(("android".into(), "Pixel 9".into(), None))
+        );
+        assert_eq!(
+            parse_catalog_id("simlock:ios@18.2:iPhone 16"),
+            Some(("ios".into(), "iPhone 16".into(), Some("18.2".into())))
         );
         assert_eq!(parse_catalog_id("lease-1"), None);
     }

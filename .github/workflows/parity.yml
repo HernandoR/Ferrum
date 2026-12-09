@@ -103,18 +103,18 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 2e830d77334715a72602d907ed7d78d8cfc430d1
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.13.1
+          node-version: 26.14.0
       - uses: actions/cache@v4
         with:
           path: ~/.local/share/pnpm/store
-          key: pnpm-store-${{ runner.os }}-pnpm-12.14.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
+          key: pnpm-store-${{ runner.os }}-pnpm-12.26.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
       - name: Prepare the reference environment
         run: |
-          npm install --global pnpm@12.14.0
+          npm install --global pnpm@12.26.0
           pnpm --dir reference --filter t3 --filter t3code-relay --filter @t3tools/client-runtime install --frozen-lockfile --prefer-offline
           # pnpm 12 completes the workspace install on the first `exec`; the reference does not
           # run without it (Cannot find package 'effect').
@@ -170,11 +170,11 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 2e830d77334715a72602d907ed7d78d8cfc430d1
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.13.1
+          node-version: 26.14.0
       # Caches: the pnpm store (keyed on the reference's lockfile), the Playwright browsers it pins,
       # the libfaketime library (to skip `apt-get update`) and the Python environment.
       - name: Read cache keys
@@ -184,7 +184,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.local/share/pnpm/store
-          key: pnpm-store-${{ runner.os }}-pnpm-12.14.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
+          key: pnpm-store-${{ runner.os }}-pnpm-12.26.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
       - uses: actions/cache@v4
         if: matrix.browser
         with:
@@ -212,7 +212,7 @@ jobs:
             cp /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 ~/.cache/libfaketime/
           fi
           echo "FAKETIME_LIB=$HOME/.cache/libfaketime/libfaketime.so.1" >> "$GITHUB_ENV"
-          npm install --global pnpm@12.14.0
+          npm install --global pnpm@12.26.0
           pnpm --dir reference --filter t3 --filter t3code-relay --filter @t3tools/client-runtime install --frozen-lockfile --prefer-offline
           # pnpm 12 completes the workspace install on the first `exec`; the reference does not
           # run without it (Cannot find package 'effect').

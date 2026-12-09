@@ -3910,19 +3910,43 @@ mod tests {
             "owner": false
         }))
         .unwrap();
-        assert!(crate::dispatch::check(&read_only, "threadHandoff.options", &json!({})).is_ok());
-        assert!(
-            crate::dispatch::check(&read_only, "subscribeHtmlPreviewTheme", &json!({})).is_ok()
-        );
-        assert!(crate::dispatch::check(&empty, "threadHandoff.options", &json!({})).is_err());
-        assert!(crate::dispatch::check(&empty, "subscribeHtmlPreviewTheme", &json!({})).is_err());
-        for op in [
-            "threadHandoff.start",
-            "threadHandoff.cancel",
-            "threadHandoff.adopt",
-            "threads.moveWorkspace",
+        assert!(crate::dispatch::check(
+            &read_only,
+            "threadHandoff.options",
+            &json!({"threadId": "thread-1"})
+        )
+        .is_ok());
+        assert!(crate::dispatch::check(
+            &read_only,
+            "subscribeHtmlPreviewTheme",
+            &json!({"threadId": "thread-1", "theme": "dark"})
+        )
+        .is_ok());
+        assert!(crate::dispatch::check(
+            &empty,
+            "threadHandoff.options",
+            &json!({"threadId": "thread-1"})
+        )
+        .is_err());
+        assert!(crate::dispatch::check(
+            &empty,
+            "subscribeHtmlPreviewTheme",
+            &json!({"threadId": "thread-1", "theme": "dark"})
+        )
+        .is_err());
+        for (op, payload) in [
+            (
+                "threadHandoff.start",
+                json!({"threadId": "thread-1", "environmentId": "env-1"}),
+            ),
+            ("threadHandoff.cancel", json!({"threadId": "thread-1"})),
+            ("threadHandoff.adopt", json!({"threadId": "thread-1"})),
+            (
+                "threads.moveWorkspace",
+                json!({"threadId": "thread-1", "target": {"kind": "worktree"}}),
+            ),
         ] {
-            let err = crate::dispatch::check(&read_only, op, &json!({})).unwrap_err();
+            let err = crate::dispatch::check(&read_only, op, &payload).unwrap_err();
             let Reply::Failure(f) = err else {
                 panic!("expected authorization failure for {op}");
             };

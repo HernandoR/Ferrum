@@ -557,6 +557,14 @@ async fn dispatch_command<H: CommandHost>(
             let settings = state
                 .effective_settings()
                 .map_err(|e| dispatch_error(e.to_string()))?;
+            let driver = settings["providerInstances"][instance]["driver"]
+                .as_str()
+                .unwrap_or(instance);
+            if instance == "grok" || driver == "grok" {
+                return Err(dispatch_error(
+                    "The legacy Grok Build ACP integration was retired. Choose another provider to continue.".to_owned(),
+                ));
+            }
             if !provider_instance_enabled(&settings, &thread.project_id, instance) {
                 return Err(dispatch_error(format!(
                     "Provider instance \"{instance}\" is disabled for project {}.",
@@ -928,7 +936,7 @@ async fn start_run<H: CommandHost>(
     output_schema: Option<Value>,
     fresh: bool,
 ) -> anyhow::Result<u64> {
-    let (cwd, needs_baseline, wire_id, row) = state
+    let (cwd, baseline_ordinal, wire_id, row) = state
         .store
         .read()
         .await
@@ -937,17 +945,14 @@ async fn start_run<H: CommandHost>(
         .map(|t| {
             // The reference's id (`run:thread:<thread>:ordinal:<n>`), so a
             // run reads the same on both servers and sorts by ordinal there.
-            let wire_id = Some(Run::reference_id(thread_id, t.next_run_ordinal()));
-            (
-                t.cwd.clone(),
-                t.checkpoints.is_empty(),
-                wire_id,
-                t.stored_row(),
-            )
+            let next_ordinal = t.next_run_ordinal();
+            let wire_id = Some(Run::reference_id(thread_id, next_ordinal));
+            let baseline_ordinal = t.checkpoints.is_empty().then_some(0u64);
+            (t.cwd.clone(), baseline_ordinal, wire_id, t.stored_row())
         })
         .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
     let driver = cli_driver(&*state, &row);
-    let baseline = needs_baseline.then(|| cwd.clone());
+    let baseline = baseline_ordinal.map(|ordinal| (cwd.clone(), ordinal));
     // A run that continues one cut short still owes that run's result.
     let output_schema = match (output_schema, continues) {
         (Some(schema), _) => Some(schema),
@@ -1052,7 +1057,7 @@ async fn start_run<H: CommandHost>(
         .await?
         .id;
     if !deferred {
-        if let Some(baseline_cwd) = baseline {
+        if let Some((baseline_cwd, baseline_ordinal)) = baseline {
             // Without the repositories the thread checkpoints in their own scopes.
             let nested: Vec<String> =
                 crate::turn::checkpoint_repositories(&state, state.workspace(), thread_id)
@@ -1069,12 +1074,13 @@ async fn start_run<H: CommandHost>(
                     .commit(Event::CheckpointCaptured {
                         thread_id: thread_id.to_owned(),
                         checkpoint: crate::CheckpointRecord {
-                            turn_count: 0,
+                            turn_count: baseline_ordinal,
                             tree,
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
                             stale: false,
+                            baseline: true,
                         },
                     })
                     .await;
@@ -2203,6 +2209,7 @@ async fn apply_command<H: CommandHost>(
                         row["pinnedAt"] = Value::Null;
                         row["pinOrderKey"] = Value::Null;
                         row["activeOrderKey"] = Value::Null;
+                        row["activeOrderAt"] = Value::Null;
                         row["snoozedUntil"] = Value::Null;
                         row["snoozedAt"] = Value::Null;
                     }
@@ -2216,6 +2223,7 @@ async fn apply_command<H: CommandHost>(
                             "pinnedAt",
                             "pinOrderKey",
                             "activeOrderKey",
+                            "activeOrderAt",
                             "snoozedUntil",
                             "snoozedAt",
                         ] {
@@ -2423,7 +2431,10 @@ async fn apply_command<H: CommandHost>(
                         }
                     }
                     "thread.pin.reorder" => row["pinOrderKey"] = command["orderKey"].clone(),
-                    "thread.active.reorder" => row["activeOrderKey"] = command["orderKey"].clone(),
+                    "thread.active.reorder" => {
+                        row["activeOrderKey"] = command["orderKey"].clone();
+                        row["activeOrderAt"] = at;
+                    }
                     "thread.tag.set" => {
                         let tag = command.get("tag").and_then(serde_json::Value::as_str);
                         let tagged = command
@@ -3564,14 +3575,6 @@ async fn apply_command<H: CommandHost>(
                             rewind_checkpoint(&checkpoints, target.turn_count).is_some()
                         })
                     });
-            if !target.ready
-                && !repository_target
-                && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
-            {
-                return Err(anyhow::anyhow!(format!(
-                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
-                )));
-            }
             let expected_scope = crate::thread_projection::checkpoint_scope_id(thread_id);
             if command["scopeId"].as_str() != Some(expected_scope.as_str()) {
                 return Err(anyhow::anyhow!(format!(
@@ -3580,6 +3583,55 @@ async fn apply_command<H: CommandHost>(
                 )));
             }
             let restore_files = command.get("restoreFiles").and_then(Value::as_bool) != Some(false);
+            // Intermediate baseline (`ordinalWithinScope > 0`, `baseline: true`):
+            // only conversation-only rewinds backed by an inline handoff are allowed
+            // (`Orchestrator.ts:16003-16028`).
+            if target.baseline && target.turn_count > 0 {
+                if restore_files {
+                    return Err(anyhow::anyhow!(
+                        "The preceding run has no file checkpoint. Rewind the conversation and keep file changes."
+                    ));
+                }
+                let has_inline_handoff = {
+                    let store = state.store.read().await;
+                    store.threads.get(thread_id).is_some_and(|thread| {
+                        let source_idx = target.turn_count.saturating_sub(1) as usize;
+                        let source_failed = thread
+                            .runs
+                            .get(source_idx)
+                            .is_some_and(|r| r.status == "failed");
+                        let dest_wire_id = thread
+                            .runs
+                            .get(target.turn_count as usize)
+                            .map(crate::Run::wire_id);
+                        source_failed
+                            && dest_wire_id.is_some_and(|dest_id| {
+                                let stored_handoffs = thread
+                                    .stored
+                                    .as_ref()
+                                    .and_then(|s| s.get()["contextHandoffs"].as_array());
+                                thread
+                                    .context_handoffs
+                                    .iter()
+                                    .chain(stored_handoffs.into_iter().flatten())
+                                    .any(|handoff| {
+                                        handoff["targetRunId"].as_str() == Some(dest_id.as_str())
+                                            && handoff["delivery"]["status"].as_str()
+                                                == Some("inline")
+                                    })
+                            })
+                    })
+                };
+                if !has_inline_handoff {
+                    return Err(anyhow::anyhow!(
+                        "The provider conversation cannot be restored to the start of this handoff."
+                    ));
+                }
+            } else if !target.ready && !repository_target && restore_files {
+                return Err(anyhow::anyhow!(format!(
+                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
+                )));
+            }
             // A thread in its project folder shares it with everyone else's changes: its files
             // are never restored (`isCheckpointRestoreIsolated`).
             let folder = {

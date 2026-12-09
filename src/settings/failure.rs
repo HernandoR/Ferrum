@@ -160,7 +160,7 @@ fn node_directory_error_includes_path() -> bool {
             .strip_prefix('v')
             .and_then(|value| value.split('.').next())
             .and_then(|value| value.parse::<u32>().ok());
-        major.is_some_and(|major| major >= 24)
+        major.is_some_and(|major| (24..26).contains(&major))
     })
 }
 

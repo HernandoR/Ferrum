@@ -163,7 +163,7 @@ def search_views(args, root, url, credential):
     assert all(len(found[name]["matches"]) == 1 for name in ["accent", "cjk", "quote"])
     assert found["skipQuote"]["totalMatches"] == 0 and found["comment"]["totalMatches"] == 1
     assert [row["id"] for row in found["settled"]["threads"]] == [THREAD]
-    assert found["scoped"]["threads"] == [] and len(found["scoped"]["matches"]) == 2
+    assert found["scoped"]["threads"] == [] and found["scoped"]["matches"] == []
     assert [item.get("complete") for item in found["stream"]["items"]] == [False, None]
     assert len(found["warm"]["items"]) == 1
     assert found["next"]["totalMatches"] == 2 and found["next"]["match"]["occurrence"] == 1

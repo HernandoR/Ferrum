@@ -241,6 +241,11 @@ const SERVED: &[&str] = &[
     "device_open",
     "device_screenshot",
     "device_close",
+    // Thread handoff and MCP server configuration (v0.1.15).
+    "t3_thread_handoff",
+    "t3_thread_import",
+    "t3_mcp_servers_read",
+    "t3_mcp_server_update",
 ];
 
 #[cfg(feature = "native")]
@@ -297,11 +302,49 @@ pub(super) static TOOLS: LazyLock<Value> = LazyLock::new(|| {
     )
 });
 
+/// `t3-tool-exposure` header values (`McpToolExposureMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToolExposureMode {
+    Full,
+    Deferred,
+    DeferredProxy,
+}
+
+impl ToolExposureMode {
+    pub(super) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("deferred") => Self::Deferred,
+            Some("deferred-proxy") => Self::DeferredProxy,
+            _ => Self::Full,
+        }
+    }
+}
+
 /// `tool_search`, which only a provider session that defers its tools lists.
 static TOOL_SEARCH: LazyLock<Value> = LazyLock::new(|| {
     let reference: Value =
         serde_json::from_str(include_str!("tools.json")).expect("MCP tool definitions");
     reference["toolSearch"].clone()
+});
+
+/// `tool_call`, which only a `deferred-proxy` provider session lists (`McpHttpServer.ts`).
+static TOOL_CALL: LazyLock<Value> = LazyLock::new(|| {
+    json!({
+        "name": "tool_call",
+        "description": "Invoke any T3 Code MCP tool by exact name (find schemas with tool_search first).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Exact T3 MCP tool name."},
+                "arguments": {"type": "object", "description": "Arguments object for that tool."}
+            },
+            "required": ["name"]
+        },
+        "annotations": {
+            "readOnlyHint": false,
+            "openWorldHint": false
+        }
+    })
 });
 
 /// The reference checks the calling thread's project at authentication and caches
@@ -359,6 +402,7 @@ pub(super) async fn thread_has_forge<S: McpHost>(host: &S, granted: &McpAccess) 
 fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
     match listed {
         LINKS_ONLY => host.linked_environments_enabled(),
+        "linkedCallersOnly" => granted.peer_link,
         "hiddenFromOutsideClients" => granted.thread.is_some(),
         // `hiddenWhileFeedbackOff`: listed while agent feedback is on.
         "hiddenWhileFeedbackOff" => host.settings()["agentFeedback"]["mode"]
@@ -366,34 +410,44 @@ fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
             .is_some_and(|mode| mode != "off"),
         "hiddenFromThreads" => granted.thread.is_none(),
         // `hiddenWithoutBackgroundWait`: a thread whose provider can hold for
-        // background work (the reference's `supportsBackgroundWait`). Of the
-        // providers this server runs turns for, that is Claude.
+        // background work (the reference's `supportsBackgroundWait`).
         "hiddenWithoutBackgroundWait" => granted.thread.as_ref().is_some_and(|scope| {
             let settings = host.settings();
             let driver = settings["providerInstances"][&scope.provider_instance_id]["driver"]
                 .as_str()
                 .unwrap_or(&scope.provider_instance_id)
                 .to_owned();
-            driver == crate::workspace::provider::CLAUDE_AGENT
+            matches!(
+                driver.as_str(),
+                crate::workspace::provider::CLAUDE_AGENT
+                    | crate::workspace::provider::ANTIGRAVITY
+                    | crate::workspace::provider::OPENCODE
+            )
         }),
         _ => true,
     }
 }
 
+/// T3 tools Codex registers on its direct-only MCP server (`t3-direct-tools: 1`).
+const CODEX_DIRECT_ONLY_TOOLS: [&str; 2] = ["t3_thread_wait", "delegate_task"];
+
 /// The tools `tools/list` offers `granted`, as the reference lists them: by
 /// each tool's `EnabledWhen`, and for a provider session that sends
-/// `t3-tool-exposure: deferred`, only the direct tools and those its
-/// `tool_search` calls loaded.
+/// `t3-direct-tools: 1` only Codex's direct tools, or for `t3-tool-exposure`
+/// (`deferred` or `deferred-proxy`) only the core set (plus dynamically loaded
+/// tools in `deferred` mode, or `tool_call` in `deferred-proxy` mode).
 pub(super) fn listed<S: McpHost>(
     host: &S,
     granted: &McpAccess,
-    deferred: bool,
+    exposure: ToolExposureMode,
+    direct_only: bool,
     forge: bool,
 ) -> Value {
+    let direct_only = direct_only && granted.thread.is_some();
     let session = granted
         .thread
         .as_ref()
-        .filter(|_| deferred)
+        .filter(|_| exposure != ToolExposureMode::Full && !direct_only)
         .map(|scope| scope.provider_session_id.as_str());
     let mut tools: Vec<Value> = SERVED_TOOLS
         .iter()
@@ -401,23 +455,46 @@ pub(super) fn listed<S: McpHost>(
             (forge || listed != "hiddenWithoutForge") && visible_to(host, granted, listed)
         })
         .filter(|(tool, _)| {
-            session.is_none_or(|session| {
-                session::is_listed(session, tool["name"].as_str().unwrap_or_default())
-            })
+            let name = tool["name"].as_str().unwrap_or_default();
+            if direct_only && !CODEX_DIRECT_ONLY_TOOLS.contains(&name) {
+                return false;
+            }
+            session.is_none_or(|session| session::is_listed(session, name, exposure))
         })
         .map(|(tool, _)| sendable(tool))
         .collect();
     if session.is_some() {
         tools.push(sendable(&TOOL_SEARCH));
+        if exposure == ToolExposureMode::DeferredProxy {
+            tools.push(sendable(&TOOL_CALL));
+        }
     }
     Value::Array(tools)
+}
+
+/// Returns `name`'s advertised `inputSchema` if `name` is served and enabled for `granted`
+/// (used by `tool_call` to enrich `InvalidParams` errors, matching `McpHttpServer.ts:1820-1838`).
+pub(super) fn enabled_input_schema<S: McpHost>(
+    host: &S,
+    granted: &McpAccess,
+    forge: bool,
+    name: &str,
+) -> Option<&'static Value> {
+    SERVED_TOOLS
+        .iter()
+        .find(|(tool, listed)| {
+            tool["name"] == name
+                && (forge || listed != "hiddenWithoutForge")
+                && visible_to(host, granted, listed)
+        })
+        .map(|(tool, _)| &tool["inputSchema"])
 }
 
 /// Refuses a tool a client from outside a thread is not offered, as if it did
 /// not exist: the reference registers a thread-only tool for threads alone,
 /// and `t3_background_wait` for threads whose provider can wait.
 pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Result<(), Refusal> {
-    let thread_only = name == "tool_search"
+    let thread_only = matches!(name, "tool_search" | "tool_call")
         || SERVED_TOOLS
             .iter()
             .any(|(tool, listed)| tool["name"] == name && listed == "hiddenFromOutsideClients");
@@ -425,7 +502,10 @@ pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Res
         tool["name"] == name
             && matches!(
                 listed.as_str(),
-                "hiddenWithoutBackgroundWait" | "hiddenWhileFeedbackOff" | "hiddenFromThreads"
+                "hiddenWithoutBackgroundWait"
+                    | "hiddenWhileFeedbackOff"
+                    | "hiddenFromThreads"
+                    | "linkedCallersOnly"
             )
             && !visible_to(host, &caller.granted, listed)
     });
@@ -501,6 +581,8 @@ pub(super) const MODE_LIMIT_HEADER: &str = "t3-mode-limit";
 pub(super) enum Refusal {
     /// A domain error rendered as its message by the reference toolkit.
     Text(String),
+    /// A tagged domain error rendered as its message with `_meta["website.effect/toolError"]`.
+    Tagged(&'static str, String),
     /// A JSON-RPC error: unknown tool or malformed arguments.
     Rpc(i32, String),
     /// A tool failure the agent reads (`OrchestratorMcpFailure`).
@@ -540,6 +622,8 @@ pub(super) struct Caller {
     pub thread: Option<ThreadCaller>,
     /// The origin this `/mcp` request reached (`McpInvocationContext.origin`).
     pub origin: Option<String>,
+    /// The `t3-tool-exposure` mode sent on this `/mcp` request.
+    pub tool_exposure: ToolExposureMode,
 }
 
 /// The calling thread, as a provider session's tools see it.
@@ -622,6 +706,7 @@ impl Caller {
             plan_only: interaction,
             thread: None,
             origin: None,
+            tool_exposure: ToolExposureMode::Full,
         }
     }
     /// The broadest runtime mode this call may start or drive work in, or
@@ -1054,7 +1139,10 @@ async fn call_tool<S: McpHost>(
         "t3_worktree_list" => projects::worktree_list(host, caller, args).await,
         "t3_theme_read" => theme::read(host, args).await,
         "t3_theme_set" => theme::set(host, caller, args).await,
-        "tool_search" => session::tool_search(caller, args),
+        "tool_search" => {
+            let forge = thread_has_forge(&**host, &caller.granted).await;
+            session::tool_search(&**host, caller, args, caller.tool_exposure, forge)
+        }
         "send_to_user" => session::send_to_user(&**host, caller, args).await,
         "t3_background_wait" => session::background_wait(&**host, caller, args).await,
 
@@ -1105,7 +1193,12 @@ async fn call_tool<S: McpHost>(
         "preview_status" => agent_tools::preview_automation(host, caller, "status", args).await,
         "preview_dialog" => agent_tools::preview_automation(host, caller, "dialog", args).await,
         "preview_recording_start" => {
-            agent_tools::preview_automation(host, caller, "recordingStart", args).await
+            let mut result =
+                agent_tools::preview_automation(host, caller, "recordingStart", args).await?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("maxSizeBytes".to_owned(), json!(52_428_800));
+            }
+            Ok(result)
         }
         "preview_recording_stop" => agent_tools::preview_recording_stop(host, caller, args).await,
         "preview_act" => agent_tools::preview_automation(host, caller, "act", args).await,
@@ -1576,6 +1669,120 @@ fn environment_read<S: McpHost>(host: &S) -> Value {
         "serverVersion": descriptor["serverVersion"],
         "platform": descriptor["platform"],
         "preferences": projects::preferences(&host.settings()),
+        "machine": environment_machine(),
+    })
+}
+
+fn environment_machine() -> Value {
+    fn gigabytes(bytes: u64) -> Value {
+        let tenths = ((bytes as f64 / 1e9) * 10.0).round();
+        if tenths.is_finite() && tenths >= 0.0 && tenths % 10.0 == 0.0 {
+            json!((tenths / 10.0) as u64)
+        } else {
+            json!(tenths / 10.0)
+        }
+    }
+
+    #[cfg(feature = "native")]
+    let cpu_count = std::thread::available_parallelism().map_or(1, usize::from);
+    #[cfg(not(feature = "native"))]
+    let cpu_count = 1usize;
+
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes) = {
+        let mut total = 0u64;
+        let mut available = 0u64;
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                let mut parts = line.split_whitespace();
+                match (
+                    parts.next(),
+                    parts.next().and_then(|v| v.parse::<u64>().ok()),
+                ) {
+                    (Some("MemTotal:"), Some(kib)) => total = kib.saturating_mul(1024),
+                    (Some("MemAvailable:"), Some(kib)) => available = kib.saturating_mul(1024),
+                    _ => {}
+                }
+            }
+        }
+        let disk_path = std::env::var_os("HOME")
+            .and_then(|v| std::ffi::CString::new(v.into_encoded_bytes()).ok())
+            .unwrap_or_else(|| std::ffi::CString::new("/").expect("slash has no nul"));
+        let disk_free = unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(disk_path.as_ptr(), &mut stat) == 0 {
+                let block_size = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                Some((stat.f_bavail as u64).saturating_mul(block_size))
+            } else {
+                None
+            }
+        };
+        (total, available, disk_free)
+    };
+    #[cfg(not(all(feature = "native", target_os = "linux")))]
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes): (u64, u64, Option<u64>) =
+        (0, 0, None);
+
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    let cpu_used_percent: Value = {
+        fn read_proc_stat() -> Option<(u64, u64)> {
+            let text = std::fs::read_to_string("/proc/stat").ok()?;
+            let line = text.lines().next()?;
+            let mut cols = line.split_whitespace();
+            if cols.next() != Some("cpu") {
+                return None;
+            }
+            let nums: Vec<u64> = cols.filter_map(|v| v.parse::<u64>().ok()).collect();
+            if nums.len() < 4 {
+                return None;
+            }
+            let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
+            let total: u64 = nums.iter().take(8).copied().sum();
+            Some((total.saturating_sub(idle), total))
+        }
+        static LAST_CPU: LazyLock<std::sync::Mutex<Option<(u64, u64)>>> =
+            LazyLock::new(|| std::sync::Mutex::new(read_proc_stat()));
+        let pct = match (
+            LAST_CPU.lock().ok().and_then(|mut prev| {
+                let cur = read_proc_stat()?;
+                let old = prev.replace(cur);
+                Some((old, cur))
+            }),
+            (),
+        ) {
+            (Some((Some((prev_busy, prev_total)), (cur_busy, cur_total))), ()) => {
+                let d_total = cur_total.saturating_sub(prev_total);
+                let d_busy = cur_busy.saturating_sub(prev_busy);
+                d_busy
+                    .saturating_mul(100)
+                    .saturating_add(d_total / 2)
+                    .checked_div(d_total)
+                    .unwrap_or(0)
+                    .min(100)
+            }
+            _ => 0u64,
+        };
+        json!(pct)
+    };
+    #[cfg(not(all(feature = "native", target_os = "linux")))]
+    let cpu_used_percent: Value = json!(0);
+
+    json!({
+        "pressure": {
+            "memory": "none",
+            "cpu": "none",
+            "io": "none",
+            "disk": "none",
+        },
+        "cpuCount": cpu_count,
+        "cpuUsedPercent": cpu_used_percent,
+        "memoryAvailableGb": gigabytes(memory_available_bytes),
+        "memoryTotalGb": gigabytes(memory_total_bytes),
+        "diskFreeGb": disk_free_bytes.map(gigabytes).unwrap_or(Value::Null),
     })
 }
 
@@ -3059,10 +3266,9 @@ pub(super) async fn forward<S: McpHost>(
     args: &Value,
     target: &str,
 ) -> Outcome {
-    if !matches!(name, "t3_mcp_servers_read" | "t3_mcp_server_update")
-        && !TOOLS
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
+    if !TOOLS
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
     {
         return Err(Refusal::Rpc(-32602, format!("Tool '{name}' not found")));
     }
@@ -3625,6 +3831,7 @@ mod sender_tests {
                     Some(
                         "everyone"
                             | LINKS_ONLY
+                            | "linkedCallersOnly"
                             | "hiddenFromOutsideClients"
                             | "hiddenFromSubagents"
                             | "hiddenWithoutForge"
@@ -3821,6 +4028,7 @@ mod lazy_list_tests {
             plan_only: false,
             thread: None,
             origin: None,
+            tool_exposure: ToolExposureMode::Full,
         }
     }
 
@@ -3980,6 +4188,7 @@ mod large_list_check {
             plan_only: false,
             thread: None,
             origin: None,
+            tool_exposure: ToolExposureMode::Full,
         };
         let before = rss_kb();
         let started = std::time::Instant::now();

@@ -164,6 +164,7 @@ pub(crate) fn thread_row(
         "pinnedAt": Value::Null,
         "pinOrderKey": Value::Null,
         "activeOrderKey": Value::Null,
+        "activeOrderAt": Value::Null,
         "autoSettleDisabledAt": Value::Null,
         "guestShare": Value::Null,
         "lastVisitedAt": Value::Null,

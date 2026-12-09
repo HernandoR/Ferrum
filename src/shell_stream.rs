@@ -132,6 +132,7 @@ pub(crate) async fn open(
             .collect();
         items.extend(marked(&mut sub.cursor, resolved, head));
     }
+    let resumed = replay.is_some();
     if let Some(replay) = replay {
         for batch in replay.chunks(BATCH_SIZE) {
             for batch in project(&store, &mut sub.cursor, batch, crate::platform::now_ms()) {
@@ -143,7 +144,11 @@ pub(crate) async fn open(
         sub.cursor["sent"] = json!({});
     }
     if sub.params["requestCompletionMarker"] == true {
-        items.push(json!({"kind":"synchronized"}));
+        items.push(if resumed {
+            json!({"kind":"synchronized","throughSequence":head})
+        } else {
+            json!({"kind":"synchronized"})
+        });
     }
     Ok(if items.is_empty() {
         vec![]

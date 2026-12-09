@@ -41,6 +41,7 @@ import re
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, unquote
 
 spec_path, args = sys.argv[1], sys.argv[2:]
 log = os.environ.get("FAKE_PROVIDER_LOG")
@@ -136,7 +137,7 @@ def session_record(session):
     return {**(template if isinstance(template, dict) else {}), "id": session}
 
 
-def conversation_route(method, path, raw):
+def conversation_route(method, path, raw, query=""):
     """A session's messages and forks, when the scenario keeps conversations: `prompt_async` is
     recorded (and answered from the routes), `GET .../message` lists each prompt's user message
     and a reply, `POST .../fork` copies the messages before `messageID` into a new session, and
@@ -144,7 +145,7 @@ def conversation_route(method, path, raw):
     if not serve.get("conversations"):
         return None
     if path.startswith("/api/session/"):
-        return conversation_route_v2(method, path, raw)
+        return conversation_route_v2(method, path, raw, query)
     match = re.match(r"^/session/([^/]+)(/[a-z_]+)?$", path)
     if not match:
         return None
@@ -179,11 +180,12 @@ def conversation_route(method, path, raw):
 staged_reverts = {}
 
 
-def conversation_route_v2(method, path, raw):
+def conversation_route_v2(method, path, raw, query=""):
     """OpenCode 2's: `POST .../prompt` is recorded by its `id` (and answered from the routes),
-    `GET .../message` lists the prompts as user messages (one page), and `POST .../revert/stage`
+    `GET .../message` lists the prompts as user messages (honoring order/limit),
+    `GET .../message/<id>` looks up one prompt, and `POST .../revert/stage`
     then `POST .../revert/commit` cut the session before the staged message."""
-    match = re.match(r"^/api/session/([^/]+)(/[a-z_/]+)?$", path)
+    match = re.match(r"^/api/session/([^/]+)(/.*)?$", path)
     if not match:
         return None
     session, rest = match.group(1), match.group(2) or ""
@@ -195,8 +197,21 @@ def conversation_route_v2(method, path, raw):
         conversations.setdefault(session, []).append(body.get("id"))
         return None
     if method == "GET" and rest == "/message":
+        params = parse_qs(query)
+        prompts = list(conversations.get(session, []))
+        if params.get("order", [None])[0] == "desc":
+            prompts.reverse()
+        limit = params.get("limit", [None])[0]
+        if limit is not None and limit.isdigit():
+            prompts = prompts[:int(limit)]
         return {"body": {"data": [{"id": prompt, "type": "user", "text": "prompt", "time": {"created": 0}}
-                                  for prompt in conversations.get(session, [])], "cursor": {}}}
+                                  for prompt in prompts], "cursor": {}}}
+    if method == "GET" and rest.startswith("/message/"):
+        message_id = unquote(rest[len("/message/"):])
+        if message_id in conversations.get(session, []):
+            return {"body": {"data": {"id": message_id, "type": "user", "text": "prompt", "time": {"created": 0}}}}
+        return {"status": 404, "body": {"_tag": "MessageNotFoundError", "sessionID": session,
+                                        "messageID": message_id, "message": "Message not found"}}
     if method == "POST" and rest == "/revert/stage" and isinstance(body, dict):
         staged_reverts[session] = body.get("messageID")
         return {"body": {"data": {"messageID": body.get("messageID")}}}
@@ -236,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         # A session's prompt is a title being generated.
         if self.command == "POST" and re.match(r"^(?:/session/[^/]+/message|/api/session/[^/]+/prompt)$", path):
             wait_for_title_gate()
-        route = conversation_route(self.command, path, raw) or \
+        route = conversation_route(self.command, path, raw, query) or \
             routes.get(key, {"status": 404, "body": {"error": "not found"}})
         if route.get("sse"):
             return self.stream()

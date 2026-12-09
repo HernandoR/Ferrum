@@ -92,6 +92,15 @@ pub(super) async fn run(
             ))
         }
         Outcome::Ended(end) => sink.finish(end),
+        Outcome::SpawnFailed(end) => {
+            let exit = sink.terminate(end);
+            if provider.report_startup_phase {
+                sink.send(ProviderEvent::SessionStartup {
+                    phase: Some("launch".into()),
+                });
+            }
+            sink.exited(exit);
+        }
     }
 }
 
@@ -184,6 +193,8 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
 
 enum Outcome {
     Ended(TurnEnd),
+    /// The CLI could not be spawned (missing binary): `reportStartupPhase("launch")` follows turn end.
+    SpawnFailed(TurnEnd),
     /// The CLI refused `--resume` before it started the turn.
     ConversationMissing,
 }
@@ -262,6 +273,7 @@ struct Attempt<'a> {
     model: Option<String>,
     next_control: u64,
     report_startup: bool,
+    open_phase: &'static str,
     startup_phase: Option<&'static str>,
     mcp_registration: Option<String>,
     /// Whether the CLI was given the SubagentStart hook that adds the device
@@ -400,6 +412,16 @@ impl<'a> Attempt<'a> {
             ),
         ];
         if !provider.app_thread_id.is_empty() {
+            if !spec
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_TASK_LIST_ID" && !v.trim().is_empty())
+            {
+                extra_env.push((
+                    "CLAUDE_CODE_TASK_LIST_ID".into(),
+                    provider.app_thread_id.clone(),
+                ));
+            }
             extra_env.push(("T3CODE_THREAD_ID".into(), provider.app_thread_id.clone()));
         }
         // What the CLI is launched with, but for its session: a turn launched
@@ -550,7 +572,7 @@ impl<'a> Attempt<'a> {
                     "transport_error",
                     "Claude Code process exited with code 127 before it started. Check the server logs for the provider's output, then retry the turn.",
                 );
-                return Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+                return Outcome::SpawnFailed(TurnEnd::failed(failure, ThreadDisposition::Reusable));
             }
         };
         cli.subagents.begin_turn();
@@ -575,6 +597,7 @@ impl<'a> Attempt<'a> {
             model: Some(provider.model.clone()).filter(|model| !model.trim().is_empty()),
             next_control: 1,
             report_startup: provider.report_startup_phase,
+            open_phase: if resume.is_some() { "resume" } else { "launch" },
             startup_phase: None,
             mcp_registration: None,
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
@@ -620,15 +643,21 @@ impl<'a> Attempt<'a> {
                 ),
             });
         }
+        // A turn that ended on its own leaves its CLI running for the
+        // thread's next turn; Stop closes it, as the reference's interrupt
+        // does, and a CLI that stopped (or was stopped) is gone.
+        let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
+        let cli_gone = attempt.session.is_none() || !keep || !attempt.cli.alive();
+        if cli_gone && attempt.report_startup {
+            attempt.sink.send(ProviderEvent::SessionStartup {
+                phase: Some("launch".into()),
+            });
+        }
         if let Outcome::Ended(end) = &outcome {
             if !completed {
                 attempt.settle_steers(end.status);
             }
         }
-        // A turn that ended on its own leaves its CLI running for the
-        // thread's next turn; Stop closes it, as the reference's interrupt
-        // does, and a CLI that stopped (or was stopped) is gone.
-        let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
         let Attempt {
             mut cli, session, ..
         } = attempt;
@@ -639,7 +668,9 @@ impl<'a> Attempt<'a> {
                 };
                 sessions.keep(session, cli, launch, selection, route)
             }
-            _ => cli.close().await,
+            _ => {
+                cli.close().await;
+            }
         }
         outcome
     }
@@ -1002,6 +1033,14 @@ impl<'a> Attempt<'a> {
             }
         }
         let kind = message["type"].as_str().unwrap_or_default();
+        // When `system/init` adopts a different session id than the one the CLI was launched with,
+        // `ClaudeAdapterV2` runs `adoptNativeSessionId` before clearing `startupPhase`, so
+        // `provider-turn.updated` lands before `provider-session.updated`.
+        let adopted_init = kind == "system"
+            && message["subtype"] == "init"
+            && message["session_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && self.session.as_deref() != Some(id));
         if kind == "control_response" {
             let request = message["response"]["request_id"].as_str();
             if request.is_some_and(|id| id.starts_with("t3-initialize-"))
@@ -1011,17 +1050,10 @@ impl<'a> Attempt<'a> {
             } else if self.mcp_registration.is_some() && request == self.mcp_registration.as_deref()
             {
                 self.mcp_registration = None;
-                self.report_phase(None);
+                self.report_phase(Some(self.open_phase));
             }
-        } else if kind == "system"
-            && message["subtype"] == "status"
-            && message["status"] == "requesting"
-        {
-            if !self.cli.claude_requested {
-                self.cli.claude_requested = true;
-                self.report_phase(Some("connecting"));
-            }
-        } else if self.startup_phase == Some("connecting")
+        } else if self.startup_phase.is_some()
+            && !adopted_init
             && message["parent_tool_use_id"].is_null()
         {
             let subtype = message["subtype"].as_str().unwrap_or("");
@@ -1147,6 +1179,9 @@ impl<'a> Attempt<'a> {
                     session: None,
                     history_injected: false,
                 });
+                if adopted_init {
+                    self.report_phase(None);
+                }
                 self.report_delivery();
             }
             "stream_event" if !nested => self.stream_event(&message["event"]),
@@ -1658,6 +1693,7 @@ impl<'a> Attempt<'a> {
             message_id: message_id.to_owned(),
             status: "pending".into(),
             untaken: false,
+            unread_notice_after: None,
         });
         let message = json!({
             "type": "user",
@@ -1679,6 +1715,7 @@ impl<'a> Attempt<'a> {
                 message_id,
                 status: "completed".into(),
                 untaken: false,
+                unread_notice_after: None,
             });
         }
     }
@@ -1714,6 +1751,7 @@ impl<'a> Attempt<'a> {
                     message_id,
                     status: "completed".into(),
                     untaken: false,
+                    unread_notice_after: None,
                 });
             }
         }
@@ -1736,6 +1774,7 @@ impl<'a> Attempt<'a> {
                 message_id,
                 status: settled.into(),
                 untaken: false,
+                unread_notice_after: None,
             });
         }
     }

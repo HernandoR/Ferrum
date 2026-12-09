@@ -944,6 +944,7 @@ async fn a_steer_claude_answers_after_its_turn_is_a_wake() {
                 message_id,
                 status,
                 untaken,
+                ..
             } if message_id == "message:delivery" => Some((status.as_str(), *untaken)),
             _ => None,
         })
@@ -1839,7 +1840,7 @@ async fn opencode2_turn_prompts_its_session_and_ends_with_the_execution() {
             "POST /api/session/ses_1/prompt",
         ]
     );
-    assert_eq!(requests[0]["body"]["title"], "Thread");
+    assert_eq!(requests[0]["body"]["title"], Value::Null);
     assert_eq!(
         requests[2]["body"],
         json!({"id": "msg_t3_turn_ses_1:attempt-1", "text": "Say hello", "delivery": null, "resume": null})

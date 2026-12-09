@@ -1236,14 +1236,15 @@ mod tests {
 
         let (_dir, state, proj_id) = test_state(&mock.origin).await;
 
-        // Phase-1 CI gate: default `issueTrackers.list` returns ONLY Linear.
-        const { assert!(!ENABLE_JIRA_TRACKER) };
+        // v0.1.15: default `issueTrackers.list` includes both Linear and Jira.
+        const { assert!(ENABLE_JIRA_TRACKER) };
         let default_list = provider_rpc::dispatch(&state, "issueTrackers.list", &json!({}))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(default_list["trackers"].as_array().unwrap().len(), 1);
+        assert_eq!(default_list["trackers"].as_array().unwrap().len(), 2);
         assert_eq!(default_list["trackers"][0]["tracker"], "linear");
+        assert_eq!(default_list["trackers"][1]["tracker"], "jira");
 
         // With Jira enabled: both Linear and Jira appear, in order, with Jira credential fields.
         let full_list = dispatch_with_jira_enabled(&state, "issueTrackers.list", &json!({}))
