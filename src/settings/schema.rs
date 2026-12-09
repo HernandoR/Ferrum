@@ -483,13 +483,15 @@ pub(crate) fn normalize(v: &Value) -> Result<Value, String> {
 }
 // DurationFromMillis exposes infinity over RPC. JSON.stringify encodes the same
 // number as null in settings.json. Keep this conversion confined to duration slots.
-const DURATIONS: [&str; 6] = [
+const DURATIONS: [&str; 7] = [
     "/automaticGitFetchInterval",
     "/providerHealthRefreshInterval",
     "/backgroundActivity/overrides/automaticGitFetchInterval",
     "/backgroundActivity/overrides/providerHealthRefreshInterval",
     "/backgroundActivity/overrides/hostPowerMonitorActiveInterval",
     "/backgroundActivity/overrides/hostPowerMonitorIdleInterval",
+    // Not3 fork addition (`contracts/fork-additions.json`).
+    "/backgroundActivity/overrides/linkedPullRequestRefreshInterval",
 ];
 pub(crate) fn normalize_runtime(v: &Value) -> Result<Value, String> {
     let infinities = DURATIONS
@@ -538,6 +540,28 @@ pub(crate) fn request(v: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fork_refresh_interval_override_decodes_as_a_duration() {
+        let with = |ms: Value| {
+            json!({"backgroundActivity": {"profile": "custom", "baseProfile": "balanced",
+                                          "overrides": {"linkedPullRequestRefreshInterval": ms}}})
+        };
+        let interval = "/backgroundActivity/overrides/linkedPullRequestRefreshInterval";
+        let settings = normalize(&with(json!(60_000))).unwrap();
+        assert_eq!(settings.pointer(interval), Some(&json!(60_000)));
+        let payload = request(&json!({"patch": with(json!(0))})).unwrap();
+        assert_eq!(payload["patch"].pointer(interval), Some(&json!(0)));
+        let infinite = normalize_runtime(&with(json!("Infinity"))).unwrap();
+        assert_eq!(infinite.pointer(interval), Some(&json!("Infinity")));
+        for bad in [json!("soon"), json!(true), json!(null), json!({})] {
+            assert!(normalize(&with(bad.clone())).is_err(), "{bad}");
+            assert!(
+                request(&json!({"patch": with(bad.clone())})).is_err(),
+                "{bad}"
+            );
+        }
+    }
     #[test]
     #[ignore = "requires the corpus from scripts/settings_schema_cases.mjs"]
     fn upstream_schema_corpus() {

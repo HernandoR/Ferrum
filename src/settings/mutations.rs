@@ -246,13 +246,16 @@ fn projects_patch(current: &Value, patch: &Value) -> Value {
     entries.into()
 }
 
+/// Not3 fork additions to the background-activity values (`contracts/fork-additions.json`).
+const FORK_BACKGROUND_KEYS: [&str; 1] = ["linkedPullRequestRefreshInterval"];
+
 fn preset(profile: &str) -> Value {
-    let (fetch, health, active, idle, low, battery) = match profile {
-        "performance" => (15_000, 60_000, 30_000, 120_000, false, false),
-        "battery-saver" => (0, 900_000, 60_000, 600_000, true, true),
-        _ => (30_000, 300_000, 30_000, 300_000, true, false),
+    let (fetch, health, active, idle, low, battery, linked) = match profile {
+        "performance" => (15_000, 60_000, 30_000, 120_000, false, false, 120_000),
+        "battery-saver" => (0, 900_000, 60_000, 600_000, true, true, 900_000),
+        _ => (30_000, 300_000, 30_000, 300_000, true, false, 300_000),
     };
-    json!({"automaticGitFetchInterval":fetch,"providerHealthRefreshInterval":health,"hostPowerMonitorActiveInterval":active,"hostPowerMonitorIdleInterval":idle,"pauseWhenHostLocked":true,"pauseWhenHostLowPower":low,"pauseWhenClientLowPower":low,"pauseWhenOnBattery":battery})
+    json!({"automaticGitFetchInterval":fetch,"providerHealthRefreshInterval":health,"hostPowerMonitorActiveInterval":active,"hostPowerMonitorIdleInterval":idle,"pauseWhenHostLocked":true,"pauseWhenHostLowPower":low,"pauseWhenClientLowPower":low,"pauseWhenOnBattery":battery,"linkedPullRequestRefreshInterval":linked})
 }
 fn base(background: &Value) -> &str {
     match background["profile"].as_str() {
@@ -272,13 +275,27 @@ fn background_normalize(background: &Value) -> (Value, Value) {
             }
         }
     }
+    // A fork value left at the base preset does not keep the upstream values from matching
+    // another preset; it then takes that preset's value.
+    let inherited: Vec<&str> = FORK_BACKGROUND_KEYS
+        .into_iter()
+        .filter(|k| values[*k] == preset_fields[*k])
+        .collect();
+    let comparable = |mut v: Value| {
+        if let Some(fields) = v.as_object_mut() {
+            for k in &inherited {
+                fields.remove(*k);
+            }
+        }
+        v
+    };
     if let Some(p) = [profile, "balanced", "performance", "battery-saver"]
         .into_iter()
-        .find(|p| preset(p) == values)
+        .find(|p| comparable(preset(p)) == comparable(values.clone()))
     {
         return (
             json!({"schemaVersion":1,"profile":p,"overrides":{}}),
-            values,
+            preset(p),
         );
     }
     let overrides: Map<_, _> = fields(&values)
@@ -289,6 +306,11 @@ fn background_normalize(background: &Value) -> (Value, Value) {
         json!({"schemaVersion":1,"profile":"custom","baseProfile":profile,"overrides":overrides}),
         values,
     )
+}
+/// `resolveServerBackgroundActivitySettings`: every background-activity value the settings
+/// choose, the fork's included.
+pub(crate) fn resolved_background_activity(settings: &Value) -> Value {
+    background_normalize(&settings["backgroundActivity"]).1
 }
 fn background(s: &Value, patch: &Value) -> (Value, Value) {
     const INTERVALS: [&str; 2] = ["automaticGitFetchInterval", "providerHealthRefreshInterval"];

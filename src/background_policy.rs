@@ -241,17 +241,23 @@ impl BackgroundPolicy {
         upsert(&mut leases, key, lease, now);
     }
 
-    /// `shouldRunScopeWork` for a scope key (see [`scope_key`]).
-    pub(crate) fn should_run_scope_work(&self, scope_key: &str, settings: &Value) -> bool {
-        let activity = resolve_activity(settings);
+    /// Whether the host's power state lets server-wide background work run, as it lets scoped
+    /// work run. Such work has no scope, so no client lease is asked for.
+    pub(crate) fn host_allows_work(&self, settings: &Value) -> bool {
         let host = self
             .host_power
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if host_constrained(&host, activity) {
+        !host_constrained(&host, resolve_activity(settings))
+    }
+
+    /// `shouldRunScopeWork` for a scope key (see [`scope_key`]).
+    pub(crate) fn should_run_scope_work(&self, scope_key: &str, settings: &Value) -> bool {
+        if !self.host_allows_work(settings) {
             return false;
         }
+        let activity = resolve_activity(settings);
         let now = Instant::now();
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases.retain(|_, lease| lease.active(now));

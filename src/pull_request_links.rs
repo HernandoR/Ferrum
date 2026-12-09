@@ -3,7 +3,8 @@
 //! A link reads its pull request when it is made. After that, its snapshot is reread:
 //!
 //! - when a pull request's detail is read, for every link in each thread that links it;
-//! - every [`PERIOD`], for every link in every unarchived thread.
+//! - every [`period`] the background-activity settings choose, for every link in every
+//!   unarchived thread.
 //!
 //! Merged pull requests are not reread; they cannot change. A pull request is read from its host
 //! at most once per [`FRESH_FOR`]: a reread inside that window takes the answer already read, and
@@ -21,10 +22,11 @@ use serde_json::{json, Map, Value};
 
 /// How long one read of a pull request is reused instead of asking the host again.
 const FRESH_FOR: Duration = Duration::from_secs(30);
-/// How often every linked pull request is reread.
-const PERIOD: Duration = Duration::from_secs(5 * 60);
 /// The first periodic pass waits this long, so it does not slow down startup.
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(30);
+/// While the periodic reread is off, the settings are read again this often, for a change made
+/// to the settings file and not through the server.
+const OFF_RECHECK: Duration = Duration::from_secs(60);
 /// The read cache is pruned when it holds more pull requests than this.
 const CACHE_PRUNE_AT: usize = 1_024;
 
@@ -295,14 +297,56 @@ pub(crate) fn refresh_after_detail(state: &Arc<crate::AppState>, opened: &Value)
     });
 }
 
-/// Rereads every linked pull request every [`PERIOD`] until the server stops.
+/// How often every linked pull request is reread: the background-activity settings'
+/// `linkedPullRequestRefreshInterval` (a Not3 fork setting), or `None` when it turns the reread
+/// off. A period inside [`FRESH_FOR`] would only take the answers already read.
+fn period(settings: &Value) -> Option<Duration> {
+    let ms = crate::settings::mutations::resolved_background_activity(settings)
+        ["linkedPullRequestRefreshInterval"]
+        .as_f64()?;
+    (ms.is_finite() && ms > 0.0).then(|| Duration::from_millis(ms as u64).max(FRESH_FOR))
+}
+
+/// When the next periodic pass is due: [`FIRST_PASS_DELAY`] after `started` for the first pass,
+/// one period after the `last` pass for the others, and never while the reread is off.
+fn next_pass(
+    started: tokio::time::Instant,
+    last: Option<tokio::time::Instant>,
+    period: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    let period = period?;
+    Some(last.map_or(started + FIRST_PASS_DELAY, |last| last + period))
+}
+
+/// Rereads every linked pull request every [`period`] until the server stops. The period is read
+/// from the settings again before each pass and whenever the server changes them, so a new
+/// period counts from the last pass. A pass the host's power state pauses waits a period.
 pub(crate) async fn run(state: Arc<crate::AppState>) {
-    tokio::time::sleep(FIRST_PASS_DELAY).await;
-    let mut ticker = tokio::time::interval(PERIOD);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut changes = state.settings.subscribe();
+    let started = tokio::time::Instant::now();
+    let mut last = None;
     loop {
-        ticker.tick().await;
-        refresh(state.clone(), |_, _| true).await;
+        let settings = state.settings.internal().unwrap_or(Value::Null);
+        let now = tokio::time::Instant::now();
+        let wake = match next_pass(started, last, period(&settings)) {
+            Some(due) if due <= now => {
+                if state.background.host_allows_work(&settings) {
+                    refresh(state.clone(), |_, _| true).await;
+                }
+                last = Some(now);
+                continue;
+            }
+            Some(due) => due,
+            None => now + OFF_RECHECK,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(wake) => {}
+            changed = changes.recv() => {
+                if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    tokio::time::sleep_until(wake).await;
+                }
+            }
+        }
     }
 }
 
@@ -389,6 +433,59 @@ mod tests {
             due_links([("t1", "p", false, &row)], linking(&opened), NOW).len(),
             1
         );
+    }
+
+    fn background(activity: Value) -> Value {
+        json!({ "backgroundActivity": activity })
+    }
+
+    #[test]
+    fn the_period_is_the_profile_preset() {
+        let minutes = |m: u64| Some(Duration::from_secs(m * 60));
+        assert_eq!(period(&json!({})), minutes(5));
+        for (profile, expected) in [
+            ("performance", minutes(2)),
+            ("balanced", minutes(5)),
+            ("battery-saver", minutes(15)),
+        ] {
+            assert_eq!(period(&background(json!({"profile": profile}))), expected);
+            let custom = json!({"profile": "custom", "baseProfile": profile, "overrides": {}});
+            assert_eq!(period(&background(custom)), expected, "{profile}");
+        }
+    }
+
+    #[test]
+    fn a_custom_override_sets_the_period_and_zero_turns_it_off() {
+        let custom = |ms: Value| {
+            background(json!({"profile": "custom", "baseProfile": "battery-saver",
+                              "overrides": {"linkedPullRequestRefreshInterval": ms}}))
+        };
+        assert_eq!(
+            period(&custom(json!(60_000))),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(period(&custom(json!(0))), None);
+        assert_eq!(period(&custom(json!("Infinity"))), None);
+        assert_eq!(period(&custom(json!(1))), Some(FRESH_FOR));
+        let preset = json!({"profile": "performance",
+                            "overrides": {"linkedPullRequestRefreshInterval": 0}});
+        assert_eq!(period(&background(preset)), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn passes_start_after_the_first_delay_then_follow_the_period() {
+        let started = tokio::time::Instant::now();
+        let five = Some(Duration::from_secs(300));
+        assert_eq!(
+            next_pass(started, None, five),
+            Some(started + FIRST_PASS_DELAY)
+        );
+        let last = started + Duration::from_secs(100);
+        assert_eq!(
+            next_pass(started, Some(last), five),
+            Some(last + Duration::from_secs(300))
+        );
+        assert_eq!(next_pass(started, Some(last), None), None);
     }
 
     #[test]

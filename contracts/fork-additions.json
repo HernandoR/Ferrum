@@ -1,0 +1,9 @@
+{
+  "$comment": "Not3 fork additions to the contracts generated from the T3 Code reference. scripts/update_contract_inventory.py applies them after it regenerates the contracts, and the parity comparisons remove these settings paths from Ferrum's side before they compare. Each settings entry adds its path's last key to the settings, patch and updateSettings request schemas, encoded as the sibling field `like` is.",
+  "settings": [
+    {
+      "path": ["backgroundActivity", "overrides", "linkedPullRequestRefreshInterval"],
+      "like": "automaticGitFetchInterval"
+    }
+  ]
+}

@@ -7,6 +7,8 @@ import re
 import sys
 from pathlib import Path
 
+import fork_additions
+
 root = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/t3code-reference")
 rpc = []
 source = (root / "packages/contracts/src/rpc.ts").read_text()
@@ -46,3 +48,5 @@ subprocess.run([
     os.environ.get("NODE", "node"), str(Path(__file__).with_name("read_config_defaults.mjs")),
     str(root), "contracts/config-defaults.json",
 ], check=True)
+# The Not3 fork's own settings, listed in contracts/fork-additions.json.
+fork_additions.apply(Path("contracts"))
