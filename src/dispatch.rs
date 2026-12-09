@@ -277,8 +277,24 @@ pub(crate) fn check(
             "Expected \"web\" | \"desktop-renderer\" | \"mobile\" | \"unknown\"\n  at [\"clientKind\"]".into(),
         ));
     }
-    if method == "server.getUsageSummary" && !params["sinceDay"].is_string() {
-        return Err(Reply::defect("Expected string\n  at [\"sinceDay\"]".into()));
+    if method == "server.getUsageSummary" {
+        // `UsageSummaryInput`: both days are `UsageDay`s and the zone a non-blank string.
+        for key in ["sinceDay", "untilDay", "timeZone"] {
+            let Some(text) = params[key].as_str() else {
+                return Err(Reply::defect(format!("Expected string\n  at [\"{key}\"]")));
+            };
+            let text = text.trim();
+            let defect = if text.is_empty() {
+                Some("Expected a non-blank string")
+            } else if key != "timeZone" && !is_usage_day(text) {
+                Some("Expected a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$")
+            } else {
+                None
+            };
+            if let Some(defect) = defect {
+                return Err(Reply::defect(format!("{defect}\n  at [\"{key}\"]")));
+            }
+        }
     }
     if method == "provider.auth.respond"
         && params
@@ -293,6 +309,18 @@ pub(crate) fn check(
         }
     }
     Ok(decoded)
+}
+
+/// `^\d{4}-\d{2}-\d{2}$`.
+fn is_usage_day(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
 }
 
 /// Decode the search contracts before constructing SQL or a timeline cache key.
