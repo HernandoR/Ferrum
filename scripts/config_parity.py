@@ -12,7 +12,7 @@ from time import monotonic, sleep
 
 from websockets.sync.client import connect
 
-from fork_additions import same_json
+from fork_additions import SETTINGS_PATHS, same_json
 from parity_harness import encode, managed_server, recv_frame
 from settings_syntax_parity import malformed_settings
 from managed_policy_parity import run_policy
@@ -117,6 +117,9 @@ def paired(commands, root, initial=None):
             nodes = descriptor["nodes"]
             patch_schema = nodes[nodes[descriptor["request"]]["fields"][0][1]]
             for field, _ in patch_schema["fields"]:
+                # The reference does not know a fork setting, so it drops any value for one.
+                if (field,) in SETTINGS_PATHS:
+                    continue
                 # A nested invalid record hits more than a primitive type mismatch.
                 compare("schema-" + field, UPDATE, {"patch": {field: {"!": 127}}}, expect=None)
             run_mutations(compare)
