@@ -111,7 +111,7 @@ pub(crate) const NOTIFICATION_ROLE: &str = "notification";
 pub(crate) const LINK_CARD_POSITION: &str = "afterProviderItems";
 
 /// The reference's run statuses; older stores can hold others.
-fn run_status(status: &str) -> &'static str {
+pub(crate) fn run_status(status: &str) -> &'static str {
     match status {
         "preparing" => "preparing",
         "queued" => "queued",

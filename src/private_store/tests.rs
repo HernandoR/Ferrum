@@ -390,3 +390,35 @@ fn a_batch_keeps_each_threads_latest_sequence_and_state() {
         .collect();
     assert_eq!(summary, ["a:6:State(\"a1\")", "b:5:Deleted", "p:4"]);
 }
+
+#[test]
+fn a_row_behind_the_database_agrees_only_with_records_that_match_it() {
+    let mut ours = rich_thread();
+    ours.runs[0].status = "running".into();
+    let state = ThreadState::json(&ours);
+    let agrees = |records: &Thread| {
+        serde_json::from_str::<ThreadState>(&state)
+            .unwrap()
+            .agrees_with(records)
+    };
+    // What `Thread::from_stored` reads of the same thread: its records say
+    // the running run is still starting.
+    let mut records = ours.clone();
+    records.runs[0].status = "starting".into();
+    records.runs[0].restart_cut = None;
+    records.messages.iter_mut().for_each(|m| m.notification = None);
+    assert!(agrees(&records));
+
+    let mut ended = records.clone();
+    ended.runs[0].status = "completed".into();
+    assert!(!agrees(&ended), "a turn's end settled the run");
+    let mut sent = records.clone();
+    sent.messages.push(ConversationMessage {
+        id: "m3".into(),
+        ..records.messages[0].clone()
+    });
+    assert!(!agrees(&sent), "a message was sent");
+    let mut renamed = records.clone();
+    renamed.title = "Two".into();
+    assert!(!agrees(&renamed), "the thread was renamed");
+}

@@ -12,10 +12,13 @@
 //!
 //! At start-up every thread is read from `statev2.sqlite`
 //! (`statev2::load_into`), then [`PrivateStore::restore`] lays each thread's
-//! private state over it when the database's sequence for the thread is not
-//! after the one the private state recorded. Each commit writes the
-//! database first and the private store after it, so a crash between the
-//! two leaves the database ahead and the thread rebuilt from its rows.
+//! private state over it. Each commit writes the database first and the
+//! private store after it, on a writer thread, so a crash can leave a row
+//! behind the database. A row behind it is laid over the thread only when it
+//! agrees with the thread's records ([`ThreadState::agrees_with`]): a lost
+//! provider stream changes nothing private, and a lost commit that did, or
+//! another server's, shows in the records; the thread is then rebuilt from
+//! its rows.
 //!
 //! A home with only the old journal (`events.jsonl`) replays it once, then
 //! publishes a private store from the result and renames the journal to
@@ -148,6 +151,46 @@ impl<'a> ThreadState<'a> {
 
     fn json(thread: &Thread) -> String {
         serde_json::to_string(&ThreadState::of(thread)).expect("a thread's state serializes")
+    }
+
+    /// Whether this state agrees with `thread`, read from `statev2.sqlite`,
+    /// on what both hold: the thread's own fields, its users' messages, and
+    /// its runs with their status. A commit that changes any private
+    /// state of note also changes one of those (a run starts, ends or is cut
+    /// off; a message is sent); a provider turn's stream changes none, except
+    /// for a turn's end, which settles its run's status.
+    fn agrees_with(&self, thread: &Thread) -> bool {
+        use crate::thread_projection::run_status;
+        // Users' messages: the records show a notification only as a turn item.
+        let sent = |messages: &[ConversationMessage]| -> Vec<String> {
+            let mut ids: Vec<String> = messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .map(|message| message.id.clone())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let runs = |runs: &[Run]| -> std::collections::BTreeMap<Uuid, &'static str> {
+            runs.iter()
+                .map(|run| {
+                    // A running run's records say it is still starting, or
+                    // waiting on a request, while its typed status does not.
+                    let status = match run_status(&run.status) {
+                        "starting" | "waiting" => "running",
+                        status => status,
+                    };
+                    (run.id, status)
+                })
+                .collect()
+        };
+        self.project_id == thread.project_id
+            && self.title == thread.title
+            && self.archived == thread.archived
+            && self.settled == thread.settled
+            && self.pinned == thread.pinned
+            && runs(&self.runs) == runs(&thread.runs)
+            && sent(&self.messages) == sent(&thread.messages)
     }
 
     /// Lays this state over `thread`, read from `statev2.sqlite`.
@@ -857,23 +900,30 @@ impl PrivateStore {
                 restored.missing += 1;
                 continue;
             };
-            let state = row.get::<_, Option<String>>(3)?;
-            let current = read::thread_sequence(statev2, &id)? <= sequence;
-            let Some(state) = state.filter(|_| current) else {
+            let Some(state) = row.get::<_, Option<String>>(3)? else {
                 restored.stale += 1;
                 continue;
             };
-            match serde_json::from_str::<ThreadState>(&state) {
-                Ok(state) => {
-                    state.install(thread);
-                    store.thread_sequences.insert(id, sequence);
-                    restored.threads += 1;
-                }
+            let state = match serde_json::from_str::<ThreadState>(&state) {
+                Ok(state) => state,
                 Err(error) => {
                     tracing::warn!(%error, thread_id = id, "could not read a thread's private state; using its database records");
                     restored.stale += 1;
+                    continue;
                 }
+            };
+            // A row behind the database lost the sequence of commits the
+            // writer had not written yet (a provider turn's stream, which
+            // changes nothing private), or missed a commit that changed
+            // the thread: the records tell the two apart.
+            let database = read::thread_sequence(statev2, &id)?;
+            if database > sequence && !state.agrees_with(thread) {
+                restored.stale += 1;
+                continue;
             }
+            state.install(thread);
+            store.thread_sequences.insert(id, sequence.max(database));
+            restored.threads += 1;
         }
         Ok(restored)
     }

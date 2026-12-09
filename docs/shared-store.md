@@ -233,16 +233,26 @@ add tables to it. So:
      - **The private state is current.** The database's latest event sequence for the
        thread is not after the one the private store recorded, so Rust keeps its private
        state.
-     - **The thread changed elsewhere, or a crash came between the two writes.** The
-       database is ahead. Rust uses the database's records only.
+     - **The row is behind, and agrees with the records.** A crash lost the writer's
+       last rows (2.5). A provider turn's stream moves only the row's sequence, so
+       losing it loses nothing private. Rust keeps the private state when it agrees
+       with the thread's records on what both hold
+       (`ThreadState::agrees_with`): the thread's project, title, archived, settled and
+       pinned fields, its users' messages, and its runs with their status (a running
+       run may read as starting or waiting).
+     - **The row is behind, and disagrees.** A crash lost a commit that changed the
+       thread (a run started, ended or was cut off; a message was sent), or another
+       server changed it. Rust uses the database's records only.
      - **The thread exists only in the database.** The reference created it. Rust uses
        the database's records.
      - **The database marks the thread deleted.** Rust deletes it too.
 
   Start-up replays no history: it reads one row per thread. The database commits before
-  the private store writes. A crash between the two therefore leaves the database ahead,
-  and the thread is read from its rows. The result is consistent, and only Rust-private
-  detail is lost.
+  the private store writes. A crash between the two therefore leaves the database ahead.
+  The thread then keeps its private state only when the records show no change to what
+  both hold, so an older state is never laid over a run or message it does not know.
+  A lost commit that changed only private detail (an owed resend, a link card) is lost
+  with it, as a crash before the journal's append lost it before.
 - **Snapshots of a thread read from the database serve its stored records.**
   - Fields that only the reference writes are kept, as is the millisecond precision of
     its timestamps.
@@ -460,10 +470,12 @@ changes, with the store still held, and hands them to a writer thread in commit 
 thread writes them in one transaction per batch, so no disk I/O is done while the store
 is locked. A thread's `state_json` is written again only when the commit can change it. A
 provider turn's stream (items, deltas, usage, requests) moves only the row's `sequence`;
-its session report and steer updates write the state. The first write of a thread in each
-process also carries its state. A batch that fails to write keeps its threads' `sequence`
-where it was until their state is written again, which their next commit does, so a
-restart never lays an older state over newer records. Rows are replaced,
+its session report, steer updates and turn's end write the state. The first write of a
+thread in each process also carries its state. A crash can lose the rows the writer had
+not written yet, which leaves a row behind the database; start-up then compares it with
+the records (2.2). A batch that fails to write keeps its threads' `sequence` where it was
+until their state is written again, which their next commit does, so the row stays behind
+and is compared the same way. Rows are replaced,
 not appended, so the store grows with the number of threads and the size of their typed
 state, not with their history. Stopping the server waits for the writer
 (`ControlState::flush_log`).

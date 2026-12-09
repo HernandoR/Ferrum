@@ -108,6 +108,12 @@ fn private_history() -> Vec<Event> {
 }
 
 fn assert_private_history(state: &AppState) {
+    assert_private_runs(state);
+    assert_eq!(state.store_now().threads["t1"].status, "cancelled");
+}
+
+/// The private state of [`private_history`]'s runs and messages.
+fn assert_private_runs(state: &AppState) {
     let store = state.store_now();
     let thread = &store.threads["t1"];
     let run = |id: &str| {
@@ -131,7 +137,6 @@ fn assert_private_history(state: &AppState) {
         notification.notification.as_ref().unwrap()["summary"],
         "restarted"
     );
-    assert_eq!(thread.status, "cancelled");
 }
 
 fn count(db: &Path, sql: &str) -> i64 {
@@ -183,25 +188,102 @@ async fn a_fresh_home_keeps_its_threads_private_state_across_a_restart() {
     assert_private_history(&state);
 }
 
+fn private_row(paths: &ServerPaths) -> (i64, String) {
+    Connection::open(private(paths))
+        .unwrap()
+        .query_row(
+            "SELECT sequence, state_json FROM private_threads WHERE thread_id = 't1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn set_private_row(paths: &ServerPaths, (sequence, state): &(i64, String)) {
+    Connection::open(private(paths))
+        .unwrap()
+        .execute(
+            "UPDATE private_threads SET sequence = ?1, state_json = ?2 WHERE thread_id = 't1'",
+            rusqlite::params![sequence, state],
+        )
+        .unwrap();
+}
+
+fn database_sequence(paths: &ServerPaths) -> i64 {
+    count(
+        &paths.state_dir.join("statev2.sqlite"),
+        "SELECT MAX(sequence) FROM orchestration_events WHERE stream_id = 't1'",
+    )
+}
+
+const LIVE: &str = "9c4f4d85-bf7d-4a61-8d31-5eb16f4a0134";
+
 #[tokio::test]
-async fn a_thread_the_database_moved_on_is_read_from_its_records() {
+async fn a_crash_that_lost_a_streams_sequences_keeps_the_private_state() {
     let (_home, paths) = home();
+    let before_stream;
     {
         let state = open(&paths).await;
         for event in private_history() {
             state.commit_now(event).unwrap();
         }
+        state
+            .commit_now(event(
+                "MessageAdded",
+                json!({"thread_id": "t1", "message": message("m5", "user", "fifth")}),
+            ))
+            .unwrap();
+        state
+            .commit_now(event("RunStarted", run(LIVE, "running", "m5")))
+            .unwrap();
+        state.flush_log().await.unwrap();
+        before_stream = private_row(&paths);
+        for n in 1..=3 {
+            let item = json!({"id": format!("item-{n}"), "type": "command_execution",
+                "status": "running", "title": format!("step {n}")});
+            state
+                .commit_now(event(
+                    "RunProvider",
+                    json!({"run_id": LIVE, "thread_id": "t1",
+                        "event": {"type": "turn_item.updated", "item": item}}),
+                ))
+                .unwrap();
+        }
         state.flush_log().await.unwrap();
     }
-    // A crash after the database committed and before the private store
-    // did, or another server's commit: the private state is behind.
-    Connection::open(private(&paths))
-        .unwrap()
-        .execute(
-            "UPDATE private_threads SET sequence = 1 WHERE thread_id = 't1'",
-            [],
-        )
-        .unwrap();
+    // The stream's commits only moved the row's sequence; the process died
+    // before the writer wrote them.
+    let streamed = private_row(&paths);
+    assert_eq!(streamed.1, before_stream.1);
+    assert!(streamed.0 > before_stream.0);
+    set_private_row(&paths, &before_stream);
+    assert!(database_sequence(&paths) > before_stream.0);
+    let state = open(&paths).await;
+    assert_private_runs(&state);
+}
+
+#[tokio::test]
+async fn a_thread_the_database_moved_on_is_read_from_its_records() {
+    let (_home, paths) = home();
+    let early;
+    {
+        let state = open(&paths).await;
+        let history = private_history();
+        let (first, rest) = history.split_at(5);
+        for event in first {
+            state.commit_now(event.clone()).unwrap();
+        }
+        state.flush_log().await.unwrap();
+        early = private_row(&paths);
+        for event in rest {
+            state.commit_now(event.clone()).unwrap();
+        }
+        state.flush_log().await.unwrap();
+    }
+    // A crash lost the private store's later commits, or another server
+    // committed to the thread: the private state is behind, and its runs
+    // and messages are not the database's.
+    set_private_row(&paths, &early);
     let state = open(&paths).await;
     let store = state.store_now();
     let thread = &store.threads["t1"];
