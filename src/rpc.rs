@@ -813,12 +813,6 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if !crate::rpc_known(method) {
         return Reply::defect(format!("Unknown request tag: {method}"));
     }
-    if method == "pullRequests.refreshThreadLinks" {
-        if let Some(thread_id) = params["threadId"].as_str() {
-            crate::pull_request_links::refresh_thread(state, thread_id);
-        }
-        return Reply::Success(Value::Null);
-    }
     if method == "projects.mutate" {
         return match crate::projects::mutate(state, params).await {
             Ok(row) => Reply::Success(row),
