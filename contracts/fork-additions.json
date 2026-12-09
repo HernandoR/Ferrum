@@ -7,7 +7,7 @@
     },
     {
       "path": ["enableJujutsu"],
-      "like": "ghqCloneLayout"
+      "like": "newWorktreesStartFromOrigin"
     }
   ]
 }

@@ -563,8 +563,8 @@ mod tests {
         }
     }
     #[test]
-    fn the_fork_jujutsu_switch_decodes_as_a_boolean_that_defaults_off() {
-        assert_eq!(normalize(&json!({})).unwrap()["enableJujutsu"], false);
+    fn the_fork_jujutsu_switch_decodes_as_a_boolean_that_defaults_on() {
+        assert_eq!(normalize(&json!({})).unwrap()["enableJujutsu"], true);
         for on in [true, false] {
             let settings = normalize(&json!({"enableJujutsu": on})).unwrap();
             assert_eq!(settings["enableJujutsu"], on);

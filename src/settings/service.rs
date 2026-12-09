@@ -516,23 +516,23 @@ mod source_revision_tests {
             let bytes = documents.read(&dir.join("settings.json")).unwrap();
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["enableJujutsu"].clone()
         };
-        assert_eq!(jujutsu(&settings), false);
+        assert_eq!(jujutsu(&settings), true);
 
         let saved = settings
-            .update(&serde_json::json!({"patch": {"enableJujutsu": true}}), true)
-            .unwrap();
-        assert_eq!(saved["enableJujutsu"], true);
-        assert_eq!(on_disk(), true);
-        let reopened = Settings::open_plane(dir, documents.clone(), None).unwrap();
-        assert_eq!(jujutsu(&reopened), true);
-
-        reopened
             .update(
                 &serde_json::json!({"patch": {"enableJujutsu": false}}),
                 true,
             )
             .unwrap();
+        assert_eq!(saved["enableJujutsu"], false);
+        assert_eq!(on_disk(), false);
+        let reopened = Settings::open_plane(dir, documents.clone(), None).unwrap();
         assert_eq!(jujutsu(&reopened), false);
+
+        reopened
+            .update(&serde_json::json!({"patch": {"enableJujutsu": true}}), true)
+            .unwrap();
+        assert_eq!(jujutsu(&reopened), true);
         assert_eq!(
             on_disk(),
             serde_json::Value::Null,

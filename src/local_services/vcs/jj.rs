@@ -189,11 +189,6 @@ mod tests {
     use super::super::worktree::{create, WorktreeSettings};
     use super::*;
 
-    const JUJUTSU: WorktreeSettings<'static> = WorktreeSettings {
-        submodules: None,
-        jujutsu: true,
-    };
-
     #[test]
     fn reads_the_version_from_jj_version() {
         assert_eq!(parse_version("jj 0.46.0\n"), Some((0, 46, 0)));
@@ -272,9 +267,16 @@ mod tests {
         let path = temp.path().join("worktrees").join("t3-feature");
         let path_str = path.to_str().unwrap();
 
-        create(cwd, "HEAD", Some("t3/feature"), path_str, &common, JUJUTSU)
-            .await
-            .unwrap();
+        create(
+            cwd,
+            "HEAD",
+            Some("t3/feature"),
+            path_str,
+            &common,
+            WorktreeSettings::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(git(&path, &["branch", "--show-current"]), "t3/feature");
         assert!(git(&repo, &["worktree", "list"]).contains("t3-feature"));
@@ -317,16 +319,30 @@ mod tests {
         let cwd = repo.to_str().unwrap();
         let path = temp.path().join("worktrees").join("t3-resume");
         let path_str = path.to_str().unwrap();
-        create(cwd, "HEAD", Some("t3/resume"), path_str, &common, JUJUTSU)
-            .await
-            .unwrap();
+        create(
+            cwd,
+            "HEAD",
+            Some("t3/resume"),
+            path_str,
+            &common,
+            WorktreeSettings::default(),
+        )
+        .await
+        .unwrap();
         // Users and older cleanup remove worktrees with plain git.
         git(&repo, &["worktree", "remove", path_str]);
         assert!(workspace_names(&repo).contains(&"t3-resume".to_owned()));
 
-        create(cwd, "t3/resume", None, path_str, &common, JUJUTSU)
-            .await
-            .unwrap();
+        create(
+            cwd,
+            "t3/resume",
+            None,
+            path_str,
+            &common,
+            WorktreeSettings::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(git(&path, &["branch", "--show-current"]), "t3/resume");
         assert!(workspace_names(&repo).contains(&"t3-resume".to_owned()));
@@ -341,9 +357,16 @@ mod tests {
         };
         let cwd = repo.to_str().unwrap();
         let path = temp.path().join("worktrees").join("detached");
-        create(cwd, "HEAD", None, path.to_str().unwrap(), &common, JUJUTSU)
-            .await
-            .unwrap();
+        create(
+            cwd,
+            "HEAD",
+            None,
+            path.to_str().unwrap(),
+            &common,
+            WorktreeSettings::default(),
+        )
+        .await
+        .unwrap();
 
         assert!(git(&repo, &["worktree", "list"]).contains("detached"));
         assert!(!path.join(".jj").exists());

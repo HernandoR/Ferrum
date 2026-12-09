@@ -198,20 +198,29 @@ impl Drop for PendingCheckout {
 }
 
 /// The server settings a new worktree follows.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct WorktreeSettings<'a> {
     /// `worktreeSubmodules`, over the choice in the project's `t3.json`.
     pub(crate) submodules: Option<&'a str>,
-    /// `enableJujutsu` (a Not3 fork setting): in a colocated jj repository the
-    /// worktree is made as a jj workspace.
+    /// `enableJujutsu` (a Not3 fork setting, on by default): in a colocated jj
+    /// repository the worktree is made as a jj workspace.
     pub(crate) jujutsu: bool,
+}
+
+impl Default for WorktreeSettings<'_> {
+    fn default() -> Self {
+        Self {
+            submodules: None,
+            jujutsu: true,
+        }
+    }
 }
 
 impl<'a> WorktreeSettings<'a> {
     pub(crate) fn of(settings: &'a Value) -> Self {
         Self {
             submodules: settings["worktreeSubmodules"].as_str(),
-            jujutsu: settings["enableJujutsu"].as_bool().unwrap_or(false),
+            jujutsu: settings["enableJujutsu"].as_bool().unwrap_or(true),
         }
     }
 }
