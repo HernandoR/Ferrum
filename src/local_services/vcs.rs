@@ -264,6 +264,7 @@ pub(super) async fn default_ref(cwd: &str) -> Option<String> {
     remote_default_branch(cwd, "origin").await
 }
 mod base;
+pub(crate) mod jj;
 mod removal;
 pub(crate) mod worktree;
 pub(super) use base::{branch_base, read_branch_base, record_worktree_base, review_base};
