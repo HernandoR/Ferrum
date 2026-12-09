@@ -978,8 +978,7 @@ impl PrivateStore {
             else {
                 continue;
             };
-            if pid == i64::from(std::process::id())
-                || crate::server_runtime::is_process_alive(pid)
+            if pid == i64::from(std::process::id()) || crate::server_runtime::is_process_alive(pid)
             {
                 continue;
             }

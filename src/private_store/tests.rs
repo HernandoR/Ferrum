@@ -412,7 +412,10 @@ fn a_row_behind_the_database_agrees_only_with_records_that_match_it() {
     let mut records = ours.clone();
     records.runs[0].status = "starting".into();
     records.runs[0].restart_cut = None;
-    records.messages.iter_mut().for_each(|m| m.notification = None);
+    records
+        .messages
+        .iter_mut()
+        .for_each(|m| m.notification = None);
     assert!(agrees(&records));
 
     let mut ended = records.clone();
@@ -480,7 +483,10 @@ fn created(id: &str) -> Vec<Update> {
 fn a_flush_reports_a_write_that_failed_and_then_the_writes_after_it() {
     let dir = tempfile::tempdir().unwrap();
     let database = Database::open(&dir.path().join(FILE_NAME)).unwrap();
-    database.conn.execute_batch("PRAGMA query_only = 1").unwrap();
+    database
+        .conn
+        .execute_batch("PRAGMA query_only = 1")
+        .unwrap();
     let mut log = PrivateLog {
         recorder: Recorder::default(),
         writer: Writer::spawn(database, Lost::default()).unwrap(),
