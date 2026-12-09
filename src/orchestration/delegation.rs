@@ -1146,7 +1146,8 @@ pub(crate) async fn after_run<H: CommandHost>(state: Arc<H>, thread_id: &str) {
     }
     resend_untaken_deliveries(state.clone(), thread_id).await;
     offer_delivery(state.clone(), thread_id).await;
-    start_queued_wake(state, thread_id).await;
+    start_queued_wake(state.clone(), thread_id).await;
+    state.settle_handoff(thread_id.to_owned());
 }
 
 /// A delegated delivery steered into a turn that ended before the steer

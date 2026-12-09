@@ -1001,7 +1001,14 @@ impl Thread {
             while position < cards.len() {
                 if cards[position].0 == index && cards[position].1 <= upto {
                     let (_, _, mut card) = cards.remove(position);
-                    card["ordinal"] = json!(next_slot(items, index));
+                    let keep_stored_ordinal = card["type"] == "handoff_request"
+                        && card
+                            .get("ordinal")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|o| o > 0);
+                    if !keep_stored_ordinal {
+                        card["ordinal"] = json!(next_slot(items, index));
+                    }
                     items.push(card);
                 } else {
                     position += 1;
@@ -1365,6 +1372,9 @@ impl Thread {
                 .collect();
         }
         let mut app = ordered(APP_FIELDS, &row);
+        if let Some(handoff) = row.get("handoff").filter(|v| v.is_object()) {
+            app["handoff"] = handoff.clone();
+        }
         if let Some(id) = self.provider_thread_id() {
             app["activeProviderThreadId"] = json!(id);
         }
@@ -1800,7 +1810,13 @@ fn stored_projection_owned(
     let mut projection = stored;
     // The thread's fields in the contract's order, as the reference encodes
     // it; a change made here adds its fields at the end of the stored record.
-    let thread = ordered(APP_FIELDS, &projection["thread"]);
+    let mut thread = ordered(APP_FIELDS, &projection["thread"]);
+    if let Some(handoff) = projection["thread"]
+        .get("handoff")
+        .filter(|v| v.is_object())
+    {
+        thread["handoff"] = handoff.clone();
+    }
     projection["thread"] = thread;
     sort_messages_by_turn_item_order(&mut projection, message_ordinals);
     if wire {
@@ -2660,5 +2676,117 @@ mod sender_note_tests {
             with_message_sender_note(&json!({"createdBy": "user"}), "Hi"),
             "Hi"
         );
+    }
+
+    #[test]
+    fn app_turn_items_with_placeholder_zero_ordinal_still_sort_after_user_message() {
+        let run_id = uuid::Uuid::new_v4();
+        let run = crate::Run {
+            id: run_id,
+            thread_id: "thread:fork".into(),
+            provider: "claudeAgent".into(),
+            status: "completed".into(),
+            started_at: 10,
+            finished_at: Some(20),
+            error: None,
+            user_message_id: Some("msg:1".into()),
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some("run:1".into()),
+            driver: Some("claudeAgent".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(1),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        let mut thread = Thread {
+            id: "thread:fork".into(),
+            project_id: "proj:1".into(),
+            title: "Fork".into(),
+            cwd: "/tmp".into(),
+            status: "idle".into(),
+            messages: vec![crate::ConversationMessage {
+                id: "msg:1".into(),
+                role: "user".into(),
+                content: "Continue on the fork".into(),
+                created_at: 10,
+                ..Default::default()
+            }],
+            runs: vec![run],
+            created_at: 10,
+            archived: false,
+            settled: false,
+            snoozed_until: None,
+            pinned: false,
+            unread: false,
+            tags: Vec::new(),
+            checkpoints: Vec::new(),
+            repository_checkpoints: Vec::new(),
+            link_requests: Vec::new(),
+            context_handoffs: Vec::new(),
+            context_transfers: Vec::new(),
+            handoff_items: Vec::new(),
+            inherited_items: Vec::new(),
+            provider: Box::default(),
+            stored: None,
+            revision: 0,
+            row: json!({
+                "id": "thread:fork",
+                "projectId": "proj:1",
+                "title": "Fork",
+                "appTurnItems": [{
+                    "id": "turn-item:notice",
+                    "threadId": "thread:fork",
+                    "runId": "run:1",
+                    "nodeId": "node:1",
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": "Native fork failed",
+                    "type": "system_notice",
+                    "message": "fallback",
+                }],
+            }),
+        };
+        thread.link_requests.push(json!({
+            "id": "turn-item:handoff",
+            "threadId": "thread:fork",
+            "runId": "run:1",
+            "nodeId": "node:1",
+            "ordinal": 1_000_042,
+            "status": "waiting",
+            "title": "Move this thread",
+            "type": "handoff_request",
+            "handoffStatus": "pending",
+        }));
+        let projection = thread.computed_full_projection();
+        let items = projection["turnItems"].as_array().unwrap();
+        let user_ord = items.iter().find(|i| i["type"] == "user_message").unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        let notice_ord = items
+            .iter()
+            .find(|i| i["id"] == "turn-item:notice")
+            .unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        let handoff_ord = items
+            .iter()
+            .find(|i| i["id"] == "turn-item:handoff")
+            .unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            notice_ord > user_ord,
+            "placeholder ordinal 0 on system_notice must be assigned after user_message ({notice_ord} > {user_ord})"
+        );
+        assert_eq!(handoff_ord, 1_000_042);
     }
 }

@@ -253,6 +253,28 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn move_thread_tasks(
+        &mut self,
+        thread_ids: &[&str],
+        project_id: &str,
+    ) -> anyhow::Result<()> {
+        if thread_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated_at = crate::auth_service::iso(crate::auth_service::now());
+        for thread_id in thread_ids {
+            tx.execute(
+                "UPDATE scheduled_tasks SET project_id=?1, updated_at=?2 WHERE thread_id=?3",
+                params![project_id, updated_at, thread_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {

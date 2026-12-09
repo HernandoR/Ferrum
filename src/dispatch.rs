@@ -126,6 +126,20 @@ pub(crate) fn check(
                 json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {scope}."),"requiredScope":legacy,"requiredPermission":scope}}),
             ));
         }
+    } else if let Some(required_scope) = match method {
+        "threadHandoff.options" | "subscribeHtmlPreviewTheme" => Some("orchestration:read"),
+        "threadHandoff.start"
+        | "threadHandoff.cancel"
+        | "threadHandoff.adopt"
+        | "threads.moveWorkspace" => Some("orchestration:operate"),
+        _ => None,
+    } {
+        if !principal.has(required_scope) {
+            let legacy = crate::auth_service::permissions::legacy_scope(required_scope);
+            return Err(Reply::Failure(
+                json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {required_scope}."),"requiredScope":legacy,"requiredPermission":required_scope}}),
+            ));
+        }
     }
     if let Some(defect) = checkpoint_diff_schema_defect(method, params) {
         return Err(Reply::defect(defect));

@@ -45,7 +45,7 @@ pub(crate) fn transcript_only(event: &str, item: Option<&str>) -> bool {
     match event {
         "turn-item.updated" => !matches!(
             item,
-            Some("secret_request" | "link_request" | "user_message")
+            Some("secret_request" | "link_request" | "handoff_request" | "user_message")
         ),
         "node.updated" | "message.updated" | "provider-turn.updated" => true,
         _ => false,

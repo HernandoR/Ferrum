@@ -1072,7 +1072,14 @@ impl Store {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     if let Some(fields) = patch["row"].as_object() {
                         let mut row = thread.stored_row();
-                        row.as_object_mut().unwrap().extend(fields.clone());
+                        let target = row.as_object_mut().unwrap();
+                        for (key, value) in fields {
+                            if key == "handoff" && value.is_null() {
+                                target.remove(key);
+                            } else {
+                                target.insert(key.clone(), value.clone());
+                            }
+                        }
                         thread.row = row;
                     }
                     if let Some(value) = patch.get("title").and_then(serde_json::Value::as_str) {

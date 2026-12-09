@@ -466,6 +466,9 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
             row.insert(key.into(), value.clone());
         }
     }
+    if let Some(handoff) = thread.get("handoff").filter(|v| v.is_object()) {
+        row.insert("handoff".into(), handoff.clone());
+    }
     for key in ["lineage", "forkedFrom", "activeProviderThreadId"] {
         row.insert(key.into(), field(key));
     }

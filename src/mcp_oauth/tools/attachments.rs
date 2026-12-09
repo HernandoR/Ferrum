@@ -25,6 +25,18 @@ fn upload_owner(caller: &Caller) -> String {
     )
 }
 
+pub(super) fn owns_upload(caller: &Caller, id: &str) -> bool {
+    UPLOAD_OWNERS
+        .lock()
+        .unwrap()
+        .get(id)
+        .is_some_and(|(owner, _)| *owner == upload_owner(caller))
+}
+
+pub(super) fn forget_upload(id: &str) {
+    UPLOAD_OWNERS.lock().unwrap().remove(id);
+}
+
 fn unavailable() -> Refusal {
     failure(
         "orchestration_error",

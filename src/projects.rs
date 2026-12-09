@@ -103,6 +103,39 @@ pub(crate) async fn mutate_checked(
         return Err(fail("Failed to mutate project.", Refusal::NotFound));
     }
     if kind == "project.update" {
+        if let Some(expected_missing) = input["expectedMissingWorkspaceRoot"].as_str() {
+            let current_root = record.as_ref().map(|r| r.path.as_str()).unwrap_or_default();
+            match std::fs::metadata(current_root) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(fail(
+                        "Failed to mutate project.",
+                        Refusal::Invalid(
+                            "The project directory is available. Reopen the thread and try again."
+                                .into(),
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(fail(
+                        "Failed to mutate project.",
+                        Refusal::Invalid(format!(
+                            "Could not check the project directory: {current_root}"
+                        )),
+                    ));
+                }
+            }
+            if current_root != expected_missing {
+                return Err(fail(
+                    "Failed to mutate project.",
+                    Refusal::Invalid(
+                        "The project directory is available. Reopen the thread and try again."
+                            .into(),
+                    ),
+                ));
+            }
+        }
         let monogram = &input["projectIcon"];
         if monogram["kind"] == "monogram"
             && graphemes(monogram["text"].as_str().unwrap_or_default()) > 2

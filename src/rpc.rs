@@ -353,6 +353,16 @@ async fn run_call(
             let _ = chunks.send((id.clone(), values)).await;
         }
     };
+    if method == "subscribeHtmlPreviewTheme" {
+        let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
+        {
+            Ok(parsed) => parsed,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let _guard = state.preview_themes.watch(thread_id, theme);
+        send(json!([true])).await;
+        return std::future::pending().await;
+    }
     if method == "peerLinks.names" {
         return match state.peer_links.names() {
             Ok(links) => Reply::Success(json!({"links": links.into_iter()
@@ -886,6 +896,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Failure(
             json!({"_tag":"Fail","error":{"_tag":"OrchestrationDispatchCommandError","message":"Thread promotion is unavailable."}}),
         );
+    }
+    if method == "threads.moveWorkspace" {
+        return crate::thread_handoff::move_workspace(state, params).await;
+    }
+    if method == "threadHandoff.options" {
+        return crate::thread_handoff::options(state, params).await;
+    }
+    if method == "threadHandoff.start" {
+        return crate::thread_handoff::start(state, params).await;
+    }
+    if method == "threadHandoff.cancel" {
+        return crate::thread_handoff::cancel(state, params).await;
+    }
+    if method == "threadHandoff.adopt" {
+        return crate::thread_handoff::adopt(state, params).await;
     }
     if method == "agentSessions.import" {
         let id = params["projectId"].as_str().unwrap_or_default();

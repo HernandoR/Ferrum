@@ -73,10 +73,10 @@ async fn dispatch<S: McpHost>(host: &Arc<S>, command: Value) -> Result<u64, Refu
 }
 
 /// The link a caller acts for, when it is fenced: paired below full access
-/// (`fencingLinkOrigin`).
+/// and not yet adopted (`fencingLinkOrigin`).
 pub(super) fn fencing_origin(store: &crate::store::Store, caller: &Caller) -> Option<Value> {
     let origin = caller_link_origin(store, caller)?;
-    (origin["access"] != "full-access").then_some(origin)
+    crate::thread_handoff::link_origin_is_fenced(&origin).then_some(origin)
 }
 
 /// `writingCaller`: a read-only client may not change anything, and a thread

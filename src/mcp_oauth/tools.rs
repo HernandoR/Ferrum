@@ -17,6 +17,7 @@ mod devices;
 #[allow(unused_imports)]
 pub(crate) use devices::format_device_error;
 mod forge;
+mod handoff;
 pub(crate) mod html;
 mod issues;
 #[allow(unused_imports)]
@@ -1022,6 +1023,8 @@ async fn call_tool<S: McpHost>(
         "t3_thread_list" => thread_list(&**host, caller, args).await,
         "t3_thread_read" => thread_read(&**host, caller, args).await,
         "t3_thread_launch" => thread_launch(host, caller, args).await,
+        "t3_thread_handoff" => handoff::thread_handoff(host, caller, args).await,
+        "t3_thread_import" => handoff::thread_import(host, caller, args).await,
         "t3_thread_send" => thread_send(host, caller, args).await,
         "t3_thread_wait" => thread_wait(&**host, args).await,
         "t3_thread_interrupt" => thread_interrupt(host, caller, args).await,
@@ -2931,8 +2934,8 @@ pub(super) fn linked_target<'a, S: McpHost>(
     args: &'a Value,
 ) -> Result<Option<&'a str>, Refusal> {
     // Only a tool whose `environmentId` is the environment to act in runs
-    // there; the link tools name a machine for their own reasons.
-    if links_only(name) {
+    // there; the link and handoff tools name a machine for their own reasons.
+    if links_only(name) || matches!(name, "t3_thread_handoff" | "t3_thread_import") {
         return Ok(None);
     }
     match args.get("environmentId") {

@@ -101,6 +101,21 @@ pub enum ThemeRefusal {
 /// The published themes, the one asked for, and the themes directory.
 pub type ThemesRead = (Vec<Value>, Option<Value>, String);
 
+/// Applied handoff git bundle checkout plus rollback details if `thread.import` fails.
+#[derive(Clone, Debug)]
+pub struct AppliedHandoffBundle {
+    pub worktree_path: String,
+    pub branch: Option<String>,
+    pub repo_root: String,
+    pub common_dir: String,
+    pub branch_ref: Option<String>,
+    pub branch_prev: Option<String>,
+    pub branch_tip: Option<String>,
+}
+
+/// Result of applying a handoff git bundle.
+pub type HandoffBundleResult = Result<AppliedHandoffBundle, (&'static str, String)>;
+
 pub trait McpHost: AuthHost {
     fn oauth(&self) -> &OAuth;
     fn environment_id(&self) -> &str;
@@ -285,6 +300,40 @@ pub trait McpHost: AuthHost {
     /// has out, if it is a Git checkout on a branch.
     fn checkout_branch(self: &Arc<Self>, _root: String) -> HostFuture<Option<String>> {
         Box::pin(async { None })
+    }
+    /// Applies a pending git bundle upload into a new worktree of `repo_root`
+    /// (`HandoffImport.applyBundle`).
+    fn apply_handoff_bundle(
+        self: &Arc<Self>,
+        _repo_root: String,
+        _handoff_id: String,
+        _bundle: Value,
+    ) -> HostFuture<HandoffBundleResult> {
+        Box::pin(async {
+            Err((
+                "invalid_request",
+                "Importing git bundles is not available on this host.".to_owned(),
+            ))
+        })
+    }
+    /// Rolls back a worktree/branch created by [`Self::apply_handoff_bundle`]
+    /// when committing the imported thread fails.
+    fn undo_handoff_bundle(self: &Arc<Self>, _applied: AppliedHandoffBundle) -> HostFuture<()> {
+        Box::pin(async {})
+    }
+    /// Verifies `worktree_path` is a registered git worktree of `workspace_root`
+    /// and returns Git's registered path (`projectWorktreePath`).
+    fn validate_project_worktree(
+        self: &Arc<Self>,
+        _workspace_root: String,
+        _worktree_path: String,
+    ) -> HostFuture<Result<String, String>> {
+        Box::pin(async {
+            Err(
+                "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them."
+                    .to_owned(),
+            )
+        })
     }
     /// `sourceControl.cloneRepository`, or the failure's `detail`.
     fn clone_repository(self: &Arc<Self>, _input: Value) -> HostFuture<Result<Value, String>> {

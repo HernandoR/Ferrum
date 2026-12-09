@@ -10,6 +10,8 @@ use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
 mod feedback_request;
+mod handoff;
+pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
@@ -59,6 +61,8 @@ pub(crate) trait CommandHost:
     /// Refresh a newly linked pull request after its link command commits.
     /// Hosts without a provider service leave the link unsynchronized.
     fn sync_pull_request_link(self: Arc<Self>, _thread_id: String, _target: Value) {}
+    /// Settle a pending thread handoff after its active run ends.
+    fn settle_handoff(self: Arc<Self>, _thread_id: String) {}
     /// Whether the host's runs call [`after_run`] and
     /// [`crate::turn::TurnHost::turn_stopped`] as they end, so work may wait
     /// for a run's end as the reference's reactors do: a wake queued behind
@@ -425,7 +429,7 @@ async fn dispatch_command<H: CommandHost>(
     if let Some(id) = command["threadId"].as_str().filter(|_| {
         !matches!(
             kind,
-            "thread.create" | "thread.fork" | "delegated_task.request"
+            "thread.create" | "thread.import" | "thread.fork" | "delegated_task.request"
         )
     }) {
         if kind == "checkpoint.rollback"
@@ -502,7 +506,10 @@ async fn dispatch_command<H: CommandHost>(
             .map(Thread::stored_row)
             .unwrap_or(Value::Null);
         let starts_work = kind == "message.dispatch";
-        let sets_mode = matches!(kind, "thread.create" | "thread.runtime-mode.set");
+        let sets_mode = matches!(
+            kind,
+            "thread.create" | "thread.import" | "thread.runtime-mode.set"
+        );
         if sets_mode || starts_work {
             let mode = if sets_mode {
                 &command["runtimeMode"]
@@ -1125,6 +1132,15 @@ pub(crate) fn next_queued_run(thread: &Thread) -> Option<&Run> {
     if thread.runs.iter().any(|run| is_live(&run.status)) {
         return None;
     }
+    if matches!(
+        thread
+            .stored_row()
+            .get("handoff")
+            .and_then(|h| h["state"].as_str()),
+        Some("pending" | "departing" | "departed")
+    ) {
+        return None;
+    }
     thread
         .runs
         .iter()
@@ -1304,6 +1320,15 @@ async fn apply_command<H: CommandHost>(
         "feedback_request.record" => {
             return feedback_request::record(state, command, receipt).await
         }
+        "handoff_request.record" => {
+            return handoff::record_handoff_request(state, command, receipt).await
+        }
+        "thread.handoff.update" => return handoff::update_handoff(state, command, receipt).await,
+        "thread.link-origin.adopt" => {
+            return handoff::adopt_link_origin(state, command, receipt).await
+        }
+        "thread.workspace.move" => return handoff::move_workspace(state, command, receipt).await,
+        "thread.import" => return handoff::import_thread(state, command, receipt).await,
         "thread.create" => {
             let project_id = command
                 .get("projectId")
@@ -1397,6 +1422,12 @@ async fn apply_command<H: CommandHost>(
         "message.dispatch" => {
             let thread_id =
                 thread_id.ok_or_else(|| anyhow::anyhow!("message.dispatch requires threadId"))?;
+            {
+                let store = state.store.read().await;
+                if let Some(thread) = store.threads.get(thread_id) {
+                    handoff::refuse_moved_thread(&thread.stored_row())?;
+                }
+            }
             let mut text = command
                 .get("text")
                 .and_then(serde_json::Value::as_str)
@@ -1545,16 +1576,22 @@ async fn apply_command<H: CommandHost>(
                     "notification": command["notification"],
                 }));
             }
-            // An agent's message names the thread that sent it.
+            // An agent's message names the thread (or linked thread) that sent it.
             if wire.is_none()
                 && command["createdBy"] == "agent"
-                && command["senderThreadId"].is_string()
+                && (command["senderThreadId"].is_string() || command["linkedSender"].is_object())
             {
-                wire = Some(json!({
+                let mut obj = json!({
                     "createdBy": command["createdBy"],
                     "creationSource": command["creationSource"],
-                    "senderThreadId": command["senderThreadId"],
-                }));
+                });
+                if command["senderThreadId"].is_string() {
+                    obj["senderThreadId"] = command["senderThreadId"].clone();
+                }
+                if command["linkedSender"].is_object() {
+                    obj["linkedSender"] = command["linkedSender"].clone();
+                }
+                wire = Some(obj);
             }
             // The message keeps its attachments, already claimed for this
             // thread (`ThreadMessageIntake`), on its row and turn item.
@@ -2037,6 +2074,9 @@ async fn apply_command<H: CommandHost>(
                     .map(|thread| thread.stored_row())
                     .unwrap_or_else(|| json!({}));
                 if command_type == "thread.metadata.update" {
+                    if !command["continuation"].is_null() {
+                        handoff::refuse_moved_thread(&existing_row)?;
+                    }
                     if let Some(expected) = command.get("expectedWorktreePath") {
                         if expected != &existing_row["worktreePath"] {
                             return Err(anyhow::anyhow!(format!(
@@ -2660,6 +2700,12 @@ async fn apply_command<H: CommandHost>(
         }
         "queued-run.start" => {
             let thread_id = thread_id.unwrap_or_default();
+            {
+                let store = state.store.read().await;
+                if let Some(thread) = store.threads.get(thread_id) {
+                    handoff::refuse_moved_thread(&thread.stored_row())?;
+                }
+            }
             let run_id = command["runId"].as_str().unwrap_or_default();
             return start_queued_run(state, receipt, thread_id, run_id).await;
         }
@@ -2671,6 +2717,7 @@ async fn apply_command<H: CommandHost>(
                     .threads
                     .get(thread_id)
                     .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                handoff::refuse_moved_thread(&thread.stored_row())?;
                 let active = thread
                     .runs
                     .iter()
@@ -2762,6 +2809,7 @@ async fn apply_command<H: CommandHost>(
                     .threads
                     .get(thread_id)
                     .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                handoff::refuse_moved_thread(&thread.stored_row())?;
                 let queued_run = thread
                     .runs
                     .iter()

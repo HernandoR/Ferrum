@@ -45,6 +45,10 @@ pub struct AppState {
     pub(crate) peer_mcp: crate::peer_mcp::PeerMcpClient,
     /// The link cards being answered now.
     pub(crate) link_answers: crate::peer_link_requests::Answering,
+    /// In-flight thread handoff and workspace move coordination state.
+    pub(crate) handoff: crate::thread_handoff::HandoffRuntime,
+    /// Active HTML preview themes reported by viewing clients (`subscribeHtmlPreviewTheme`).
+    pub(crate) preview_themes: Arc<crate::thread_handoff::PreviewThemes>,
     /// `http://<host>:<port>/mcp` once the server listens: where provider
     /// CLIs reach T3's tools.
     pub(crate) mcp_endpoint: std::sync::OnceLock<String>,
@@ -410,6 +414,8 @@ impl AppState {
             peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets),
             peer_mcp: Default::default(),
             link_answers: Default::default(),
+            handoff: Default::default(),
+            preview_themes: Arc::default(),
             mcp_endpoint: Default::default(),
             connect,
             data_dir: dir.clone(),
@@ -455,6 +461,9 @@ impl crate::orchestration::CommandHost for AppState {
     }
     fn restore_checkpoint_files(self: Arc<Self>, effect: crate::orchestration::CheckpointRestore) {
         tokio::spawn(crate::checkpoint_rollback::execute(self, effect));
+    }
+    fn settle_handoff(self: Arc<Self>, thread_id: String) {
+        tokio::spawn(crate::thread_handoff::settle(self, thread_id));
     }
     fn sync_pull_request_link(self: Arc<Self>, thread_id: String, target: serde_json::Value) {
         let state = self.clone();
@@ -1680,6 +1689,7 @@ where
     let startup = state.clone();
     tokio::spawn(async move {
         startup.clone().continue_restarted_runs().await;
+        crate::thread_handoff::spawn_background_recovery(startup.clone());
         // Title requests the other server (or this one) left unanswered.
         for effect in startup.pending_title_effects().await {
             tokio::spawn(crate::title_generation::execute(startup.clone(), effect));
@@ -1936,11 +1946,15 @@ impl mcp_oauth::McpHost for AppState {
                 )
                 .await
             } else {
+                let viewer_theme = input["threadId"]
+                    .as_str()
+                    .and_then(|tid| state.preview_themes.current(tid));
                 crate::html_render::preview(
                     &paths,
                     source,
                     input["width"].as_f64(),
                     input["appearance"].as_str(),
+                    viewer_theme.as_ref(),
                 )
                 .await
             };
@@ -1983,6 +1997,35 @@ impl mcp_oauth::McpHost for AppState {
     }
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
+    }
+    fn apply_handoff_bundle(
+        self: &Arc<Self>,
+        repo_root: String,
+        handoff_id: String,
+        bundle: serde_json::Value,
+    ) -> mcp_oauth::HostFuture<mcp_oauth::HandoffBundleResult> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::apply_bundle(&state, &repo_root, &handoff_id, &bundle).await
+        })
+    }
+    fn undo_handoff_bundle(
+        self: &Arc<Self>,
+        applied: mcp_oauth::AppliedHandoffBundle,
+    ) -> mcp_oauth::HostFuture<()> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::undo_bundle(&state, applied).await;
+        })
+    }
+    fn validate_project_worktree(
+        self: &Arc<Self>,
+        workspace_root: String,
+        worktree_path: String,
+    ) -> mcp_oauth::HostFuture<Result<String, String>> {
+        Box::pin(async move {
+            crate::thread_handoff::validate_project_worktree(&workspace_root, &worktree_path).await
+        })
     }
     fn clone_repository(
         self: &Arc<Self>,
