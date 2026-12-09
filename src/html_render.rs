@@ -6,8 +6,11 @@
 //! measured at the widths a client lays it out at, for the thread to show.
 //! The browser runs headless on a throwaway profile, reaches only public
 //! addresses through a loopback proxy, and is driven over its DevTools pipe.
+// The browser only launches on Unix; elsewhere a preview reports it could not start.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod chrome;
 mod page;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod proxy;
 
 use serde_json::{json, Value};

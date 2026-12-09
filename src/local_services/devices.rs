@@ -589,6 +589,8 @@ async fn reap_stale_hub(dir: &Path) {
         let _ = tokio::fs::remove_file(&state_path).await;
         return;
     };
+    #[cfg(not(unix))]
+    let _ = (pid, entry_path);
     #[cfg(unix)]
     {
         let pid_str = pid.to_string();

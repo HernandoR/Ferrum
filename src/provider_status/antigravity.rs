@@ -93,10 +93,19 @@ pub(super) struct Executable {
 }
 
 fn is_executable_file(path: &Path, bytes: Option<u64>) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && bytes.is_none_or(|b| m.len() == b) && has_execute_bit(&m))
+}
+
+#[cfg(unix)]
+fn has_execute_bit(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| {
-        m.is_file() && bytes.is_none_or(|b| m.len() == b) && m.permissions().mode() & 0o111 != 0
-    })
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn has_execute_bit(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn read_record(path: &Path) -> Result<Value, String> {

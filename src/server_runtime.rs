@@ -339,8 +339,10 @@ pub fn clear_if_owner(path: &Path, owner_id: &str) -> io::Result<bool> {
 /// Which file a path names, to notice the lock file being replaced.
 #[cfg(unix)]
 type FileIdentity = (u64, u64);
+/// Without inode numbers a replaced lock file goes unnoticed.
 #[cfg(not(unix))]
-type FileIdentity = ();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity;
 
 #[cfg(unix)]
 fn file_identity(metadata: &fs::Metadata) -> FileIdentity {
@@ -348,7 +350,9 @@ fn file_identity(metadata: &fs::Metadata) -> FileIdentity {
     (metadata.dev(), metadata.ino())
 }
 #[cfg(not(unix))]
-fn file_identity(_metadata: &fs::Metadata) -> FileIdentity {}
+fn file_identity(_metadata: &fs::Metadata) -> FileIdentity {
+    FileIdentity
+}
 
 /// Whether the lock file at `path` is gone or is no longer `identity`.
 /// `Err` when it cannot be checked. Stats by path only: opening and closing

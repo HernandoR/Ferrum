@@ -40,6 +40,7 @@ const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(30 * 60);
 /// How long a closing host may take to exit once its input ended, then
 /// after SIGTERM (`shutdownTimeoutMs`, then the SDK's kill grace).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// `turn/start` is retried this often when Muse admitted nothing.
 const TURN_START_ATTEMPTS: u32 = 3;
