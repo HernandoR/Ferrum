@@ -1,7 +1,8 @@
 use crate::{auth_service, Store, Thread};
 use serde_json::{json, Map, Value};
 
-const APP_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
+pub(crate) const APP_FIELDS: &[&str] =
+    include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
 const SHELL_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2ThreadShell.rs"));
 
 fn ordered(fields: &[&str], row: &Value) -> Value {

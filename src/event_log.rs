@@ -2,10 +2,13 @@
 //! the log at start-up, and each commit appends one record before the store
 //! applies it.
 //!
-//! The native server keeps an NDJSON file. The WebAssembly build keeps the
-//! log in SQL storage (see `workers/src/storage.rs`). Tests
-//! and throwaway environments can use [`MemoryLog`].
-use crate::ServerEvent;
+//! The WebAssembly build keeps the log in SQL storage (see
+//! `workers/src/storage.rs`). Tests and throwaway environments can use
+//! [`MemoryLog`]. The native server keeps no log of records: it keeps each
+//! thread's private state in `ferrum-private.sqlite` instead
+//! (`private_store::PrivateLog`, docs/shared-store.md 2.2), and reads
+//! [`NdjsonLog`] (`events.jsonl`) only once, to migrate a home that has one.
+use crate::{ServerEvent, Store};
 
 pub trait EventLog {
     /// Every record committed so far, oldest first. Records that no longer
@@ -13,6 +16,14 @@ pub trait EventLog {
     fn load(&mut self) -> anyhow::Result<Vec<ServerEvent>>;
     /// Durably records one event. The caller applies it only after this succeeds.
     fn append(&mut self, record: &ServerEvent) -> anyhow::Result<()>;
+    /// Called once `record` is applied to `store`, with the commit's locks
+    /// still held, for a log that keeps state rather than records. It must
+    /// not wait for the disk: the store is locked meanwhile.
+    fn applied(&mut self, _record: &ServerEvent, _store: &Store) {}
+    /// Waits until everything recorded so far is on disk.
+    fn flush(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Decodes NDJSON log text, skipping lines that do not parse.
@@ -37,7 +48,9 @@ impl EventLog for MemoryLog {
     }
 }
 
-/// `events.jsonl` in the state directory: one JSON record per line.
+/// `events.jsonl` in the state directory: one JSON record per line. Only a
+/// home that has not migrated to `ferrum-private.sqlite` reads and appends
+/// to it, until the migration publishes the private store.
 #[cfg(feature = "native")]
 pub struct NdjsonLog {
     path: std::path::PathBuf,

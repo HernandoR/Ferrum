@@ -1,0 +1,282 @@
+use super::*;
+use serde_json::json;
+
+const RUN: &str = "6f1c1a52-8c4a-4d3e-9a0e-2b8f3c1d7e01";
+const FIRST_RUN: &str = "0b6e8f7a-3c1d-4e2f-8a9b-1c2d3e4f5a6b";
+
+fn thread(id: &str, extra: Value) -> Thread {
+    let mut value = json!({
+        "id": id, "project_id": "p1", "title": "One", "cwd": "/tmp",
+        "status": "idle", "messages": [], "runs": [], "created_at": 1,
+        "archived": false, "settled": false, "snoozed_until": null,
+        "pinned": false, "unread": false, "tags": []
+    });
+    if let (Some(value), Value::Object(extra)) = (value.as_object_mut(), extra) {
+        value.extend(extra);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn record(id: u64, event: Value) -> ServerEvent {
+    serde_json::from_value(json!({"id": id, "at": 1_700_000_000_000u64 + id, "event": event}))
+        .unwrap()
+}
+
+/// A thread with every kind of private state this server keeps.
+fn rich_thread() -> Thread {
+    let mut thread = thread(
+        "t1",
+        json!({
+            "status": "cancelled",
+            "unread": true,
+            "tags": ["a"],
+            "row": {
+                "id": "t1", "title": "One", "projectId": "p1",
+                "runExtras": {RUN: {"workspacePreparation": {"type": "root"}}},
+                "subagents": [{"id": "subagent:1", "origin": "app_owned", "completionWake": "settled_only"}],
+                "nativeTurnItems": [{"id": "turn-item:1", "text": "projection"}],
+                "nodes": [{"id": "node:1"}]
+            },
+            "messages": [
+                {"id": "m1", "role": "user", "content": "hi", "created_at": 1_700_000_000_000u64,
+                 "steer": {"runId": RUN, "status": "completed"}},
+                {"id": "m2", "role": "notification", "content": "continue", "created_at": 1_700_000_000_500u64,
+                 "notification": {"source": {"kind": "system"}, "outcome": "updated"}}
+            ],
+            "runs": [{
+                "id": RUN, "thread_id": "t1", "provider": "default", "status": "cancelled",
+                "started_at": 1_700_000_000_000u64, "finished_at": 1_700_000_001_000u64, "error": null,
+                "user_message_id": "m1", "driver": "codex",
+                "restart_cut": {"trigger": "shutdown", "at": 1_700_000_001_000u64, "continuation": 1},
+                "resend_owed": true, "resends": 2, "steering_restarts": 1,
+                "model_selection": {"instanceId": "codex", "model": "gpt"}
+            }],
+            "checkpoints": [{"turn_count": 1, "tree": "abc", "cwd": "/tmp", "captured_at": 1_700_000_001_000u64, "ready": true}],
+            "link_requests": [{"id": "card:1", "type": "secret_request"}],
+            "context_transfers": [{"id": "transfer:1"}],
+            "inherited_items": [{"position": 0, "item": {"id": "inherited"}}]
+        }),
+    );
+    thread.provider.fresh_session = true;
+    thread.provider.session_title = Some("One".into());
+    thread.provider.session_title_run = Some(RUN.parse().unwrap());
+    thread.provider.other_threads.push(ThreadRecord {
+        driver: "claudeAgent".into(),
+        first_run: FIRST_RUN.parse().unwrap(),
+        created_at: 1,
+        updated_at: 2,
+        native_id: Some("native".into()),
+        status: "idle",
+        conversation_head: None,
+        background_tasks: Vec::new(),
+        opencode2: None,
+        native_title: None,
+        attachment_budget: Some((10, 1)),
+        native_updated_at: None,
+        context_usage: None,
+    });
+    thread
+}
+
+#[test]
+fn a_threads_private_state_is_laid_back_over_its_database_records() {
+    let original = rich_thread();
+    let state = ThreadState::json(&original);
+    // What `Thread::from_stored` gives: the database's row and none of the
+    // private state.
+    let mut restored = thread(
+        "t1",
+        json!({"row": {"id": "t1", "title": "One", "projectId": "p1"}}),
+    );
+    serde_json::from_str::<ThreadState>(&state)
+        .unwrap()
+        .install(&mut restored);
+
+    let typed = |thread: &Thread| {
+        let mut value = serde_json::to_value(thread).unwrap();
+        for key in [
+            "row",
+            "inherited_items",
+            "handoff_items",
+            "context_handoffs",
+        ] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        value
+    };
+    assert_eq!(typed(&restored), typed(&original));
+    // Row keys the database does not hold come back; projection records do not.
+    assert_eq!(restored.row["runExtras"], original.row["runExtras"]);
+    assert_eq!(restored.row["subagents"], original.row["subagents"]);
+    assert!(restored.row.get("nativeTurnItems").is_none());
+    assert!(restored.row.get("nodes").is_none());
+    assert!(restored.inherited_items.is_empty());
+    let provider = &restored.provider;
+    assert!(provider.fresh_session);
+    assert_eq!(provider.session_title.as_deref(), Some("One"));
+    assert_eq!(
+        provider.session_title_run,
+        original.provider.session_title_run
+    );
+    assert_eq!(provider.other_threads.len(), 1);
+    let other = &provider.other_threads[0];
+    assert_eq!(
+        (
+            other.driver.as_str(),
+            other.native_id.as_deref(),
+            other.status
+        ),
+        ("claudeAgent", Some("native"), "idle")
+    );
+    // Once a turn opened the fresh session, a switch back resumes the
+    // instance it left.
+    restored.provider.fresh_session = false;
+    assert_eq!(
+        restored.provider.resume_for("claudeAgent").as_deref(),
+        Some("native")
+    );
+}
+
+#[test]
+fn a_provider_turns_stream_moves_only_the_threads_sequence() {
+    let mut store = Store::default();
+    let mut recorder = Recorder::default();
+    let created = record(
+        1,
+        json!({"type": "ThreadCreated", "data": serde_json::to_value(thread("t1", json!({}))).unwrap()}),
+    );
+    store.apply_record(&created);
+    let item = record(
+        2,
+        json!({"type": "RunProvider", "data": {"run_id": RUN, "thread_id": "t1",
+            "event": {"type": "turn_item.delta", "itemId": "i1", "delta": "text"}}}),
+    );
+    let steer = record(
+        3,
+        json!({"type": "RunProvider", "data": {"run_id": RUN, "thread_id": "t1",
+            "event": {"type": "steer.updated", "messageId": "m1", "status": "completed"}}}),
+    );
+    let kinds = |updates: Vec<Update>| -> Vec<&'static str> {
+        updates
+            .into_iter()
+            .map(|update| match update {
+                Update::Thread {
+                    change: ThreadChange::Sequence,
+                    ..
+                } => "sequence",
+                Update::Thread {
+                    change: ThreadChange::State(_),
+                    ..
+                } => "state",
+                Update::Thread {
+                    change: ThreadChange::Deleted,
+                    ..
+                } => "deleted",
+                Update::Project { .. } => "project",
+            })
+            .collect()
+    };
+    // The first write of a thread in a process carries its state, whatever
+    // the commit.
+    store.apply_record(&item);
+    assert_eq!(kinds(recorder.updates(&item, &store)), ["state"]);
+    assert_eq!(kinds(recorder.updates(&item, &store)), ["sequence"]);
+    store.apply_record(&steer);
+    assert_eq!(kinds(recorder.updates(&steer, &store)), ["state"]);
+    let deleted = record(
+        4,
+        json!({"type": "ThreadDeleted", "data": {"thread_id": "t1"}}),
+    );
+    store.apply_record(&deleted);
+    assert_eq!(kinds(recorder.updates(&deleted, &store)), ["deleted"]);
+}
+
+/// A native subagent's progress patches its child thread's row with the
+/// child's whole turn items, messages and nodes each time
+/// (`native_subagents`). The private store keeps none of them, so it does
+/// not grow with the child's length.
+#[test]
+fn a_subagents_progress_does_not_grow_the_private_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let mut database = Database::open(&path).unwrap();
+    let mut store = Store::default();
+    let mut recorder = Recorder::default();
+    let child = "thread:subagent:child";
+    let created = record(
+        1,
+        json!({"type": "ThreadCreated", "data": serde_json::to_value(thread(child, json!({}))).unwrap()}),
+    );
+    store.apply_record(&created);
+    database.write(&recorder.updates(&created, &store)).unwrap();
+    let stored_bytes = |database: &Database| -> i64 {
+        database
+            .conn
+            .query_row(
+                "SELECT SUM(LENGTH(state_json)) FROM private_threads",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let mut items = Vec::new();
+    let mut sizes = Vec::new();
+    let mut patched = 0;
+    for n in 1..=200u64 {
+        items.push(json!({"id": format!("turn-item:{n}"), "ordinal": n, "type": "assistant_message", "text": "x".repeat(1000)}));
+        let messages: Vec<Value> = items
+            .iter()
+            .map(|item| json!({"id": item["id"], "text": item["text"]}))
+            .collect();
+        let patch = record(
+            n + 1,
+            json!({"type": "ThreadPatched", "data": {"thread_id": child, "patch": {"row": {
+                "nativeTurnItems": items, "nativeMessages": messages,
+                "nodes": [{"id": "node:root", "status": "running"}],
+                "updatedAt": format!("2026-01-01T00:00:{:02}.000Z", n % 60)
+            }}}}),
+        );
+        patched += serde_json::to_string(&patch).unwrap().len();
+        store.apply_record(&patch);
+        database.write(&recorder.updates(&patch, &store)).unwrap();
+        if n == 10 || n == 200 {
+            sizes.push(stored_bytes(&database));
+        }
+    }
+    // The patches themselves add up to tens of megabytes (the old journal
+    // kept them all); the private state is the same size after 10 as after 200.
+    assert!(patched > 20_000_000, "{patched}");
+    assert_eq!(sizes[0], sizes[1]);
+    assert!(sizes[1] < 2_000, "{sizes:?}");
+}
+
+#[test]
+fn a_store_from_a_newer_build_is_refused_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    Database::open(&path).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1))
+        .unwrap();
+    let error = PrivateStore::open(dir.path()).err().unwrap().to_string();
+    assert!(error.contains("newer"), "{error}");
+}
+
+#[test]
+fn a_journal_is_renamed_to_a_free_name_and_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PrivateStore::open(dir.path()).unwrap();
+    std::fs::write(dir.path().join(MIGRATED_LOG), "first").unwrap();
+    std::fs::write(dir.path().join(LEGACY_LOG), "second").unwrap();
+    store.retire_legacy().unwrap();
+    assert!(!dir.path().join(LEGACY_LOG).exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(MIGRATED_LOG)).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(format!("{MIGRATED_LOG}.1"))).unwrap(),
+        "second"
+    );
+}
