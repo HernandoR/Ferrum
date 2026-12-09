@@ -313,6 +313,8 @@ impl AppState {
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
         let scheduled_database = Arc::new(Mutex::new(scheduled_database));
         control.scheduled_database = Some(scheduled_database.clone());
+        // What the database refused of a migrating journal's import.
+        let mut refused = Vec::new();
         {
             let database = dir.join(crate::statev2::FILE_NAME);
             let read_error = |error: rusqlite::Error| {
@@ -383,23 +385,38 @@ impl AppState {
                         thread_ids: threads,
                         project_ids: projects,
                     };
-                    for event in projects
+                    for (kind, id) in projects
                         .into_iter()
-                        .map(|id| one(vec![], vec![id]))
-                        .chain(threads.into_iter().map(|id| one(vec![id], vec![])))
+                        .map(|id| ("project", id))
+                        .chain(threads.into_iter().map(|id| ("thread", id)))
                     {
-                        if let Err(error) = control.commit(event.clone()).await {
-                            tracing::error!(%error, ?event, "could not import into the shared orchestration database");
+                        let event = match kind {
+                            "project" => one(vec![], vec![id.clone()]),
+                            _ => one(vec![id.clone()], vec![]),
+                        };
+                        if let Err(error) = control.commit(event).await {
+                            tracing::error!(error = %format!("{error:#}"), kind, id, "could not import into the shared orchestration database");
+                            refused.push(format!("{kind} {id}"));
                         }
                     }
                 }
             }
         }
         // A migrated journal: the private store now holds its state, and
-        // later commits go there.
-        let published = {
+        // later commits go there. One the database refused part of stays
+        // the home's journal, so the next start-up imports the rest; the
+        // private store, which reads threads from the database, would drop
+        // what it refused.
+        let published = if refused.is_empty() {
             let store = control.store.read().await;
             private_store.publish(&store)?
+        } else {
+            tracing::error!(
+                refused = refused.join(", "),
+                journal = %dir.join(crate::private_store::LEGACY_LOG).display(),
+                "the shared orchestration database refused part of this home's journal; it stays the home's journal, and the next start-up imports what is missing again"
+            );
+            None
         };
         if let Some(log) = published {
             drop(std::mem::replace(control.log.get_mut(), Box::new(log)));

@@ -351,9 +351,12 @@ builds did, and appends to it until the private store is published:
    Rust then commits one `Event::Imported`. Its shared write puts each listed thread into
    the database whole: every record, with `thread.created` and its record events. Each
    listed project goes in with `project.created`. If the one transaction fails, Rust
-   imports one thread or project at a time and logs the ones the database refuses. The
-   import's line is appended to the journal, so a migration that stops after it finds the
-   journal current next time and imports nothing again.
+   imports one thread or project at a time and logs the ones the database refuses. If it
+   refuses any, the migration stops here: the journal stays the home's journal, no
+   private store is published, and the next start-up runs the migration again, importing
+   only what the database still lacks. The import's line is appended to the journal, so a
+   migration that stops after it finds the journal current next time and imports nothing
+   again.
 3. **Publish** (`PrivateStore::publish`). Rust writes the private state of every thread
    and project it committed to into a new `ferrum-private.sqlite`, built in
    `.ferrum-private-create-<pid>-XXXXXX/` beside its place and hard-linked into place, as
@@ -373,9 +376,10 @@ A parity fixture makes such a home with the current build: a fresh home started 
 `T3CODE_TEST_LEGACY_EVENT_LOG=1` keeps `events.jsonl` as those builds did and publishes no
 private store (`scripts/shared_store_parity.py`, scenario 4).
 
-A thread the database refused in step 2 exists only in the journal. The private store
-cannot rebuild it without its records, so it is no longer listed; it stays in
-`events.jsonl.migrated`, and the import's error names it.
+A thread the database refuses in step 2 keeps the home on its journal: the private store
+reads threads from the database, so publishing it would drop the thread. Each start-up
+replays the journal and retries the import, and its error names what was refused, until
+the database takes it.
 
 Every kind of home keeps working:
 

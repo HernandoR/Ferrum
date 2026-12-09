@@ -381,3 +381,51 @@ async fn a_migration_that_stopped_part_way_runs_again_or_finishes() {
     assert!(migrated.exists());
     assert_eq!(count(&db, CREATED), 1);
 }
+
+#[tokio::test]
+async fn a_migration_the_database_refused_part_of_runs_again() {
+    let (_home, paths) = home();
+    let mut history = private_history();
+    history.push(event("ThreadCreated", thread("t2")));
+    legacy_journal(&paths, &history);
+    let db = paths.state_dir.join("statev2.sqlite");
+    let journal = paths.state_dir.join("events.jsonl");
+    // The database refuses one thread's import.
+    t3code_server::statev2::open(&paths.state_dir)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_t2 BEFORE INSERT ON orchestration_v2_projection_threads
+             WHEN NEW.thread_id = 't2' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    {
+        let state = open(&paths).await;
+        assert_private_history(&state);
+        state.flush_log().await.unwrap();
+    }
+    assert_eq!(count(&db, CREATED), 1);
+    assert!(journal.exists(), "the journal stays the home's journal");
+    assert!(!private(&paths).exists());
+
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_t2")
+        .unwrap();
+    {
+        let state = open(&paths).await;
+        assert!(state.store_now().threads.contains_key("t2"));
+        state.flush_log().await.unwrap();
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM orchestration_events WHERE event_type = 'thread.created'"
+        ),
+        2
+    );
+    assert!(!journal.exists());
+    assert!(private(&paths).exists());
+    let state = open(&paths).await;
+    assert_private_history(&state);
+    assert!(state.store_now().threads.contains_key("t2"));
+}
