@@ -455,7 +455,7 @@ minus every field that holds projection records. `state_json` is
 | Scalar fields (title, status, unread, tags, cwd and others) and checkpoints | The typed values Rust's commands compare against, kept exactly. They are small. |
 | Link and secret cards, context transfers | What answering a card and a resume fallback read. |
 | Row keys outside `OrchestrationV2AppThread` | `runExtras`, app-owned `subagents` and `appTurnItems`, which delegation and the restart reconcile read and change. |
-| Provider: `fresh_session`, the Claude session title, the provider threads the thread left | What `thread_projection::stored_provider` cannot read from the provider records. |
+| Provider: `fresh_session`, the Claude session title, the provider threads the thread left, and whether a native thread is resumed at all | What `thread_projection::stored_provider` cannot read from the provider records. A turn's end that breaks its native thread clears it, but the provider thread record keeps its strong `nativeThreadRef`, so the private store's "none" wins over it. |
 
 Left out, because `statev2.sqlite` holds them as records and `Thread::from_stored` reads
 them from there: the row's `OrchestrationV2AppThread` fields; a native subagent's child

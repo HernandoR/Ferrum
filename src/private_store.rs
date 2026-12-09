@@ -226,11 +226,19 @@ impl<'a> ThreadState<'a> {
 
 /// What a thread's provider state holds that its records in `statev2.sqlite`
 /// do not tell (`thread_projection::stored_provider` reads the rest): a fresh
-/// context's pending new session, the Claude session's title, and the
-/// provider threads of the instances the thread left, which a switch back
-/// resumes.
+/// context's pending new session, the Claude session's title, the provider
+/// threads of the instances the thread left, which a switch back resumes, and
+/// the native thread the next turn resumes, which the records keep after a
+/// turn's end broke it.
 #[derive(Default, Serialize, Deserialize)]
 struct ProviderPrivate {
+    /// `None` when the row predates it; `Some(None)` when there is none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    native_thread: Option<Option<NativeRef>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fresh_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +252,10 @@ struct ProviderPrivate {
 impl ProviderPrivate {
     fn of(provider: &crate::provider_state::ProviderState) -> Self {
         Self {
+            native_thread: Some(provider.native_thread.as_ref().map(|native| NativeRef {
+                driver: native.driver.clone(),
+                id: native.id.clone(),
+            })),
             fresh_session: provider.fresh_session,
             session_title: provider.session_title.clone(),
             session_title_run: provider.session_title_run,
@@ -252,6 +264,20 @@ impl ProviderPrivate {
     }
 
     fn install(self, provider: &mut crate::provider_state::ProviderState) {
+        // A turn's end that broke the native thread leaves the records'
+        // strong reference to it: the private state's `None` wins. Otherwise
+        // the records' reference, which a commit lost after this row cannot
+        // make older, wins over this one.
+        match self.native_thread {
+            Some(None) => provider.native_thread = None,
+            Some(Some(native)) if provider.native_thread.is_none() => {
+                provider.native_thread = Some(crate::provider_state::NativeThread {
+                    driver: native.driver,
+                    id: native.id,
+                });
+            }
+            _ => {}
+        }
         provider.fresh_session = self.fresh_session;
         provider.session_title = self.session_title;
         provider.session_title_run = self.session_title_run;
@@ -263,6 +289,21 @@ impl ProviderPrivate {
                 .collect();
         }
     }
+}
+
+/// A field present in the JSON, `null` included.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+struct NativeRef {
+    driver: String,
+    id: String,
 }
 
 /// A provider thread the thread left: what resuming it takes.
@@ -395,14 +436,18 @@ impl Recorder {
     /// Whether `event` may change a thread's private state. A provider
     /// turn's stream (its items, deltas, usage and requests) changes only
     /// its projection, which `statev2.sqlite` holds, and the provider records
-    /// read from there.
+    /// read from there. A turn's end can give up its native thread, and a
+    /// dispatched command's record changes nothing.
     fn changes_state(event: &Event) -> bool {
         use crate::workspace::ProviderEvent;
         match event {
             Event::RunProvider { event, .. } => matches!(
                 event,
-                ProviderEvent::ProviderThread { .. } | ProviderEvent::SteerUpdated { .. }
+                ProviderEvent::ProviderThread { .. }
+                    | ProviderEvent::SteerUpdated { .. }
+                    | ProviderEvent::TurnTerminal { .. }
             ),
+            Event::CommandDispatched { .. } => false,
             _ => true,
         }
     }

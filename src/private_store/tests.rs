@@ -422,3 +422,42 @@ fn a_row_behind_the_database_agrees_only_with_records_that_match_it() {
     renamed.title = "Two".into();
     assert!(!agrees(&renamed), "the thread was renamed");
 }
+
+#[test]
+fn a_native_thread_a_turns_end_broke_is_not_resumed_after_a_restart() {
+    let mut store = Store::default();
+    let mut recorder = Recorder::default();
+    let created = record(
+        1,
+        json!({"type": "ThreadCreated", "data": serde_json::to_value(thread("t1", json!({}))).unwrap()}),
+    );
+    store.apply_record(&created);
+    recorder.updates(&created, &store);
+    let native = crate::provider_state::NativeThread {
+        driver: "codex".into(),
+        id: "native-1".into(),
+    };
+    store.threads.get_mut("t1").unwrap().provider.native_thread = Some(native.clone());
+    let terminal = record(
+        2,
+        json!({"type": "RunProvider", "data": {"run_id": RUN, "thread_id": "t1",
+            "event": {"type": "turn.terminal", "status": "failed",
+                "threadDisposition": "broken", "driver": "codex"}}}),
+    );
+    store.apply_record(&terminal);
+    assert!(store.threads["t1"].provider.native_thread.is_none());
+    let state = match &recorder.updates(&terminal, &store)[..] {
+        [Update::Thread {
+            change: ThreadChange::State(state),
+            ..
+        }] => state.clone(),
+        other => panic!("{other:?}"),
+    };
+    // The provider records still hold the native thread's strong reference.
+    let mut restored = thread("t1", json!({}));
+    restored.provider.native_thread = Some(native);
+    serde_json::from_str::<ThreadState>(&state)
+        .unwrap()
+        .install(&mut restored);
+    assert_eq!(restored.provider.resume_for("codex"), None);
+}
