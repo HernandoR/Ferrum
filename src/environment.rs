@@ -9,8 +9,9 @@ use std::collections::HashMap;
 /// `/.well-known/t3/environment`. `platform` is the workspace host's (os, arch,
 /// machine kind) in the client's vocabulary, with no `machine` key when the
 /// kind is unknown; `desktop_managed` marks a desktop-owned server.
-/// The reference's migration head, as its descriptor reports it. The native
-/// build checks it against the pinned ledger (`statev2::supported_head`).
+/// The newest migration head this server opens, reported where the reference
+/// reports its own head: the pinned reference's head or a later migration this
+/// server accepts. The native build checks it against `statev2::supported_head`.
 pub const DATABASE_MIGRATION: i64 = 121;
 
 pub fn descriptor(
@@ -215,7 +216,7 @@ pub(crate) fn project_identities(projects: &Value) -> String {
 #[cfg(all(test, feature = "native"))]
 mod migration_tests {
     #[test]
-    fn the_descriptor_reports_the_pinned_migration_head() {
+    fn the_descriptor_reports_the_newest_supported_migration_head() {
         assert_eq!(super::DATABASE_MIGRATION, crate::statev2::supported_head());
     }
 

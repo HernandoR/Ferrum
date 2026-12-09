@@ -5,9 +5,10 @@
 //! This module opens the database the way the reference's
 //! `persistence/Sqlite.ts` does, and guards it:
 //!
-//! - It never migrates. A database whose migration ledger is not exactly the
-//!   pinned reference's (`reference_schema.sql`) is refused with a message
-//!   that says which server can open it, and is left untouched.
+//! - It never migrates. A database whose migration ledger is not the pinned
+//!   reference's (`reference_schema.sql`), optionally continued by the later
+//!   migrations this server accepts ([`LATER_MIGRATIONS`]), is refused with a
+//!   message that says which server can open it, and is left untouched.
 //! - A missing database is created with exactly the reference's schema at
 //!   the pinned migration head, built beside it and published only when
 //!   complete, as the reference publishes its V1 import.
@@ -40,7 +41,7 @@ const THREAD_PROJECTIONS: &str = "thread-projections";
 /// Why the database cannot be used. Each says what to do; none changes it.
 #[derive(Debug)]
 pub enum OpenError {
-    /// The ledger is below the pinned head: an older reference wrote it.
+    /// The ledger is below the pinned reference's head: an older reference wrote it.
     Older {
         path: PathBuf,
         recorded: i64,
@@ -65,8 +66,8 @@ impl std::fmt::Display for OpenError {
         match self {
             OpenError::Older { path, recorded, supported } => write!(
                 f,
-                "The T3 Code database at {} is at migration {recorded}, older than the {supported} this server supports. \
-                 This server never migrates the database: start the T3 Code server version that matches migration {supported} once to upgrade it, then start this server again. The database was not changed.",
+                "The T3 Code database at {} is at migration {recorded}, older than {supported}, the oldest migration this server opens. \
+                 This server never migrates the database: start a T3 Code server version that migrates it to {supported} or later once to upgrade it, then start this server again. The database was not changed.",
                 path.display()
             ),
             OpenError::Newer { path, recorded, supported } => write!(
@@ -95,8 +96,25 @@ impl std::fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
+/// Migrations that T3 Code servers newer than the pinned reference record after its head.
+/// This server opens a database whose ledger ends at any of them, but never records them
+/// itself: a database it creates ends at the reference's head, and a newer T3 Code server
+/// migrates it as usual. Each one only adds to the schema, and nothing this server reads or
+/// writes depends on what it adds:
+/// - `PeerLinkReachabilityErrors` only clears stored "did not answer" `last_error` values in
+///   `peer_environment_links`.
+/// - `AgentFeedbackErrorCode` adds the nullable `agent_feedback.error_code` and the index
+///   `agent_feedback_problem_idx`. This server names the `agent_feedback` columns it writes, so
+///   it leaves `error_code` NULL, in a database that has the column or not.
+///
+/// Remove an entry when the pinned reference records it (a test fails until then).
+const LATER_MIGRATIONS: [(i64, &str); 2] = [
+    (120, "PeerLinkReachabilityErrors"),
+    (121, "AgentFeedbackErrorCode"),
+];
+
 /// The migrations the pinned reference records, in order.
-pub fn supported_migrations() -> Vec<(i64, String)> {
+fn reference_migrations() -> Vec<(i64, String)> {
     REFERENCE_SCHEMA
         .lines()
         .filter_map(|line| {
@@ -108,20 +126,39 @@ pub fn supported_migrations() -> Vec<(i64, String)> {
         .collect()
 }
 
-/// The pinned migration head (`databaseMigration`).
-pub fn supported_head() -> i64 {
-    supported_migrations()
-        .last()
-        .map(|(id, _)| *id)
-        .unwrap_or(0)
+/// The pinned reference's ledger followed by [`LATER_MIGRATIONS`].
+pub fn supported_migrations() -> Vec<(i64, String)> {
+    let mut migrations = reference_migrations();
+    migrations.extend(
+        LATER_MIGRATIONS
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_string())),
+    );
+    migrations
 }
 
-/// Checks a recorded ledger against the pinned one.
+fn head(migrations: &[(i64, String)]) -> i64 {
+    migrations.last().map(|(id, _)| *id).unwrap_or(0)
+}
+
+/// The pinned reference's head: the oldest head this server opens, and the one it creates.
+fn reference_head() -> i64 {
+    head(&reference_migrations())
+}
+
+/// The newest head this server opens (`databaseMigration`).
+pub fn supported_head() -> i64 {
+    head(&supported_migrations())
+}
+
+/// Checks a recorded ledger against the supported one: it must hold the supported migrations
+/// up to its head, which is the reference's head or one of the later migrations.
 fn check_ledger(path: &Path, recorded: &[(i64, String)]) -> Result<(), OpenError> {
     let supported = supported_migrations();
-    let head = supported_head();
+    let newest = supported_head();
+    let oldest = reference_head();
     let recorded_head = recorded.iter().map(|(id, _)| *id).max().unwrap_or(0);
-    if recorded_head > head
+    if recorded_head > newest
         || recorded
             .iter()
             .any(|(id, _)| !supported.iter().any(|(s, _)| s == id))
@@ -129,18 +166,19 @@ fn check_ledger(path: &Path, recorded: &[(i64, String)]) -> Result<(), OpenError
         return Err(OpenError::Newer {
             path: path.to_path_buf(),
             recorded: recorded_head,
-            supported: head,
+            supported: newest,
         });
     }
-    if recorded_head < head {
+    if recorded_head < oldest {
         return Err(OpenError::Older {
             path: path.to_path_buf(),
             recorded: recorded_head,
-            supported: head,
+            supported: oldest,
         });
     }
     let mismatched: Vec<String> = supported
         .iter()
+        .filter(|(id, _)| *id <= recorded_head)
         .filter(|(id, name)| !recorded.iter().any(|(r, n)| r == id && n == name))
         .map(|(id, name)| {
             let found = recorded
@@ -293,8 +331,8 @@ fn iso_now() -> String {
 }
 
 /// Opens `statev2.sqlite` in `state_dir` for reading and writing, creating it
-/// when the home has none. Refuses (without writing) a database at any other
-/// migration head.
+/// at the pinned reference's head when the home has none. Refuses (without
+/// writing) a database at a migration head it does not support.
 pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
     let path = state_dir.join(FILE_NAME);
     if !path.exists() {
@@ -570,11 +608,64 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_ledger_ends_at_121() {
-        let migrations = supported_migrations();
-        assert_eq!(migrations.len(), 121);
-        assert_eq!(migrations[0], (1, "OrchestrationEvents".to_string()));
-        assert_eq!(supported_head(), 121);
+    fn the_later_migrations_continue_the_reference_ledger() {
+        let reference = reference_migrations();
+        assert_eq!(reference[0], (1, "OrchestrationEvents".to_string()));
+        let ids: Vec<i64> = supported_migrations().iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, (1..=supported_head()).collect::<Vec<_>>());
+        assert_eq!(ids.len(), reference.len() + LATER_MIGRATIONS.len());
+        assert!(
+            LATER_MIGRATIONS
+                .iter()
+                .all(|(id, name)| !reference.iter().any(|(r, n)| r == id || n == name)),
+            "the pinned reference records a later migration; remove it from LATER_MIGRATIONS"
+        );
+    }
+
+    /// What each of [`LATER_MIGRATIONS`] changes. 121's statements turn the pinned reference's
+    /// schema into, object for object, the one T3 Code creates at 121; 120 changes rows only.
+    fn later_migration(id: i64) -> &'static str {
+        match id {
+            120 => "UPDATE peer_environment_links SET last_error = NULL WHERE last_error LIKE '%did not answer%';",
+            121 => "ALTER TABLE agent_feedback ADD COLUMN error_code TEXT;
+                    CREATE INDEX agent_feedback_problem_idx ON agent_feedback(subject, created_at);",
+            _ => panic!("no schema change for migration {id}"),
+        }
+    }
+
+    fn ledger_head(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT MAX(migration_id) FROM effect_sql_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn opens_the_reference_head_and_each_later_migration_without_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = open(home.path()).unwrap();
+        assert_eq!(ledger_head(&conn), reference_head());
+        drop(conn);
+        for (id, name) in LATER_MIGRATIONS {
+            let conn = open(home.path()).unwrap();
+            conn.execute_batch(later_migration(id)).unwrap();
+            conn.execute(
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?1, ?2)",
+                rusqlite::params![id, name],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            drop(conn);
+            let path = home.path().join(FILE_NAME);
+            let ledger = recorded_migrations(&path).unwrap();
+            let conn = open(home.path()).unwrap();
+            assert_eq!(ledger_head(&conn), id);
+            assert_eq!(recorded_migrations(&path).unwrap(), ledger);
+        }
+        assert_eq!(ledger_head(&open(home.path()).unwrap()), supported_head());
     }
 
     #[test]
@@ -628,8 +719,13 @@ mod tests {
     fn refuses_other_migration_heads_without_writing() {
         for (statement, expected) in [
             (
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 121",
+                "DELETE FROM effect_sql_migrations WHERE migration_id = 119",
                 "older",
+            ),
+            (
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+                   (120, 'PeerLinkReachabilityErrors'), (121, 'AgentFeedbackErrorCode'), (122, 'Future')",
+                "newer",
             ),
             (
                 "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (122, 'Future')",
@@ -637,6 +733,14 @@ mod tests {
             ),
             (
                 "UPDATE effect_sql_migrations SET name = 'Other' WHERE migration_id = 60",
+                "does not recognise",
+            ),
+            (
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (120, 'Other')",
+                "does not recognise",
+            ),
+            (
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (121, 'AgentFeedbackErrorCode')",
                 "does not recognise",
             ),
         ] {
