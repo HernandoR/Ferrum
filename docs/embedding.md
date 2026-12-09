@@ -78,7 +78,7 @@ pub trait EventLog {
     fn append(&mut self, record: &ServerEvent) -> anyhow::Result<()>;
     // Optional: a log that keeps state rather than records.
     fn applied(&mut self, record: &ServerEvent, store: &Store) {}
-    fn flush(&mut self) -> anyhow::Result<()> { Ok(()) }
+    fn flush(&mut self) -> FlushWait { Box::new(|| Ok(())) }
 }
 ```
 
@@ -93,7 +93,9 @@ restarted plane resume the turn without losing or repeating output.
 implements only `load` and `append`. The native server's log
 (`private_store::PrivateLog`) uses `applied` and `flush` instead: it keeps
 each thread's private state beside the shared database rather than every
-record (docs/shared-store.md, 2.5).
+record (docs/shared-store.md, 2.5). `flush` returns a closure that blocks
+until the log is on disk; `ControlState::flush_log` runs it on a blocking
+thread, without the log locked, and returns its error.
 
 ### Settings and provider turns
 

@@ -647,9 +647,14 @@ impl ControlState {
         })
     }
 
-    /// Waits until the log holds every commit so far on disk.
+    /// Waits until the log holds every commit so far on disk, and reports
+    /// a write that failed since the last flush.
     pub async fn flush_log(&self) -> anyhow::Result<()> {
-        self.log.lock().await.flush()
+        let wait = self.log.lock().await.flush();
+        #[cfg(feature = "native")]
+        return tokio::task::spawn_blocking(wait).await?;
+        #[cfg(not(feature = "native"))]
+        wait()
     }
 
     /// The rest of a commit, with the store and the event counter held:

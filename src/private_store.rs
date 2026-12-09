@@ -35,7 +35,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub const FILE_NAME: &str = "ferrum-private.sqlite";
@@ -46,6 +46,10 @@ const MIGRATED_LOG: &str = "events.jsonl.migrated";
 /// journal as builds before the private store did and never publishes one,
 /// so a test can make a home from before it.
 const LEGACY_LOG_ENV: &str = "T3CODE_TEST_LEGACY_EVENT_LOG";
+
+/// Where [`PrivateStore::create`] builds a store before publishing it:
+/// `<prefix><pid>-<random>`.
+const STAGED_PREFIX: &str = ".ferrum-private-create-";
 
 /// `PRAGMA user_version` of the schema below. A later version adds its
 /// changes as a step from the one before, in [`Database::migrate`].
@@ -149,8 +153,8 @@ impl<'a> ThreadState<'a> {
         }
     }
 
-    fn json(thread: &Thread) -> String {
-        serde_json::to_string(&ThreadState::of(thread)).expect("a thread's state serializes")
+    fn json(thread: &Thread) -> serde_json::Result<String> {
+        serde_json::to_string(&ThreadState::of(thread))
     }
 
     /// Whether this state agrees with `thread`, read from `statev2.sqlite`,
@@ -460,8 +464,22 @@ impl Recorder {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         let change = if state || lost || !self.written.contains(id) {
-            self.written.insert(id.to_owned());
-            ThreadChange::State(ThreadState::json(thread))
+            match ThreadState::json(thread) {
+                Ok(state) => {
+                    self.written.insert(id.to_owned());
+                    ThreadChange::State(state)
+                }
+                // The database holds the commit already. The row stays
+                // behind it, and the thread's next commit tries again.
+                Err(error) => {
+                    tracing::error!(%error, thread_id = id, "could not serialize a thread's private state");
+                    self.lost
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.to_owned());
+                    return None;
+                }
+            }
         } else {
             ThreadChange::Sequence
         };
@@ -601,8 +619,8 @@ impl Database {
 
 /// The native server's [`EventLog`]: it keeps each thread's private state
 /// rather than a record of every commit. A commit works out what it changes
-/// with the store held and hands it to a writer thread, which writes it in
-/// commit order, so no disk I/O happens while the store is locked.
+/// with the store held and hands it to a writer thread, which writes it, so
+/// no disk I/O happens while the store is locked.
 pub struct PrivateLog {
     recorder: Recorder,
     writer: Writer,
@@ -632,146 +650,211 @@ impl EventLog for PrivateLog {
     fn applied(&mut self, record: &ServerEvent, store: &Store) {
         let updates = self.recorder.updates(record, store);
         if !updates.is_empty() {
-            self.writer.send(Batch::Updates(updates));
+            self.writer.send(updates);
         }
     }
 
-    fn flush(&mut self) -> anyhow::Result<()> {
-        let (done, wait) = mpsc::sync_channel(1);
-        self.writer.send(Batch::Flush(done));
-        wait.recv()
-            .map_err(|_| anyhow::anyhow!("the private store's writer stopped"))
+    fn flush(&mut self) -> crate::event_log::FlushWait {
+        let shared = self.writer.shared.clone();
+        let sent = shared.lock().sent;
+        Box::new(move || shared.wait_written(sent))
     }
 }
 
-/// What a commit hands the writer thread.
-enum Batch {
-    Updates(Vec<Update>),
-    /// Answered once everything sent before it is written.
-    Flush(mpsc::SyncSender<()>),
+/// What commits handed the writer thread and it has not written yet, kept
+/// as one update per thread and project: however far the writer falls
+/// behind, it holds a row per thread, not a state per commit.
+#[derive(Default)]
+struct Queue {
+    pending: indexmap::IndexMap<(bool, String), Update>,
+    /// How many batches commits handed over, and how many of those the
+    /// writer wrote or failed to write.
+    sent: u64,
+    done: u64,
+    /// The first write that failed since a flush last reported one.
+    failure: Option<String>,
+    closing: bool,
+    /// The writer thread ended; nothing handed over since is written.
+    stopped: bool,
 }
 
-/// The private store's writer thread. Dropping it waits for what was sent.
-struct Writer {
-    sender: Option<mpsc::Sender<Batch>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Writer {
-    fn spawn(database: Database, lost: Lost) -> anyhow::Result<Self> {
-        let (sender, receiver) = mpsc::channel();
-        let drain = Drain {
-            database,
-            lost,
-            held: HashSet::new(),
-        };
-        let thread = std::thread::Builder::new()
-            .name("private-store".into())
-            .spawn(move || drain.run(receiver))?;
-        Ok(Self {
-            sender: Some(sender),
-            thread: Some(thread),
-        })
-    }
-
-    fn send(&self, batch: Batch) {
-        if let Some(sender) = &self.sender {
-            if sender.send(batch).is_err() {
-                tracing::error!(
-                    "the private store's writer stopped; commits are not kept beside the database"
-                );
+impl Queue {
+    /// Merges `update` into what is pending: the latest sequence, with the
+    /// latest state or deletion.
+    fn merge(&mut self, update: Update) {
+        match update {
+            Update::Thread {
+                id,
+                sequence,
+                change,
+            } => match self.pending.get_mut(&(true, id.clone())) {
+                Some(Update::Thread {
+                    sequence: last,
+                    change: last_change,
+                    ..
+                }) => {
+                    *last = sequence;
+                    if !matches!(change, ThreadChange::Sequence) {
+                        *last_change = change;
+                    }
+                }
+                _ => {
+                    self.pending.insert(
+                        (true, id.clone()),
+                        Update::Thread {
+                            id,
+                            sequence,
+                            change,
+                        },
+                    );
+                }
+            },
+            Update::Project { id, sequence } => {
+                self.pending
+                    .insert((false, id.clone()), Update::Project { id, sequence });
             }
         }
     }
 }
 
+/// The queue the commits and the writer thread share.
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    /// Signalled when work is pending or the writer should stop.
+    work: std::sync::Condvar,
+    /// Signalled when the writer finished a batch or stopped.
+    written: std::sync::Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Blocks until the writer has written the first `sent` batches, and
+    /// reports a write that failed since the last report.
+    fn wait_written(&self, sent: u64) -> anyhow::Result<()> {
+        let mut queue = self.lock();
+        while queue.done < sent && !queue.stopped {
+            queue = self.written.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        if queue.done < sent {
+            anyhow::bail!("the private store's writer stopped; recent commits are not kept beside the database");
+        }
+        match queue.failure.take() {
+            Some(error) => anyhow::bail!("could not write commits to the private store: {error}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The private store's writer thread. Dropping it waits for what was sent.
+struct Writer {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    fn spawn(database: Database, lost: Lost) -> anyhow::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let drain = Drain {
+            database,
+            lost,
+            held: HashSet::new(),
+        };
+        let queue = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("private-store".into())
+            .spawn(move || drain.run(&queue))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, updates: Vec<Update>) {
+        let mut queue = self.shared.lock();
+        // Counted even when the writer stopped, so the next flush reports
+        // the batch unwritten; the stop itself was logged once.
+        queue.sent += 1;
+        if queue.stopped {
+            return;
+        }
+        for update in updates {
+            queue.merge(update);
+        }
+        self.shared.work.notify_one();
+    }
+}
+
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.sender.take();
+        self.shared.lock().closing = true;
+        self.shared.work.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-/// How many updates the writer puts in one transaction at most.
-const BATCH_UPDATES: usize = 4096;
+/// Marks the queue stopped when the writer thread ends, a panic included,
+/// so flushes report it rather than wait for ever.
+struct Stopped<'a>(&'a Shared);
 
-/// The writer thread's side: it writes what commits sent, a batch per
-/// transaction, as fast as the disk allows.
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock();
+        if std::thread::panicking() || !queue.pending.is_empty() {
+            tracing::error!(
+                "the private store's writer stopped; commits from now on are not kept beside the database, and a restart rebuilds the threads they changed from the database"
+            );
+        }
+        queue.stopped = true;
+        self.0.written.notify_all();
+    }
+}
+
+/// The writer thread's side: it writes what commits sent, all that is
+/// pending in one transaction, as fast as the disk allows.
 struct Drain {
     database: Database,
     lost: Lost,
     /// Threads whose state failed to write: their row keeps its sequence
-    /// until their state is written again, so a restart never lays an older
-    /// state over newer records.
+    /// until their state is written again, so the row stays behind the
+    /// database and a restart compares it with the records.
     held: HashSet<String>,
 }
 
 impl Drain {
-    fn run(mut self, receiver: mpsc::Receiver<Batch>) {
-        while let Ok(first) = receiver.recv() {
-            let mut updates = Vec::new();
-            let mut flushes = Vec::new();
-            let mut next = Some(first);
-            while let Some(batch) = next {
-                match batch {
-                    Batch::Updates(more) => updates.extend(more),
-                    Batch::Flush(done) => flushes.push(done),
+    fn run(mut self, shared: &Shared) {
+        let _stopped = Stopped(shared);
+        loop {
+            let (updates, sent) = {
+                let mut queue = shared.lock();
+                while queue.pending.is_empty() && !queue.closing {
+                    queue = shared.work.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
-                next = (updates.len() < BATCH_UPDATES)
-                    .then(|| receiver.try_recv().ok())
-                    .flatten();
+                if queue.pending.is_empty() {
+                    return;
+                }
+                (
+                    std::mem::take(&mut queue.pending).into_values().collect(),
+                    queue.sent,
+                )
+            };
+            let result = self.write(updates);
+            let mut queue = shared.lock();
+            queue.done = sent;
+            if let Err(error) = result {
+                queue.failure.get_or_insert(error);
             }
-            self.write(updates);
-            for done in flushes {
-                let _ = done.send(());
-            }
+            shared.written.notify_all();
         }
     }
 
-    /// `updates` with each thread's and project's in one: the latest sequence,
-    /// with the latest state or deletion among them.
-    fn coalesce(updates: Vec<Update>) -> Vec<Update> {
-        let mut latest: indexmap::IndexMap<(bool, String), Update> = indexmap::IndexMap::new();
-        for update in updates {
-            match update {
-                Update::Thread {
-                    id,
-                    sequence,
-                    change,
-                } => match latest.get_mut(&(true, id.clone())) {
-                    Some(Update::Thread {
-                        sequence: last,
-                        change: last_change,
-                        ..
-                    }) => {
-                        *last = sequence;
-                        if !matches!(change, ThreadChange::Sequence) {
-                            *last_change = change;
-                        }
-                    }
-                    _ => {
-                        latest.insert(
-                            (true, id.clone()),
-                            Update::Thread {
-                                id,
-                                sequence,
-                                change,
-                            },
-                        );
-                    }
-                },
-                Update::Project { id, sequence } => {
-                    latest.insert((false, id.clone()), Update::Project { id, sequence });
-                }
-            }
-        }
-        latest.into_values().collect()
-    }
-
-    fn write(&mut self, updates: Vec<Update>) {
-        let updates: Vec<Update> = Self::coalesce(updates)
+    fn write(&mut self, updates: Vec<Update>) -> Result<(), String> {
+        let updates: Vec<Update> = updates
             .into_iter()
             .filter(|update| match update {
                 Update::Thread {
@@ -787,11 +870,11 @@ impl Drain {
             })
             .collect();
         if updates.is_empty() {
-            return;
+            return Ok(());
         }
         // The database already holds these commits; a private store that
-        // lags only rebuilds the threads from it at the next start-up.
-        if let Err(error) = self.database.write(&updates) {
+        // lags only compares the threads with it at the next start-up.
+        self.database.write(&updates).map_err(|error| {
             tracing::error!(%error, "could not write commits to the private store");
             let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
             for update in &updates {
@@ -800,7 +883,8 @@ impl Drain {
                     lost.insert(id.clone());
                 }
             }
-        }
+            error.to_string()
+        })
     }
 }
 
@@ -843,11 +927,18 @@ impl PrivateStore {
             dir: dir.to_path_buf(),
             mode: Mode::Ready,
         };
+        store.sweep_staged();
         if store.path().exists() {
             Database::open(&store.path())?;
             // A migration published the store and stopped before renaming
             // the journal, or an older build wrote a journal since: the
             // store is what this server reads.
+            if store.legacy().exists() {
+                tracing::warn!(
+                    journal = %store.legacy().display(),
+                    "a journal sits beside the private store: a migration stopped before renaming it, or an older build ran on this home since. This server does not read it; it is kept, renamed, and threads that build changed are read from the shared database"
+                );
+            }
             store.retire_legacy()?;
             return Ok(store);
         }
@@ -869,6 +960,33 @@ impl PrivateStore {
 
     fn path(&self) -> PathBuf {
         self.dir.join(FILE_NAME)
+    }
+
+    /// Removes what [`PrivateStore::create`] left staged when its process
+    /// died before publishing, unless that process is still running.
+    fn sweep_staged(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(STAGED_PREFIX))
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|pid| pid.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            if pid == i64::from(std::process::id())
+                || crate::server_runtime::is_process_alive(pid)
+            {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(%error, path = %entry.path().display(), "could not remove a staged private store");
+            }
+        }
     }
 
     fn legacy(&self) -> PathBuf {
@@ -991,7 +1109,7 @@ impl PrivateStore {
     /// that stops before this runs again from the journal.
     fn create(&self, updates: &[Update]) -> anyhow::Result<()> {
         let scratch = tempfile::Builder::new()
-            .prefix(&format!(".ferrum-private-create-{}-", std::process::id()))
+            .prefix(&format!("{STAGED_PREFIX}{}-", std::process::id()))
             .tempdir_in(&self.dir)?;
         let staged = scratch.path().join(FILE_NAME);
         {

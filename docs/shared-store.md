@@ -369,8 +369,8 @@ A crash at any step is safe. Before step 3, the home still has only its journal,
 next start-up runs the migration again: the replay finds the import's line, so nothing
 is imported twice. After step 3, the private store exists, and the next start-up reads
 it and only renames the journal. A journal that appears beside an existing private store
-(an older build ran on the home since) is renamed the same way and not read; threads it
-changed are read from the database (2.2).
+(an older build ran on the home since) is renamed the same way and not read, with a
+warning naming it; threads it changed are read from the database (2.2).
 
 A parity fixture makes such a home with the current build: a fresh home started with
 `T3CODE_TEST_LEGACY_EVENT_LOG=1` keeps `events.jsonl` as those builds did and publishes no
@@ -470,9 +470,11 @@ are read from `orchestration_command_receipts` at start-up. Stream positions are
 the native server's turns are its own children, so none survives a restart.
 
 **Writes.** After each commit is applied, `PrivateLog::applied` works out the rows it
-changes, with the store still held, and hands them to a writer thread in commit order. The
-thread writes them in one transaction per batch, so no disk I/O is done while the store
-is locked. A thread's `state_json` is written again only when the commit can change it. A
+changes, with the store still held, and merges them into the writer thread's queue, which
+keeps one pending row per thread and project: the latest sequence, with the latest state.
+The thread writes all that is pending in one transaction, so no disk I/O is done while the
+store is locked, and a writer that falls behind holds a row per thread, not a state per
+commit. A thread's `state_json` is written again only when the commit can change it. A
 provider turn's stream (items, deltas, usage, requests) moves only the row's `sequence`;
 its session report, steer updates and turn's end write the state. The first write of a
 thread in each process also carries its state. A crash can lose the rows the writer had
@@ -482,7 +484,12 @@ until their state is written again, which their next commit does, so the row sta
 and is compared the same way. Rows are replaced,
 not appended, so the store grows with the number of threads and the size of their typed
 state, not with their history. Stopping the server waits for the writer
-(`ControlState::flush_log`).
+(`ControlState::flush_log`, on a blocking thread). A flush reports a write that failed
+since the last flush, and a writer thread that stopped (it logs that once). Serializing a
+thread's state cannot panic the commit: a failure is logged, the row stays behind, and the
+thread's next commit writes its state again. A store that `create` staged and a crash left
+behind (`.ferrum-private-create-<pid>-*`) is removed at the next start-up unless its
+process is still running.
 
 **Why not keep the journal in SQLite.** A table of events with periodic snapshots would
 replay events again at start-up. It would also keep each event's provider items, which

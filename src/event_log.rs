@@ -20,11 +20,16 @@ pub trait EventLog {
     /// still held, for a log that keeps state rather than records. It must
     /// not wait for the disk: the store is locked meanwhile.
     fn applied(&mut self, _record: &ServerEvent, _store: &Store) {}
-    /// Waits until everything recorded so far is on disk.
-    fn flush(&mut self) -> anyhow::Result<()> {
-        Ok(())
+    /// What waits until everything recorded so far is on disk. It may block,
+    /// so the caller runs it off the async runtime, without the log held.
+    fn flush(&mut self) -> FlushWait {
+        Box::new(|| Ok(()))
     }
 }
+
+/// Blocks until what a log recorded before [`EventLog::flush`] is on disk,
+/// and reports a write that failed.
+pub type FlushWait = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 /// Decodes NDJSON log text, skipping lines that do not parse.
 pub fn parse_ndjson(contents: &str) -> Vec<ServerEvent> {

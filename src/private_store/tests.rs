@@ -81,7 +81,7 @@ fn rich_thread() -> Thread {
 #[test]
 fn a_threads_private_state_is_laid_back_over_its_database_records() {
     let original = rich_thread();
-    let state = ThreadState::json(&original);
+    let state = ThreadState::json(&original).unwrap();
     // What `Thread::from_stored` gives: the database's row and none of the
     // private state.
     let mut restored = thread(
@@ -308,7 +308,7 @@ fn a_failed_write_holds_the_threads_sequence_until_its_state_is_written_again() 
     };
     let mut commit = |drain: &mut Drain, record: ServerEvent| {
         store.apply_record(&record);
-        drain.write(recorder.updates(&record, &store));
+        let _ = drain.write(recorder.updates(&record, &store));
     };
     commit(
         &mut drain,
@@ -337,11 +337,13 @@ fn a_failed_write_holds_the_threads_sequence_until_its_state_is_written_again() 
         .unwrap();
     // A stream commit sent before the next commit saw the failure: the row
     // keeps the sequence of the state it holds.
-    drain.write(vec![Update::Thread {
-        id: "t1".into(),
-        sequence: 3,
-        change: ThreadChange::Sequence,
-    }]);
+    drain
+        .write(vec![Update::Thread {
+            id: "t1".into(),
+            sequence: 3,
+            change: ThreadChange::Sequence,
+        }])
+        .unwrap();
     let (sequence, state) = row(&drain);
     assert_eq!(sequence, 1);
     assert!(state.contains("\"title\":\"One\""), "{state}");
@@ -366,7 +368,8 @@ fn a_batch_keeps_each_threads_latest_sequence_and_state() {
         sequence,
         change,
     };
-    let batch = Drain::coalesce(vec![
+    let mut queue = Queue::default();
+    for update in [
         update("a", 1, ThreadChange::State("a1".into())),
         update("b", 2, ThreadChange::Sequence),
         update("a", 3, ThreadChange::Sequence),
@@ -376,9 +379,12 @@ fn a_batch_keeps_each_threads_latest_sequence_and_state() {
         },
         update("b", 5, ThreadChange::Deleted),
         update("a", 6, ThreadChange::Sequence),
-    ]);
-    let summary: Vec<String> = batch
-        .iter()
+    ] {
+        queue.merge(update);
+    }
+    let summary: Vec<String> = queue
+        .pending
+        .values()
         .map(|update| match update {
             Update::Thread {
                 id,
@@ -395,7 +401,7 @@ fn a_batch_keeps_each_threads_latest_sequence_and_state() {
 fn a_row_behind_the_database_agrees_only_with_records_that_match_it() {
     let mut ours = rich_thread();
     ours.runs[0].status = "running".into();
-    let state = ThreadState::json(&ours);
+    let state = ThreadState::json(&ours).unwrap();
     let agrees = |records: &Thread| {
         serde_json::from_str::<ThreadState>(&state)
             .unwrap()
@@ -460,4 +466,59 @@ fn a_native_thread_a_turns_end_broke_is_not_resumed_after_a_restart() {
         .unwrap()
         .install(&mut restored);
     assert_eq!(restored.provider.resume_for("codex"), None);
+}
+
+fn created(id: &str) -> Vec<Update> {
+    vec![Update::Thread {
+        id: id.into(),
+        sequence: 1,
+        change: ThreadChange::State(ThreadState::json(&thread(id, json!({}))).unwrap()),
+    }]
+}
+
+#[test]
+fn a_flush_reports_a_write_that_failed_and_then_the_writes_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(&dir.path().join(FILE_NAME)).unwrap();
+    database.conn.execute_batch("PRAGMA query_only = 1").unwrap();
+    let mut log = PrivateLog {
+        recorder: Recorder::default(),
+        writer: Writer::spawn(database, Lost::default()).unwrap(),
+    };
+    log.writer.send(created("t1"));
+    let error = (log.flush())().unwrap_err().to_string();
+    assert!(error.contains("could not write"), "{error}");
+    // Reported once: a flush with nothing failed since is fine.
+    (log.flush())().unwrap();
+}
+
+#[test]
+fn a_flush_reports_a_writer_that_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = PrivateLog::open(&dir.path().join(FILE_NAME)).unwrap();
+    // As a panic on the writer thread leaves it.
+    let thread = log.writer.thread.take().unwrap();
+    log.writer.shared.lock().closing = true;
+    log.writer.shared.work.notify_one();
+    thread.join().unwrap();
+    assert!(log.writer.shared.lock().stopped);
+    log.writer.send(created("t1"));
+    let error = (log.flush())().unwrap_err().to_string();
+    assert!(error.contains("stopped"), "{error}");
+}
+
+#[test]
+fn a_store_staged_by_a_process_that_died_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = |pid: i64| dir.path().join(format!("{STAGED_PREFIX}{pid}-abc123"));
+    // No process has a pid this large; this test's process is alive.
+    let dead = staged(i64::from(i32::MAX));
+    let alive = staged(i64::from(std::process::id()));
+    for path in [&dead, &alive] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join(FILE_NAME), b"partial").unwrap();
+    }
+    PrivateStore::open(dir.path()).unwrap();
+    assert!(!dead.exists());
+    assert!(alive.exists());
 }
