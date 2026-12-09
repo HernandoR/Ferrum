@@ -280,3 +280,113 @@ fn a_journal_is_renamed_to_a_free_name_and_never_overwritten() {
         "second"
     );
 }
+
+#[test]
+fn a_failed_write_holds_the_threads_sequence_until_its_state_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let lost = Lost::default();
+    let mut drain = Drain {
+        database: Database::open(&dir.path().join(FILE_NAME)).unwrap(),
+        lost: lost.clone(),
+        held: HashSet::new(),
+    };
+    let mut recorder = Recorder {
+        written: HashSet::new(),
+        lost,
+    };
+    let mut store = Store::default();
+    let row = |drain: &Drain| -> (i64, String) {
+        drain
+            .database
+            .conn
+            .query_row(
+                "SELECT sequence, state_json FROM private_threads WHERE thread_id = 't1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let mut commit = |drain: &mut Drain, record: ServerEvent| {
+        store.apply_record(&record);
+        drain.write(recorder.updates(&record, &store));
+    };
+    commit(
+        &mut drain,
+        record(
+            1,
+            json!({"type": "ThreadCreated", "data": serde_json::to_value(thread("t1", json!({}))).unwrap()}),
+        ),
+    );
+    // The disk refuses the rename's write.
+    drain
+        .database
+        .conn
+        .execute_batch("PRAGMA query_only = 1")
+        .unwrap();
+    commit(
+        &mut drain,
+        record(
+            2,
+            json!({"type": "ThreadPatched", "data": {"thread_id": "t1", "patch": {"title": "Two"}}}),
+        ),
+    );
+    drain
+        .database
+        .conn
+        .execute_batch("PRAGMA query_only = 0")
+        .unwrap();
+    // A stream commit sent before the next commit saw the failure: the row
+    // keeps the sequence of the state it holds.
+    drain.write(vec![Update::Thread {
+        id: "t1".into(),
+        sequence: 3,
+        change: ThreadChange::Sequence,
+    }]);
+    let (sequence, state) = row(&drain);
+    assert_eq!(sequence, 1);
+    assert!(state.contains("\"title\":\"One\""), "{state}");
+    // The thread's next commit, a stream commit too, writes its state again.
+    commit(
+        &mut drain,
+        record(
+            4,
+            json!({"type": "RunProvider", "data": {"run_id": RUN, "thread_id": "t1",
+            "event": {"type": "turn_item.delta", "itemId": "i1", "delta": "text"}}}),
+        ),
+    );
+    let (sequence, state) = row(&drain);
+    assert_eq!(sequence, 4);
+    assert!(state.contains("\"title\":\"Two\""), "{state}");
+}
+
+#[test]
+fn a_batch_keeps_each_threads_latest_sequence_and_state() {
+    let update = |id: &str, sequence: u64, change: ThreadChange| Update::Thread {
+        id: id.into(),
+        sequence,
+        change,
+    };
+    let batch = Drain::coalesce(vec![
+        update("a", 1, ThreadChange::State("a1".into())),
+        update("b", 2, ThreadChange::Sequence),
+        update("a", 3, ThreadChange::Sequence),
+        Update::Project {
+            id: "p".into(),
+            sequence: 4,
+        },
+        update("b", 5, ThreadChange::Deleted),
+        update("a", 6, ThreadChange::Sequence),
+    ]);
+    let summary: Vec<String> = batch
+        .iter()
+        .map(|update| match update {
+            Update::Thread {
+                id,
+                sequence,
+                change,
+            } => format!("{id}:{sequence}:{change:?}"),
+            Update::Project { id, sequence } => format!("{id}:{sequence}"),
+        })
+        .collect();
+    assert_eq!(summary, ["a:6:State(\"a1\")", "b:5:Deleted", "p:4"]);
+}
