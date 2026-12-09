@@ -1,6 +1,6 @@
 use super::{
     hash, timestamp,
-    tokens::{field, segment, verified, CHALLENGE},
+    tokens::{field, segment, verified_at, CHALLENGE},
     RelayService,
 };
 use jsonwebtoken::DecodingKey;
@@ -14,6 +14,10 @@ pub(crate) const FLAGS: [&str; 3] = [
     "liveActivitiesEnabled",
     "managedTunnelsEnabled",
 ];
+const LINK_PROOF_MAX_AGE_SECONDS: i64 = 5 * 60;
+const LINK_PROOF_CLOCK_TOLERANCE_SECONDS: i64 = 60;
+
+#[derive(Debug)]
 pub(crate) enum LinkError {
     Expired,
     Invalid(&'static str),
@@ -28,33 +32,49 @@ impl From<rusqlite::Error> for LinkError {
 
 impl RelayService {
     pub(crate) fn link(&self, owner: &str, body: &Value) -> Result<Value, LinkError> {
+        self.link_at(owner, body, OffsetDateTime::now_utc())
+    }
+    pub(crate) fn link_at(
+        &self,
+        owner: &str,
+        body: &Value,
+        now: OffsetDateTime,
+    ) -> Result<Value, LinkError> {
+        let now_secs = now.unix_timestamp();
         let invalid = || LinkError::Invalid("invalid_signature_or_scope");
-        let token = field(body, "proof").ok_or_else(invalid)?;
+        let token = field(body, "proof").ok_or_else(invalid)?.trim();
         let raw = segment(token, 1).ok_or_else(invalid)?;
-        let id = field(&raw, "environmentId").ok_or_else(invalid)?;
-        let pem = field(&raw, "environmentPublicKey").ok_or_else(invalid)?;
+        let id = field(&raw, "environmentId").ok_or_else(invalid)?.trim();
+        let pem = field(&raw, "environmentPublicKey")
+            .ok_or_else(invalid)?
+            .trim();
         let exp = raw["exp"].as_i64().ok_or_else(invalid)?;
-        if exp <= OffsetDateTime::now_utc().unix_timestamp() {
+        if exp <= now_secs {
             return Err(LinkError::Expired);
         }
+        let normalized_pem = pem.replace("\\n", "\n");
+        let pem = normalized_pem.trim();
         let key = DecodingKey::from_ed_pem(pem.as_bytes()).map_err(|_| invalid())?;
-        let v = verified(
+        let v = verified_at(
             token,
             &key,
             "t3-env-link+jwt",
             &format!("t3-env:{id}"),
             &self.issuer,
+            Some(LINK_PROOF_MAX_AGE_SECONDS),
+            LINK_PROOF_CLOCK_TOLERANCE_SECONDS,
+            now_secs,
         )
         .ok_or_else(invalid)?;
         let scopes = v["scopes"].as_array().ok_or_else(invalid)?;
-        if field(&v, "sub") != Some(id)
+        if field(&v, "sub").map(str::trim) != Some(id)
             || body[FLAGS[2]] == true && !scopes.contains(&json!("managed_tunnels"))
             || (body[FLAGS[0]] == true || body[FLAGS[1]] == true)
                 && !scopes.contains(&json!("agent_activity_notifications"))
         {
             return Err(invalid());
         }
-        if v["descriptor"]["environmentId"] != id {
+        if field(&v["descriptor"], "environmentId").map(str::trim) != Some(id) {
             return Err(LinkError::Invalid("descriptor_mismatch"));
         }
         let label = field(&v["descriptor"], "label").ok_or_else(invalid)?;
@@ -81,29 +101,45 @@ impl RelayService {
             return Err(invalid());
         }
         let challenge_error = || LinkError::Invalid("challenge_invalid");
-        let challenge = verified(
-            field(&v, "challenge").ok_or_else(challenge_error)?,
+        let challenge = verified_at(
+            field(&v, "challenge").ok_or_else(challenge_error)?.trim(),
             self.keys.verify.as_ref().ok_or(LinkError::Internal)?,
             CHALLENGE,
             &self.issuer,
             &self.issuer,
+            Some(LINK_PROOF_MAX_AGE_SECONDS),
+            LINK_PROOF_CLOCK_TOLERANCE_SECONDS,
+            now_secs,
         )
         .ok_or_else(challenge_error)?;
         if challenge["kind"] != "environment_link_challenge"
-            || challenge["sub"] != owner
+            || field(&challenge, "sub").map(str::trim) != Some(owner)
             || FLAGS
                 .iter()
                 .any(|f| body[*f] == true && challenge[*f] != true)
         {
             return Err(challenge_error());
         }
-        if !self.consume(pem, field(&v, "jti").ok_or_else(invalid)?, exp)? {
+        if !self.consume_at(
+            pem,
+            field(&v, "jti").ok_or_else(invalid)?.trim(),
+            exp,
+            now_secs,
+        )? {
             return Err(LinkError::Invalid("replayed_nonce"));
         }
-        if !self.consume(
+        let challenge_exp = challenge["exp"].as_i64().unwrap_or(exp);
+        let challenge_iat = challenge["iat"].as_i64().unwrap_or(now_secs);
+        let challenge_replay_expires = challenge_exp
+            .min(challenge_iat.saturating_add(LINK_PROOF_MAX_AGE_SECONDS))
+            .saturating_add(LINK_PROOF_CLOCK_TOLERANCE_SECONDS)
+            .saturating_add(1)
+            .max(exp);
+        if !self.consume_at(
             "relay-environment-link-challenge",
-            field(&challenge, "jti").ok_or_else(challenge_error)?,
-            exp.max(challenge["exp"].as_i64().unwrap_or(exp)),
+            field(&challenge, "jti").ok_or_else(challenge_error)?.trim(),
+            challenge_replay_expires,
+            now_secs,
         )? {
             return Err(challenge_error());
         }
@@ -131,7 +167,7 @@ impl RelayService {
             "DELETE FROM link WHERE id=? AND pubkey=? AND owner!=?",
             params![id, pem, owner],
         )?;
-        tx.execute("INSERT INTO link(owner,id,pubkey,label,endpoint,created,hold) VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET pubkey=excluded.pubkey,label=excluded.label,endpoint=excluded.endpoint,hold=excluded.hold",params![owner,id,pem,label,endpoint.to_string(),timestamp(OffsetDateTime::now_utc()),hold])?;
+        tx.execute("INSERT INTO link(owner,id,pubkey,label,endpoint,created,hold) VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET pubkey=excluded.pubkey,label=excluded.label,endpoint=excluded.endpoint,hold=excluded.hold",params![owner,id,pem,label,endpoint.to_string(),timestamp(now),hold])?;
         tx.execute("DELETE FROM credential WHERE NOT EXISTS(SELECT 1 FROM link WHERE link.id=credential.id AND link.pubkey=credential.pubkey)",[])?;
         tx.execute("DELETE FROM consent WHERE NOT EXISTS(SELECT 1 FROM link WHERE consent.id=link.id AND consent.owner=link.owner)",[])?;
         tx.execute(

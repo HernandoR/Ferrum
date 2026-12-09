@@ -90,6 +90,7 @@ impl RelayService {
             ticks.tick().await;
             let relay = self.clone();
             match tokio::task::spawn_blocking(move || {
+                let _ = relay.prune_expired_host_requests();
                 relay.process_deletions(OffsetDateTime::now_utc().unix_timestamp())
             })
             .await
@@ -113,6 +114,11 @@ impl RelayService {
         for owner in owners {
             let mut delete = || -> rusqlite::Result<()> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // First, so no approval this account gave can hand a host a new link challenge.
+                tx.execute(
+                    "DELETE FROM host_request WHERE approver_user_id=?",
+                    [&owner],
+                )?;
                 // Only erase identity-scoped records for the deleted owner's unshared links.
                 for table in ["activity", "credential"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE (id,pubkey) IN
@@ -184,10 +190,28 @@ mod tests {
                 )
                 .unwrap();
             }
+            for (req_id, env_id, approver) in [
+                ("hr_departed_approved01", "env-departed", "departed"),
+                ("hr_remaining_approved1", "env-remaining", "remaining"),
+            ] {
+                db.execute(
+                    "INSERT INTO host_request(request_id,environment_id,environment_public_key,host_key_thumbprint,address_digest,managed_tunnels_enabled,reported_json,observed_json,status,approver_user_id,created_at,last_seen_at,expires_at,decided_at) VALUES(?1,?2,'key','thumb','digest',0,'{}',NULL,'approved',?3,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','2027-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                    params![req_id, env_id, approver],
+                )
+                .unwrap();
+            }
         }
         relay.process_deletions(now + 1).unwrap();
         {
             let db = relay.db.lock().unwrap();
+            let remaining_requests: Vec<String> = db
+                .prepare("SELECT request_id FROM host_request")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(remaining_requests, ["hr_remaining_approved1"]);
             for table in ["credential", "activity", "link"] {
                 let ids: Vec<String> = db
                     .prepare(&format!("SELECT id FROM {table}"))

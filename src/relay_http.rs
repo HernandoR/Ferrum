@@ -2,9 +2,12 @@
 use crate::{
     contracts::HttpContract,
     relay_service::{
+        host_requests::{
+            is_valid_host_request_id, HostRequestError, HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS,
+        },
         links::{LinkError, FLAGS},
         timestamp,
-        tokens::{field, scopes, verified, ACCESS, CHALLENGE, SCOPES},
+        tokens::{field, scopes, verified, ClerkPrincipal, ACCESS, CHALLENGE, SCOPES},
         RelayService,
     },
     trace_id, HTTP_CONTRACTS,
@@ -26,9 +29,80 @@ use uuid::Uuid;
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
 const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+// Phase-1 host-request contracts mounted alongside HTTP_CONTRACTS until the
+// upstream contract inventory advances past v0.1.13.
+const HOST_REQUEST_CONTRACTS: &[HttpContract] = &[
+    HttpContract {
+        name: "listHostRequests",
+        relay: true,
+        auth: "RelayClientAuth",
+        environment_auth: false,
+        method: "GET",
+        path: "/v1/client/host-requests",
+    },
+    HttpContract {
+        name: "approveHostRequest",
+        relay: true,
+        auth: "RelayClientAuth",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/client/host-requests/:requestId/approve",
+    },
+    HttpContract {
+        name: "rejectHostRequest",
+        relay: true,
+        auth: "RelayClientAuth",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/client/host-requests/:requestId/reject",
+    },
+    HttpContract {
+        name: "createHostRequest",
+        relay: true,
+        auth: "",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/host-requests",
+    },
+    HttpContract {
+        name: "pollHostRequest",
+        relay: true,
+        auth: "",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/host-requests/:requestId/poll",
+    },
+    HttpContract {
+        name: "cancelHostRequest",
+        relay: true,
+        auth: "",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/host-requests/:requestId/cancel",
+    },
+    HttpContract {
+        name: "linkHostRequest",
+        relay: true,
+        auth: "",
+        environment_auth: false,
+        method: "POST",
+        path: "/v1/host-requests/:requestId/link",
+    },
+];
+
 pub fn router(service: RelayService) -> Router {
     let mut app = Router::new();
-    for contract in HTTP_CONTRACTS.iter().filter(|c| c.relay) {
+    let contracts =
+        HTTP_CONTRACTS
+            .iter()
+            .filter(|c| c.relay)
+            .chain(HOST_REQUEST_CONTRACTS.iter().filter(|extra| {
+                !HTTP_CONTRACTS
+                    .iter()
+                    .any(|c| c.relay && c.method == extra.method && c.path == extra.path)
+            }));
+    for contract in contracts {
         let method =
             MethodFilter::try_from(Method::from_bytes(contract.method.as_bytes()).unwrap())
                 .unwrap();
@@ -53,6 +127,9 @@ pub fn router(service: RelayService) -> Router {
                             | "linkEnvironment"
                             | "connectEnvironment"
                             | "getT3ChatLink"
+                            | "createHostRequest"
+                            | "pollHostRequest"
+                            | "linkHostRequest"
                     );
                     let req = Call {
                         contract,
@@ -61,7 +138,7 @@ pub fn router(service: RelayService) -> Router {
                         headers,
                         body,
                     };
-                    let mut response = match req.handle(&s) {
+                    let mut response = match req.handle(&s).await {
                         Ok(v) => Json(v).into_response(),
                         Err(e) => e.response(&req.headers),
                     };
@@ -93,6 +170,7 @@ enum Error {
     Dpop(&'static str),
     Internal(&'static str),
     Link(LinkError),
+    HostRequest(HostRequestError),
     Connect(&'static str),
     Hook,
     Telemetry,
@@ -101,6 +179,14 @@ enum Error {
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
         Self::Internal("persistence_failed")
+    }
+}
+impl From<HostRequestError> for Error {
+    fn from(error: HostRequestError) -> Self {
+        match error {
+            HostRequestError::Link(link_error) => Self::Link(link_error),
+            other => Self::HostRequest(other),
+        }
     }
 }
 impl Error {
@@ -153,6 +239,47 @@ impl Error {
                 503,
                 json!({"_tag":"RelayEnvironmentLinkUnavailableError","code":"environment_link_unavailable","reason":"managed_endpoint_not_configured","traceId":trace}),
             ),
+            Self::HostRequest(e) => match e {
+                HostRequestError::Invalid(reason) => (
+                    400,
+                    json!({"_tag":"RelayHostRequestInvalidError","code":"host_request_invalid","reason":reason,"traceId":trace}),
+                ),
+                HostRequestError::NotFound => (
+                    404,
+                    json!({"_tag":"RelayHostRequestNotFoundError","code":"host_request_not_found","traceId":trace}),
+                ),
+                HostRequestError::Conflict(status) => (
+                    409,
+                    json!({"_tag":"RelayHostRequestConflictError","code":"host_request_conflict","status":status,"traceId":trace}),
+                ),
+                HostRequestError::RateLimited {
+                    retry_after_seconds,
+                } => {
+                    let mut response = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"_tag":"RelayHostRequestRateLimitedError","code":"host_request_rate_limited","traceId":trace})),
+                    )
+                        .into_response();
+                    if let Some(seconds) = retry_after_seconds {
+                        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                            response.headers_mut().insert("retry-after", value);
+                        }
+                    }
+                    return response;
+                }
+                HostRequestError::Persistence => {
+                    return Self::Internal("persistence_failed").response(headers)
+                }
+                HostRequestError::DirectoryUnavailable => {
+                    return Self::Internal("upstream_unavailable").response(headers)
+                }
+                HostRequestError::Internal => {
+                    return Self::Internal("internal_error").response(headers)
+                }
+                HostRequestError::Link(link_error) => {
+                    return Self::Link(link_error).response(headers)
+                }
+            },
             Self::Connect(reason) => (
                 403,
                 json!({"_tag":"RelayEnvironmentConnectNotAuthorizedError","code":"environment_connect_not_authorized","reason":reason,"traceId":trace}),
@@ -196,15 +323,24 @@ impl Call {
     fn json(&self) -> Result<Value, Error> {
         serde_json::from_slice(&self.body).map_err(|_| Error::Bad)
     }
-    fn handle(&self, s: &RelayService) -> Result<Value, Error> {
+    fn request_id(&self) -> Result<&str, Error> {
+        let id = self
+            .params
+            .get("requestId")
+            .map(|value| value.trim())
+            .filter(|value| is_valid_host_request_id(value))
+            .ok_or(Error::Bad)?;
+        Ok(id)
+    }
+    async fn handle(&self, s: &RelayService) -> Result<Value, Error> {
         let issuer = &s.issuer;
         match self.contract.auth {
             "RelayClientAuth" => {
-                let owner = s
+                let principal = s
                     .keys
-                    .clerk_subject(self.credential("Bearer"))
+                    .clerk_principal(self.credential("Bearer"))
                     .ok_or(Error::Auth("invalid_bearer"))?;
-                return self.client(s, &owner);
+                return self.client(s, &principal).await;
             }
             "RelayDpopClientAuth" => return self.dpop(s),
             "RelayEnvironmentAuth" => return self.environment(s),
@@ -249,6 +385,39 @@ impl Call {
                 json!({"resource":issuer,"authorization_servers":[issuer],"scopes_supported":SCOPES,"dpop_bound_access_tokens_required":true,"dpop_signing_alg_values_supported":["ES256"]}),
             ),
             "exchangeDpopAccessToken" => self.exchange(s),
+            "createHostRequest" => {
+                let body = self.json()?;
+                let proof = required(&body, "proof")?.trim();
+                let client_ip = self
+                    .header("cf-connecting-ip")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                if !s.allow_host_request_create(client_ip) {
+                    return Err(Error::HostRequest(HostRequestError::RateLimited {
+                        retry_after_seconds: Some(HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS as u64),
+                    }));
+                }
+                Ok(s.create_host_request(proof, None)?)
+            }
+            "pollHostRequest" => {
+                let request_id = self.request_id()?;
+                let body = self.json()?;
+                let proof = required(&body, "proof")?.trim();
+                Ok(s.poll_host_request(request_id, proof, None)?)
+            }
+            "cancelHostRequest" => {
+                let request_id = self.request_id()?;
+                let body = self.json()?;
+                let proof = required(&body, "proof")?.trim();
+                Ok(s.cancel_host_request(request_id, proof)?)
+            }
+            "linkHostRequest" => {
+                let request_id = self.request_id()?;
+                let body = self.json()?;
+                let proof = required(&body, "proof")?.trim();
+                Ok(s.link_host_request(request_id, proof)?)
+            }
             "ingest" => Err(Error::Telemetry),
             _ => Err(Error::Internal("internal_error")),
         }
@@ -300,7 +469,8 @@ impl Call {
             json!({"access_token":token,"issued_token_type":ACCESS_TYPE,"token_type":"DPoP","expires_in":1800,"scope":scope}),
         )
     }
-    fn client(&self, s: &RelayService, owner: &str) -> Result<Value, Error> {
+    async fn client(&self, s: &RelayService, principal: &ClerkPrincipal) -> Result<Value, Error> {
+        let owner = principal.user_id.as_str();
         let name = self.contract.name;
         match name {
             "listEnvironments" => Ok(s.links(owner)?),
@@ -308,6 +478,24 @@ impl Call {
             "unlinkEnvironment" => Ok(json!({"ok":s.unlink(owner,&self.params["environmentId"])?})),
             "releaseEnvironmentTunnel" => {
                 Ok(json!({"ok":s.release_tunnel(owner, &self.params["environmentId"])?}))
+            }
+            "listHostRequests" => {
+                let digests = s.verified_address_digests(principal).await?;
+                Ok(s.list_host_requests(&digests)?)
+            }
+            "approveHostRequest" => {
+                let request_id = self.request_id()?;
+                let body = self.json()?;
+                let thumbprint = required(&body, "hostKeyThumbprint")?;
+                Ok(
+                    s.approve_host_request_for_principal(principal, request_id, thumbprint)
+                        .await?,
+                )
+            }
+            "rejectHostRequest" => {
+                let request_id = self.request_id()?;
+                Ok(s.reject_host_request_for_principal(principal, request_id)
+                    .await?)
             }
             "getT3ChatLink" => Ok(json!({"available":false,"link":null})),
             "createT3ChatLinkRequest" => Err(Error::Internal("internal_error")),
@@ -504,7 +692,8 @@ fn validate_recovery_proof(
         .filter(|p| (1..=65535).contains(p))
         .ok_or(Error::Auth("not_authorized"))?;
 
-    let key = DecodingKey::from_ed_pem(environment_public_key.as_bytes())
+    let normalized_key = environment_public_key.replace("\\n", "\n");
+    let key = DecodingKey::from_ed_pem(normalized_key.trim().as_bytes())
         .map_err(|_| Error::Auth("not_authorized"))?;
     let claims = verified(
         proof,
