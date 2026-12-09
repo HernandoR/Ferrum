@@ -77,7 +77,7 @@ The token travels in the upgrade's `Authorization: Bearer` header, or in
 Turns started with `Workspace::start_tracked_turn` acknowledge nothing on
 their own. Each `TurnItem` carries its `StreamPosition` (`stream`, `seq`);
 call `Workspace::ack(position)` once the event is recorded durably (the
-native server does this right after committing it to its event log). Until
+control plane does this right after its commit is in its event log). Until
 then agentd keeps the event and sends it again after a reconnect.
 
 After a server restart, pass the last position it recorded to

@@ -8,11 +8,11 @@ Design note, November 2026.
 - restart recovery works across a switch;
 - the effect outbox, queued runs and pending requests survive the switch.
 
-**Today:**
-- Rust keeps its own event log (`userdata/events.jsonl`) and rebuilds its store from it at
+**Before this design:**
+- Rust kept its own event log (`userdata/events.jsonl`) and rebuilt its store from it at
   start-up.
 - The reference keeps everything in `userdata/statev2.sqlite`.
-- So each server sees only its own threads.
+- So each server saw only its own threads.
 - In live trials:
   - the desktop's thread subscriptions failed on Rust with
     `OrchestrationV2GetThreadProjectionError`, because Rust had no projection for the
@@ -208,7 +208,7 @@ A run can be continued only if it has all of these:
 **Every connection** uses the reference's pragmas and the same `sqlite_stat1` reset.
 Ownership stays with `server-owner.sqlite`, as it is today.
 
-### 2.2 The database is the shared truth; Rust keeps a private journal beside it
+### 2.2 The database is the shared truth; Rust keeps a private store beside it
 
 Rust's in-memory model (`Store`, `Thread`, `Run`, `ProviderState`) holds state that the
 contract records do not carry:
@@ -225,18 +225,24 @@ add tables to it. So:
   - Every Rust commit writes its projection changes and domain events there, in one
     transaction, as `EventSink` does.
   - That write happens before anything is applied in memory.
-- **`events.jsonl` stays as Rust's private journal** of its internal events. Each record
-  keeps the V2 sequence it committed at. At start-up Rust replays the journal, then
-  reconciles each thread with the database:
-  - **The journal is current.** The database's latest event sequence for the thread is
-    the one the journal recorded, so Rust keeps its richer journal state.
-  - **The thread changed elsewhere, or exists only in the database.** The reference
-    created or changed it while it owned the home. Rust uses the database's records.
-  - **The database marks the thread deleted.** Rust deletes it too.
+- **`ferrum-private.sqlite` holds Rust's private state** (`src/private_store.rs`): one row
+  per thread with the V2 sequence of the last commit it reflects, nothing else that
+  `statev2.sqlite` holds. See 2.5 for its schema and what is private. At start-up:
+  1. Rust reads every thread from the database (`statev2::load_into`), lazily, as below.
+  2. It lays each thread's private state over the thread (`PrivateStore::restore`):
+     - **The private state is current.** The database's latest event sequence for the
+       thread is not after the one the private store recorded, so Rust keeps its private
+       state.
+     - **The thread changed elsewhere, or a crash came between the two writes.** The
+       database is ahead. Rust uses the database's records only.
+     - **The thread exists only in the database.** The reference created it. Rust uses
+       the database's records.
+     - **The database marks the thread deleted.** Rust deletes it too.
 
-  The database commits before the journal appends. A crash between the two therefore
-  leaves the database ahead, and the thread is read from its rows. The result is
-  consistent, and only Rust-private detail is lost.
+  Start-up replays no history: it reads one row per thread. The database commits before
+  the private store writes. A crash between the two therefore leaves the database ahead,
+  and the thread is read from its rows. The result is consistent, and only Rust-private
+  detail is lost.
 - **Snapshots of a thread read from the database serve its stored records.**
   - Fields that only the reference writes are kept, as is the millisecond precision of
     its timestamps.
@@ -321,31 +327,55 @@ so deleting a task survives the next restart.
 
 ### 2.3 Existing Rust homes: a one-time import, keeping the old file
 
-At start-up, before anything else commits, Rust lists the threads and projects its
-journal holds that the database has no row for (`statev2::missing_from_database`):
-- deleted threads are skipped;
-- a deleted project is imported marked deleted, as the reference keeps it.
+A home that has `events.jsonl` and no `ferrum-private.sqlite` was written by a Rust build
+from before the private store (2.5). Its start-up replays the journal this once, as those
+builds did, and appends to it until the private store is published:
 
-Rust then commits one `Event::Imported`. Its shared write puts each listed thread into
-the database whole: every record, with `thread.created` and its record events. Each
-listed project goes in with `project.created`. Logging that event in the journal records
-the import's sequence against those threads and projects, so the next start-up finds the
-journal current (2.2) and imports nothing again. If the one transaction fails, Rust
-imports one thread or project at a time and logs the ones the database refuses. Those
-stay journal-only, and start-up carries on.
+1. **Replay.** Rust rebuilds its store from the journal and reconciles it with the
+   database (2.2, with the journal's sequences in place of the private store's).
+2. **Import.** Rust lists the threads and projects its journal holds that the database
+   has no row for (`statev2::missing_from_database`):
+   - deleted threads are skipped;
+   - a deleted project is imported marked deleted, as the reference keeps it.
 
-`events.jsonl` is not deleted or rewritten; the import only appends its one line. An
-older Rust build skips that line, as it skips any line it cannot read, so going back
-still finds its log.
+   Rust then commits one `Event::Imported`. Its shared write puts each listed thread into
+   the database whole: every record, with `thread.created` and its record events. Each
+   listed project goes in with `project.created`. If the one transaction fails, Rust
+   imports one thread or project at a time and logs the ones the database refuses. The
+   import's line is appended to the journal, so a migration that stops after it finds the
+   journal current next time and imports nothing again.
+3. **Publish** (`PrivateStore::publish`). Rust writes the private state of every thread
+   and project it committed to into a new `ferrum-private.sqlite`, built in
+   `.ferrum-private-create-<pid>-XXXXXX/` beside its place and hard-linked into place, as
+   `statev2.sqlite` is created (2.1). From here on, commits go to the private store.
+4. **Retire the journal.** `events.jsonl` is renamed to `events.jsonl.migrated`, never
+   deleted or rewritten. If that name is taken, it gets the first free
+   `events.jsonl.migrated.<n>`.
+
+A crash at any step is safe. Before step 3, the home still has only its journal, and the
+next start-up runs the migration again: the replay finds the import's line, so nothing
+is imported twice. After step 3, the private store exists, and the next start-up reads
+it and only renames the journal. A journal that appears beside an existing private store
+(an older build ran on the home since) is renamed the same way and not read; threads it
+changed are read from the database (2.2).
+
+A parity fixture makes such a home with the current build: a fresh home started with
+`T3CODE_TEST_LEGACY_EVENT_LOG=1` keeps `events.jsonl` as those builds did and publishes no
+private store (`scripts/shared_store_parity.py`, scenario 4).
+
+A thread the database refused in step 2 exists only in the journal. The private store
+cannot rebuild it without its records, so it is no longer listed; it stays in
+`events.jsonl.migrated`, and the import's error names it.
 
 Every kind of home keeps working:
 
 | Home has | What happens |
 |---|---|
-| No reference database, no journal | A fresh database (2.1). |
-| Only a journal | The journal is imported. |
-| Only `statev2.sqlite` | Its threads are read. |
-| Both | The threads only the journal has are imported. |
+| No database, no journal, no private store | A fresh database (2.1) and an empty private store. |
+| Only a journal | The journal is imported, then migrated. |
+| Only `statev2.sqlite` | Its threads are read; an empty private store is created. |
+| `statev2.sqlite` and a journal | The threads only the journal has are imported, then the journal is migrated. |
+| `statev2.sqlite` and a private store | The normal start-up (2.2). |
 
 ### 2.4 Effects, queued runs and pending requests
 
@@ -379,6 +409,71 @@ Every kind of home keeps working:
 - **Effect types Rust does not carry out** (title generation, cleanups, checkpoint
   capture, rollback, detach, stopping delegated tasks) stay `pending` for the reference.
   Rust never fails or deletes them.
+
+### 2.5 The private store and what is private
+
+`ferrum-private.sqlite` sits beside `statev2.sqlite` in `userdata/`. It is a SQLite
+database in WAL mode with `synchronous = FULL`, so every commit is durable; `userdata/`
+may be on a network file system such as Lustre, which must support `flock`. Its schema
+(`PRAGMA user_version = 1`, `CREATE TABLE IF NOT EXISTS`) is Rust's own:
+
+```sql
+CREATE TABLE private_threads (
+    thread_id TEXT PRIMARY KEY,
+    sequence INTEGER NOT NULL,     -- the commit (V2 sequence) the row reflects
+    deleted INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT                -- the private state; NULL once deleted
+);
+CREATE TABLE private_projects (
+    project_id TEXT PRIMARY KEY,
+    sequence INTEGER NOT NULL      -- the last commit to the project here
+);
+```
+
+A later version adds its changes as a step from the one before. A store with a newer
+version than the build supports stops start-up, unchanged.
+
+**The boundary.** `statev2.sqlite` holds every thread's projection: its records. The
+private store holds Rust's typed model of the thread (what its commands read and change)
+minus every field that holds projection records. `state_json` is
+`private_store::ThreadState`:
+
+| Kept in `state_json` | Why it is private |
+|---|---|
+| Runs, whole | A restart's cut-off (`restartCut`), the continuation a run is owed, a prompt owed again (`resendOwed`, `resends`), the driver and model selection a run was sent with, its error and steering restarts. `Thread::from_stored` reads only the run rows' columns. |
+| Messages, whole | A message's steer, its notification card and its own wire fields, and notifications that the projection shows only as turn items. |
+| Scalar fields (title, status, unread, tags, cwd and others) and checkpoints | The typed values Rust's commands compare against, kept exactly. They are small. |
+| Link and secret cards, context transfers | What answering a card and a resume fallback read. |
+| Row keys outside `OrchestrationV2AppThread` | `runExtras`, app-owned `subagents` and `appTurnItems`, which delegation and the restart reconcile read and change. |
+| Provider: `fresh_session`, the Claude session title, the provider threads the thread left | What `thread_projection::stored_provider` cannot read from the provider records. |
+
+Left out, because `statev2.sqlite` holds them as records and `Thread::from_stored` reads
+them from there: the row's `OrchestrationV2AppThread` fields; a native subagent's child
+turn items, messages and nodes (`nativeTurnItems`, `nativeMessages`, `nodes`); stored
+provider records; forks' inherited items; handoff items; context handoffs; and every
+provider turn's items, plans, usage and requests (`ProviderState.runs`). Command receipts
+are read from `orchestration_command_receipts` at start-up. Stream positions are not kept:
+the native server's turns are its own children, so none survives a restart.
+
+**Writes.** After each commit is applied, `PrivateLog::applied` works out the rows it
+changes, with the store still held, and hands them to a writer thread in commit order. The
+thread writes them in one transaction per batch, so no disk I/O is done while the store
+is locked. A thread's `state_json` is written again only when the commit can change it. A
+provider turn's stream (items, deltas, usage, requests) moves only the row's `sequence`;
+its session report and steer updates write the state. The first write of a thread in each
+process also carries its state. A batch that fails to write keeps its threads' `sequence`
+where it was until their state is written again, which their next commit does, so a
+restart never lays an older state over newer records. Rows are replaced,
+not appended, so the store grows with the number of threads and the size of their typed
+state, not with their history. Stopping the server waits for the writer
+(`ControlState::flush_log`).
+
+**Why not keep the journal in SQLite.** A table of events with periodic snapshots would
+replay events again at start-up. It would also keep each event's provider items, which
+duplicates the projection. The `Store` needs, at start-up, only each thread's current
+typed state. Rust already rebuilds a thread from the database's records (`from_stored`,
+for the reference's threads and for threads the database moved on), so the private store
+holds only what that rebuild cannot recover.
 
 ## 3. Pull requests
 
@@ -469,7 +564,8 @@ Every kind of home keeps working:
      Known differences are listed in `scripts/shared_store_parity_xfail.json`. Every one
      is a difference Rust already has on one server.
 4. **Importing `events.jsonl`:**
-   - The one-time import described in 2.3.
+   - The one-time import described in 2.3 (since replaced by the migration to the private store,
+     pull request 5).
    - `tests/shared_store_import.rs` checks that an imported thread reaches the database
      once and that the log keeps its earlier lines.
    - `scripts/shared_store_parity.py` checks that the reference reads an imported Rust
@@ -491,3 +587,16 @@ Every kind of home keeps working:
      provider never took, and a Claude turn cut off while it waited for an approval all
      read as on the reference. `scripts/shared_store_parity_xfail.json` is now empty, and
      `client_thread_parity_xfail.json` loses the queued-attempt entries.
+
+5. **The private store** (fork only):
+   - `ferrum-private.sqlite` replaces `events.jsonl` (2.2, 2.5). At start-up Rust reads one row
+     per thread instead of replaying its journal. On the author's home the journal had
+     grown to 104 MB, 91% of it native subagents' patches, each carrying the child's whole
+     turn items.
+   - A home's journal is migrated once and kept as `events.jsonl.migrated` (2.3).
+   - Each commit's private write happens on a writer thread, after the store applies the
+     commit, so no disk I/O is done while the store is locked.
+   - `tests/private_store.rs` checks a fresh home, a restart that keeps cut-offs and owed
+     continuations, a database that moved on, and the migration, including a migration
+     that stopped part way. `src/private_store/tests.rs` checks that a subagent's progress
+     does not grow the private store.

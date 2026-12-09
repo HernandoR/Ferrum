@@ -76,6 +76,9 @@ pub trait DocumentStore: Send + Sync {
 pub trait EventLog {
     fn load(&mut self) -> anyhow::Result<Vec<ServerEvent>>;
     fn append(&mut self, record: &ServerEvent) -> anyhow::Result<()>;
+    // Optional: a log that keeps state rather than records.
+    fn applied(&mut self, record: &ServerEvent, store: &Store) {}
+    fn flush(&mut self) -> anyhow::Result<()> { Ok(()) }
 }
 ```
 
@@ -86,7 +89,11 @@ sessions there. `append` must be durable before it returns, because the
 plane acknowledges a turn's event to `t3-agentd` only after that. Each
 recorded turn output carries its stream position, which is what lets a
 restarted plane resume the turn without losing or repeating output.
-`persistence::MemoryStore` and `event_log::MemoryLog` suit tests.
+`persistence::MemoryStore` and `event_log::MemoryLog` suit tests. A host
+implements only `load` and `append`. The native server's log
+(`private_store::PrivateLog`) uses `applied` and `flush` instead: it keeps
+each thread's private state beside the shared database rather than every
+record (docs/shared-store.md, 2.5).
 
 ### Settings and provider turns
 
