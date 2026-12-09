@@ -252,6 +252,19 @@ The workspace contains two Rust crates and a WebAssembly host:
 2. If your change fixes a gap listed in [`scripts/client_rpc_parity_xfail.json`](scripts/client_rpc_parity_xfail.json) or [`scripts/client_thread_parity_xfail.json`](scripts/client_thread_parity_xfail.json), remove that entry so CI enforces it going forward.
 3. Keep changes focused and verify links and formatting before opening a pull request.
 
+### Jujutsu (optional)
+
+The repository can be used with [Jujutsu](https://github.com/jj-vcs/jj) colocated with git:
+`jj` and `git` both work in the same checkout.
+
+```bash
+just jj-init   # needs jj 0.46 or newer; safe to run again
+```
+
+The recipe runs `jj git init --colocate` in the main checkout (from a git worktree too) and
+tracks the default branch's remote bookmark. Ferrum creates new worktrees of a colocated
+repository as jj workspaces when the server setting `enableJujutsu` is on.
+
 ## About the name
 
 <img src="docs/assets/ferrum-logo.jpg" alt="Ferrum logo: the Fe element tile, atomic number 26" width="128" align="right">
