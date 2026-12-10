@@ -331,10 +331,11 @@ impl Sessions {
 }
 
 /// Whether a JSON-RPC message an idle Antigravity ACP agent wrote signals
-/// background work finishing, an unsolicited agent response, or a permission
-/// request that should wake a continuation turn.
+/// background work finishing, an unsolicited agent response, or an incoming
+/// request (`session/request_permission`, `fs/read_text_file`) that should
+/// wake a continuation turn.
 fn is_idle_wake_message(message: &Value, session: &str) -> bool {
-    if message["params"]["_meta"]["isReplay"] == true {
+    if message["params"]["update"]["_meta"]["isReplay"] == true {
         return false;
     }
     if let Some(sid) = message["params"]["sessionId"].as_str() {
@@ -343,7 +344,7 @@ fn is_idle_wake_message(message: &Value, session: &str) -> bool {
         }
     }
     match message["method"].as_str() {
-        Some("session/request_permission") => true,
+        Some("session/request_permission" | "fs/read_text_file") => true,
         Some("session/update") => {
             let update = &message["params"]["update"];
             match update["sessionUpdate"].as_str() {
@@ -378,6 +379,17 @@ async fn read_idle(
             command = commands.recv() => match command {
                 Some(Control::Stop) | None => return agent,
                 Some(Control::Retire(token)) if reported == Some(token) => {
+                    // Refuse any buffered JSON-RPC requests before clearing so
+                    // the agent is never left blocked on a retired wake.
+                    let requests: Vec<Value> = agent
+                        .cli
+                        .buffered_lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|msg| msg.get("id").is_some() && msg.get("method").is_some())
+                        .collect();
+                    for req in requests {
+                        agent.refuse(&req).await;
+                    }
                     agent.cli.drop_buffered_acp_updates();
                     reported = None;
                 }
@@ -387,11 +399,14 @@ async fn read_idle(
                 Some(line) => {
                     let parsed = serde_json::from_str::<Value>(&line).ok();
                     if let Some(ref message) = parsed {
-                        // Refuse non-permission JSON-RPC requests arriving while
+                        // Refuse unsupported JSON-RPC requests arriving while
                         // idle so the agent does not block waiting on a reply.
                         if message.get("id").is_some()
                             && message.get("method").is_some()
-                            && message["method"].as_str() != Some("session/request_permission")
+                            && !matches!(
+                                message["method"].as_str(),
+                                Some("session/request_permission" | "fs/read_text_file")
+                            )
                         {
                             agent.refuse(message).await;
                             continue;
@@ -437,14 +452,16 @@ mod idle_wake_tests {
         let in_progress = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}});
         let chunk = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
         let perm = json!({"jsonrpc":"2.0","id":"1","method":"session/request_permission","params":{"sessionId":"s1"}});
+        let read_file = json!({"jsonrpc":"2.0","id":"2","method":"fs/read_text_file","params":{"sessionId":"s1","path":"/tmp/a"}});
         let usage = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}});
         let wrong_session = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
-        let replay = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","_meta":{"isReplay":true},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}});
+        let replay = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","_meta":{"isReplay":true},"content":{"type":"text","text":"old"}}}});
 
         assert!(is_idle_wake_message(&completed, "s1"));
         assert!(is_idle_wake_message(&failed, "s1"));
         assert!(is_idle_wake_message(&chunk, "s1"));
         assert!(is_idle_wake_message(&perm, "s1"));
+        assert!(is_idle_wake_message(&read_file, "s1"));
         assert!(!is_idle_wake_message(&in_progress, "s1"));
         assert!(!is_idle_wake_message(&usage, "s1"));
         assert!(!is_idle_wake_message(&wrong_session, "s1"));
@@ -2488,7 +2505,7 @@ impl<'a> Turn<'a> {
         let mut saw_assistant = false;
         let mut quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
         loop {
-            let settle_at = if self.questions.is_empty() {
+            let settle_at = if self.pending.is_empty() && self.questions.is_empty() {
                 quiet_at
             } else {
                 None
@@ -2540,7 +2557,11 @@ impl<'a> Turn<'a> {
             if let Some(end) = self.handle(agent, message).await {
                 return end;
             }
-            if saw_assistant && kind.as_deref() == Some("usage_update") && self.questions.is_empty()
+            if saw_assistant
+                && kind.as_deref() == Some("usage_update")
+                && self.pending.is_empty()
+                && self.questions.is_empty()
+                && agent.cli.buffered_lines().next().is_none()
             {
                 self.finalize(TurnStatus::Completed);
                 return Ended::Settled(TurnEnd::completed());

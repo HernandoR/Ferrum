@@ -669,14 +669,10 @@ impl Cli {
         self.buffered.iter().map(String::as_str)
     }
 
-    /// Drop buffered ACP notifications when a wake is retired, keeping any
-    /// unanswered JSON-RPC requests (`id` + `method`) so the agent is not left
-    /// waiting forever.
+    /// Drop all buffered ACP lines when a wake is retired (after any buffered
+    /// requests have already been refused).
     pub(crate) fn drop_buffered_acp_updates(&mut self) {
-        self.buffered.retain(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .is_ok_and(|msg| msg.get("id").is_some() && msg.get("method").is_some())
-        });
+        self.buffered.clear();
     }
 
     /// Drop the buffered wake a continuation would have shown: through its
