@@ -4,7 +4,7 @@
 
 # Ferrum
 
-**An unofficial, independent, high-performance Rust implementation of the T3 Code server and relay.**
+**An unofficial, independent, high-performance Rust server and relay, compatible with T3 Code Server and supercharged beyond it.**
 
 > [!WARNING]
 > **Alpha-quality software under heavy development.** Do **not** use this for anything important. Expect breaking changes, incomplete features, and data loss.
@@ -15,7 +15,12 @@
 
 ## Overview
 
-Ferrum reimplements the TypeScript T3 Code environment server and standalone relay in Rust. Compatibility work targets one pinned upstream commit, listed under [Parity status](#parity-status). At that commit the server declares 261 WebSocket RPC methods, 91 typed HTTP operations (including 32 relay operations), and 58 orchestration dispatch command types.
+Ferrum is a Rust server and standalone relay that T3 Code clients can use in place of the TypeScript T3 Code Server. The goal is not a line-for-line copy of upstream: Ferrum keeps the T3 Code Server protocol, storage, and behavior that clients depend on, and adds capabilities on top (lower memory and CPU use, an out-of-process workspace daemon, an embeddable WebAssembly control plane, and other extensions). Where Ferrum intentionally behaves differently from upstream, the difference is listed under [Intentional differences](#parity-status).
+
+Compatibility work targets one pinned upstream commit, listed under [Parity status](#parity-status). At that commit the server declares 261 WebSocket RPC methods, 91 typed HTTP operations (including 32 relay operations), and 58 orchestration dispatch command types.
+
+> [!NOTE]
+> **Compatibility is a current goal, not a promise.** Today Ferrum stays compatible with T3 Code Server, and CI checks that against the pinned upstream commit. Ferrum may later become a hard fork. At that point it would stop tracking upstream and would no longer keep compatibility with T3 Code Server.
 
 ## Quick start
 
@@ -107,7 +112,7 @@ Parity is tested by running the original TypeScript server and the Rust server s
 
 | Area | Current status |
 | --- | --- |
-| CI parity suites | 66 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
+| CI parity suites | 66 suites across 13 shards on every change that can affect them ([`scripts/ci_changes.py`](scripts/ci_changes.py) skips docs-only, `agentd/`-only and `workers/`-only changes), plus twice nightly; 6 more run on their own |
 | Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
 | Live provider turns | 251 provider scenarios; 101 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |

@@ -256,3 +256,8 @@ Locally (one run, two shards at a time): `integrations` 171 s, `integrations-2` 
 - `scripts/thread_shard_durations.py RUN_ID …` measures the scenarios again from parity runs on main and updates the file. Run it when the thread shards drift apart.
 - The thread shards are now `thread-1-8` … `thread-8-8`: 510–519 s of scenarios each in real time (445–455 s on pull requests), plus about 2.6 minutes of setup, so about 11 minutes a job. The shard timeout is 30 minutes.
 
+**Step 8 (skip by changed paths, rebalance, workers cache, Dec 2026).** Run 48290460401 took 20 minutes: `integrations-2` ran 1,040 s of suites, of which `checkpoint_rollback_parity.py` (239 s) and `checkpoint_rewind_parity.py` (188 s), while `status-2-2` finished its 337 s of suites in 8 minutes. The workers build took 9 minutes with no Rust cache, 2 of them compiling `worker-build`.
+
+- **Rebalance.** The two checkpoint suites move to `status-2-2`: from the same run, about 610 s for `integrations-2` and 765 s for `status-2-2`, in line with `core` (760 s) and `integrations` (770 s). Expected critical path: about 16 minutes instead of 20.
+- **Skip by changed paths.** `scripts/ci_changes.py` replaces the two workflows' copies of the docs-only check. It lists the changed files as before and decides per job: docs, `LICENSE`, `install` and the Performance workflow's own files need no job; `agentd/` needs only Rust validation; `workers/` and the workers suites need only the workers build; a parity suite the workers suites do not import or name skips the workers build. Any other path runs everything.
+- **Workers.** `Swatinem/rust-cache` (root and `workers/` targets), a cache of the `worker-build` binary, and cancel-in-progress for superseded pull request pushes, as parity has.

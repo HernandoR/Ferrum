@@ -12,12 +12,18 @@ on:
   push:
     branches: [main]
 
+# A newer push to a pull request supersedes its running checks; main runs every push.
+concurrency:
+  group: workers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  # A pull request, or a push to main, that changes only README.md or docs/ skips the build; the
-  # `workers` check still reports (and passes).
+  # scripts/ci_changes.py decides from the changed files whether the wasm32 build is needed: it
+  # is skipped when nothing it compiles or runs changed (docs, agentd/, parity suites the workers
+  # suites do not use). The `workers` check still reports (and passes).
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -26,9 +32,13 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      code: ${{ steps.files.outputs.code }}
+      workers: ${{ steps.files.outputs.workers }}
     steps:
-      - name: Look for changes outside README.md and docs/
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Decide which jobs the changed files need
         id: files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,58 +47,39 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          # Both sides of a rename count.
-          files='.filename, (.previous_filename // empty)'
-          case "$EVENT" in
-            pull_request)
-              gh api "repos/$REPOSITORY/pulls/$PULL_REQUEST/files" --paginate \
-                --jq ".[] | $files" > "$RUNNER_TEMP/files"
-              ;;
-            push)
-              # Only a push that moves main forward from a commit it had is compared: a new branch
-              # (an all-zero `before`), a force push, or a compare that lists its maximum of 300
-              # files runs everything.
-              status=$(gh api "repos/$REPOSITORY/compare/$BEFORE...$AFTER" --jq .status || true)
-              if [ "$status" != ahead ]; then
-                echo "Push not comparable to its previous commit (${status:-no answer}): running everything."
-                echo "code=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              gh api "repos/$REPOSITORY/compare/$BEFORE...$AFTER" --paginate \
-                --jq ".files[] | $files" > "$RUNNER_TEMP/files"
-              if [ "$(grep -c . "$RUNNER_TEMP/files")" -ge 300 ]; then
-                echo "code=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              ;;
-            *)
-              echo "code=true" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          cat "$RUNNER_TEMP/files"
-          if [ ! -s "$RUNNER_TEMP/files" ] || grep -qvE '^(README\.md|docs/.*)$' "$RUNNER_TEMP/files"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Only README.md and docs/ changed: skipping the workers build and parity suites."
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 scripts/ci_changes.py
 
   build:
     name: workers build
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.workers == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # worker-build is compiled once per version (about 2 minutes) and then restored.
+      - id: worker-build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-0.9.0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Install the wasm32 target and worker-build
+        env:
+          CACHED: ${{ steps.worker-build.outputs.cache-hit }}
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo install --locked worker-build@0.9.0
+          if [ "$CACHED" != true ]; then
+            cargo install --locked worker-build@0.9.0
+          fi
+      # The root crate's wasm32 check and native debug build, and workers/'s own target directory.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workers
+          workspaces: |
+            . -> target
+            workers -> target
       - name: Check the workers feature for wasm32
         run: |
           cargo check --locked --no-default-features --features workers --target wasm32-unknown-unknown
@@ -135,16 +126,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the workers build, or report a docs-only skip
+      - name: Require the workers build, or report a skip
         env:
           CHANGES: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
+          NEED_BUILD: ${{ needs.changes.outputs.workers }}
           BUILD: ${{ needs.build.result }}
         run: |
-          echo "changes: $CHANGES (code: $CODE), workers build: $BUILD"
+          echo "changes: $CHANGES (workers: $NEED_BUILD), workers build: $BUILD"
           test "$CHANGES" = success
-          if [ "$CODE" = false ]; then
-            echo "Only README.md and docs/ changed; nothing to build."
-            exit 0
-          fi
-          test "$BUILD" = success
+          if [ "$NEED_BUILD" = true ]; then test "$BUILD" = success; fi
