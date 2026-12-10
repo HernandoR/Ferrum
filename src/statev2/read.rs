@@ -113,6 +113,36 @@ pub fn max_sequence(conn: &Connection) -> rusqlite::Result<u64> {
     .map(|sequence| sequence.max(0) as u64)
 }
 
+/// A command receipt as `orchestration_command_receipts` keeps it: the
+/// command, the kind and id of what it changed, its type, and the sequence
+/// it committed at.
+pub struct CommandReceipt {
+    pub command_id: String,
+    pub aggregate_kind: String,
+    pub aggregate_id: String,
+    pub command_type: String,
+    pub sequence: u64,
+}
+
+/// Every receipt in `orchestration_command_receipts`, oldest first.
+pub fn command_receipts(conn: &Connection) -> rusqlite::Result<Vec<CommandReceipt>> {
+    let mut statement = conn.prepare(
+        "SELECT command_id, aggregate_kind, aggregate_id, command_type, result_sequence
+         FROM orchestration_command_receipts
+         ORDER BY result_sequence ASC, command_id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(CommandReceipt {
+            command_id: row.get(0)?,
+            aggregate_kind: row.get(1)?,
+            aggregate_id: row.get(2)?,
+            command_type: row.get(3)?,
+            sequence: row.get::<_, i64>(4)?.max(0) as u64,
+        })
+    })?;
+    rows.collect()
+}
+
 /// The latest event sequence of one project's stream.
 pub fn project_sequence(conn: &Connection, project_id: &str) -> rusqlite::Result<u64> {
     conn.query_row(
@@ -712,14 +742,19 @@ pub(crate) fn thread_window(
             .filter(|card| card["id"].as_str().is_some_and(|id| !kept.contains(id)))
             .collect()
     };
-    // Each message's first row, over every turn item (`sort_messages_by_turn_item_order`).
+    // Each message's first row, over the turn items a snapshot shows
+    // (`sort_messages_by_turn_item_order`): not input still waiting in the queue.
     let mut message_ordinals: HashMap<String, i64> = HashMap::new();
     {
         let mut statement = conn.prepare_cached(
             "SELECT json_extract(payload_json, '$.messageId'), ordinal
             FROM orchestration_v2_projection_turn_items
             WHERE thread_id = ?1 AND type IN ('user_message', 'assistant_message')
-              AND json_valid(payload_json)",
+              AND json_valid(payload_json)
+              AND NOT (type = 'user_message'
+                AND json_extract(payload_json, '$.inputIntent') = 'queued_turn'
+                AND run_id IN (SELECT run_id FROM orchestration_v2_projection_runs
+                               WHERE thread_id = ?1 AND status IN ('queued', 'cancelled')))",
         )?;
         let mut rows = statement.query([thread_id])?;
         while let Some(row) = rows.next()? {

@@ -115,6 +115,10 @@ impl AppState {
             let _guard = self.project_mutation_lock.lock().await;
             reconcile_provider_runtime(&self.control, &self.settings, "shutdown").await;
         }
+        // The cut-offs and continuations the next start-up reads.
+        if let Err(error) = self.control.flush_log().await {
+            tracing::warn!(%error, "could not write the private store before stopping");
+        }
         for (_, cancel) in self.cancellations.lock().await.drain() {
             let _ = cancel.send(());
         }
@@ -301,12 +305,16 @@ impl AppState {
             .map(|_| settings.policy.denial("webhook tasks"));
         let scheduled_database =
             crate::statev2::scheduled_tasks::Database::open(&dir, webhook_denial)?;
-        let log: Box<dyn event_log::EventLog + Send> =
-            Box::new(event_log::NdjsonLog::open(dir.join("events.jsonl"))?);
+        // What this server keeps beside the shared database: each thread's
+        // private state, or the journal a home kept before it, read once.
+        let mut private_store = crate::private_store::PrivateStore::open(&dir)?;
+        let log = private_store.log()?;
         let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?;
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
         let scheduled_database = Arc::new(Mutex::new(scheduled_database));
         control.scheduled_database = Some(scheduled_database.clone());
+        // What the database refused of a migrating journal's import.
+        let mut refused = Vec::new();
         {
             let database = dir.join(crate::statev2::FILE_NAME);
             let read_error = |error: rusqlite::Error| {
@@ -321,6 +329,15 @@ impl AppState {
                     threads = loaded.threads,
                     replaced = loaded.replaced,
                     "read threads from the shared orchestration database"
+                );
+            }
+            let restored = private_store.restore(&shared_store, &mut store)?;
+            if restored != crate::private_store::Restored::default() {
+                tracing::info!(
+                    threads = restored.threads,
+                    stale = restored.stale,
+                    missing = restored.missing,
+                    "laid the private store's state over the threads read from the database"
                 );
             }
             drop(store);
@@ -348,8 +365,8 @@ impl AppState {
                 Box::new(crate::statev2::write::Writer::new(shared_store)),
                 sequence,
             );
-            // The one-time import of this server's own threads (events.jsonl
-            // stays as it is): one commit that writes them whole.
+            // The one-time import of the threads a migrating journal holds
+            // that the database does not: one commit that writes them whole.
             if !threads.is_empty() || !projects.is_empty() {
                 tracing::info!(
                     threads = threads.len(),
@@ -368,17 +385,42 @@ impl AppState {
                         thread_ids: threads,
                         project_ids: projects,
                     };
-                    for event in projects
+                    for (kind, id) in projects
                         .into_iter()
-                        .map(|id| one(vec![], vec![id]))
-                        .chain(threads.into_iter().map(|id| one(vec![id], vec![])))
+                        .map(|id| ("project", id))
+                        .chain(threads.into_iter().map(|id| ("thread", id)))
                     {
-                        if let Err(error) = control.commit(event.clone()).await {
-                            tracing::error!(%error, ?event, "could not import into the shared orchestration database");
+                        let event = match kind {
+                            "project" => one(vec![], vec![id.clone()]),
+                            _ => one(vec![id.clone()], vec![]),
+                        };
+                        if let Err(error) = control.commit(event).await {
+                            tracing::error!(error = %format!("{error:#}"), kind, id, "could not import into the shared orchestration database");
+                            refused.push(format!("{kind} {id}"));
                         }
                     }
                 }
             }
+        }
+        // A migrated journal: the private store now holds its state, and
+        // later commits go there. One the database refused part of stays
+        // the home's journal, so the next start-up imports the rest; the
+        // private store, which reads threads from the database, would drop
+        // what it refused.
+        let published = if refused.is_empty() {
+            let store = control.store.read().await;
+            private_store.publish(&store)?
+        } else {
+            tracing::error!(
+                refused = refused.join(", "),
+                journal = %dir.join(crate::private_store::LEGACY_LOG).display(),
+                "the shared orchestration database refused part of this home's journal; it stays the home's journal, and the next start-up imports what is missing again"
+            );
+            None
+        };
+        if let Some(log) = published {
+            drop(std::mem::replace(control.log.get_mut(), Box::new(log)));
+            private_store.retire_legacy()?;
         }
         // Turns run as this process's children, so none survives a restart.
         let startup_recovery = reconcile_provider_runtime(&control, &settings, "startup").await;
@@ -1668,6 +1710,9 @@ where
         cloud_link.release_on_shutdown_logged().await;
     }
     endpoint.shutdown().await;
+    if let Err(error) = state.flush_log().await {
+        tracing::warn!(%error, "could not write the private store before stopping");
+    }
     drop(ownership);
     result
 }

@@ -647,6 +647,16 @@ impl ControlState {
         })
     }
 
+    /// Waits until the log holds every commit so far on disk, and reports
+    /// a write that failed since the last flush.
+    pub async fn flush_log(&self) -> anyhow::Result<()> {
+        let wait = self.log.lock().await.flush();
+        #[cfg(feature = "native")]
+        return tokio::task::spawn_blocking(wait).await?;
+        #[cfg(not(feature = "native"))]
+        wait()
+    }
+
     /// The rest of a commit, with the store and the event counter held:
     /// appends the record to the log, applies it, and broadcasts it.
     async fn commit_applied(
@@ -660,7 +670,8 @@ impl ControlState {
             stored_after,
             shell_changes,
         } = pending;
-        self.log.lock().await.append(&record)?;
+        let mut log = self.log.lock().await;
+        log.append(&record)?;
         *next_event_id = record.id;
         #[cfg(feature = "native")]
         let thread_count = store.threads.len();
@@ -676,6 +687,8 @@ impl ControlState {
                 stored.install(thread);
             }
         }
+        log.applied(&record, store);
+        drop(log);
         if let Event::ThreadPatched { ref patch, .. } = record.event {
             if patch["row"].get("pullRequests").is_some() || patch["row"].get("issues").is_some() {
                 let mut revision = self.pull_request_linked_refresh.lock().await;

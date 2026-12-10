@@ -452,10 +452,12 @@ def main():
         same("the reference opens the database the Rust server wrote without migrating",
              reference_schema, schema(database(home)))
 
-        # 4. A Rust home from before the shared store (its own log, no database): the
-        # Rust server imports its threads once, and the reference reads them as it does.
+        # 4. A Rust home from before the shared store and the private store (its own log, no
+        # database): the Rust server imports its threads once, moves its log's state to
+        # ferrum-private.sqlite, and the reference reads them as it does. The old server is this
+        # one keeping its log as those builds did (T3CODE_TEST_LEGACY_EVENT_LOG).
         legacy = root / "legacy"
-        with running(rust, legacy, credentials) as (url, cookie):
+        with running(f"env T3CODE_TEST_LEGACY_EVENT_LOG=1 {rust}", legacy, credentials) as (url, cookie):
             seed(url, cookie, root, "project:shared-store-legacy", "thread:shared-store-legacy", "the old Rust server")
             settle(url, cookie, "thread:shared-store-legacy")
         for suffix in ("", "-wal", "-shm"):
@@ -464,7 +466,10 @@ def main():
         logged = log.read_bytes()
         with running(rust, legacy, credentials) as (url, cookie):
             rust_legacy = views(url, cookie, "project:shared-store-legacy", "thread:shared-store-legacy")
-        assert log.read_bytes().startswith(logged), "the import keeps the log it imported"
+        migrated = legacy / "userdata" / "events.jsonl.migrated"
+        assert not log.exists(), "the migration renames the log"
+        assert migrated.read_bytes().startswith(logged), "the migration keeps the log it imported"
+        assert (legacy / "userdata" / "ferrum-private.sqlite").exists(), "the migration publishes the private store"
         with running(reference, legacy, credentials) as (url, cookie):
             reference_legacy = views(url, cookie, "project:shared-store-legacy", "thread:shared-store-legacy")
         same("project imported from the Rust server's log", comparable(rust_legacy)["projects"],

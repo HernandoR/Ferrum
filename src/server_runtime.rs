@@ -214,7 +214,7 @@ fn read_record(path: &Path) -> io::Result<Option<PersistedRecord>> {
 
 /// `isProcessAlive`: signal 0 only probes existence; EPERM still means alive.
 #[cfg(unix)]
-fn is_process_alive(pid: i64) -> bool {
+pub(crate) fn is_process_alive(pid: i64) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -231,7 +231,7 @@ fn is_process_alive(pid: i64) -> bool {
 /// Without a liveness probe a stale pre-lock record would block every start,
 /// so on other platforms a pre-lock owner is not detected.
 #[cfg(not(unix))]
-fn is_process_alive(_pid: i64) -> bool {
+pub(crate) fn is_process_alive(_pid: i64) -> bool {
     false
 }
 
