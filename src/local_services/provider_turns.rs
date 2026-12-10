@@ -638,6 +638,14 @@ impl Cli {
     }
 
     /// Whether the CLI's standard error so far contains `needle`.
+    /// The last few KiB the CLI wrote to stderr.
+    pub(crate) fn stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|tail| tail.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn stderr_contains(&self, needle: &str) -> bool {
         self.stderr_tail
             .lock()
@@ -861,17 +869,49 @@ fn claude_exit(status: Option<std::process::ExitStatus>) -> String {
     }
 }
 
+/// Why Claude Code exited before it answered, read from its stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeStartupCause {
+    /// The OS denied it a file or folder (EPERM).
+    AccessDenied,
+    /// It refuses `--dangerously-skip-permissions` (Full access) under root or sudo.
+    RootBypassRefused,
+    Unknown,
+}
+
+impl ClaudeStartupCause {
+    pub(crate) fn from_stderr(stderr: &str) -> Self {
+        if stderr.contains("cannot be used with root/sudo privileges") {
+            Self::RootBypassRefused
+        } else if stderr.contains("EPERM") || stderr.contains("Operation not permitted") {
+            Self::AccessDenied
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::AccessDenied => "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn.",
+            Self::RootBypassRefused => "Claude Code refuses Full access when the server runs as root. Choose Approval required or Auto-accept edits for this thread, or, if this machine is a sandbox, set IS_SANDBOX=1 in the Claude provider's environment, then retry the turn.",
+            Self::Unknown => "Check the server logs for the provider's output, then retry the turn.",
+        }
+    }
+}
+
 /// `ClaudeCodeStartupExitError` (upstream #39299): Claude Code exited before it
-/// answered. `stderr` only picks the guidance (`providerProcessExitGuidance`).
-fn claude_startup_exit(status: Option<std::process::ExitStatus>, eperm: bool) -> ProviderFailure {
-    let guidance = if eperm {
-        "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn."
-    } else {
-        "Check the server logs for the provider's output, then retry the turn."
-    };
+/// answered. The cause only picks the guidance (`providerProcessExitGuidance`).
+fn claude_startup_exit(
+    status: Option<std::process::ExitStatus>,
+    cause: ClaudeStartupCause,
+) -> ProviderFailure {
     let mut failure = ProviderFailure::new(
         "transport_error",
-        format!("{} before it started. {guidance}", claude_exit(status)),
+        format!(
+            "{} before it started. {}",
+            claude_exit(status),
+            cause.guidance()
+        ),
     );
     failure.code = Some("process_exited_nonzero".into());
     failure
