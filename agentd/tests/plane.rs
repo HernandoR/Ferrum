@@ -1064,7 +1064,6 @@ const NOT_YET_IN_THE_CONTROL_PLANE: &[&str] = &[
     "server.getResourceTelemetryHistory",
     "server.retryResourceTelemetry",
     "server.listTextGeneratorModels",
-    "server.getUsageSummary",
     "server.refreshUsageRates",
     "scheduledTasks.upsert",
     "scheduledTasks.setEnabled",
