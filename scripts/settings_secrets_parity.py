@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from websockets.sync.client import connect
 
+from fork_additions import same_json
 from parity_harness import encode, http, managed_server, recv_frame
 from settings_mutation_parity import comparator, paired
 
@@ -92,7 +93,7 @@ Host unresolved
             for socket in sockets:
                 socket.send(request)
             left, right = [recv_frame(socket, timeout=15) for socket in sockets]
-            if left != right:
+            if not same_json(left, right):
                 at = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), min(len(left), len(right)))
                 raise AssertionError(f"{label}: byte mismatch at {at}\noriginal: {left[at:at+240]}\nrust: {right[at:at+240]}")
             result = json.loads(left)["exit"]

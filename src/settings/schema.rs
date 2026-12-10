@@ -563,6 +563,24 @@ mod tests {
         }
     }
     #[test]
+    fn the_fork_jujutsu_switch_decodes_as_a_boolean_that_defaults_on() {
+        assert_eq!(normalize(&json!({})).unwrap()["enableJujutsu"], true);
+        for on in [true, false] {
+            let settings = normalize(&json!({"enableJujutsu": on})).unwrap();
+            assert_eq!(settings["enableJujutsu"], on);
+            let payload = request(&json!({"patch": {"enableJujutsu": on}})).unwrap();
+            assert_eq!(payload["patch"]["enableJujutsu"], on);
+        }
+        for bad in [json!("true"), json!(1), json!(null), json!({})] {
+            assert!(normalize(&json!({"enableJujutsu": bad})).is_err(), "{bad}");
+            assert!(
+                request(&json!({"patch": {"enableJujutsu": bad}})).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires the corpus from scripts/settings_schema_cases.mjs"]
     fn upstream_schema_corpus() {
         let file =

@@ -663,7 +663,7 @@ impl VcsService {
                 input,
                 &super::base_directory(base_dir).join("worktrees"),
                 refresh_upstream,
-                None,
+                worktree::WorktreeSettings::default(),
             )
             .await,
         )
@@ -673,7 +673,7 @@ impl VcsService {
         input: &Value,
         state_dir: &Path,
         directory: &str,
-        submodules: Option<&str>,
+        settings: worktree::WorktreeSettings<'_>,
     ) -> Reply {
         let parent = if directory.is_empty() {
             super::base_directory(state_dir).join("worktrees")
@@ -687,7 +687,7 @@ impl VcsService {
             }
             normalized
         };
-        self.apply("createWorktree", input, &parent, false, submodules)
+        self.apply("createWorktree", input, &parent, false, settings)
             .await
     }
     async fn apply(
@@ -696,7 +696,7 @@ impl VcsService {
         input: &Value,
         base_dir: &Path,
         refresh_upstream: bool,
-        submodules: Option<&str>,
+        settings: worktree::WorktreeSettings<'_>,
     ) -> Reply {
         let cwd = string(input, "cwd")?;
         if method == "init" {
@@ -840,7 +840,7 @@ impl VcsService {
                 let path = std::path::absolute(path)
                     .map_err(|e| json!({"_tag":"Die","defect":e.to_string()}))?;
                 let path = path.to_string_lossy();
-                worktree::create(cwd, name, new, &path, &common, submodules).await?;
+                worktree::create(cwd, name, new, &path, &common, settings).await?;
                 if let (Some(new), Some(base)) = (new, input["baseRefName"].as_str()) {
                     record_worktree_base(cwd, new, base).await;
                 }
@@ -921,7 +921,7 @@ pub(crate) async fn create_worktree_at(
     branch: &str,
     base: &str,
     path: &str,
-    submodules: Option<&str>,
+    settings: worktree::WorktreeSettings<'_>,
 ) -> Result<(), Value> {
     safe_ref(cwd, "createWorktree", start)?;
     // No new branch: `start` is a branch, checked out as it is.
@@ -937,7 +937,7 @@ pub(crate) async fn create_worktree_at(
     )
     .await?;
     let common = std::fs::canonicalize(&common).unwrap_or_else(|_| common.into());
-    worktree::create(cwd, start, new, path, &common, submodules).await?;
+    worktree::create(cwd, start, new, path, &common, settings).await?;
     if let Some(branch) = new.filter(|_| !base.is_empty()) {
         record_worktree_base(cwd, branch, base).await;
     }

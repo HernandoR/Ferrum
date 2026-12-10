@@ -197,13 +197,41 @@ impl Drop for PendingCheckout {
     }
 }
 
+/// The server settings a new worktree follows.
+#[derive(Clone, Copy)]
+pub(crate) struct WorktreeSettings<'a> {
+    /// `worktreeSubmodules`, over the choice in the project's `t3.json`.
+    pub(crate) submodules: Option<&'a str>,
+    /// `enableJujutsu` (a Not3 fork setting, on by default): in a colocated jj
+    /// repository the worktree is made as a jj workspace.
+    pub(crate) jujutsu: bool,
+}
+
+impl Default for WorktreeSettings<'_> {
+    fn default() -> Self {
+        Self {
+            submodules: None,
+            jujutsu: true,
+        }
+    }
+}
+
+impl<'a> WorktreeSettings<'a> {
+    pub(crate) fn of(settings: &'a Value) -> Self {
+        Self {
+            submodules: settings["worktreeSubmodules"].as_str(),
+            jujutsu: settings["enableJujutsu"].as_bool().unwrap_or(true),
+        }
+    }
+}
+
 pub(super) async fn create(
     cwd: &str,
     name: &str,
     new: Option<&str>,
     path: &str,
     common: &Path,
-    submodules: Option<&str>,
+    settings: WorktreeSettings<'_>,
 ) -> Result<(), Value> {
     let start = if name == "-" { "@{-1}" } else { name };
     let project = read(cwd, &["show", &format!("{start}:t3.json")])
@@ -259,10 +287,13 @@ pub(super) async fn create(
         }
     }
     // A sparse checkout stays on git: jj would check out every file first.
-    if patterns.is_none() && add_jj_workspace(cwd, common, path, new.unwrap_or(name)).await {
+    if settings.jujutsu
+        && patterns.is_none()
+        && add_jj_workspace(cwd, common, path, new.unwrap_or(name)).await
+    {
         // The workspace holds no git creation lock, so there is nothing to release.
         pending.0.take();
-        return finish(path, submodules, &project).await;
+        return finish(path, settings.submodules, &project).await;
     }
     let workers = read(cwd, &["config", "--get", "checkout.workers"])
         .await
@@ -297,7 +328,7 @@ pub(super) async fn create(
         }
         return Err(error);
     }
-    finish(path, submodules, &project).await
+    finish(path, settings.submodules, &project).await
 }
 
 async fn finish(path: &str, submodules: Option<&str>, project: &Value) -> Result<(), Value> {

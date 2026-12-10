@@ -54,11 +54,13 @@ class Session:
         return json.loads(recv_frame(self.socket, timeout=30))["exit"]
 
     def jj(self):
-        """Discovery's Jujutsu row, with this server's home masked."""
+        """Discovery's Jujutsu row, with this server's home masked. `implemented` is left out:
+        the Not3 fork reports jj worktrees as implemented, behind its `enableJujutsu` setting."""
         exit = self.call("server.discoverSourceControl", {})
         if exit["_tag"] != "Success":
             return exit
         row = next(row for row in exit["value"]["versionControlSystems"] if row["kind"] == "jj")
+        row.pop("implemented", None)
         return json.loads(json.dumps(row).replace(str(self.root), "<home>"))
 
     def pull_request(self, repo):

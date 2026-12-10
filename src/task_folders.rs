@@ -14,6 +14,7 @@
 //! repositories' worktrees inside it (`projectIsWorktree`); one that is not gets links.
 //! `.code-workspace` folders, tracked folders added by hand and `t3.json` `worktreeLayout`
 //! commands are not covered yet.
+use crate::local_services::vcs::worktree::WorktreeSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -849,7 +850,7 @@ pub(crate) async fn create(
     from_origin: bool,
     project_start: (&str, &str),
     parent: &Path,
-    submodules: Option<&str>,
+    settings: WorktreeSettings<'_>,
 ) -> Result<(TaskFolder, String), String> {
     let mut branch = branch.to_owned();
     if temporary && branch.contains('/') {
@@ -894,7 +895,7 @@ pub(crate) async fn create(
                 &branch,
                 base,
                 &root.display().to_string(),
-                submodules,
+                settings,
             )
             .await
             .map_err(|error| {
@@ -931,7 +932,7 @@ pub(crate) async fn create(
                 &branch,
                 &base,
                 &worktree.display().to_string(),
-                submodules,
+                settings,
             )
             .await
             .map_err(|error| {
@@ -1015,6 +1016,7 @@ pub(crate) async fn add_repository(
     project_root: Option<&str>,
     requested: &str,
     from_origin: bool,
+    settings: WorktreeSettings<'_>,
 ) -> Result<TaskFolder, String> {
     let (Some(worktree), Some(recorded_branch)) = (worktree, branch) else {
         return Err("This thread does not work in a worktree.".into());
@@ -1115,7 +1117,7 @@ pub(crate) async fn add_repository(
                 "",
                 "",
                 &target,
-                None,
+                settings,
             )
             .await
         } else {
@@ -1126,7 +1128,7 @@ pub(crate) async fn add_repository(
                 &branch,
                 &base,
                 &target,
-                None,
+                settings,
             )
             .await
         }

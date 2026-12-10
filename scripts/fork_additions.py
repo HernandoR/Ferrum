@@ -109,6 +109,19 @@ def without_fork_settings(value):
     return value
 
 
+def without_fork_divergences(value):
+    """`value` without the replies the fork changes on purpose: discovery's Jujutsu row reports
+    `implemented` (true in the fork, behind its `enableJujutsu` setting; false in the reference)."""
+    if isinstance(value, list):
+        return [without_fork_divergences(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    value = {key: without_fork_divergences(item) for key, item in value.items()}
+    if value.get("kind") == "jj" and "installHint" in value:
+        value.pop("implemented", None)
+    return value
+
+
 def same_json(original, rust):
     """Whether two JSON texts (str or bytes) match once Ferrum's fork settings are removed. Texts
     that name no fork setting must match byte for byte."""
