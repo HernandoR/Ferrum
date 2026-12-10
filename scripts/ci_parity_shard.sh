@@ -89,6 +89,7 @@ case "$shard" in
     ;;
   integrations-2)
     # Settings, storage, source control hosts and projects, then the relay and client call suites.
+    # The two long checkpoint suites (rollback, rewind: about 7 minutes) run on status-2-2.
     run python3 scripts/storage_cleanup_parity.py "${both[@]}"
     run python3 scripts/config_parity.py "${both[@]}"
     run python3 scripts/device_eas_parity.py "${both[@]}"
@@ -106,8 +107,6 @@ case "$shard" in
     run python3 scripts/worktree_launch_parity.py "${both[@]}"
     run python3 scripts/workspace_folders_parity.py "${both[@]}"
     run python3 scripts/checkpoint_scopes_parity.py "${both[@]}"
-    run python3 scripts/checkpoint_rollback_parity.py "${both[@]}"
-    run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_requests_parity.py "${both[@]}"
     run python3 scripts/bitbucket_settings_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_request_parity.py "${both[@]}"
@@ -121,10 +120,14 @@ case "$shard" in
     # out the providers' status timeouts, so the suite mostly waits on the servers' timers.
     IFS=- read -r _ index count <<<"$shard"
     run python3 scripts/provider_status_parity.py "${both[@]}" --shard "$index/$count"
-    # The status shards wait on timers more than they work; the first also runs the long thread
-    # windows, which spend minutes on fake turns.
+    # The status shards wait on timers more than they work, so each also takes long suites: the
+    # first the long thread windows, which spend minutes on fake turns; the second the checkpoint
+    # rollback and rewind suites (about 4 and 3 minutes), which kept integrations-2 the slowest shard.
     if [ "$index" = 1 ]; then
       run python3 scripts/long_thread_parity.py "${both[@]}"
+    elif [ "$index" = 2 ]; then
+      run python3 scripts/checkpoint_rollback_parity.py "${both[@]}"
+      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     fi
     ;;
   *)
