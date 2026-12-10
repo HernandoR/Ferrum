@@ -114,7 +114,7 @@ fn slug(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
-const HISTORICAL: [&str; 3] = ["cursor", "grok", "opencode"];
+const HISTORICAL: [&str; 2] = ["cursor", "opencode"];
 const FALLBACK: [(&str, &str); 8] = [
     ("codex", "gpt-6-luna"),
     ("claudeAgent", "claude-haiku-5-5"),
@@ -620,7 +620,7 @@ fn historical_providers(
             if !table_exists(conn, table)? {
                 continue;
             }
-            let mut stmt=conn.prepare(&format!("SELECT DISTINCT provider_name,provider_instance_id FROM {table} WHERE provider_name IN ('cursor','grok','opencode')"))?;
+            let mut stmt=conn.prepare(&format!("SELECT DISTINCT provider_name,provider_instance_id FROM {table} WHERE provider_name IN ('cursor','opencode')"))?;
             let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             })?;
@@ -807,6 +807,18 @@ pub(super) fn migrate(
             }
         }
     }
+    if s["providerDisplayNamesMigrated"] != true {
+        if let Some(entries) = s["providerInstances"].as_object_mut() {
+            for inst in entries.values_mut() {
+                if inst["driver"] == "cursor" && inst["displayName"] == "Cursor" {
+                    inst["displayName"] = json!("Grok Build");
+                } else if inst["driver"] == "grok" && inst["displayName"] == "Grok" {
+                    inst["displayName"] = json!("Grok Build (legacy ACP)");
+                }
+            }
+        }
+        s["providerDisplayNamesMigrated"] = json!(true);
+    }
     normalize_global(s);
     Ok(())
 }
@@ -834,10 +846,7 @@ mod tests {
             settings["providerInstances"]["custom"],
             json!({"driver":"cursor","config":{},"enabled":false})
         );
-        assert_eq!(
-            settings["providerInstances"]["grok"],
-            json!({"driver":"grok","enabled":true,"config":{}})
-        );
+        assert!(settings["providerInstances"].get("grok").is_none());
         assert!(settings["providerInstances"].get("cursor").is_none());
         assert!(settings["sourceControlHosts"].get("github").is_some());
         let projects = &settings["projectSettingsOverrides"];

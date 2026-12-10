@@ -998,10 +998,9 @@ impl Thread {
         let continued = last.is_some_and(|(index, run)| {
             // Its checkpoint's capture, or the run's end without one.
             let settled = run.status == "completed"
-                || self
-                    .checkpoints
-                    .iter()
-                    .any(|checkpoint| checkpoint.turn_count == index as u64 + 1);
+                || self.checkpoints.iter().any(|checkpoint| {
+                    !checkpoint.is_baseline() && checkpoint.turn_count == index as u64 + 1
+                });
             self.provider
                 .terminals
                 .get(&run.id)
@@ -2942,6 +2941,7 @@ mod tests {
             captured_at: 5,
             ready: true,
             stale: false,
+            baseline: false,
         });
         assert_eq!(thread_record(&live)["status"], "active");
         // With nothing left running it stays idle.
@@ -3160,6 +3160,7 @@ mod tests {
             captured_at: 4,
             ready: true,
             stale: false,
+            baseline: false,
         });
         live.runs[0].status = "completed".into();
         live.runs[0].finished_at = Some(5);

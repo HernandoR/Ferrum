@@ -453,6 +453,16 @@ impl Policy {
     pub(crate) fn summary(&self) -> Option<&Value> {
         self.summary.as_ref()
     }
+    #[cfg(test)]
+    pub(crate) fn with_test_locked_settings(keys: &[&str]) -> Self {
+        Self {
+            summary: Some(json!({
+                "organization": "TestOrg",
+                "lockedSettings": keys,
+            })),
+            ..Self::default()
+        }
+    }
     /// The runtime record's `managedPolicy`: `{source, organization,
     /// fingerprint}` for the loaded policy, `null` for none.
     #[cfg(feature = "native")]

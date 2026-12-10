@@ -13,7 +13,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hmac::{Hmac, Mac};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
     collections::HashMap,
@@ -39,12 +39,17 @@ pub struct AppState {
     pub(crate) startup_recovery: crate::startup_trace::RecoverySummary,
     pub(crate) environment_id: String,
     pub oauth: mcp_oauth::OAuth,
+    pub(crate) mcp_gateway: crate::mcp_gateway::McpGatewayService,
     /// Links from this environment to others.
     pub(crate) peer_links: crate::peer_links::PeerLinks,
     /// MCP sessions with linked environments.
     pub(crate) peer_mcp: crate::peer_mcp::PeerMcpClient,
     /// The link cards being answered now.
     pub(crate) link_answers: crate::peer_link_requests::Answering,
+    /// In-flight thread handoff and workspace move coordination state.
+    pub(crate) handoff: crate::thread_handoff::HandoffRuntime,
+    /// Active HTML preview themes reported by viewing clients (`subscribeHtmlPreviewTheme`).
+    pub(crate) preview_themes: Arc<crate::thread_handoff::PreviewThemes>,
     /// `http://<host>:<port>/mcp` once the server listens: where provider
     /// CLIs reach T3's tools.
     pub(crate) mcp_endpoint: std::sync::OnceLock<String>,
@@ -310,6 +315,8 @@ impl AppState {
         let mut private_store = crate::private_store::PrivateStore::open(&dir)?;
         let log = private_store.log()?;
         let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?;
+        let mcp_gateway =
+            crate::mcp_gateway::McpGatewayService::new(paths.secrets.clone(), documents.clone());
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
         let scheduled_database = Arc::new(Mutex::new(scheduled_database));
         control.scheduled_database = Some(scheduled_database.clone());
@@ -446,9 +453,12 @@ impl AppState {
             startup_recovery,
             environment_id: environment_http::identity(&dir)?,
             oauth,
+            mcp_gateway,
             peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets),
             peer_mcp: Default::default(),
             link_answers: Default::default(),
+            handoff: Default::default(),
+            preview_themes: Arc::default(),
             mcp_endpoint: Default::default(),
             connect,
             data_dir: dir.clone(),
@@ -491,6 +501,9 @@ impl crate::orchestration::CommandHost for AppState {
     }
     fn restore_checkpoint_files(self: Arc<Self>, effect: crate::orchestration::CheckpointRestore) {
         tokio::spawn(crate::checkpoint_rollback::execute(self, effect));
+    }
+    fn settle_handoff(self: Arc<Self>, thread_id: String) {
+        tokio::spawn(crate::thread_handoff::settle(self, thread_id));
     }
     fn sync_pull_request_link(self: Arc<Self>, thread_id: String, target: serde_json::Value) {
         let state = self.clone();
@@ -987,6 +1000,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             require_session,
         ))
+        // Public voice callbacks and single-purpose audio stream tokens carry
+        // their own proof and bypass environment session authentication.
+        .merge(provider_http::public_routes())
         // Hook credentials are carried in the URL. The public webhook route
         // must bypass the environment session middleware above.
         .route("/api/hooks/:hook_id/:token", any(webhook_handler))
@@ -1414,6 +1430,27 @@ pub(crate) async fn require_session(
             .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
             .await;
     }
+    if request.uri().path().starts_with("/api/voice/cloud/")
+        && request.uri().path().ends_with("/key")
+    {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            if body
+                .get("key")
+                .is_some_and(crate::settings::secrets::reference)
+                && !session.has("providers:manage")
+            {
+                return access_http::scope_error(&parts.headers, "providers:manage");
+            }
+        }
+        return next
+            .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
+    }
     next.run(request).await
 }
 
@@ -1444,6 +1481,13 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
     let frame_parts = query
         .clone()
         .any(|(key, _)| key == rpc::SOCKET_FRAME_PARTS_QUERY_PARAM);
+    let ack_window = rpc::parse_socket_ack_window(
+        query
+            .clone()
+            .find(|(key, _)| key == rpc::SOCKET_ACK_WINDOW_QUERY_PARAM)
+            .map(|(_, value)| value)
+            .as_deref(),
+    );
     let compatible = query
         .clone()
         .find(|(key, _)| key == "orchestrationProtocol")
@@ -1470,7 +1514,14 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
     match WebSocketUpgrade::from_request(request, &state).await {
         Ok(upgrade) => upgrade
             .on_upgrade(move |socket| {
-                rpc::session(state, socket, principal, references, frame_parts)
+                rpc::session(
+                    state,
+                    socket,
+                    principal,
+                    references,
+                    frame_parts,
+                    ack_window,
+                )
             })
             .into_response(),
         Err(rejection) => rejection.into_response(),
@@ -1624,6 +1675,7 @@ where
     let startup = state.clone();
     tokio::spawn(async move {
         startup.clone().continue_restarted_runs().await;
+        crate::thread_handoff::spawn_background_recovery(startup.clone());
         // Title requests the other server (or this one) left unanswered.
         for effect in startup.pending_title_effects().await {
             tokio::spawn(crate::title_generation::execute(startup.clone(), effect));
@@ -1883,11 +1935,15 @@ impl mcp_oauth::McpHost for AppState {
                 )
                 .await
             } else {
+                let viewer_theme = input["threadId"]
+                    .as_str()
+                    .and_then(|tid| state.preview_themes.current(tid));
                 crate::html_render::preview(
                     &paths,
                     source,
                     input["width"].as_f64(),
                     input["appearance"].as_str(),
+                    viewer_theme.as_ref(),
                 )
                 .await
             };
@@ -1930,6 +1986,35 @@ impl mcp_oauth::McpHost for AppState {
     }
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
+    }
+    fn apply_handoff_bundle(
+        self: &Arc<Self>,
+        repo_root: String,
+        handoff_id: String,
+        bundle: serde_json::Value,
+    ) -> mcp_oauth::HostFuture<mcp_oauth::HandoffBundleResult> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::apply_bundle(&state, &repo_root, &handoff_id, &bundle).await
+        })
+    }
+    fn undo_handoff_bundle(
+        self: &Arc<Self>,
+        applied: mcp_oauth::AppliedHandoffBundle,
+    ) -> mcp_oauth::HostFuture<()> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::undo_bundle(&state, applied).await;
+        })
+    }
+    fn validate_project_worktree(
+        self: &Arc<Self>,
+        workspace_root: String,
+        worktree_path: String,
+    ) -> mcp_oauth::HostFuture<Result<String, String>> {
+        Box::pin(async move {
+            crate::thread_handoff::validate_project_worktree(&workspace_root, &worktree_path).await
+        })
     }
     fn clone_repository(
         self: &Arc<Self>,
@@ -2184,6 +2269,62 @@ impl mcp_oauth::McpHost for AppState {
                 .update(&serde_json::json!({ "patch": patch }), false)
                 .map(|_| ())
                 .map_err(|_| ())
+        })
+    }
+    fn mcp_tools_settings(&self) -> anyhow::Result<serde_json::Value> {
+        self.settings.mcp_tools_settings()
+    }
+    fn check_mcp_server_writable(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.settings
+            .check_mcp_server_writable(project_id, name)
+            .map_err(|err| {
+                let code = if err["operation"] == "write-managed-setting" {
+                    "capability_denied"
+                } else {
+                    "orchestration_error"
+                };
+                let msg = err["cause"]["message"]
+                    .as_str()
+                    .unwrap_or("The operation could not be completed.")
+                    .to_owned();
+                (code, msg)
+            })
+    }
+    fn save_mcp_server(
+        self: &Arc<Self>,
+        _thread_id: Option<String>,
+        project_id: Option<String>,
+        name: String,
+        config: Option<serde_json::Value>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, (&'static str, String)>> {
+        let state = self.clone();
+        Box::pin(async move {
+            if let Some(pid) = project_id {
+                state
+                    .settings
+                    .update_mcp_server(Some(&pid), &name, config.as_ref())
+                    .map_err(|err| {
+                        let code = if err["operation"] == "write-managed-setting" {
+                            "capability_denied"
+                        } else {
+                            "orchestration_error"
+                        };
+                        let msg = err["cause"]["message"]
+                            .as_str()
+                            .unwrap_or("The operation could not be completed.")
+                            .to_owned();
+                        (code, msg)
+                    })
+            } else {
+                state
+                    .mcp_gateway
+                    .save_server(&state, &name, config.as_ref())
+                    .await
+            }
         })
     }
     fn theme_read(

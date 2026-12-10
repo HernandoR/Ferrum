@@ -17,10 +17,11 @@ use std::sync::{Arc, LazyLock};
 const CARD_PREFIX: &str = "turn-item:feedback-request:";
 const MAX_REPORTS_PER_TURN: i64 = 3;
 const MAX_REPORTS_OUTSIDE_TURNS_PER_HOUR: i64 = 10;
+const REPEAT_REPORT_WINDOW_HOURS: i64 = 24;
+const TOOL_FAILURE_REPORT_WINDOW_MS: i64 = 10 * 60_000;
+const MAX_FAILURE_THREADS: usize = 256;
 const OFF_MESSAGE: &str =
     "Agent feedback is off. Turn it on in T3 Code under Settings > Labs, then try again.";
-const SUBJECT_MESSAGE: &str =
-    "Set subject to the exact T3 tool name, the t3 command, or `general`.";
 const APPROVAL_MESSAGE: &str = "A report the user asks for is shown to them for approval in their thread, and this call has no active thread turn, so nothing was sent.";
 const STORAGE_MESSAGE: &str = "Could not save agent feedback.";
 const AWAITING_APPROVAL_NOTE: &str = "The user sees this report in a card and chooses there whether to send it and whether to include the conversation. Nothing is sent until they do, and you will not learn their choice. Do not wait for it or send it another way. Call again only if the user asks to change it; that shows a new card.";
@@ -46,6 +47,7 @@ const T3_CLI_COMMANDS: &[&str] = &[
     "t3 auth session list",
     "t3 auth session revoke",
     "t3 environment",
+    "t3 environment name",
     "t3 environment link",
     "t3 environment list",
     "t3 environment unlink",
@@ -69,6 +71,7 @@ const T3_CLI_COMMANDS: &[&str] = &[
     "t3 workflow resume",
     "t3 workflow cancel",
     "t3 workflow signal",
+    "t3 workflow withdraw",
     "t3 workflow questions",
     "t3 workflow hooks",
     "t3 workflow store",
@@ -104,6 +107,9 @@ const T3_CLI_COMMANDS: &[&str] = &[
     "t3 connect login",
     "t3 connect logout",
     "t3 connect publish",
+    "t3 connect request",
+    "t3 connect request status",
+    "t3 connect request cancel",
     "t3 connect status",
     "t3 connect unlink",
 ];
@@ -146,13 +152,36 @@ pub(crate) fn resolve_t3_tool_name(name: &str, tools: &[String]) -> Option<Strin
         .cloned()
 }
 
-/// `resolveFeedbackSubject`.
-fn resolve_subject(value: &str) -> Option<String> {
+/// `resolveFeedbackSubject`: a T3 tool, a `t3` command, or `general` for anything else.
+fn resolve_subject(value: &str) -> String {
     let subject = value.trim();
-    if subject == "general" || T3_CLI_COMMANDS.contains(&subject) {
-        return Some(subject.to_owned());
+    if T3_CLI_COMMANDS.contains(&subject) {
+        return subject.to_owned();
     }
-    resolve_t3_tool_name(subject, &t3_tools())
+    resolve_t3_tool_name(subject, &t3_tools()).unwrap_or_else(|| "general".to_owned())
+}
+
+/// `ToolFailures`: the latest failed call of each tool in each thread, so an
+/// unprompted feedback report names the closed error code it follows.
+type ToolFailureMap = indexmap::IndexMap<String, std::collections::HashMap<String, (String, i64)>>;
+
+static TOOL_FAILURES: LazyLock<std::sync::Mutex<ToolFailureMap>> = LazyLock::new(Default::default);
+
+pub(crate) fn note_tool_failure(thread_id: &str, tool: &str, code: &str) {
+    let at = crate::platform::now_ms();
+    let mut by_thread = TOOL_FAILURES.lock().unwrap();
+    let mut tools = by_thread.shift_remove(thread_id).unwrap_or_default();
+    tools.insert(tool.to_owned(), (code.to_owned(), at));
+    by_thread.insert(thread_id.to_owned(), tools);
+    if by_thread.len() > MAX_FAILURE_THREADS {
+        by_thread.shift_remove_index(0);
+    }
+}
+
+fn latest_tool_failure(thread_id: &str, tool: &str, now_ms: i64) -> Option<String> {
+    let by_thread = TOOL_FAILURES.lock().unwrap();
+    let (code, at) = by_thread.get(thread_id)?.get(tool)?;
+    (now_ms - *at <= TOOL_FAILURE_REPORT_WINDOW_MS).then(|| code.clone())
 }
 
 /// A failure as `t3_feedback` answers it: its code and message.
@@ -247,10 +276,36 @@ fn limit_message(scope: &str) -> String {
     }
 }
 
+/// Whether this machine already sent an unprompted report of this problem in the window.
+fn already_sent(
+    conn: &Connection,
+    subject: &str,
+    error_code: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let since = crate::auth_service::iso(
+        crate::auth_service::now() - REPEAT_REPORT_WINDOW_HOURS * 60 * 60 * 1000,
+    );
+    conn.query_row(
+        "SELECT 1 FROM agent_feedback
+         WHERE subject = ?1 AND error_code IS ?2
+           AND user_requested = 0 AND sent = 1 AND created_at > ?3
+         LIMIT 1",
+        params![subject, error_code, since],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+}
+
 /// `insert` then `deliver`: the report stored, marked sent before the
 /// hand-off, then cleared as this server's telemetry refuses it. `Err` holds
 /// the refusal; `Ok(false)` that it was not sent.
-fn insert(state: &AppState, report: &Value, run_id: Option<&str>) -> Result<bool, Refused> {
+fn insert(
+    state: &AppState,
+    report: &Value,
+    run_id: Option<&str>,
+    error_code: Option<&str>,
+) -> Result<bool, Refused> {
     let mut conn = open(state)?;
     let tx = conn.transaction().map_err(|_| storage())?;
     let user_requested = report["userRequested"] == true;
@@ -264,32 +319,38 @@ fn insert(state: &AppState, report: &Value, run_id: Option<&str>) -> Result<bool
         user_requested,
         report["source"].as_str().unwrap_or("mcp"),
     )?;
+    let subject = report["subject"].as_str().unwrap_or_default();
+    let send = user_requested || !already_sent(&tx, subject, error_code).map_err(|_| storage())?;
     let trace = (!report["trace"].is_null()).then(|| report["trace"].to_string());
     tx.execute(
-        "INSERT INTO agent_feedback (id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, user_requested, trace, source, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
+        "INSERT INTO agent_feedback (id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, user_requested, trace, source, error_code, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             report["id"].as_str(),
             report["threadId"].as_str(),
             run_id,
             report["createdAt"].as_str(),
             report["kind"].as_str(),
-            report["subject"].as_str(),
+            subject,
             report["expected"].as_str(),
             report["actual"].as_str(),
             report["workaround"].as_str(),
             user_requested as i64,
             trace,
             report["source"].as_str(),
+            error_code,
+            i64::from(send),
         ],
     )
     .map_err(|_| storage())?;
     tx.commit().map_err(|_| storage())?;
-    // This server sends no telemetry (`analytics.record` refuses), so the report is not sent.
-    conn.execute(
-        "UPDATE agent_feedback SET sent = 0 WHERE id = ?1",
-        params![report["id"].as_str()],
-    )
-    .map_err(|_| storage())?;
+    if send {
+        // This server sends no telemetry (`analytics.record` refuses), so the report is not sent.
+        conn.execute(
+            "UPDATE agent_feedback SET sent = 0 WHERE id = ?1",
+            params![report["id"].as_str()],
+        )
+        .map_err(|_| storage())?;
+    }
     Ok(false)
 }
 
@@ -346,8 +407,7 @@ pub(crate) async fn submit(
 ) -> Result<Value, Refused> {
     let user_requested = input["userRequested"] == true;
     allowed_by(&mode(state), user_requested, caller.source)?;
-    let subject = resolve_subject(input["subject"].as_str().unwrap_or_default())
-        .ok_or_else(|| refused(SUBJECT_MESSAGE))?;
+    let subject = resolve_subject(input["subject"].as_str().unwrap_or_default());
     if user_requested && caller.thread_id.is_none() {
         return Err(refused(APPROVAL_MESSAGE));
     }
@@ -398,9 +458,13 @@ pub(crate) async fn submit(
         report["id"] = json!(id);
         report["threadId"] = json!(caller.thread_id);
         report["createdAt"] = json!(now_iso());
+        let error_code = caller
+            .thread_id
+            .as_deref()
+            .and_then(|tid| latest_tool_failure(tid, &subject, crate::platform::now_ms()));
         let sent = {
             let _held = LOCK.lock().await;
-            insert(state, &report, run_id.as_deref())?
+            insert(state, &report, run_id.as_deref(), error_code.as_deref())?
         };
         report["sent"] = json!(sent);
         return Ok(report);
@@ -594,7 +658,7 @@ pub(crate) async fn answer(state: &Arc<AppState>, params: &Value) -> Result<(), 
     report["id"] = json!(report_id);
     report["threadId"] = json!(thread_id);
     report["createdAt"] = json!(now_iso());
-    match insert(state, &report, card["runId"].as_str()) {
+    match insert(state, &report, card["runId"].as_str(), None) {
         Err((_, message)) if message == OFF_MESSAGE => {
             dispatch(settle("cancelled", preview_trace))
                 .await
@@ -646,16 +710,10 @@ mod tests {
 
     #[test]
     fn subjects_are_tools_commands_or_general() {
-        assert_eq!(resolve_subject(" general ").as_deref(), Some("general"));
-        assert_eq!(
-            resolve_subject("mcp__t3-code__t3_feedback").as_deref(),
-            Some("t3_feedback")
-        );
-        assert_eq!(
-            resolve_subject(T3_CLI_COMMANDS[0]).as_deref(),
-            Some(T3_CLI_COMMANDS[0])
-        );
-        assert_eq!(resolve_subject("something else"), None);
+        assert_eq!(resolve_subject(" general "), "general");
+        assert_eq!(resolve_subject("mcp__t3-code__t3_feedback"), "t3_feedback");
+        assert_eq!(resolve_subject(T3_CLI_COMMANDS[0]), T3_CLI_COMMANDS[0]);
+        assert_eq!(resolve_subject("something else"), "general");
     }
 
     #[test]

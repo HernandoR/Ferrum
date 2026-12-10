@@ -44,6 +44,7 @@ LISTED_TO = {
     "hiddenFromOutsideClients": "threads only",
     "hiddenFromSubagents": "not subagents",
     "hiddenWhileLinksOff": "links beta on",
+    "linkedCallersOnly": "linked callers only",
     "hiddenWithoutBackgroundWait": "threads that can wait",
     "hiddenFromThreads": "outside clients only",
     "hiddenWithoutForge": "a forge connected",

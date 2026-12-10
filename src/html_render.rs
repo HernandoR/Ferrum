@@ -227,20 +227,60 @@ pub(crate) fn thread_segment(thread_id: &str) -> Option<String> {
     }
 }
 
+/// Builds the `#t3-theme=...` fragment for `appearance`, merging `viewer_theme.colors`
+/// when `viewer_theme.appearance == appearance` (keeping `--radius` and `--font-*` from
+/// the base theme, matching `HtmlRender.ts:702-715`).
+pub(crate) fn preview_theme_fragment(
+    appearance: &str,
+    viewer_theme: Option<&crate::thread_handoff::HtmlPreviewTheme>,
+) -> String {
+    let base = CONSTANTS["fragments"][appearance]
+        .as_str()
+        .unwrap_or_default();
+    let Some(vt) = viewer_theme.filter(|t| t.appearance == appearance && !t.colors.is_empty())
+    else {
+        return base.to_owned();
+    };
+    let Some(encoded) = base.strip_prefix("#t3-theme=") else {
+        return base.to_owned();
+    };
+    let Ok(decoded) = percent_encoding::percent_decode_str(encoded).decode_utf8() else {
+        return base.to_owned();
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&decoded) else {
+        return base.to_owned();
+    };
+    if let Some(vars) = parsed["variables"].as_object_mut() {
+        for (key, value) in vars.iter_mut() {
+            if key == "--radius" || key.starts_with("--font-") {
+                continue;
+            }
+            if let Some(custom) = vt.colors.get(key) {
+                *value = json!(custom);
+            }
+        }
+    }
+    let serialized = serde_json::to_string(&parsed).unwrap_or_default();
+    format!(
+        "#t3-theme={}",
+        crate::thread_projection::uri_component(&serialized)
+    )
+}
+
 /// `HtmlRender.preview`: the page rendered at `width` in `appearance`.
 pub(crate) async fn preview(
     paths: &Paths,
     source: Source,
     width: Option<f64>,
     appearance: Option<&str>,
+    viewer_theme: Option<&crate::thread_handoff::HtmlPreviewTheme>,
 ) -> Result<Value, Error> {
     let width = width
         .map_or(constant("columnWidth"), |w| w.round() as i64)
         .clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH) as u64;
-    let appearance = if appearance == Some("light") {
-        "light"
-    } else {
-        "dark"
+    let appearance = match appearance.or_else(|| viewer_theme.map(|t| t.appearance.as_str())) {
+        Some("light") => "light",
+        _ => "dark",
     };
     let html = read_source(paths, &source)?;
     page::reject_viewport_height(&html)?;
@@ -249,9 +289,7 @@ pub(crate) async fn preview(
         .executable()
         .await
         .map_err(|error| Error::NoBrowser(error.message()))?;
-    let fragment = CONSTANTS["fragments"][appearance]
-        .as_str()
-        .unwrap_or_default();
+    let fragment = preview_theme_fragment(appearance, viewer_theme);
     let capture = {
         let _permit = BROWSERS
             .acquire()
@@ -262,7 +300,7 @@ pub(crate) async fn preview(
             no_sandbox(),
             &inlined.html,
             width,
-            fragment,
+            &fragment,
             appearance,
         )
         .await
@@ -430,5 +468,32 @@ mod tests {
             std::fs::hard_link(&page, &linked).unwrap();
             assert!(read_page_file(&paths, linked.to_str().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn preview_theme_fragment_merges_matching_viewer_colors_and_preserves_tokens() {
+        let mut colors = std::collections::HashMap::new();
+        colors.insert("--background".into(), "#123456".into());
+        colors.insert("--radius".into(), "999px".into());
+        colors.insert("--font-sans".into(), "Comic Sans".into());
+        let viewer = crate::thread_handoff::HtmlPreviewTheme {
+            appearance: "dark".into(),
+            colors,
+        };
+
+        // Matching appearance overrides color vars while preserving --radius and --font-*.
+        let merged = preview_theme_fragment("dark", Some(&viewer));
+        let encoded = merged.strip_prefix("#t3-theme=").expect("theme prefix");
+        let decoded = percent_encoding::percent_decode_str(encoded)
+            .decode_utf8()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["variables"]["--background"], "#123456");
+        assert_ne!(parsed["variables"]["--radius"], "999px");
+        assert_ne!(parsed["variables"]["--font-sans"], "Comic Sans");
+
+        // Mismatched appearance falls back unchanged to the built-in fragment.
+        let light_base = CONSTANTS["fragments"]["light"].as_str().unwrap();
+        assert_eq!(preview_theme_fragment("light", Some(&viewer)), light_base);
     }
 }

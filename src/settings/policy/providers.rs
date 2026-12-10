@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 
-pub(super) const DRIVERS: [(&str, &str, &[&str]); 11] = [
+pub(super) const DRIVERS: [(&str, &str, &[&str]); 10] = [
     (
         "codex",
         "Codex",
@@ -13,8 +13,7 @@ pub(super) const DRIVERS: [(&str, &str, &[&str]); 11] = [
         &["binaryPath", "launchArgs", "homePath"],
     ),
     ("antigravity", "Antigravity", &["binaryPath"]),
-    ("cursor", "Cursor", &["binaryPath"]),
-    ("grok", "Grok", &["binaryPath"]),
+    ("cursor", "Grok Build", &["binaryPath"]),
     ("fx", "fx", &["binaryPath"]),
     ("kiro", "Kiro", &["binaryPath"]),
     ("muse", "Muse Code", &["binaryPath"]),

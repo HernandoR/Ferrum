@@ -153,6 +153,13 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, id: serial, serial }));
     return;
   }
+  if (req.method === "GET" && url.pathname === "/vendor/serve-emu/health") {
+    const device = url.searchParams.get("device");
+    log({ kind: "hub.http", method: "GET", path: url.pathname, device });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, status: "streaming" }));
+    return;
+  }
   if (req.method === "POST" && url.pathname.endsWith("/api/screenshot")) {
     const device = url.searchParams.get("device");
     log({ kind: "hub.http", method: "POST", path: url.pathname, device });
@@ -423,6 +430,8 @@ args = sys.argv[1:]
 if args == ["devices", "-l"]:
     print("List of devices attached")
     print("emulator-5554          device product:sdk_gphone64 model:Pixel_9")
+elif args[-3:] == ["shell", "getprop", "sys.boot_completed"]:
+    print("1")
 elif args[-2:] == ["shell", "getprop"]:
     print("[ro.kernel.qemu]: [1]")
     print("[ro.build.version.release]: [15]")

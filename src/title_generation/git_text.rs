@@ -20,12 +20,53 @@ pub(crate) fn generator(state: &Arc<crate::AppState>, project_id: &str) -> GitTe
     }))
 }
 
-/// The model git text runs with: the source control writer's selection when
-/// one is set, else the project's text generation selection.
-pub(crate) fn selection(settings: &Value, project_id: &str) -> Value {
-    let writer = &settings["sourceControlWriterModelSelection"];
-    if writer.is_object() {
-        return writer.clone();
+/// Whether `instance_id` is enabled in `project_id` and usable according to
+/// `snapshots` (if given), matching the reference's
+/// `resolveSourceControlWriterModelSelection`.
+fn writer_selection_usable(
+    settings: &Value,
+    snapshots: Option<&[Value]>,
+    project_id: &str,
+    instance_id: &str,
+) -> bool {
+    if instance_id.is_empty() {
+        return false;
+    }
+    if let Some(generator) = settings["textGenerators"].get(instance_id) {
+        return generator["enabled"] == true;
+    }
+    if !crate::orchestration::provider_instance_enabled(settings, project_id, instance_id) {
+        return false;
+    }
+    let Some(snapshots) = snapshots else {
+        return true;
+    };
+    snapshots
+        .iter()
+        .find(|p| p["instanceId"] == instance_id)
+        .is_some_and(|p| {
+            p["enabled"] == true
+                && p["installed"] == true
+                && p["auth"]["status"] != "unauthenticated"
+                && p["status"] != "error"
+                && p["availability"] != "unavailable"
+                && p["supportsTextGeneration"] != false
+        })
+}
+
+/// The model git text runs with: the project's source control writer selection
+/// when set and usable, else the project's text generation selection.
+pub(crate) fn selection(settings: &Value, snapshots: Option<&[Value]>, project_id: &str) -> Value {
+    let writer = super::project_setting(settings, project_id, "sourceControlWriterModelSelection");
+    if writer.is_object()
+        && writer_selection_usable(
+            settings,
+            snapshots,
+            project_id,
+            writer["instanceId"].as_str().unwrap_or_default(),
+        )
+    {
+        return writer;
     }
     super::project_setting(settings, project_id, "textGenerationModelSelection")
 }
@@ -63,6 +104,10 @@ impl GitTextGenerate for SettingsGenerator {
                 .upgrade()
                 .ok_or_else(|| "The server is shutting down.".to_owned())?;
             let settings = state.settings.internal().map_err(|e| e.to_string())?;
+            let snapshots = crate::server_config::providers::list(&state, &settings, &Value::Null)
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let style = super::project_setting(&settings, &project_id, "sourceControlWritingStyle");
             let prompt = match style_instruction(&style) {
                 Some(instruction) => format!("{instruction}\n\n{prompt}"),
@@ -75,7 +120,7 @@ impl GitTextGenerate for SettingsGenerator {
                     cwd: &cwd,
                     prompt: &prompt,
                     attachments: &[],
-                    selection: selection(&settings, &project_id),
+                    selection: selection(&settings, Some(&snapshots), &project_id),
                     project_id: &project_id,
                     output: match kind {
                         GitTextKind::CommitMessage => runner::OutputKind::CommitMessage,
@@ -101,12 +146,41 @@ mod tests {
             "sourceControlWriterModelSelection": writer,
             "textGenerationModelSelection": text,
         });
-        assert_eq!(selection(&settings, ""), writer);
+        assert_eq!(selection(&settings, None, ""), writer);
         let settings = json!({
             "sourceControlWriterModelSelection": null,
             "textGenerationModelSelection": text,
         });
-        assert_eq!(selection(&settings, ""), text);
+        assert_eq!(selection(&settings, None, ""), text);
+    }
+
+    #[test]
+    fn project_writer_override_and_unusable_writer_fallback_match_the_reference() {
+        let global_writer = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+        let project_writer = json!({"instanceId": "opencode", "model": "gpt-6-luna"});
+        let text = json!({"instanceId": "codex", "model": "gpt-6-luna"});
+        let settings = json!({
+            "sourceControlWriterModelSelection": global_writer,
+            "textGenerationModelSelection": text,
+            "providerInstances": {
+                "opencode": {"enabled": true},
+            },
+            "projectSettingsOverrides": {
+                "p_override": {"sourceControlWriterModelSelection": project_writer},
+                "p_clear": {"sourceControlWriterModelSelection": null},
+                "p_disabled": {"providerInstances": {"claudeAgent": {"enabled": false}}},
+            }
+        });
+        assert_eq!(selection(&settings, None, "p_override"), project_writer);
+        assert_eq!(selection(&settings, None, "p_clear"), text);
+        assert_eq!(selection(&settings, None, "p_disabled"), text);
+
+        // An unavailable writer snapshot falls back to textGenerationModelSelection.
+        let snapshots = vec![
+            json!({"instanceId": "claudeAgent", "enabled": true, "installed": false, "status": "error", "auth": {"status": "unknown"}}),
+            json!({"instanceId": "codex", "enabled": true, "installed": true, "status": "ready", "auth": {"status": "authenticated"}}),
+        ];
+        assert_eq!(selection(&settings, Some(&snapshots), ""), text);
     }
 
     #[test]

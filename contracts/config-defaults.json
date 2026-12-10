@@ -39,6 +39,10 @@
       "command": "rightPanel.toggle"
     },
     {
+      "key": "mod+alt+e",
+      "command": "rightPanel.toggleMaximized"
+    },
+    {
       "key": "mod+shift+b",
       "command": "threadPanel.toggle",
       "when": "!terminalFocus"
@@ -204,6 +208,16 @@
       "key": "mod+alt+enter",
       "command": "composer.sendAndNewThread",
       "when": "composerFocus && !draftThreadRoute"
+    },
+    {
+      "key": "mod+enter",
+      "command": "composer.sendAndNextThread",
+      "when": "composerFocus && !draftThreadRoute && !turnRunning"
+    },
+    {
+      "key": "ctrl+enter",
+      "command": "thread.steerQueuedMessage",
+      "when": "!terminalFocus && (!editableFocus || composerFocus) && (isMac || !composerFocus || composerEmpty)"
     },
     {
       "key": "mod+n",
@@ -487,6 +501,7 @@
     "composer.sendAlternate",
     "composer.sendBackground",
     "composer.sendAndNewThread",
+    "composer.sendAndNextThread",
     "composer.dictation",
     "composer.host",
     "composer.cycleHost",
@@ -667,6 +682,12 @@
     {
       "id": "file-manager",
       "commands": null
+    },
+    {
+      "id": "devin",
+      "commands": [
+        "devin-desktop"
+      ]
     }
   ],
   "providers": {
@@ -1439,7 +1460,7 @@
       }
     },
     "cursor": {
-      "displayName": "Cursor",
+      "displayName": "Grok Build",
       "showInteractionModeToggle": true,
       "supportsConversationRollback": true,
       "models": [],
@@ -1447,32 +1468,6 @@
       "skills": [],
       "setup": {
         "canAuthenticate": true,
-        "canInstall": false
-      }
-    },
-    "grok": {
-      "displayName": "Grok",
-      "showInteractionModeToggle": false,
-      "supportedRuntimeModes": [
-        "approval-required",
-        "auto",
-        "full-access"
-      ],
-      "supportsConversationRollback": false,
-      "models": [
-        {
-          "slug": "grok-build",
-          "name": "Grok Build",
-          "isCustom": false,
-          "capabilities": {
-            "optionDescriptors": []
-          }
-        }
-      ],
-      "slashCommands": [],
-      "skills": [],
-      "setup": {
-        "canAuthenticate": false,
         "canInstall": false
       }
     },
@@ -1599,6 +1594,7 @@
       "reportsContextWindow": true,
       "supportedRuntimeModes": [
         "approval-required",
+        "auto",
         "full-access"
       ],
       "models": [],

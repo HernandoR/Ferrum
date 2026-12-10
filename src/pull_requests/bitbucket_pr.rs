@@ -22,7 +22,7 @@ fn capabilities() -> Value {
     json!({"diff": true, "comment": true, "actions": ACTIONS, "mergeMethods": MERGE_METHODS, "search": true,
         "reactions": false, "viewedFiles": "environment",
         "review": {"inlineComment": true, "reply": true, "resolve": true, "verdicts": VERDICTS},
-        "reviewers": {"request": true, "listCandidates": true, "searchCandidates": false},
+        "reviewers": {"request": true, "listCandidates": true, "searchCandidates": true},
         "edit": {"changeRequest": true, "comment": true}, "mentions": false, "referenceSigils": []})
 }
 
@@ -820,29 +820,58 @@ pub(super) async fn run(
             let (_, workspace) = repo
                 .path()
                 .map_err(|e| e.to_error("reviewerCandidates", "listReviewerCandidates"))?;
+            let query = input["query"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
             let members_url = format!(
                 "/workspaces/{}/members?pagelen={MAX_PAGE_SIZE}",
                 crate::thread_projection::uri_component(&workspace)
             );
-            let (pr, members) = tokio::join!(
-                repo.pull_request(number, false),
-                request("GET", &members_url, None)
-            );
             let failed = |e: ApiError| e.to_error("reviewerCandidates", "listReviewerCandidates");
-            let pr = pr.map_err(failed)?;
-            let members =
-                get_json(&members.map_err(failed)?, "listReviewerCandidates").map_err(failed)?;
+            let (pr, raw_members, truncated) = if query.is_empty() {
+                let (pr, members) = tokio::join!(
+                    repo.pull_request(number, false),
+                    request("GET", &members_url, None)
+                );
+                let pr = pr.map_err(failed)?;
+                let members = get_json(&members.map_err(failed)?, "listReviewerCandidates")
+                    .map_err(failed)?;
+                let truncated = trimmed(&members["next"]).is_some();
+                let values = members["values"].as_array().cloned().unwrap_or_default();
+                (pr, values, truncated)
+            } else {
+                // Reference fetches PR and (viewer -> cached all workspace members) concurrently,
+                // starting PR first so request order on single-threaded fixtures matches.
+                let pr = repo.pull_request(number, false).await.map_err(failed)?;
+                let _ = request("GET", "/user", None).await;
+                let mut values = Vec::new();
+                let mut next = Some(members_url);
+                for _ in 0..20 {
+                    let Some(url) = next.take() else { break };
+                    let page = get_json(
+                        &request("GET", &url, None).await.map_err(failed)?,
+                        "listReviewerCandidates",
+                    )
+                    .map_err(failed)?;
+                    if let Some(arr) = page["values"].as_array() {
+                        values.extend(arr.iter().cloned());
+                    }
+                    next = trimmed(&page["next"]);
+                }
+                (pr, values, false)
+            };
             let author = pr
                 .author
                 .as_ref()
                 .and_then(|a| a["login"].as_str())
                 .map(str::to_owned);
-            let candidates: Vec<Value> = members["values"]
-                .as_array()
+            let candidates: Vec<Value> = raw_members
                 .into_iter()
-                .flatten()
                 .filter_map(|member| {
                     let uuid = trimmed(&member["user"]["uuid"])?;
+                    let account_id = trimmed(&member["user"]["account_id"]);
                     let mut candidate = actor(&member["user"])?;
                     // Bitbucket forbids requesting a review from the pull request's author.
                     if candidate["login"].as_str() == author.as_deref() {
@@ -851,10 +880,26 @@ pub(super) async fn run(
                     candidate["id"] = json!(uuid);
                     candidate["kind"] = json!("user");
                     candidate["isRequested"] = json!(pr.reviewer_ids.contains(&uuid));
+                    if !query.is_empty() {
+                        if let Some(acct) = account_id.filter(|a| a.to_ascii_lowercase() == query) {
+                            candidate["login"] = json!(acct);
+                            return Some(candidate);
+                        }
+                        let login_match = candidate["login"]
+                            .as_str()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains(&query));
+                        let name_match = candidate["name"]
+                            .as_str()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&query));
+                        let id_match = uuid.to_ascii_lowercase() == query;
+                        if !login_match && !name_match && !id_match {
+                            return None;
+                        }
+                    }
                     Some(candidate)
                 })
                 .collect();
-            Ok(json!({"candidates": candidates, "truncated": trimmed(&members["next"]).is_some()}))
+            Ok(json!({"candidates": candidates, "truncated": truncated}))
         }
         "requestReviewers" => {
             repo.can_write()

@@ -75,18 +75,29 @@ impl Category {
             }
             Ok(())
         })();
-        let (kind, label) = match self {
-            Self::BrowserArtifacts => ("browser-artifacts", "browser artifacts"),
-            Self::Logs => ("logs", "rotated logs"),
+        let (kind, singular_label, label) = match self {
+            Self::BrowserArtifacts => {
+                ("browser-artifacts", "browser artifact", "browser artifacts")
+            }
+            Self::Logs => ("logs", "rotated log", "rotated logs"),
         };
         let (outcome, reason) = match result {
             Err(e) => (
                 "failed",
                 e.to_string().lines().next().unwrap_or("").to_owned(),
             ),
-            Ok(()) if removed.files > 0 => {
-                ("removed", format!("Removed {} {label}", removed.files))
-            }
+            Ok(()) if removed.files > 0 => (
+                "removed",
+                format!(
+                    "Removed {} {}",
+                    removed.files,
+                    if removed.files == 1 {
+                        singular_label
+                    } else {
+                        label
+                    }
+                ),
+            ),
             Ok(()) => ("kept", "No expired files".to_owned()),
         };
         Some(json!({"kind":kind,"outcome":outcome,"reason":reason,

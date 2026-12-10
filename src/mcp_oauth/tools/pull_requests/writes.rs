@@ -200,7 +200,8 @@ pub(super) async fn call<S: McpHost>(
             .iter()
             .all(|k| args.get(*k).is_none()) =>
         {
-            return Err(message(
+            return Err(tagged(
+                "PullRequestNothingToDoError",
                 "Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers.",
             ))
         }
@@ -208,19 +209,28 @@ pub(super) async fn call<S: McpHost>(
             if args["body"].is_null()
                 && (args["reviewThreadId"].is_null() || args["resolved"].is_null()) =>
         {
-            return Err(message("Pass body, or reviewThreadId with resolved."))
+            return Err(tagged(
+                "PullRequestNothingToDoError",
+                "Pass body, or reviewThreadId with resolved.",
+            ))
         }
         "pull_request_respond"
             if args["reviewThreadId"].is_null() && !args["resolved"].is_null() =>
         {
-            return Err(message("resolved needs reviewThreadId."))
+            return Err(tagged(
+                "PullRequestNothingToDoError",
+                "resolved needs reviewThreadId.",
+            ))
         }
         _ => {}
     }
     let row = thread(&**host, caller, &Value::Null, false, false).await?;
     let project = project_for(host, &row).await;
     if project.is_null() {
-        return Err(message(format!("No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.", args["repository"].as_str().unwrap_or(""))));
+        return Err(tagged(
+            "PullRequestProjectNotFoundError",
+            format!("No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.", args["repository"].as_str().unwrap_or("")),
+        ));
     }
     if name == "pull_request_create" {
         return create(host, &row, &project, args).await;
@@ -236,7 +246,7 @@ pub(super) async fn call<S: McpHost>(
     let mut named = if args.get("number").is_some() {
         fields(args, &["repository", "number"])
     } else {
-        fields(branch.ok_or_else(||message("This thread's branch has no known PR. Pass number, or open one with pull_request_create."))?,&["repository","number"])
+        fields(branch.ok_or_else(||tagged("PullRequestBranchHasNoneError", "This thread's branch has no known PR. Pass number, or open one with pull_request_create."))?,&["repository","number"])
     };
     if named["repository"].is_null() {
         if let Some((_, repo)) = project["repositoryIdentity"]["canonicalKey"]
@@ -257,9 +267,16 @@ pub(super) async fn call<S: McpHost>(
     if args["number"].is_null()
         && row["branchPullRequest"].is_null()
         && branch.is_some_and(|l| l["snapshot"].is_null())
-        && pr.rpc("summary", json!({})).await.map_err(message)?["headBranch"] != row["branch"]
+        && pr
+            .rpc("summary", json!({}))
+            .await
+            .map_err(|e| tagged("PullRequestForgeError", e))?["headBranch"]
+            != row["branch"]
     {
-        return Err(message("This thread's branch has no known PR. Pass number, or open one with pull_request_create."));
+        return Err(tagged(
+            "PullRequestBranchHasNoneError",
+            "This thread's branch has no known PR. Pass number, or open one with pull_request_create.",
+        ));
     }
     match name {
         "pull_request_update" => pr.update(args).await,
@@ -268,7 +285,7 @@ pub(super) async fn call<S: McpHost>(
         "pull_request_merge" => pr.merge(args).await,
         _ => unreachable!(),
     }
-    .map_err(message)
+    .map_err(|e| tagged("PullRequestForgeError", e))
 }
 
 async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &Value) -> Outcome {
@@ -282,14 +299,16 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         .workspace_call("git.createPullRequest".into(), input)
         .await
         .map_err(|e| {
-            message(
+            tagged(
+                "PullRequestForgeError",
                 e["message"]
                     .as_str()
                     .unwrap_or("Could not open the pull request."),
             )
         })?;
     if created["url"].is_null() {
-        return Err(message(
+        return Err(tagged(
+            "PullRequestForgeError",
             "The host accepted the PR but does not list it yet. Find it with pull_request_list.",
         ));
     }
@@ -311,7 +330,7 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
             Ok::<_, String>(())
         }
         .await;
-        draft.map_err(|e|message(format!("Git manager failed in createPullRequest: Opened the pull request, but could not make it a draft: {e}")))?;
+        draft.map_err(|e|tagged("PullRequestForgeError", format!("Git manager failed in createPullRequest: Opened the pull request, but could not make it a draft: {e}")))?;
     }
     if !visible(row).iter().any(|l| same(l, &result)) {
         let mut command = result.clone();
@@ -326,6 +345,11 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         )
         .await?;
         sync_link(host, row, &result).await;
+    }
+    if let Some(head_branch) = created.get("headBranch").filter(|v| v.is_string()) {
+        result["headBranch"] = head_branch.clone();
+    } else if let Some(branch) = row.get("branch").filter(|v| v.is_string()) {
+        result["headBranch"] = branch.clone();
     }
     result["created"] = created["created"].clone();
     if row["lineage"]["relationshipToParent"] == "subagent" {

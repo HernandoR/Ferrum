@@ -85,12 +85,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The drivers this server checks.
-const CHECKED_DRIVERS: [&str; 10] = [
+const CHECKED_DRIVERS: [&str; 9] = [
     "codex",
     "claudeAgent",
     "fx",
     "kiro",
-    "grok",
     "pi",
     "cursor",
     "opencode",
@@ -99,15 +98,7 @@ const CHECKED_DRIVERS: [&str; 10] = [
 ];
 /// The drivers whose snapshot gets its version advisory from an enrichment
 /// pass after the probe, rather than from the probe itself.
-const ENRICHED_DRIVERS: [&str; 7] = [
-    "codex",
-    "claudeAgent",
-    "grok",
-    "pi",
-    "opencode",
-    "muse",
-    "fx",
-];
+const ENRICHED_DRIVERS: [&str; 6] = ["codex", "claudeAgent", "pi", "opencode", "muse", "fx"];
 /// `AUTH_PROBE_TIMEOUT_MS`.
 const AUTH_PROBE_TIMEOUT_MS: u64 = 10_000;
 /// `FAILED_CHECK_RECHECK_DELAY`: a periodic check that failed over a ready
@@ -412,6 +403,7 @@ struct Instance {
     id: String,
     driver: String,
     enabled: bool,
+    usage_access: bool,
     config: Value,
     environment: Vec<(String, String)>,
     fingerprint: Value,
@@ -465,6 +457,7 @@ fn instances(state: &AppState, settings: &Value) -> Vec<Instance> {
                 ),
                 driver: row["driver"].as_str().unwrap_or("").to_owned(),
                 enabled: row["enabled"] == true,
+                usage_access: entry["usageAccess"] == "allowed",
                 config: entry["config"].clone(),
                 environment,
                 id,
@@ -498,13 +491,13 @@ async fn check_instance(
                 &env,
                 &service.state_dir,
                 &manifest,
+                instance.usage_access,
             )
             .await
         }
         "codex" => codex::check(&instance.config, &env, &manifest).await,
         "fx" => fx::check(&instance.config, &env).await,
         "kiro" => kiro::check(&instance.config, &env).await,
-        "grok" => grok::check(&instance.config, &env).await,
         "antigravity" => {
             let session = service.antigravity_session(&instance.id, &instance.fingerprint);
             antigravity::check(
@@ -515,7 +508,9 @@ async fn check_instance(
                 &service.state_dir,
                 &manifest,
                 session.as_ref(),
+                instance.usage_access,
             )
+            .await
         }
         "muse" => {
             let env = muse::environment(&base_env(&[]), &instance.environment);
@@ -528,6 +523,7 @@ async fn check_instance(
                 &instance.config,
                 &env,
                 &manifest,
+                instance.usage_access,
             )
             .await
         }
@@ -904,7 +900,7 @@ fn upsert_workspace_snapshot(row: &mut Value, cwd: &str, checked_at: &str, scan:
 pub(crate) fn scans_folders(driver: &str) -> bool {
     matches!(
         driver,
-        "codex" | "claudeAgent" | "grok" | "pi" | "fx" | "cursor" | "antigravity" | "opencode"
+        "codex" | "claudeAgent" | "pi" | "fx" | "cursor" | "antigravity" | "opencode"
     )
 }
 
@@ -927,13 +923,9 @@ async fn scan_folder(
             slash_pending: None,
             models: WorkspaceModels::Same,
         }),
-        "claudeAgent" => Some(claude::folder_scan(&instance.config, &env, cwd).await),
-        "grok" => Some(FolderScan {
-            skills: grok::folder_skills(&instance.config, &env, cwd).await?,
-            slash_commands: machine_commands(),
-            slash_pending: None,
-            models: WorkspaceModels::Same,
-        }),
+        "claudeAgent" => {
+            Some(claude::folder_scan(&instance.config, &env, cwd, &machine_commands()).await)
+        }
         "pi" => {
             let (slash_commands, skills) = pi::folder_commands(&instance.config, &env, cwd).await?;
             Some(FolderScan {
@@ -1115,11 +1107,10 @@ async fn futures_join_all(checks: Vec<impl std::future::Future<Output = ()> + Se
 }
 
 /// The driver's `refreshOnInterval`: OpenCode only rechecks a row that is not
-/// ready yet (a failed or still-loading catalog), and Grok one that is not
-/// ready (#39623); healthy instances need no recurring checks.
+/// ready yet (a failed or still-loading catalog); healthy instances need no
+/// recurring checks.
 fn refresh_on_interval(driver: &str, row: Option<&Value>) -> bool {
     match (driver, row) {
-        ("grok", Some(row)) => row["status"] != "ready",
         ("opencode", Some(row)) => {
             row["enabled"] == true
                 && row["installed"] == true
@@ -1300,6 +1291,7 @@ pub(crate) async fn run(state: Arc<AppState>) {
                 id: instance.id.clone(),
                 driver: instance.driver.clone(),
                 enabled: instance.enabled,
+                usage_access: instance.usage_access,
                 config: instance.config.clone(),
                 environment: instance.environment.clone(),
                 fingerprint: instance.fingerprint.clone(),
@@ -2224,6 +2216,11 @@ fn unavailable_usage(checked_at: &str, reason: &str, message: Option<&str>) -> V
         unavailable["message"] = json!(message);
     }
     json!({"checkedAt": checked_at, "windows": [], "unavailable": unavailable})
+}
+
+/// `withUsageAccess` when usage access has not been granted.
+fn needs_usage_access(checked_at: &str) -> Value {
+    json!({"checkedAt": checked_at, "windows": [], "needsUsageAccess": true})
 }
 
 fn clamp_percent(value: f64) -> f64 {

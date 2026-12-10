@@ -129,7 +129,7 @@ def run_migration(original_command,rust_command):
             cfg=comparator(sockets)("SQLite and legacy file migration","server.getSettings",{})
             if cfg["projectSettingsOverrides"]["reset"].get("defaultProjectScripts") is not None or "deleted" in cfg["projectSettingsOverrides"]:
                 raise AssertionError("deleted or explicitly reset project settings resurfaced")
-            if not cfg["providerInstances"]["custom"]["enabled"] or not cfg["providerInstances"]["grok"]["enabled"]:
+            if not cfg["providerInstances"]["custom"]["enabled"] or "grok" in cfg["providerInstances"]:
                 raise AssertionError("historical provider usage failed to enable its instances")
             if cfg["projectSettingsOverrides"]["plain"]["defaultModelSelection"]["model"]!="test-model":
                 raise AssertionError("missing SQLite project model")

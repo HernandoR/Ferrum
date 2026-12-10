@@ -76,7 +76,7 @@ jobs:
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.13.1
+          node-version: 26.14.0
       - name: Read cache keys
         id: keys
         run: |
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.local/share/pnpm/store
-          key: pnpm-store-${{ runner.os }}-pnpm-12.14.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
+          key: pnpm-store-${{ runner.os }}-pnpm-12.26.0-${{ hashFiles('reference/pnpm-lock.yaml') }}
       - id: python
         uses: actions/cache@v4
         with:
@@ -94,7 +94,7 @@ jobs:
         env:
           PYTHON_CACHED: ${{ steps.python.outputs.cache-hit }}
         run: |
-          npm install --global pnpm@12.14.0
+          npm install --global pnpm@12.26.0
           pnpm --dir reference --filter t3 --filter t3code-relay --filter @t3tools/client-runtime install --frozen-lockfile --prefer-offline
           # pnpm 12 completes the workspace install on the first `exec`.
           pnpm --dir reference --filter t3 exec node --version

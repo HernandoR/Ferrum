@@ -167,6 +167,7 @@ def opencode2_rewind_requests(log):
             continue
         request = json.loads(line)
         if (request["method"] == "GET" and (request["path"].endswith("/message")
+                                            or "/message/" in request["path"]
                                             or request["path"] == "/api/session/active")) \
                 or (request["method"] == "POST" and "/revert/" in request["path"]):
             out.append({"method": request["method"], "path": request["path"],

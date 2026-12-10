@@ -444,10 +444,10 @@ fn approval_mode(runtime_mode: &str) -> &'static str {
 /// `musePermissionProfile`: explicit, as Muse's defaults may let an AI
 /// reviewer decide approvals.
 fn permission_profile(runtime_mode: &str) -> &'static str {
-    if runtime_mode == "full-access" {
-        ":unrestricted"
-    } else {
-        ":ask-me"
+    match runtime_mode {
+        "full-access" => ":unrestricted",
+        "auto" => ":auto-review",
+        _ => ":ask-me",
     }
 }
 
@@ -499,6 +499,10 @@ async fn spawn(
     spec.env_remove.push("META_API_KEY".into());
     spec.env
         .insert(0, ("MUSE_NO_AUTO_UPDATE".into(), "1".into()));
+    if !provider.app_thread_id.is_empty() {
+        spec.env
+            .push(("T3CODE_THREAD_ID".into(), provider.app_thread_id.clone()));
+    }
     let root = canonical(&spec.cwd);
     let cli = Cli::spawn(
         &spec,
@@ -2146,7 +2150,7 @@ mod tests {
         );
         assert_eq!(
             (approval_mode("auto"), permission_profile("auto")),
-            ("promptUnmatched", ":ask-me")
+            ("promptUnmatched", ":auto-review")
         );
         assert_eq!(
             (

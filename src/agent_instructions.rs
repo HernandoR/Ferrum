@@ -197,7 +197,11 @@ pub(crate) fn opencode2_instructions(mcp: bool, device: bool, model: &str) -> St
 }
 
 /// The OpenCode 2 adapter's own line about background shells.
-const OPENCODE2_BACKGROUND_WAIT: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs.";
+const OPENCODE2_BACKGROUND_WAIT: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. Do not mark work you leave running, or PRs.";
+
+/// Guidance for ACP agents whose T3 MCP tools run behind `tool_search`/`tool_call`
+/// (`T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS`).
+const ACP_DEFERRED_PROXY_INSTRUCTIONS: &str = "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
 /// The device tool text a Claude subagent starts with, as the reference's
 /// `SubagentStart` hook adds it.
@@ -208,13 +212,14 @@ pub(crate) fn claude_subagent_device_context() -> String {
 /// An ACP prompt's text with T3's instructions (`t3AcpPromptWithInstructions`):
 /// ACP has no system or developer field, so they ride on the prompt, the
 /// interaction mode's section first, then for a thread with T3's MCP server
-/// the browser, device (when its credential may use them), orchestration and
-/// terminal fallback text.
+/// the browser, device (when its credential may use them), orchestration,
+/// deferred-proxy note (when `deferred_proxy` is true), and terminal fallback text.
 pub(crate) fn acp_prompt(
     prompt: &str,
     interaction_mode: &str,
     has_mcp: bool,
     has_device_tools: bool,
+    deferred_proxy: bool,
 ) -> String {
     let mode = if interaction_mode == "plan" {
         text("acpPlanMode")
@@ -228,6 +233,9 @@ pub(crate) fn acp_prompt(
             sections.push(text("deviceTools").to_owned());
         }
         sections.push(text("orchestration").trim().to_owned());
+        if deferred_proxy {
+            sections.push(ACP_DEFERRED_PROXY_INSTRUCTIONS.to_owned());
+        }
         sections.push(text("acpMcpFallback").to_owned());
     }
     let instructions = without_unserved(&sections.join("\n\n"), &unserved());

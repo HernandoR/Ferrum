@@ -69,6 +69,9 @@ pub(super) async fn preview<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Valu
         Err(other) => return Err(other),
     };
     let mut input = source;
+    if let Some(scope) = caller.granted.thread.as_ref() {
+        input["threadId"] = json!(scope.thread_id);
+    }
     for key in ["width", "appearance"] {
         if let Some(value) = a.get(key).filter(|v| !v.is_null()) {
             input[key] = value.clone();

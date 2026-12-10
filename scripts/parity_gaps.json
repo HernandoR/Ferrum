@@ -1,5 +1,1 @@
-{
-  "peer_link_parity": {
-    "descriptor database migration": "Fork-only (HernandoR/Ferrum#11): Ferrum opens homes migrated up to 121 by T3 Code builds after v0.1.13 and reports that migration in its descriptor, while the pinned reference reports its own head, 119. Remove when the pinned reference reaches the same migration."
-  }
-}
+{}

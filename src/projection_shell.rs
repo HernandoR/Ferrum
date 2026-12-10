@@ -466,6 +466,15 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
             row.insert(key.into(), value.clone());
         }
     }
+    if thread.get("activeOrderKey").is_some_and(|v| !v.is_null()) {
+        row.insert(
+            "activeOrderAt".into(),
+            thread.get("activeOrderAt").cloned().unwrap_or(Value::Null),
+        );
+    }
+    if let Some(handoff) = thread.get("handoff").filter(|v| v.is_object()) {
+        row.insert("handoff".into(), handoff.clone());
+    }
     for key in ["lineage", "forkedFrom", "activeProviderThreadId"] {
         row.insert(key.into(), field(key));
     }
@@ -579,6 +588,9 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     {
         row.insert("tags".into(), thread["tags"].clone());
     }
+    if let Some(overrides) = thread.get("toolOverrides").filter(|v| v.is_object()) {
+        row.insert("toolOverrides".into(), overrides.clone());
+    }
     row.insert("lastVisitedAt".into(), field("lastVisitedAt"));
     for key in [
         "opens",
@@ -594,6 +606,11 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     for key in fields {
         if let Some(value) = row.remove(*key) {
             ordered.insert((*key).to_owned(), value);
+        }
+        if *key == "tags" {
+            if let Some(value) = row.remove("toolOverrides") {
+                ordered.insert("toolOverrides".to_owned(), value);
+            }
         }
     }
     ordered.extend(row);

@@ -147,6 +147,7 @@ pub(crate) async fn snapshot(
         "threadSnapshotPagination",
         "threadFind",
         "threadFindProgressive",
+        "threadFindServerSkills",
         "secretProviderSettings",
         "secretReferences",
         "secretRequestReferences",

@@ -1148,6 +1148,19 @@ const NOT_YET_IN_THE_CONTROL_PLANE: &[&str] = &[
     "orchestration.forceStopThread",
     "orchestration.getTurnItem",
     "orchestration.subscribeCommandOutput",
+    "threads.moveWorkspace",
+    "mcpGateway.servers",
+    "mcpGateway.serverIcons",
+    "mcpGateway.signIn.start",
+    "mcpGateway.signIn.complete",
+    "mcpGateway.signOut",
+    "tools.list",
+    "tools.agentMcpServers",
+    "threadHandoff.options",
+    "threadHandoff.start",
+    "threadHandoff.cancel",
+    "threadHandoff.adopt",
+    "subscribeHtmlPreviewTheme",
 ];
 
 /// The payloads the desktop client sends, for methods whose payload the

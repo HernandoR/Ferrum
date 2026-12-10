@@ -96,6 +96,12 @@
     "tag",
     "tagged"
   ],
+  "thread.tool-overrides.set": [
+    "type",
+    "commandId",
+    "threadId",
+    "toolOverrides"
+  ],
   "thread.pin.reorder": [
     "type",
     "commandId",

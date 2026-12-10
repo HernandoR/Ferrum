@@ -10,6 +10,8 @@ use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
 mod feedback_request;
+mod handoff;
+pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
@@ -59,6 +61,8 @@ pub(crate) trait CommandHost:
     /// Refresh a newly linked pull request after its link command commits.
     /// Hosts without a provider service leave the link unsynchronized.
     fn sync_pull_request_link(self: Arc<Self>, _thread_id: String, _target: Value) {}
+    /// Settle a pending thread handoff after its active run ends.
+    fn settle_handoff(self: Arc<Self>, _thread_id: String) {}
     /// Whether the host's runs call [`after_run`] and
     /// [`crate::turn::TurnHost::turn_stopped`] as they end, so work may wait
     /// for a run's end as the reference's reactors do: a wake queued behind
@@ -425,7 +429,7 @@ async fn dispatch_command<H: CommandHost>(
     if let Some(id) = command["threadId"].as_str().filter(|_| {
         !matches!(
             kind,
-            "thread.create" | "thread.fork" | "delegated_task.request"
+            "thread.create" | "thread.import" | "thread.fork" | "delegated_task.request"
         )
     }) {
         if kind == "checkpoint.rollback"
@@ -502,7 +506,10 @@ async fn dispatch_command<H: CommandHost>(
             .map(Thread::stored_row)
             .unwrap_or(Value::Null);
         let starts_work = kind == "message.dispatch";
-        let sets_mode = matches!(kind, "thread.create" | "thread.runtime-mode.set");
+        let sets_mode = matches!(
+            kind,
+            "thread.create" | "thread.import" | "thread.runtime-mode.set"
+        );
         if sets_mode || starts_work {
             let mode = if sets_mode {
                 &command["runtimeMode"]
@@ -550,6 +557,14 @@ async fn dispatch_command<H: CommandHost>(
             let settings = state
                 .effective_settings()
                 .map_err(|e| dispatch_error(e.to_string()))?;
+            let driver = settings["providerInstances"][instance]["driver"]
+                .as_str()
+                .unwrap_or(instance);
+            if instance == "grok" || driver == "grok" {
+                return Err(dispatch_error(
+                    "The legacy Grok Build ACP integration was retired. Choose another provider to continue.".to_owned(),
+                ));
+            }
             if !provider_instance_enabled(&settings, &thread.project_id, instance) {
                 return Err(dispatch_error(format!(
                     "Provider instance \"{instance}\" is disabled for project {}.",
@@ -648,6 +663,7 @@ async fn close_pending_link_requests<H: CommandHost>(
 /// Why the reference detaches the provider session for a thread change
 /// (`provider-session.detached`), or `None` when the change keeps it.
 const PROVIDER_CHANGED: &str = "Provider or model selection changed.";
+const TOOLS_CHANGED: &str = "Tools changed.";
 
 fn detach_reason(command_type: &str, command: &Value, row: &Value) -> Option<&'static str> {
     match command_type {
@@ -680,6 +696,16 @@ fn detach_reason(command_type: &str, command: &Value, row: &Value) -> Option<&'s
             let next = command["modelSelection"]["instanceId"].as_str();
             (next.is_some() && next != current).then_some(PROVIDER_CHANGED)
         }
+        "thread.tool-overrides.set" => {
+            let normalized = command
+                .get("toolOverrides")
+                .and_then(|v| crate::mcp_gateway::validate_tool_overrides(v).ok());
+            (!crate::mcp_gateway::thread_tool_overrides_equal(
+                row.get("toolOverrides"),
+                normalized.as_ref().or_else(|| command.get("toolOverrides")),
+            ))
+            .then_some(TOOLS_CHANGED)
+        }
         _ => None,
     }
 }
@@ -699,6 +725,36 @@ async fn thread_has_active_run<H: CommandHost>(state: &Arc<H>, thread_id: &str) 
                     "preparing" | "starting" | "running" | "waiting"
                 )
             })
+        })
+}
+
+/// Matches `Orchestrator.ts::threadHasUnfinishedWork`: any non-terminal run
+/// (including `"queued"`) or any pending runtime request blocks changing tools.
+async fn thread_has_unfinished_work<H: CommandHost>(state: &Arc<H>, thread_id: &str) -> bool {
+    state
+        .store
+        .read()
+        .await
+        .threads
+        .get(thread_id)
+        .is_some_and(|thread| {
+            let projection = thread.projection();
+            let unfinished_run = projection["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|run| {
+                    !matches!(
+                        run["status"].as_str(),
+                        Some("completed" | "failed" | "cancelled" | "interrupted" | "rolled_back")
+                    )
+                });
+            let pending_request = projection["runtimeRequests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|request| request["status"] == "pending");
+            unfinished_run || pending_request
         })
 }
 
@@ -880,7 +936,7 @@ async fn start_run<H: CommandHost>(
     output_schema: Option<Value>,
     fresh: bool,
 ) -> anyhow::Result<u64> {
-    let (cwd, needs_baseline, wire_id, row) = state
+    let (cwd, baseline_ordinal, wire_id, row) = state
         .store
         .read()
         .await
@@ -889,17 +945,14 @@ async fn start_run<H: CommandHost>(
         .map(|t| {
             // The reference's id (`run:thread:<thread>:ordinal:<n>`), so a
             // run reads the same on both servers and sorts by ordinal there.
-            let wire_id = Some(Run::reference_id(thread_id, t.next_run_ordinal()));
-            (
-                t.cwd.clone(),
-                t.checkpoints.is_empty(),
-                wire_id,
-                t.stored_row(),
-            )
+            let next_ordinal = t.next_run_ordinal();
+            let wire_id = Some(Run::reference_id(thread_id, next_ordinal));
+            let baseline_ordinal = t.checkpoints.is_empty().then_some(0u64);
+            (t.cwd.clone(), baseline_ordinal, wire_id, t.stored_row())
         })
         .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
     let driver = cli_driver(&*state, &row);
-    let baseline = needs_baseline.then(|| cwd.clone());
+    let baseline = baseline_ordinal.map(|ordinal| (cwd.clone(), ordinal));
     // A run that continues one cut short still owes that run's result.
     let output_schema = match (output_schema, continues) {
         (Some(schema), _) => Some(schema),
@@ -1004,7 +1057,7 @@ async fn start_run<H: CommandHost>(
         .await?
         .id;
     if !deferred {
-        if let Some(baseline_cwd) = baseline {
+        if let Some((baseline_cwd, baseline_ordinal)) = baseline {
             // Without the repositories the thread checkpoints in their own scopes.
             let nested: Vec<String> =
                 crate::turn::checkpoint_repositories(&state, state.workspace(), thread_id)
@@ -1021,12 +1074,13 @@ async fn start_run<H: CommandHost>(
                     .commit(Event::CheckpointCaptured {
                         thread_id: thread_id.to_owned(),
                         checkpoint: crate::CheckpointRecord {
-                            turn_count: 0,
+                            turn_count: baseline_ordinal,
                             tree,
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
                             stale: false,
+                            baseline: true,
                         },
                     })
                     .await;
@@ -1123,6 +1177,15 @@ pub(crate) fn is_live(status: &str) -> bool {
 /// run, in delivery order, that no hold keeps waiting (`nextQueuedRun`).
 pub(crate) fn next_queued_run(thread: &Thread) -> Option<&Run> {
     if thread.runs.iter().any(|run| is_live(&run.status)) {
+        return None;
+    }
+    if matches!(
+        thread
+            .stored_row()
+            .get("handoff")
+            .and_then(|h| h["state"].as_str()),
+        Some("pending" | "departing" | "departed")
+    ) {
         return None;
     }
     thread
@@ -1304,6 +1367,15 @@ async fn apply_command<H: CommandHost>(
         "feedback_request.record" => {
             return feedback_request::record(state, command, receipt).await
         }
+        "handoff_request.record" => {
+            return handoff::record_handoff_request(state, command, receipt).await
+        }
+        "thread.handoff.update" => return handoff::update_handoff(state, command, receipt).await,
+        "thread.link-origin.adopt" => {
+            return handoff::adopt_link_origin(state, command, receipt).await
+        }
+        "thread.workspace.move" => return handoff::move_workspace(state, command, receipt).await,
+        "thread.import" => return handoff::import_thread(state, command, receipt).await,
         "thread.create" => {
             let project_id = command
                 .get("projectId")
@@ -1397,6 +1469,12 @@ async fn apply_command<H: CommandHost>(
         "message.dispatch" => {
             let thread_id =
                 thread_id.ok_or_else(|| anyhow::anyhow!("message.dispatch requires threadId"))?;
+            {
+                let store = state.store.read().await;
+                if let Some(thread) = store.threads.get(thread_id) {
+                    handoff::refuse_moved_thread(&thread.stored_row())?;
+                }
+            }
             let mut text = command
                 .get("text")
                 .and_then(serde_json::Value::as_str)
@@ -1545,16 +1623,22 @@ async fn apply_command<H: CommandHost>(
                     "notification": command["notification"],
                 }));
             }
-            // An agent's message names the thread that sent it.
+            // An agent's message names the thread (or linked thread) that sent it.
             if wire.is_none()
                 && command["createdBy"] == "agent"
-                && command["senderThreadId"].is_string()
+                && (command["senderThreadId"].is_string() || command["linkedSender"].is_object())
             {
-                wire = Some(json!({
+                let mut obj = json!({
                     "createdBy": command["createdBy"],
                     "creationSource": command["creationSource"],
-                    "senderThreadId": command["senderThreadId"],
-                }));
+                });
+                if command["senderThreadId"].is_string() {
+                    obj["senderThreadId"] = command["senderThreadId"].clone();
+                }
+                if command["linkedSender"].is_object() {
+                    obj["linkedSender"] = command["linkedSender"].clone();
+                }
+                wire = Some(obj);
             }
             // The message keeps its attachments, already claimed for this
             // thread (`ThreadMessageIntake`), on its row and turn item.
@@ -2025,6 +2109,7 @@ async fn apply_command<H: CommandHost>(
         | "thread.runtime-mode.set"
         | "thread.interaction-mode.set"
         | "thread.model-selection.set"
+        | "thread.tool-overrides.set"
         | "thread.tag.set"
         | "thread.auto-settle.set"
         | "thread.pin.reorder"
@@ -2037,6 +2122,9 @@ async fn apply_command<H: CommandHost>(
                     .map(|thread| thread.stored_row())
                     .unwrap_or_else(|| json!({}));
                 if command_type == "thread.metadata.update" {
+                    if !command["continuation"].is_null() {
+                        handoff::refuse_moved_thread(&existing_row)?;
+                    }
                     if let Some(expected) = command.get("expectedWorktreePath") {
                         if expected != &existing_row["worktreePath"] {
                             return Err(anyhow::anyhow!(format!(
@@ -2121,6 +2209,7 @@ async fn apply_command<H: CommandHost>(
                         row["pinnedAt"] = Value::Null;
                         row["pinOrderKey"] = Value::Null;
                         row["activeOrderKey"] = Value::Null;
+                        row["activeOrderAt"] = Value::Null;
                         row["snoozedUntil"] = Value::Null;
                         row["snoozedAt"] = Value::Null;
                     }
@@ -2134,6 +2223,7 @@ async fn apply_command<H: CommandHost>(
                             "pinnedAt",
                             "pinOrderKey",
                             "activeOrderKey",
+                            "activeOrderAt",
                             "snoozedUntil",
                             "snoozedAt",
                         ] {
@@ -2341,7 +2431,10 @@ async fn apply_command<H: CommandHost>(
                         }
                     }
                     "thread.pin.reorder" => row["pinOrderKey"] = command["orderKey"].clone(),
-                    "thread.active.reorder" => row["activeOrderKey"] = command["orderKey"].clone(),
+                    "thread.active.reorder" => {
+                        row["activeOrderKey"] = command["orderKey"].clone();
+                        row["activeOrderAt"] = at;
+                    }
                     "thread.tag.set" => {
                         let tag = command.get("tag").and_then(serde_json::Value::as_str);
                         let tagged = command
@@ -2367,6 +2460,16 @@ async fn apply_command<H: CommandHost>(
                         row["tags"] = json!(tags);
                         patch.insert("tags".into(), serde_json::json!(tags));
                     }
+                    "thread.tool-overrides.set" => {
+                        let overrides =
+                            crate::mcp_gateway::validate_tool_overrides(&command["toolOverrides"])
+                                .map_err(anyhow::Error::msg)?;
+                        // Preserve `updatedAt` (matches Orchestrator.ts `thread.tool-overrides.set`).
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.shift_remove("updatedAt");
+                            obj.insert("toolOverrides".into(), overrides);
+                        }
+                    }
                     _ => {}
                 }
                 patch.insert("row".into(), row);
@@ -2377,6 +2480,13 @@ async fn apply_command<H: CommandHost>(
                         return Err(anyhow::anyhow!(format!(
                             "Thread {thread_id} has an active turn. Wait for it to finish, then retry the provider selection change."
                         )));
+                    }
+                    if reason == TOOLS_CHANGED
+                        && thread_has_unfinished_work(&state, thread_id).await
+                    {
+                        return Err(anyhow::anyhow!(
+                            "Tools can change once the thread's current work finishes."
+                        ));
                     }
                 }
                 let sequence = state
@@ -2660,6 +2770,12 @@ async fn apply_command<H: CommandHost>(
         }
         "queued-run.start" => {
             let thread_id = thread_id.unwrap_or_default();
+            {
+                let store = state.store.read().await;
+                if let Some(thread) = store.threads.get(thread_id) {
+                    handoff::refuse_moved_thread(&thread.stored_row())?;
+                }
+            }
             let run_id = command["runId"].as_str().unwrap_or_default();
             return start_queued_run(state, receipt, thread_id, run_id).await;
         }
@@ -2671,6 +2787,7 @@ async fn apply_command<H: CommandHost>(
                     .threads
                     .get(thread_id)
                     .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                handoff::refuse_moved_thread(&thread.stored_row())?;
                 let active = thread
                     .runs
                     .iter()
@@ -2762,6 +2879,7 @@ async fn apply_command<H: CommandHost>(
                     .threads
                     .get(thread_id)
                     .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                handoff::refuse_moved_thread(&thread.stored_row())?;
                 let queued_run = thread
                     .runs
                     .iter()
@@ -3457,14 +3575,6 @@ async fn apply_command<H: CommandHost>(
                             rewind_checkpoint(&checkpoints, target.turn_count).is_some()
                         })
                     });
-            if !target.ready
-                && !repository_target
-                && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
-            {
-                return Err(anyhow::anyhow!(format!(
-                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
-                )));
-            }
             let expected_scope = crate::thread_projection::checkpoint_scope_id(thread_id);
             if command["scopeId"].as_str() != Some(expected_scope.as_str()) {
                 return Err(anyhow::anyhow!(format!(
@@ -3473,6 +3583,55 @@ async fn apply_command<H: CommandHost>(
                 )));
             }
             let restore_files = command.get("restoreFiles").and_then(Value::as_bool) != Some(false);
+            // Intermediate baseline (`ordinalWithinScope > 0`, `baseline: true`):
+            // only conversation-only rewinds backed by an inline handoff are allowed
+            // (`Orchestrator.ts:16003-16028`).
+            if target.baseline && target.turn_count > 0 {
+                if restore_files {
+                    return Err(anyhow::anyhow!(
+                        "The preceding run has no file checkpoint. Rewind the conversation and keep file changes."
+                    ));
+                }
+                let has_inline_handoff = {
+                    let store = state.store.read().await;
+                    store.threads.get(thread_id).is_some_and(|thread| {
+                        let source_idx = target.turn_count.saturating_sub(1) as usize;
+                        let source_failed = thread
+                            .runs
+                            .get(source_idx)
+                            .is_some_and(|r| r.status == "failed");
+                        let dest_wire_id = thread
+                            .runs
+                            .get(target.turn_count as usize)
+                            .map(crate::Run::wire_id);
+                        source_failed
+                            && dest_wire_id.is_some_and(|dest_id| {
+                                let stored_handoffs = thread
+                                    .stored
+                                    .as_ref()
+                                    .and_then(|s| s.get()["contextHandoffs"].as_array());
+                                thread
+                                    .context_handoffs
+                                    .iter()
+                                    .chain(stored_handoffs.into_iter().flatten())
+                                    .any(|handoff| {
+                                        handoff["targetRunId"].as_str() == Some(dest_id.as_str())
+                                            && handoff["delivery"]["status"].as_str()
+                                                == Some("inline")
+                                    })
+                            })
+                    })
+                };
+                if !has_inline_handoff {
+                    return Err(anyhow::anyhow!(
+                        "The provider conversation cannot be restored to the start of this handoff."
+                    ));
+                }
+            } else if !target.ready && !repository_target && restore_files {
+                return Err(anyhow::anyhow!(format!(
+                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
+                )));
+            }
             // A thread in its project folder shares it with everyone else's changes: its files
             // are never restored (`isCheckpointRestoreIsolated`).
             let folder = {

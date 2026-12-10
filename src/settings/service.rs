@@ -147,6 +147,21 @@ impl Settings {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_with_test_locked_settings(
+        dir: &Path,
+        documents: Arc<dyn DocumentStore>,
+        locked_keys: &[&str],
+    ) -> anyhow::Result<Self> {
+        Self::open(
+            dir.join("settings.json"),
+            dir.join("secrets"),
+            None,
+            documents,
+            policy::Policy::with_test_locked_settings(locked_keys),
+        )
+    }
+
     fn open(
         settings_path: PathBuf,
         secrets_dir: PathBuf,
@@ -185,17 +200,159 @@ impl Settings {
         let normalized = schema::normalize_runtime(settings).map_err(io::Error::other)?;
         let stripped = strip(&normalized, Some(&self.defaults), &schema::defaults())
             .unwrap_or_else(|| json!({}));
+        let mut disk = schema::encode_disk(sparse_order(
+            self.policy.keep_stored(&stripped, &normalized, raw),
+            &normalized,
+        ));
+        preserve_mcp_tools_fields(&mut disk, raw);
         let mut bytes = Vec::new();
-        crate::wire_json::pretty(
-            &mut bytes,
-            &schema::encode_disk(sparse_order(
-                self.policy.keep_stored(&stripped, &normalized, raw),
-                &normalized,
-            )),
-        )?;
+        crate::wire_json::pretty(&mut bytes, &disk)?;
         bytes.push(b'\n');
         self.documents
             .write(&self.settings_path, &bytes, WriteMode::ReplaceTarget)
+    }
+    /// Reads the MCP gateway / agent tools fields directly from raw `settings.json`
+    /// without altering the schema-validated `internal()` / `client()` surface,
+    /// materializing stored MCP server secrets from `secrets_dir`.
+    pub(crate) fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = self.read_raw_settings()?;
+        let extracted = extract_mcp_tools_settings(&raw);
+        Ok(self.materialize_mcp_tools(&extracted))
+    }
+    /// Checks whether managed policy locks `mcpServers` / `projectSettingsOverrides`
+    /// for `(project_id, name)` before callers execute side effects such as
+    /// consuming one-time `secretRef`s or signing out leftover OAuth grants.
+    pub(crate) fn check_mcp_server_writable(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), Value> {
+        if let Some(summary) = self.policy.summary() {
+            if let Some(locked_key) = locked_mcp_server_setting(summary, project_id, name) {
+                let mut e = self.error("write-managed-setting");
+                e["settingKey"] = json!(locked_key);
+                e["cause"] = json!({
+                    "name": "Error",
+                    "message": format!("Setting \"{locked_key}\" is locked by managed policy."),
+                });
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    /// Adds, replaces (`Some(entry)`), or removes (`None`) an MCP server entry
+    /// at the environment level (`project_id == None`) or project override level
+    /// (`project_id == Some`), persisting redacted settings and private secret files.
+    pub(crate) fn update_mcp_server(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        entry: Option<&Value>,
+    ) -> Result<Value, Value> {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.check_mcp_server_writable(project_id, name)?;
+        let mut raw = self
+            .read_raw_settings()
+            .map_err(|e| self.io_failure(&e, "read-file"))?;
+        if !raw.is_object() {
+            raw = json!({});
+        }
+        let current_tools = extract_mcp_tools_settings(&raw);
+        let mut next_tools = current_tools.clone();
+        if let Some(pid) = project_id {
+            let projects = next_tools
+                .as_object_mut()
+                .expect("object")
+                .entry("projectSettingsOverrides")
+                .or_insert_with(|| json!({}));
+            let proj = projects
+                .as_object_mut()
+                .expect("object")
+                .entry(pid.to_owned())
+                .or_insert_with(|| json!({}));
+            let servers = proj
+                .as_object_mut()
+                .expect("object")
+                .entry("mcpServers")
+                .or_insert_with(|| json!({}));
+            if let Some(map) = servers.as_object_mut() {
+                match entry {
+                    Some(v) => {
+                        map.insert(name.to_owned(), v.clone());
+                    }
+                    None => {
+                        map.shift_remove(name);
+                    }
+                }
+            }
+        } else if let Some(map) = next_tools
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+        {
+            match entry {
+                Some(v) => {
+                    map.insert(name.to_owned(), v.clone());
+                }
+                None => {
+                    map.shift_remove(name);
+                }
+            }
+        }
+        let (disk_tools, changes) =
+            crate::mcp_gateway::plan_mcp_server_secrets(&current_tools, &next_tools);
+        for change in &changes {
+            match change {
+                crate::mcp_gateway::McpSecretChange::Write { secret_name, value } => {
+                    let path = self.secrets_dir.join(format!("{secret_name}.bin"));
+                    self.documents
+                        .write(&path, value.as_bytes(), WriteMode::Private)
+                        .map_err(|e| self.io_failure(&e.into(), "write-secret"))?;
+                }
+                crate::mcp_gateway::McpSecretChange::Copy { secret_name, from } => {
+                    let src = self.secrets_dir.join(format!("{from}.bin"));
+                    let dst = self.secrets_dir.join(format!("{secret_name}.bin"));
+                    if let Ok(bytes) = self.documents.read(&src) {
+                        self.documents
+                            .write(&dst, &bytes, WriteMode::Private)
+                            .map_err(|e| self.io_failure(&e.into(), "write-secret"))?;
+                    }
+                }
+                crate::mcp_gateway::McpSecretChange::Remove { .. } => {}
+            }
+        }
+        apply_mcp_tools_to_raw(&mut raw, &disk_tools, project_id);
+        let mut bytes = Vec::new();
+        crate::wire_json::pretty(&mut bytes, &raw)
+            .map_err(|e| self.io_failure(&e.into(), "write-file"))?;
+        bytes.push(b'\n');
+        self.documents
+            .write(&self.settings_path, &bytes, WriteMode::ReplaceTarget)
+            .map_err(|e| self.io_failure(&e.into(), "write-file"))?;
+        for change in &changes {
+            if let crate::mcp_gateway::McpSecretChange::Remove { secret_name } = change {
+                let path = self.secrets_dir.join(format!("{secret_name}.bin"));
+                let _ = self.documents.remove(&path);
+            }
+        }
+        Ok(self.materialize_mcp_tools(&disk_tools))
+    }
+    fn read_raw_settings(&self) -> anyhow::Result<Value> {
+        match self.documents.read(&self.settings_path) {
+            Ok(bytes) => json_syntax::parse_file(&bytes).map_err(anyhow::Error::msg),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn materialize_mcp_tools(&self, settings: &Value) -> Value {
+        crate::mcp_gateway::materialize_mcp_server_secrets(settings, &|secret_name| {
+            let path = self.secrets_dir.join(format!("{secret_name}.bin"));
+            self.documents
+                .read(&path)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        })
     }
     fn load(&self) -> anyhow::Result<Loaded> {
         let input = match self.documents.read(&self.settings_path) {
@@ -228,6 +385,9 @@ impl Settings {
                 safe["enablePreviewTunnel"] = json!(false);
                 safe["enableAgentBrowserAccess"] = json!(false);
                 safe["defaultRuntimeMode"] = json!("approval-required");
+                safe["providerDisplayNamesMigrated"] = json!(true);
+                safe["sidebarAutoSettleAfterDays"] = Value::Null;
+                safe["sidebarAutoSettleOnMerge"] = json!(false);
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,
@@ -301,6 +461,35 @@ impl Settings {
         self.internal()
             .map(|v| secrets::redact(&v, references))
             .map_err(|e| self.io_failure(&e, "read-file"))
+    }
+    #[cfg(feature = "native")]
+    pub(crate) fn get_speech_key(&self, kind: &str) -> anyhow::Result<Value> {
+        let settings = self.internal()?;
+        let stored = &settings["cloudSpeechCredentials"][kind];
+        if !stored.is_null() && stored != "" {
+            return Ok(stored.clone());
+        }
+        if kind == "elevenlabs" {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let ref_path = self.secrets_dir.join("voice-cloud-elevenlabs.ref.json");
+            if let Some(bytes) = self.documents.read_optional(&ref_path)? {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    if secrets::reference(&value) {
+                        return Ok(value);
+                    }
+                }
+            }
+            let bin_path = self.secrets_dir.join("voice-cloud-elevenlabs.bin");
+            if let Some(bytes) = self.documents.read_optional(&bin_path)? {
+                let text = String::from_utf8_lossy(&bytes);
+                let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                if !clean.is_empty() {
+                    return Ok(json!(clean));
+                }
+            }
+            return Ok(Value::String(String::new()));
+        }
+        Ok(stored.clone())
     }
     #[cfg(feature = "native")]
     pub(crate) fn set_speech_key(&self, kind: &str, key: &Value) -> Result<Value, Value> {
@@ -463,6 +652,226 @@ fn valid_account(value: &Value) -> bool {
     })
 }
 
+fn locked_mcp_server_setting(
+    summary: &Value,
+    project_id: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    let locked = summary["lockedSettings"].as_array()?;
+    let env_exact = format!("mcpServers.{name}");
+    let env_prefix = format!("{env_exact}.");
+    let proj_prefixes = project_id.map(|pid| {
+        let proj = format!("projectSettingsOverrides.{pid}");
+        let proj_mcp = format!("{proj}.mcpServers");
+        let proj_exact = format!("{proj_mcp}.{name}");
+        let proj_prefix = format!("{proj_exact}.");
+        (proj, proj_mcp, proj_exact, proj_prefix)
+    });
+    for key in locked.iter().filter_map(Value::as_str) {
+        if key == "mcpServers" || key == env_exact || key.starts_with(&env_prefix) {
+            return Some(key.to_owned());
+        }
+        if let Some((proj, proj_mcp, proj_exact, proj_prefix)) = &proj_prefixes {
+            if key == "projectSettingsOverrides"
+                || key == proj
+                || key == proj_mcp
+                || key == proj_exact
+                || key.starts_with(proj_prefix)
+            {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_disabled_skills(raw: Option<&Value>) -> Vec<Value> {
+    raw.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(schema::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_owned()))
+        .collect()
+}
+
+fn extract_project_disabled_skills(raw: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for (name, value) in raw.and_then(Value::as_object).into_iter().flatten() {
+        let trimmed = schema::trim(name);
+        if !trimmed.is_empty() {
+            if let Some(flag) = value.as_bool() {
+                out.insert(trimmed.to_owned(), Value::Bool(flag));
+            }
+        }
+    }
+    out
+}
+
+fn extract_mcp_tools_settings(raw: &Value) -> Value {
+    let mcp_gateway_enabled = raw["mcpGatewayEnabled"].as_bool().unwrap_or(false);
+    let mcp_servers = Value::Object(crate::mcp_gateway::normalize_mcp_servers_map(
+        raw.get("mcpServers"),
+    ));
+    let disabled_skills = Value::Array(extract_disabled_skills(raw.get("disabledSkills")));
+    let mut projects = serde_json::Map::new();
+    for (pid, entry) in raw["projectSettingsOverrides"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let mut proj = serde_json::Map::new();
+        if let Some(raw_servers) = entry.get("mcpServers") {
+            let normalized = crate::mcp_gateway::normalize_mcp_servers_map(Some(raw_servers));
+            if !normalized.is_empty() {
+                proj.insert("mcpServers".into(), Value::Object(normalized));
+            }
+        }
+        if let Some(raw_skills) = entry.get("disabledSkills") {
+            let skills = extract_project_disabled_skills(Some(raw_skills));
+            if !skills.is_empty() {
+                proj.insert("disabledSkills".into(), Value::Object(skills));
+            }
+        }
+        if !proj.is_empty() {
+            projects.insert(pid.clone(), Value::Object(proj));
+        }
+    }
+    json!({
+        "mcpGatewayEnabled": mcp_gateway_enabled,
+        "mcpServers": mcp_servers,
+        "disabledSkills": disabled_skills,
+        "projectSettingsOverrides": Value::Object(projects),
+    })
+}
+
+fn preserve_mcp_tools_fields(disk: &mut Value, raw: &Value) {
+    let (Some(disk_obj), Some(raw_obj)) = (disk.as_object_mut(), raw.as_object()) else {
+        return;
+    };
+    if raw_obj.get("mcpGatewayEnabled") == Some(&Value::Bool(true)) {
+        disk_obj.insert("mcpGatewayEnabled".into(), Value::Bool(true));
+    }
+    if let Some(servers) = raw_obj
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        disk_obj.insert("mcpServers".into(), Value::Object(servers.clone()));
+    }
+    if let Some(skills) = raw_obj
+        .get("disabledSkills")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        disk_obj.insert("disabledSkills".into(), Value::Array(skills.clone()));
+    }
+    if let Some(raw_projects) = raw_obj
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+    {
+        for (pid, entry) in raw_projects {
+            let Some(entry_obj) = entry.as_object() else {
+                continue;
+            };
+            let has_servers = entry_obj
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+            let has_skills = entry_obj
+                .get("disabledSkills")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+            if !has_servers && !has_skills {
+                continue;
+            }
+            let projects = disk_obj
+                .entry("projectSettingsOverrides")
+                .or_insert_with(|| json!({}));
+            if let Some(projects_obj) = projects.as_object_mut() {
+                let proj = projects_obj.entry(pid.clone()).or_insert_with(|| json!({}));
+                if let Some(proj_obj) = proj.as_object_mut() {
+                    if has_servers {
+                        proj_obj.insert("mcpServers".into(), entry_obj["mcpServers"].clone());
+                    }
+                    if has_skills {
+                        proj_obj
+                            .insert("disabledSkills".into(), entry_obj["disabledSkills"].clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_mcp_tools_to_raw(raw: &mut Value, disk_tools: &Value, project_id: Option<&str>) {
+    let Some(raw_obj) = raw.as_object_mut() else {
+        return;
+    };
+    if let Some(pid) = project_id {
+        let next_servers = disk_tools["projectSettingsOverrides"]
+            .get(pid)
+            .and_then(|p| p.get("mcpServers"))
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .cloned();
+        match next_servers {
+            Some(map) => {
+                if !raw_obj
+                    .get("projectSettingsOverrides")
+                    .is_some_and(Value::is_object)
+                {
+                    raw_obj.insert("projectSettingsOverrides".into(), json!({}));
+                }
+                if let Some(projects_obj) = raw_obj
+                    .get_mut("projectSettingsOverrides")
+                    .and_then(Value::as_object_mut)
+                {
+                    if !projects_obj.get(pid).is_some_and(Value::is_object) {
+                        projects_obj.insert(pid.to_owned(), json!({}));
+                    }
+                    if let Some(proj_obj) = projects_obj.get_mut(pid).and_then(Value::as_object_mut)
+                    {
+                        proj_obj.insert("mcpServers".into(), Value::Object(map));
+                    }
+                }
+            }
+            None => {
+                if let Some(projects_obj) = raw_obj
+                    .get_mut("projectSettingsOverrides")
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(proj_obj) = projects_obj.get_mut(pid).and_then(Value::as_object_mut)
+                    {
+                        proj_obj.shift_remove("mcpServers");
+                        if proj_obj.is_empty() {
+                            projects_obj.shift_remove(pid);
+                        }
+                    }
+                    if projects_obj.is_empty() {
+                        raw_obj.shift_remove("projectSettingsOverrides");
+                    }
+                }
+            }
+        }
+    } else {
+        let next_servers = disk_tools
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .cloned();
+        match next_servers {
+            Some(map) => {
+                raw_obj.insert("mcpServers".into(), Value::Object(map));
+            }
+            None => {
+                raw_obj.shift_remove("mcpServers");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod source_revision_tests {
     use super::Settings;
@@ -566,5 +975,89 @@ mod source_revision_tests {
             )
             .unwrap();
         assert_ne!(settings.source_revisions(), second, "a secret was written");
+    }
+
+    #[test]
+    fn locked_mcp_server_setting_matches_exact_and_nested_paths() {
+        use super::locked_mcp_server_setting;
+        use serde_json::json;
+
+        let summary = json!({
+            "lockedSettings": [
+                "mcpServers.linear",
+                "mcpServers.github.enabled",
+                "projectSettingsOverrides.proj-1.mcpServers.docs"
+            ]
+        });
+        assert_eq!(
+            locked_mcp_server_setting(&summary, None, "linear").as_deref(),
+            Some("mcpServers.linear")
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, None, "github").as_deref(),
+            Some("mcpServers.github.enabled")
+        );
+        assert_eq!(locked_mcp_server_setting(&summary, None, "docs"), None);
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-1"), "docs").as_deref(),
+            Some("projectSettingsOverrides.proj-1.mcpServers.docs")
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-2"), "docs"),
+            None
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-2"), "linear").as_deref(),
+            Some("mcpServers.linear")
+        );
+    }
+
+    #[test]
+    fn update_mcp_server_coerces_non_object_project_settings_overrides() {
+        use serde_json::json;
+
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane-null-overrides");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+
+        // Case 1: `"projectSettingsOverrides": null` in settings.json.
+        documents
+            .write(
+                &dir.join("settings.json"),
+                br#"{"projectSettingsOverrides": null}"#,
+                WriteMode::Replace,
+            )
+            .unwrap();
+        let entry = json!({
+            "enabled": true,
+            "transport": { "type": "stdio", "command": "npx", "args": [], "env": [] }
+        });
+        settings
+            .update_mcp_server(Some("proj-1"), "docs", Some(&entry))
+            .unwrap();
+        let reloaded = settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            reloaded["projectSettingsOverrides"]["proj-1"]["mcpServers"]["docs"]["transport"]
+                ["command"],
+            "npx"
+        );
+
+        // Case 2: `"projectSettingsOverrides": { "proj-2": null }`.
+        documents
+            .write(
+                &dir.join("settings.json"),
+                br#"{"projectSettingsOverrides": {"proj-2": null}}"#,
+                WriteMode::Replace,
+            )
+            .unwrap();
+        settings
+            .update_mcp_server(Some("proj-2"), "docs", Some(&entry))
+            .unwrap();
+        let reloaded2 = settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            reloaded2["projectSettingsOverrides"]["proj-2"]["mcpServers"]["docs"]["transport"]
+                ["command"],
+            "npx"
+        );
     }
 }

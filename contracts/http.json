@@ -236,6 +236,87 @@
   },
   {
     "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "synthesisModels",
+    "method": "GET",
+    "path": "/api/voice/synthesis/:provider/models",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "startSynthesis",
+    "method": "POST",
+    "path": "/api/voice/synthesis/:provider/stream",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "synthesisTimings",
+    "method": "POST",
+    "path": "/api/voice/synthesis/timings",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "speakMath",
+    "method": "POST",
+    "path": "/api/voice/synthesis/math",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "prepareSynthesisModel",
+    "method": "POST",
+    "path": "/api/voice/synthesis/local/prepare",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "downloadSynthesisModel",
+    "method": "POST",
+    "path": "/api/voice/synthesis/local/models/download",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "cancelSynthesisModel",
+    "method": "POST",
+    "path": "/api/voice/synthesis/local/models/cancel",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "linkSynthesisModels",
+    "method": "POST",
+    "path": "/api/voice/synthesis/local/models/link",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "removeSynthesisModel",
+    "method": "POST",
+    "path": "/api/voice/synthesis/local/models/remove",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
     "name": "cloudKeys",
     "method": "GET",
     "path": "/api/voice/cloud/keys",
@@ -251,6 +332,40 @@
     "auth": [
       "EnvironmentAuthenticatedAuth"
     ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "startOpenRouterSignIn",
+    "method": "POST",
+    "path": "/api/voice/cloud/openrouter/sign-in",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "finishOpenRouterSignIn",
+    "method": "POST",
+    "path": "/api/voice/cloud/openrouter/sign-in/code",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "openRouterSignInStatus",
+    "method": "POST",
+    "path": "/api/voice/cloud/openrouter/sign-in/status",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "openRouterCallback",
+    "method": "GET",
+    "path": "/api/voice/cloud/openrouter/callback",
+    "auth": []
   },
   {
     "source": "packages/contracts/src/environmentHttp.ts",
@@ -284,6 +399,15 @@
     "name": "prepareModel",
     "method": "POST",
     "path": "/api/voice/models/prepare",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "unloadModel",
+    "method": "POST",
+    "path": "/api/voice/models/unload",
     "auth": [
       "EnvironmentAuthenticatedAuth"
     ]
@@ -612,6 +736,33 @@
   },
   {
     "source": "packages/contracts/src/relay.ts",
+    "name": "listHostRequests",
+    "method": "GET",
+    "path": "/v1/client/host-requests",
+    "auth": [
+      "RelayClientAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "approveHostRequest",
+    "method": "POST",
+    "path": "/v1/client/host-requests/:requestId/approve",
+    "auth": [
+      "RelayClientAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "rejectHostRequest",
+    "method": "POST",
+    "path": "/v1/client/host-requests/:requestId/reject",
+    "auth": [
+      "RelayClientAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
     "name": "getT3ChatLink",
     "method": "GET",
     "path": "/v1/client/t3chat-link",
@@ -715,6 +866,34 @@
     "auth": [
       "RelayEnvironmentAuth"
     ]
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "createHostRequest",
+    "method": "POST",
+    "path": "/v1/host-requests",
+    "auth": []
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "pollHostRequest",
+    "method": "POST",
+    "path": "/v1/host-requests/:requestId/poll",
+    "auth": []
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "cancelHostRequest",
+    "method": "POST",
+    "path": "/v1/host-requests/:requestId/cancel",
+    "auth": []
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "linkHostRequest",
+    "method": "POST",
+    "path": "/v1/host-requests/:requestId/link",
+    "auth": []
   },
   {
     "source": "packages/contracts/src/relay.ts",

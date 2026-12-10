@@ -29,6 +29,9 @@ pub const HTTP_CONTRACTS: &[HttpContract] =
 pub const RPC_CONTRACTS: &[RpcContract] = include!(concat!(env!("OUT_DIR"), "/rpc_contracts.rs"));
 
 pub(crate) fn command_fields(tag: &str) -> Option<&'static [&'static str]> {
+    if tag == "thread.tool-overrides.set" {
+        return Some(&["type", "commandId", "threadId", "toolOverrides"]);
+    }
     include!(concat!(env!("OUT_DIR"), "/command_fields.rs"))
 }
 

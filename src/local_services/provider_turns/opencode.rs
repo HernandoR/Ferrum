@@ -1807,8 +1807,9 @@ impl<'a> Turn<'a> {
         let (path, body) = match &pending.question {
             None => {
                 let reply = match super::requests::decision(&response) {
-                    "accept" => "once",
-                    "acceptForSession" | "acceptAlways" => "always",
+                    // OpenCode 1.x keeps an "always" reply for every session of the project, not just this one.
+                    "accept" | "acceptForSession" => "once",
+                    "acceptAlways" => "always",
                     _ => "reject",
                 };
                 (

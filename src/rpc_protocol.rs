@@ -58,8 +58,22 @@ pub(crate) fn js_template_string(value: &Value) -> String {
 /// size may exceed one part go out as consecutive parts, so a slow link keeps
 /// delivering frames within the client's liveness timeout.
 pub(crate) const SOCKET_FRAME_PARTS_QUERY_PARAM: &str = "frameParts";
+pub(crate) const SOCKET_ACK_WINDOW_QUERY_PARAM: &str = "ackWindow";
+pub(crate) const MAX_SOCKET_ACK_WINDOW: usize = 4;
 pub(crate) const SOCKET_FRAME_PART_BYTES: usize = 48 * 1024;
 pub(crate) const SOCKET_FRAME_PART_PREFIX: char = '\u{1e}';
+
+/// Mirrors `parseSocketAckWindow` in packages/shared/src/socketFrameParts.ts.
+pub(crate) fn parse_socket_ack_window(value: Option<&str>) -> usize {
+    let Some(value) = value else { return 1 };
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return 1;
+    }
+    value
+        .parse::<usize>()
+        .unwrap_or(MAX_SOCKET_ACK_WINDOW)
+        .clamp(1, MAX_SOCKET_ACK_WINDOW)
+}
 
 /// Mirrors `splitSocketFrame` in packages/shared/src/socketFrameParts.ts. Every
 /// part but the last starts with a record separator.

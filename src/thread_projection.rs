@@ -5,13 +5,30 @@ pub(crate) const APP_FIELDS: &[&str] =
     include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
 const SHELL_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2ThreadShell.rs"));
 
-fn ordered(fields: &[&str], row: &Value) -> Value {
-    Value::Object(
-        fields
-            .iter()
-            .filter_map(|&k| row.get(k).map(|v| (k.to_string(), v.clone())))
-            .collect(),
-    )
+/// Orders `OrchestrationV2AppThread` fields, inserting `toolOverrides` right
+/// after `tags` ONLY when present as an object (Phase-1 CI compatibility:
+/// threads without overrides serialize identically to `2e830d77`).
+fn ordered_app_thread(row: &Value) -> Value {
+    let mut out = Map::new();
+    let mut inserted_overrides = false;
+    let overrides = row.get("toolOverrides").filter(|v| v.is_object());
+    for &k in APP_FIELDS {
+        if let Some(v) = row.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+        if k == "tags" {
+            if let Some(ov) = overrides {
+                out.insert("toolOverrides".to_string(), ov.clone());
+                inserted_overrides = true;
+            }
+        }
+    }
+    if !inserted_overrides {
+        if let Some(ov) = overrides {
+            out.insert("toolOverrides".to_string(), ov.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// `withMessageSenderNote`: `text` as the provider reads it, after a line
@@ -297,7 +314,6 @@ pub(crate) fn scope_checkpoint_id(scope_id: &str, ordinal: u64) -> String {
     )
 }
 
-/// The id of a thread's checkpoint after `turn_count` turns.
 /// The prefix of the Git refs the reference keeps a checkpoint scope's
 /// snapshots under, one per ordinal (`checkpointRefForScopeOrdinal`).
 pub(crate) fn scope_checkpoint_ref_prefix(scope_id: &str) -> String {
@@ -331,6 +347,7 @@ fn stored_checkpoint_tree(checkpoint: &Value) -> String {
     checkpoint["ref"].as_str().unwrap_or_default().to_owned()
 }
 
+/// The id of a thread's checkpoint after `turn_count` turns.
 pub(crate) fn checkpoint_id(thread_id: &str, turn_count: u64) -> String {
     format!(
         "checkpoint:scope:{}:name:{turn_count}",
@@ -355,6 +372,11 @@ pub(crate) fn created(command: &Value, at: &str) -> Value {
             if command[key].is_object() {
                 row[key] = command[key].clone();
             }
+        }
+    }
+    if let Some(raw_overrides) = command.get("toolOverrides") {
+        if let Ok(normalized) = crate::mcp_gateway::validate_tool_overrides(raw_overrides) {
+            row["toolOverrides"] = normalized;
         }
     }
     row
@@ -468,7 +490,11 @@ impl Thread {
                     out["contextHandoffId"] = handoff["id"].clone();
                 }
                 let turn_count = index as u64 + 1;
-                if self.checkpoints.iter().any(|c| c.turn_count == turn_count) {
+                if self
+                    .checkpoints
+                    .iter()
+                    .any(|c| !c.is_baseline() && c.turn_count == turn_count)
+                {
                     out["checkpointId"] = json!(checkpoint_id(&self.id, turn_count));
                 }
                 // A steering restart's message is what the run runs now.
@@ -721,6 +747,37 @@ impl Thread {
                 }
                 let after = steer[LINK_CARD_POSITION].as_u64().unwrap_or(0);
                 steers.push((index, after, item));
+                if let Some(notice_at) = steer["unreadNoticeAt"].as_u64() {
+                    let run_id_str = steer["runId"].as_str().unwrap_or_default();
+                    let notice_iso = iso(notice_at);
+                    let notice = json!({
+                        "id": format!(
+                            "turn-item:run:{}:signal:{}",
+                            uri_component(run_id_str),
+                            uri_component(&format!("unread-steer:{}", message.id))
+                        ),
+                        "threadId": self.id,
+                        "runId": steer["runId"],
+                        "nodeId": steer["nodeId"],
+                        "providerThreadId": steer["providerThreadId"],
+                        "providerTurnId": steer["providerTurnId"],
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 0,
+                        "status": "completed",
+                        "title": "Steer delivery not confirmed",
+                        "startedAt": notice_iso,
+                        "completedAt": notice_iso,
+                        "updatedAt": notice_iso,
+                        "type": "system_notice",
+                        "message": format!(
+                            "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"{}\"",
+                            message.content
+                        ),
+                    });
+                    let notice_after = steer["unreadNoticeAfter"].as_u64().unwrap_or(u64::MAX);
+                    steers.push((index, notice_after, notice));
+                }
                 continue;
             }
             let run = self.run_of(&message.id);
@@ -1002,7 +1059,14 @@ impl Thread {
             while position < cards.len() {
                 if cards[position].0 == index && cards[position].1 <= upto {
                     let (_, _, mut card) = cards.remove(position);
-                    card["ordinal"] = json!(next_slot(items, index));
+                    let keep_stored_ordinal = card["type"] == "handoff_request"
+                        && card
+                            .get("ordinal")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|o| o > 0);
+                    if !keep_stored_ordinal {
+                        card["ordinal"] = json!(next_slot(items, index));
+                    }
                     items.push(card);
                 } else {
                     position += 1;
@@ -1275,33 +1339,45 @@ impl Thread {
             .unwrap_or_default();
         // The reference records the baseline with the first turn's checkpoint,
         // when a run ends; until then only the scope exists.
-        let captured_turn = self.checkpoints.iter().any(|c| c.turn_count > 0);
+        let captured_turn = self.checkpoints.iter().any(|c| !c.is_baseline());
         let checkpoints = self.checkpoints.iter().enumerate()
-            .filter(|(_, checkpoint)| captured_turn || checkpoint.turn_count > 0)
-            .map(|(position, checkpoint)| json!({
-            "id":checkpoint_id(&self.id, checkpoint.turn_count),
-            "threadId":self.id,
-            "scopeId":scope_id,
-            "runId":if checkpoint.turn_count == 0 { None } else { run_ids(checkpoint.turn_count).map(|(id, _)| id) },
-            "nodeId":node_of(checkpoint.turn_count),
-            "parentCheckpointId":position.checked_sub(1)
-                .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count)),
-            "ordinalWithinScope":checkpoint.turn_count,
-            "appRunOrdinal":if checkpoint.turn_count == 0 {Value::Null} else {json!(checkpoint.turn_count)},
-            "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),
-            "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
-            "files":[],
-            "capturedAt":iso(checkpoint.captured_at)
-        })).collect::<Vec<_>>();
-        let (checkpoint_scopes, checkpoints) = self.with_repository_checkpoints(
+            .filter(|(_, checkpoint)| captured_turn || !checkpoint.is_baseline())
+            .map(|(position, checkpoint)| {
+                let is_baseline = checkpoint.is_baseline();
+                json!({
+                    "id":checkpoint_id(&self.id, checkpoint.turn_count),
+                    "threadId":self.id,
+                    "scopeId":scope_id,
+                    "runId":if is_baseline { None } else { run_ids(checkpoint.turn_count).map(|(id, _)| id) },
+                    "nodeId":if is_baseline && checkpoint.turn_count > 0 { node_of(checkpoint.turn_count + 1) } else { node_of(checkpoint.turn_count) },
+                    "parentCheckpointId":if is_baseline {
+                        None
+                    } else {
+                        position.checked_sub(1)
+                            .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count))
+                    },
+                    "ordinalWithinScope":checkpoint.turn_count,
+                    "appRunOrdinal":if is_baseline {Value::Null} else {json!(checkpoint.turn_count)},
+                    "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),
+                    "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
+                    "files":[],
+                    "capturedAt":iso(checkpoint.captured_at)
+                })
+            }).collect::<Vec<_>>();
+        let (checkpoint_scopes, mut checkpoints) = self.with_repository_checkpoints(
             checkpoint_scopes,
             checkpoints,
             &|ordinal| run_ids(ordinal).map(|(id, _)| id),
             &node_of,
         );
+        if wire {
+            for checkpoint in &mut checkpoints {
+                project_wire_checkpoint(checkpoint);
+            }
+        }
         let mut provider = self.provider_records();
         // A provider turn that captured a checkpoint ends with its item.
-        for checkpoint in self.checkpoints.iter().filter(|c| c.turn_count > 0) {
+        for checkpoint in self.checkpoints.iter().filter(|c| !c.is_baseline()) {
             let index = checkpoint.turn_count as usize - 1;
             let Some(ids) = self.runs.get(index).and_then(|run| {
                 self.provider_run_ids(run)
@@ -1365,7 +1441,10 @@ impl Thread {
                 .map(crate::wire_items::wire_item)
                 .collect();
         }
-        let mut app = ordered(APP_FIELDS, &row);
+        let mut app = ordered_app_thread(&row);
+        if let Some(handoff) = row.get("handoff").filter(|v| v.is_object()) {
+            app["handoff"] = handoff.clone();
+        }
         if let Some(id) = self.provider_thread_id() {
             app["activeProviderThreadId"] = json!(id);
         }
@@ -1801,7 +1880,13 @@ fn stored_projection_owned(
     let mut projection = stored;
     // The thread's fields in the contract's order, as the reference encodes
     // it; a change made here adds its fields at the end of the stored record.
-    let thread = ordered(APP_FIELDS, &projection["thread"]);
+    let mut thread = ordered_app_thread(&projection["thread"]);
+    if let Some(handoff) = projection["thread"]
+        .get("handoff")
+        .filter(|v| v.is_object())
+    {
+        thread["handoff"] = handoff.clone();
+    }
     projection["thread"] = thread;
     // In ordinal order, as the database reads them: a commit adds the records
     // it creates after the stored ones, such as a resume fallback's handoff,
@@ -1821,6 +1906,11 @@ fn stored_projection_owned(
             .map(crate::wire_items::wire_item)
             .collect();
         projection["turnItems"] = Value::Array(items);
+        if let Some(checkpoints) = projection["checkpoints"].as_array_mut() {
+            for checkpoint in checkpoints {
+                project_wire_checkpoint(checkpoint);
+            }
+        }
         if let Some(handoffs) = projection["contextHandoffs"].as_array() {
             projection["contextHandoffs"] = Value::Array(
                 handoffs
@@ -1850,6 +1940,22 @@ fn stored_projection_owned(
         object.insert("updatedAt".into(), updated_at);
     }
     projection
+}
+
+/// `projectRewindCheckpoint` in `WireProjection.ts`: mark an intermediate
+/// runless baseline (`ordinalWithinScope > 0`) as `conversationOnly: true` on
+/// wire projections.
+fn project_wire_checkpoint(checkpoint: &mut Value) {
+    let is_intermediate_baseline = checkpoint["appRunOrdinal"].is_null()
+        && checkpoint["runId"].is_null()
+        && checkpoint["ordinalWithinScope"]
+            .as_u64()
+            .is_some_and(|ordinal| ordinal > 0);
+    if is_intermediate_baseline && checkpoint.get("conversationOnly") != Some(&Value::Bool(true)) {
+        if let Some(object) = checkpoint.as_object_mut() {
+            object.insert("conversationOnly".into(), Value::Bool(true));
+        }
+    }
 }
 
 /// The shell row of a thread whose slim records alone are loaded
@@ -2165,19 +2271,27 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
         .into_iter()
         .flatten()
         .filter(root)
-        .map(|checkpoint| crate::CheckpointRecord {
-            turn_count: checkpoint["appRunOrdinal"].as_u64().unwrap_or(0),
-            tree: stored_checkpoint_tree(checkpoint),
-            cwd: scopes
-                .iter()
-                .find(|scope| scope["id"] == checkpoint["scopeId"])
-                .and_then(|scope| scope["cwd"].as_str())
-                .unwrap_or_default()
-                .to_owned(),
-            captured_at: iso_millis(&checkpoint["capturedAt"]),
-            // A stale checkpoint was ready before a rollback undid its turn.
-            ready: matches!(checkpoint["status"].as_str(), Some("ready" | "stale")),
-            stale: checkpoint["status"] == "stale",
+        .map(|checkpoint| {
+            let is_baseline =
+                checkpoint["appRunOrdinal"].is_null() && checkpoint["runId"].is_null();
+            crate::CheckpointRecord {
+                turn_count: checkpoint["appRunOrdinal"]
+                    .as_u64()
+                    .or_else(|| checkpoint["ordinalWithinScope"].as_u64())
+                    .unwrap_or(0),
+                tree: stored_checkpoint_tree(checkpoint),
+                cwd: scopes
+                    .iter()
+                    .find(|scope| scope["id"] == checkpoint["scopeId"])
+                    .and_then(|scope| scope["cwd"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                captured_at: iso_millis(&checkpoint["capturedAt"]),
+                // A stale checkpoint was ready before a rollback undid its turn.
+                ready: matches!(checkpoint["status"].as_str(), Some("ready" | "stale")),
+                stale: checkpoint["status"] == "stale",
+                baseline: is_baseline,
+            }
         })
         .collect()
 }
@@ -2654,6 +2768,7 @@ mod sender_note_tests {
             captured_at: at(0),
             ready: true,
             stale: false,
+            baseline: true,
         }];
         let projection = thread.full_projection();
         assert_eq!(projection["checkpointScopes"][0]["createdAt"], iso(at(2)));
@@ -2682,6 +2797,7 @@ mod sender_note_tests {
             captured_at: at(turn_count + 1),
             ready: false,
             stale: false,
+            baseline: turn_count == 0,
         };
         thread.checkpoints = vec![missing(0), missing(1)];
         let projection = thread.full_projection();
@@ -2696,6 +2812,37 @@ mod sender_note_tests {
         let stored = stored_checkpoints(&projection);
         assert_eq!(stored.len(), 2);
         assert!(stored.iter().all(|c| c.tree.is_empty() && !c.ready));
+
+        // Same for a missing repository-scope baseline checkpoint.
+        thread.repository_checkpoints = vec![crate::RepositoryCheckpoint {
+            repository_path: "/scratch/t1/repo".into(),
+            cwd: "/scratch/t1/repo".into(),
+            label: "repo".into(),
+            ordinal: 0,
+            run_ordinal: 0,
+            baseline: true,
+            missing: true,
+            tree: String::new(),
+            files: vec![],
+            captured_at: at(2),
+            stale: false,
+        }];
+        let projection = thread.full_projection();
+        let repo_scope_id = repository_scope_id("t1", "/scratch/t1/repo");
+        let repo_cp = projection["checkpoints"]
+            .as_array()
+            .expect("checkpoints")
+            .iter()
+            .find(|c| c["scopeId"] == repo_scope_id)
+            .expect("repository checkpoint");
+        assert_eq!(repo_cp["status"], "missing");
+        assert_eq!(
+            repo_cp["ref"],
+            format!("{}0", scope_checkpoint_ref_prefix(&repo_scope_id))
+        );
+        let stored_repo = stored_repository_checkpoints(&projection);
+        assert_eq!(stored_repo.len(), 1);
+        assert!(stored_repo[0].missing && stored_repo[0].tree.is_empty());
     }
 
     #[test]
@@ -2751,5 +2898,117 @@ mod sender_note_tests {
             with_message_sender_note(&json!({"createdBy": "user"}), "Hi"),
             "Hi"
         );
+    }
+
+    #[test]
+    fn app_turn_items_with_placeholder_zero_ordinal_still_sort_after_user_message() {
+        let run_id = uuid::Uuid::new_v4();
+        let run = crate::Run {
+            id: run_id,
+            thread_id: "thread:fork".into(),
+            provider: "claudeAgent".into(),
+            status: "completed".into(),
+            started_at: 10,
+            finished_at: Some(20),
+            error: None,
+            user_message_id: Some("msg:1".into()),
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some("run:1".into()),
+            driver: Some("claudeAgent".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(1),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        let mut thread = Thread {
+            id: "thread:fork".into(),
+            project_id: "proj:1".into(),
+            title: "Fork".into(),
+            cwd: "/tmp".into(),
+            status: "idle".into(),
+            messages: vec![crate::ConversationMessage {
+                id: "msg:1".into(),
+                role: "user".into(),
+                content: "Continue on the fork".into(),
+                created_at: 10,
+                ..Default::default()
+            }],
+            runs: vec![run],
+            created_at: 10,
+            archived: false,
+            settled: false,
+            snoozed_until: None,
+            pinned: false,
+            unread: false,
+            tags: Vec::new(),
+            checkpoints: Vec::new(),
+            repository_checkpoints: Vec::new(),
+            link_requests: Vec::new(),
+            context_handoffs: Vec::new(),
+            context_transfers: Vec::new(),
+            handoff_items: Vec::new(),
+            inherited_items: Vec::new(),
+            provider: Box::default(),
+            stored: None,
+            revision: 0,
+            row: json!({
+                "id": "thread:fork",
+                "projectId": "proj:1",
+                "title": "Fork",
+                "appTurnItems": [{
+                    "id": "turn-item:notice",
+                    "threadId": "thread:fork",
+                    "runId": "run:1",
+                    "nodeId": "node:1",
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": "Native fork failed",
+                    "type": "system_notice",
+                    "message": "fallback",
+                }],
+            }),
+        };
+        thread.link_requests.push(json!({
+            "id": "turn-item:handoff",
+            "threadId": "thread:fork",
+            "runId": "run:1",
+            "nodeId": "node:1",
+            "ordinal": 1_000_042,
+            "status": "waiting",
+            "title": "Move this thread",
+            "type": "handoff_request",
+            "handoffStatus": "pending",
+        }));
+        let projection = thread.computed_full_projection();
+        let items = projection["turnItems"].as_array().unwrap();
+        let user_ord = items.iter().find(|i| i["type"] == "user_message").unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        let notice_ord = items
+            .iter()
+            .find(|i| i["id"] == "turn-item:notice")
+            .unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        let handoff_ord = items
+            .iter()
+            .find(|i| i["id"] == "turn-item:handoff")
+            .unwrap()["ordinal"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            notice_ord > user_ord,
+            "placeholder ordinal 0 on system_notice must be assigned after user_message ({notice_ord} > {user_ord})"
+        );
+        assert_eq!(handoff_ord, 1_000_042);
     }
 }

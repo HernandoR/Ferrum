@@ -197,39 +197,94 @@ fn require_run(conn: &Connection, run_id: &str) -> Result<Map<String, Value>, Re
         .ok_or_else(|| not_found(run_id))
 }
 
-/// `WorkflowStore.runs`: the newest 500, with top-level skipped runs counted apart.
-fn runs(conn: &Connection, status: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+/// `WorkflowStore.runs` (`previewColumns` when `preview` is true): the newest 500, with
+/// top-level skipped runs counted apart.
+fn runs(conn: &Connection, status: Option<&str>, preview: bool) -> rusqlite::Result<Vec<Value>> {
+    let cols = if preview {
+        "run_id, workflow, idempotency_key, version, engine_tag, title, status, detail,
+         parent_run_id, parent_wait, pauses, held, tags_json, subject_json, started_at, updated_at, ended_at,
+         COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = workflow_runs.run_id), result_json) AS result_json"
+    } else {
+        "*"
+    };
     let rows = match status {
         None => select(
             conn,
-            "SELECT * FROM (
-               SELECT * FROM workflow_runs
-               WHERE NOT (status = 'skipped' AND parent_run_id IS NULL)
-               ORDER BY started_at DESC, rowid DESC LIMIT 500
-             )
-             UNION ALL
-             SELECT * FROM (
-               SELECT * FROM workflow_runs
-               WHERE status = 'skipped' AND parent_run_id IS NULL
-               ORDER BY started_at DESC, rowid DESC LIMIT 500
-             )
-             UNION
-             SELECT * FROM workflow_runs WHERE status = 'paused' OR run_id IN (
-                 SELECT run_id FROM workflow_waits WHERE request_json IS NOT NULL AND signalled_at IS NULL
-             )
-             ORDER BY started_at DESC",
+            &format!(
+                "SELECT * FROM (
+                   SELECT {cols} FROM workflow_runs
+                   WHERE NOT (status = 'skipped' AND parent_run_id IS NULL)
+                   ORDER BY started_at DESC, rowid DESC LIMIT 500
+                 )
+                 UNION ALL
+                 SELECT * FROM (
+                   SELECT {cols} FROM workflow_runs
+                   WHERE status = 'skipped' AND parent_run_id IS NULL
+                   ORDER BY started_at DESC, rowid DESC LIMIT 500
+                 )
+                 UNION
+                 SELECT {cols} FROM workflow_runs WHERE status = 'paused' OR run_id IN (
+                     SELECT run_id FROM workflow_waits WHERE request_json IS NOT NULL AND signalled_at IS NULL
+                 )
+                 ORDER BY started_at DESC"
+            ),
             [],
         )?,
         Some(status) => select(
             conn,
-            "SELECT * FROM workflow_runs WHERE status = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 500",
+            &format!(
+                "SELECT {cols} FROM workflow_runs WHERE status = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 500"
+            ),
             [status],
         )?,
     };
     Ok(rows.iter().map(to_run).collect())
 }
 
-/// `Workflows.get`: the run, its steps and what it refers to.
+/// `WorkflowStore.progress`: each run's step progress (done, failed, current/latest step).
+fn progress_by_run(
+    conn: &Connection,
+    run_ids: &[String],
+) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
+    if run_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = select(
+        conn,
+        "SELECT run_id, name, kind, status, started_at, done, failed FROM (
+           SELECT run_id, name, kind, status, started_at,
+             SUM(status = 'completed') OVER (PARTITION BY run_id) AS done,
+             SUM(status = 'failed') OVER (PARTITION BY run_id) AS failed,
+             ROW_NUMBER() OVER (
+               PARTITION BY run_id ORDER BY status = 'running' DESC, started_at DESC, rowid DESC
+             ) AS latest
+           FROM workflow_steps
+           WHERE run_id IN (SELECT value FROM json_each(?1))
+             AND kind != 'queue'
+         ) WHERE latest = 1",
+        [json!(run_ids).to_string()],
+    )?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let run_id = text(&row, "run_id");
+        map.insert(
+            run_id,
+            json!({
+                "done": field(&row, "done"),
+                "failed": field(&row, "failed"),
+                "step": {
+                    "name": field(&row, "name"),
+                    "kind": field(&row, "kind"),
+                    "status": field(&row, "status"),
+                    "startedAt": field(&row, "started_at"),
+                },
+            }),
+        );
+    }
+    Ok(map)
+}
+
+/// `Workflows.get`: the run, its steps, its open questions and what it refers to.
 fn get(conn: &Connection, run_id: &str) -> Result<Value, Refused> {
     let row = require_run(conn, run_id)?;
     let steps = select(
@@ -247,6 +302,7 @@ fn get(conn: &Connection, run_id: &str) -> Result<Value, Refused> {
         [run_id],
     )
     .map_err(unavailable)?;
+    let open_questions = questions_for(conn, Some(run_id)).map_err(unavailable)?;
     Ok(json!({
         "run": to_run(&row),
         "references": references.iter().map(|r| json!({
@@ -272,18 +328,31 @@ fn get(conn: &Connection, run_id: &str) -> Result<Value, Refused> {
             "startedAt": field(s, "started_at"),
             "endedAt": field(s, "ended_at"),
         })).collect::<Vec<_>>(),
+        "questions": open_questions,
     }))
 }
 
 /// `questions`: what open waits ask a person, oldest first, with the thread
 /// the run last worked in.
 fn questions(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let waits = select(
-        conn,
-        "SELECT run_id, name, request_json, opened_at FROM workflow_waits
-         WHERE request_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at",
-        [],
-    )?;
+    questions_for(conn, None)
+}
+
+fn questions_for(conn: &Connection, run_id: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+    let waits = match run_id {
+        None => select(
+            conn,
+            "SELECT run_id, name, request_json, opened_at FROM workflow_waits
+             WHERE request_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at",
+            [],
+        )?,
+        Some(run_id) => select(
+            conn,
+            "SELECT run_id, name, request_json, opened_at FROM workflow_waits
+             WHERE run_id = ?1 AND request_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at",
+            [run_id],
+        )?,
+    };
     waits
         .iter()
         .map(|wait| {
@@ -528,7 +597,7 @@ fn signal(
     session: Option<&str>,
 ) -> Result<&'static str, Refused> {
     if signal_seen(conn, signal_id).map_err(unavailable)? {
-        return Ok("delivered");
+        return Ok("already_delivered");
     }
     let value_json = value.to_string();
     let mut sender = json!({});
@@ -583,12 +652,12 @@ fn signal(
             return Ok("delivered");
         }
         if signal_seen(conn, signal_id).map_err(unavailable)? {
-            return Ok("delivered");
+            return Ok("already_delivered");
         }
     }
     let expires_at = later(SEVEN_DAYS_MS);
     if signal_seen(conn, signal_id).map_err(unavailable)? {
-        return Ok("delivered");
+        return Ok("already_delivered");
     }
     mail_put(conn, signal_id, address, &value_json, &expires_at, &sender).map_err(unavailable)?;
     if let Some(first) = kept_sender(conn).map_err(unavailable)? {
@@ -644,6 +713,12 @@ fn run_ended(
         .optional()?
         .is_some();
     transaction.execute("DELETE FROM workflow_waits WHERE run_id = ?1", [run_id])?;
+    if ended {
+        transaction.execute(
+            "DELETE FROM workflow_pool_places WHERE run_id = ?1",
+            [run_id],
+        )?;
+    }
     transaction.commit()?;
     changed();
     Ok(ended)
@@ -892,16 +967,23 @@ pub(crate) async fn tool(
                 Mode::Disabled => Ok(json!({"runs": []})),
                 Mode::History if input["tag"].is_string() || input["subject"].is_string() => {
                     let rows = select(&conn,
-                        "SELECT * FROM workflow_runs AS r
+                        "SELECT r.*,
+                           COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = r.run_id), r.result_json) AS result_json
+                         FROM workflow_runs AS r
                          WHERE (?1 IS NULL OR status = ?1)
                            AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.tags_json) WHERE value = ?2))
-                           AND (?3 IS NULL OR subject_key = ?3 OR subject_url = ?3)
+                           AND (?3 IS NULL OR subject_key = ?3 OR subject_url = ?3 OR run_id IN (
+                               SELECT run_id FROM workflow_run_references
+                               WHERE kind IN ('issue', 'pullRequest') AND (url = ?3 OR key = ?3)
+                           ))
                          ORDER BY started_at DESC, rowid DESC LIMIT 500",
                         params![status, input["tag"].as_str(), input["subject"].as_str()],
                     ).map_err(unavailable)?;
                     Ok(json!({"runs": rows.iter().map(to_run).collect::<Vec<_>>()}))
                 }
-                Mode::History => Ok(json!({"runs": runs(&conn, status).map_err(unavailable)?})),
+                Mode::History => {
+                    Ok(json!({"runs": runs(&conn, status, true).map_err(unavailable)?}))
+                }
             },
             _ => {
                 let run_id = required(run_id, "runId")?;
@@ -948,7 +1030,45 @@ pub(crate) async fn tool(
                 return Err(refusal(mode));
             }
             let delivery = signal(&mut conn, &address, value, &id, Some(client_label), None)?;
-            Ok(json!({"delivery": delivery}))
+            if delivery == "already_delivered" {
+                Ok(json!({"delivery": "delivered", "alreadyDelivered": true}))
+            } else {
+                Ok(json!({"delivery": delivery}))
+            }
+        }
+        "withdraw" => {
+            let run_id = required(run_id, "runId")?;
+            let wait = required(wait, "wait")?;
+            if mode != Mode::History {
+                return Err(refusal(mode));
+            }
+            require_run(&conn, &run_id)?;
+            let address = Address::Run {
+                run_id: run_id.clone(),
+                wait: wait.clone(),
+            };
+            let withdrawal = match wait_at(&conn, &address).map_err(unavailable)? {
+                Some(row) if !row["request_json"].is_null() => {
+                    let woke = json!({
+                        "expired": true,
+                        "value": null,
+                        "withdrawn": { "by": client_label, "reason": reason },
+                    });
+                    if wait_signalled(&mut conn, &run_id, &wait, &woke, None)
+                        .map_err(unavailable)?
+                    {
+                        "withdrawn"
+                    } else {
+                        "not_open"
+                    }
+                }
+                _ => "not_open",
+            };
+            let mut reply = answered(get(&conn, &run_id)?);
+            if let Some(fields) = reply.as_object_mut() {
+                fields.insert("withdrawal".into(), json!(withdrawal));
+            }
+            Ok(reply)
         }
         "store_set" | "store_delete" => {
             let key = required(key, "key")?;
@@ -1006,12 +1126,28 @@ fn snapshot(state: &AppState) -> Value {
         Mode::Disabled => {
             json!({"workflows": [], "runs": [], "questions": [], "definition": definition()})
         }
-        Mode::History => json!({
-            "workflows": [],
-            "runs": runs(&conn, None).unwrap_or_default(),
-            "questions": questions(&conn).unwrap_or_default(),
-            "definition": definition(),
-        }),
+        Mode::History => {
+            let mut list = runs(&conn, None, true).unwrap_or_default();
+            let run_ids: Vec<String> = list
+                .iter()
+                .filter_map(|r| r["runId"].as_str().map(str::to_owned))
+                .collect();
+            if let Ok(progress) = progress_by_run(&conn, &run_ids) {
+                for run in &mut list {
+                    if let Some(id) = run["runId"].as_str() {
+                        if let Some(p) = progress.get(id) {
+                            run["progress"] = p.clone();
+                        }
+                    }
+                }
+            }
+            json!({
+                "workflows": [],
+                "runs": list,
+                "questions": questions(&conn).unwrap_or_default(),
+                "definition": definition(),
+            })
+        }
     }
 }
 
@@ -1139,8 +1275,16 @@ pub(crate) fn about(state: &AppState, input: &Value) -> Result<Value, Value> {
     // the table once deduplicates a run which matched both forms.
     let rows = select(
         &conn,
-        "SELECT * FROM workflow_runs
-         WHERE subject_url = ?1 OR subject_key = ?1 OR (subject_kind = ?2 AND subject_key = ?3)
+        "SELECT workflow_runs.*,
+           COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = workflow_runs.run_id), result_json) AS result_json
+         FROM workflow_runs
+         WHERE subject_url = ?1 OR subject_key = ?1
+            OR (subject_kind = ?2 AND subject_key = ?3)
+            OR run_id IN (
+                SELECT run_id FROM workflow_run_references
+                WHERE kind IN ('issue', 'pullRequest')
+                  AND (url = ?1 OR key = ?1 OR (kind = ?2 AND key = ?3))
+            )
          ORDER BY started_at DESC, CASE WHEN subject_url = ?1 OR subject_key = ?1 THEN 0 ELSE 1 END,
                   rowid DESC LIMIT 500",
         params![subject, kind, key],

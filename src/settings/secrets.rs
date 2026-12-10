@@ -225,7 +225,7 @@ fn map(settings: &mut Value, mut visit: impl FnMut(Slot) -> Mapped) {
     if let Some(config) = settings.get_mut("cloudSpeechCredentials") {
         map_fields(
             config,
-            &["openai", "xai", "openrouter"],
+            &["openai", "xai", "openrouter", "elevenlabs"],
             "voice-cloud",
             &mut visit,
         );

@@ -172,6 +172,7 @@
       "emitsToolOutput": true,
       "emitsToolStarted": true,
       "exposesToolItemIds": true,
+      "supportsBackgroundWait": true,
       "supportsDynamicToolCallbacks": false,
       "supportsMcpTools": true
     },
@@ -272,6 +273,7 @@
       "supportsMcpTools": true
     },
     "turns": {
+      "activeSteeringDuringCompaction": true,
       "activeSteeringInterruptsTools": false,
       "emitsTurnCompleted": true,
       "emitsTurnStarted": true,
@@ -463,6 +465,7 @@
       "supportsMcpTools": true
     },
     "turns": {
+      "activeSteeringAcceptsAttachments": false,
       "emitsTurnCompleted": true,
       "emitsTurnStarted": true,
       "exposesNativeTurnId": false,
@@ -471,101 +474,6 @@
       "supportsNativeResume": false,
       "supportsQueuedMessages": true,
       "supportsSteeringByInterruptRestart": true,
-      "terminalStatusQuality": "strong"
-    }
-  },
-  "grok": {
-    "approvals": {
-      "approvalCallbacksAreLiveOnly": true,
-      "approvalsCanOriginateFromSubagents": false,
-      "approvalsHaveNativeRequestIds": false,
-      "supportsApplyPatchApproval": false,
-      "supportsCommandApproval": true,
-      "supportsFileChangeApproval": true,
-      "supportsFileReadApproval": true
-    },
-    "checkpointing": {
-      "appCanCheckpointFilesystem": true,
-      "providerCanReadConversationSnapshot": true,
-      "providerCanRollbackConversation": false,
-      "providerRollbackReturnsSnapshot": true,
-      "supportsNestedCheckpointScopes": true
-    },
-    "context": {
-      "acceptsDeveloperContext": false,
-      "acceptsSyntheticUserContext": true,
-      "acceptsSystemContext": false,
-      "canConsumeHandoffSummaries": true,
-      "canGenerateSummaries": true,
-      "maxRecommendedHandoffChars": null,
-      "supportsDeltaHandoff": true,
-      "supportsFullThreadHandoff": true
-    },
-    "identity": {
-      "nativeItemIds": "weak",
-      "nativeRequestIds": "weak",
-      "nativeThreadIds": "strong",
-      "nativeTurnIds": "weak"
-    },
-    "planning": {
-      "emitsPlanUpdated": true,
-      "emitsProposedPlan": false,
-      "emitsTodoList": true,
-      "planDeltasHaveItemIds": false,
-      "supportsStructuredQuestions": true
-    },
-    "runtimePolicy": {
-      "enforcement": "client-boundary"
-    },
-    "sessions": {
-      "pendingRequestsSurviveRestart": false,
-      "supportsModelSwitchInSession": true,
-      "supportsMultipleProviderThreadsPerSession": false,
-      "supportsProviderSwitchingViaHandoff": true,
-      "supportsRuntimeModeSwitchInSession": false
-    },
-    "streaming": {
-      "emitsMessageCompleted": true,
-      "streamsAssistantText": true,
-      "streamsPlanText": false,
-      "streamsReasoning": true,
-      "streamsToolOutput": true
-    },
-    "subagents": {
-      "canCloseSubagents": false,
-      "canForkSubagentThread": false,
-      "canWaitForSubagents": false,
-      "emitsSubagentLifecycle": true,
-      "exposesSubagentThreadIds": true,
-      "supportsSubagents": true
-    },
-    "threads": {
-      "canCreateEmptyThread": true,
-      "canForkFromSubagentThread": false,
-      "canForkFromTurn": false,
-      "canForkThread": false,
-      "canReadThreadSnapshot": true,
-      "canRollbackThread": true,
-      "exposesNativeThreadId": true
-    },
-    "tools": {
-      "emitsToolCompleted": true,
-      "emitsToolOutput": true,
-      "emitsToolStarted": true,
-      "exposesToolItemIds": true,
-      "supportsDynamicToolCallbacks": false,
-      "supportsMcpTools": true
-    },
-    "turns": {
-      "activeSteeringInterruptsTools": false,
-      "emitsTurnCompleted": true,
-      "emitsTurnStarted": true,
-      "exposesNativeTurnId": false,
-      "supportsActiveSteering": true,
-      "supportsInterrupt": true,
-      "supportsNativeResume": false,
-      "supportsQueuedMessages": true,
-      "supportsSteeringByInterruptRestart": false,
       "terminalStatusQuality": "strong"
     }
   },

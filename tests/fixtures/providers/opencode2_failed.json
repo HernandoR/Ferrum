@@ -210,11 +210,11 @@
     "status": 204,
     "body": null
    },
-   "PUT /api/experimental/mcp/t3-code-thread_client-thread": {
+   "PUT /api/experimental/mcp/t3-code-b2b0be534035258b": {
     "status": 204,
     "body": null
    },
-   "DELETE /api/experimental/mcp/t3-code-thread_client-thread": {
+   "DELETE /api/experimental/mcp/t3-code-b2b0be534035258b": {
     "status": 204,
     "body": null
    },

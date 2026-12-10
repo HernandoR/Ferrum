@@ -6,10 +6,16 @@ pub(super) async fn call<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Valu
     let row = thread(&**host, caller, &Value::Null, false, false).await?;
     let project = project_for(host, &row).await;
     if project.is_null() {
-        return Err(message(format!("No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.", args["repository"].as_str().unwrap_or(""))));
+        return Err(tagged(
+            "PullRequestProjectNotFoundError",
+            format!("No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.", args["repository"].as_str().unwrap_or("")),
+        ));
     }
     let missing = || {
-        message("This thread's branch has no known PR. Pass number, or open one with pull_request_create.")
+        tagged(
+            "PullRequestBranchHasNoneError",
+            "This thread's branch has no known PR. Pass number, or open one with pull_request_create.",
+        )
     };
     let opened = visible(&row).into_iter().rev().find(|link| {
         link["source"] == "created"
@@ -40,15 +46,18 @@ pub(super) async fn call<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Valu
     let mut input = fields(&target, &["host", "repository", "number"]);
     input["projectId"] = row["projectId"].clone();
     let forge_error = |e: Value| {
-        message(if e["_tag"] == "PullRequestOperationError" {
-            format!(
-                "Pull request operation {} failed: {}",
-                e["operation"].as_str().unwrap_or(""),
-                e["detail"].as_str().unwrap_or("")
-            )
-        } else {
-            provider_message(&e)
-        })
+        tagged(
+            "PullRequestForgeError",
+            if e["_tag"] == "PullRequestOperationError" {
+                format!(
+                    "Pull request operation {} failed: {}",
+                    e["operation"].as_str().unwrap_or(""),
+                    e["detail"].as_str().unwrap_or("")
+                )
+            } else {
+                provider_message(&e)
+            },
+        )
     };
     if args.get("number").is_none()
         && row["branchPullRequest"].is_null()

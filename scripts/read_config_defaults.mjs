@@ -13,7 +13,6 @@ const definitions=[
  ["codex","apps/server/src/provider/CodexProvider.ts","makePendingCodexProvider"],
  ["claudeAgent","apps/server/src/provider/ClaudeProvider.ts","makePendingClaudeProvider"],
  ["cursor","packages/provider-cursor/src/server/status.ts","buildInitialCursorProviderSnapshot"],
- ["grok","packages/provider-grok/src/server/status.ts","buildInitialGrokProviderSnapshot"],
  ["opencode","packages/provider-opencode/src/server/status.ts","makePendingOpenCodeProvider"],
  ["antigravity",null,null],
  ["fx","packages/provider-fx/src/server/status.ts","buildInitialFxProviderSnapshot"],

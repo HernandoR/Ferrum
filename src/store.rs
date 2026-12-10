@@ -248,6 +248,17 @@ pub struct CheckpointRecord {
     /// A later rollback undid the turn it was taken after (`status: "stale"`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A baseline materialized before a run (`runId: null`, `appRunOrdinal: null`),
+    /// including an intermediate baseline (`ordinalWithinScope > 0`) when earlier runs
+    /// captured no checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline: bool,
+}
+
+impl CheckpointRecord {
+    pub(crate) fn is_baseline(&self) -> bool {
+        self.baseline || self.turn_count == 0
+    }
 }
 /// A provider thread's conversation head after a rollback (see
 /// [`Event::ConversationRolledBack`]).
@@ -832,7 +843,12 @@ impl Store {
             }
             Event::RunQueued { message, run } => {
                 if let Some(thread) = self.threads.get_mut(&run.thread_id) {
-                    thread.messages.push(message.clone());
+                    if let Some(existing) = thread.messages.iter_mut().find(|m| m.id == message.id)
+                    {
+                        *existing = message.clone();
+                    } else {
+                        thread.messages.push(message.clone());
+                    }
                     thread.status = if run.status == "preparing" {
                         "preparing"
                     } else {
@@ -943,18 +959,28 @@ impl Store {
                         message_id,
                         status,
                         untaken,
+                        unread_notice_after,
                     } = event
                     {
-                        if let Some(steer) = thread
+                        if let Some(message) = thread
                             .messages
                             .iter_mut()
                             .find(|message| &message.id == message_id)
-                            .and_then(|message| message.steer.as_mut())
                         {
-                            steer["status"] = serde_json::json!(status);
-                            steer["statusAt"] = serde_json::json!(at);
-                            if *untaken {
-                                steer["untaken"] = serde_json::json!(true);
+                            let is_notification =
+                                message.role == crate::thread_projection::NOTIFICATION_ROLE;
+                            if let Some(steer) = message.steer.as_mut() {
+                                if !is_notification {
+                                    steer["status"] = serde_json::json!(status);
+                                    steer["statusAt"] = serde_json::json!(at);
+                                }
+                                if *untaken {
+                                    steer["untaken"] = serde_json::json!(true);
+                                }
+                                if let Some(after) = unread_notice_after {
+                                    steer["unreadNoticeAt"] = serde_json::json!(at);
+                                    steer["unreadNoticeAfter"] = serde_json::json!(after);
+                                }
                             }
                         }
                     }
@@ -1061,7 +1087,7 @@ impl Store {
                         }
                     }
                     for checkpoint in &mut thread.repository_checkpoints {
-                        if checkpoint.ordinal > *target {
+                        if checkpoint.ordinal > *target && !checkpoint.missing {
                             checkpoint.stale = true;
                         }
                     }
@@ -1072,7 +1098,14 @@ impl Store {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     if let Some(fields) = patch["row"].as_object() {
                         let mut row = thread.stored_row();
-                        row.as_object_mut().unwrap().extend(fields.clone());
+                        let target = row.as_object_mut().unwrap();
+                        for (key, value) in fields {
+                            if key == "handoff" && value.is_null() {
+                                target.remove(key);
+                            } else {
+                                target.insert(key.clone(), value.clone());
+                            }
+                        }
                         thread.row = row;
                     }
                     if let Some(value) = patch.get("title").and_then(serde_json::Value::as_str) {

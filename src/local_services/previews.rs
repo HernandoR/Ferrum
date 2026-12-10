@@ -237,7 +237,7 @@ impl PreviewService {
         // With no tab to report, a status says so (`statusWithTitle` of none).
         if snap.is_none() && operation == "status" {
             return Ok(json!({
-                "available":false,"visible":false,"tabId":null,"url":null,"title":null,"loading":false,
+                "available":true,"visible":false,"tabId":null,"url":null,"title":null,"loading":false,
                 "profiles":[{"id":"default","name":"Default"},{"id":"incognito","name":"Incognito","incognito":true}],
             }));
         }

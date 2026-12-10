@@ -18,14 +18,20 @@ use t3code_server::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const PREFLIGHT: [(&str, &str); 4] = [
+const PREFLIGHT: [(&str, &str); 5] = [
     ("access-control-allow-origin", "*"),
+    ("access-control-expose-headers", "etag"),
     ("access-control-allow-methods", "GET, POST, OPTIONS"),
     ("access-control-max-age", "600"),
     (
         "access-control-allow-headers",
-        "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol",
+        "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol",
     ),
+];
+
+const SIMPLE: [(&str, &str); 2] = [
+    ("access-control-allow-origin", "*"),
+    ("access-control-expose-headers", "etag"),
 ];
 
 struct Reply {
@@ -171,11 +177,7 @@ async fn answers_browser_cors_like_the_reference() {
         for origin in ["t3code://app", "http://localhost:5173"] {
             let reply = send(port, method, path, &[("Origin", origin)]).await;
             assert_eq!(reply.status, status, "{method} {path}");
-            assert_eq!(
-                reply.cors(),
-                [("access-control-allow-origin", "*")],
-                "{method} {path} {origin}"
-            );
+            assert_eq!(reply.cors(), SIMPLE, "{method} {path} {origin}");
             assert!(
                 reply.get("vary").is_none_or(|v| !v.contains("Origin")),
                 "{method} {path}"
@@ -184,7 +186,7 @@ async fn answers_browser_cors_like_the_reference() {
     }
     // No Origin at all still gets the wildcard, as in the reference.
     let reply = send(port, "GET", "/.well-known/t3/environment", &[]).await;
-    assert_eq!(reply.cors(), [("access-control-allow-origin", "*")]);
+    assert_eq!(reply.cors(), SIMPLE);
     // The origin header comes after the route's own headers, as in the
     // reference's 401: content-type, vary, access-control-allow-origin.
     let reply = send(port, "GET", "/api/projects", &[("Origin", "t3code://app")]).await;

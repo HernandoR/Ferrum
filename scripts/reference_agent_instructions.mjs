@@ -48,7 +48,7 @@ const literal = (name) => {
 };
 
 const instructions = {
-  orchestrationSections: [...orchestration.T3_CODE_ORCHESTRATION_SECTIONS],
+  orchestrationSections: [...orchestration.t3CodeOrchestrationSections()],
   orchestration: orchestration.T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   browserTools: orchestration.T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   deviceTools: orchestration.T3_CODE_DEVICE_TOOL_INSTRUCTIONS,

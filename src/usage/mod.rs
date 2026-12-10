@@ -4,7 +4,9 @@
 //!
 //! Transcripts are parsed once and kept in memory by path, size and mtime; a
 //! grown file resumes after the last line it parsed. Other providers'
-//! directories are listed but not read.
+//! directories are listed but not read. Only provider instances whose
+//! `usageAccess` is `allowed` are read or listed; an instance not yet asked is
+//! returned as an access request.
 mod aggregate;
 mod claude;
 mod codex;
@@ -141,99 +143,156 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// The transcript folder of each enabled Claude and Codex instance, the
-/// default instances included: a configured home, else the instance's or
-/// host's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else `~/.claude` / `~/.codex`.
-fn transcript_dirs(settings: &Value, home: &Path) -> Vec<(Provider, PathBuf)> {
-    let instances = settings["providerInstances"].as_object();
-    let mut dirs = Vec::new();
-    for (provider, driver, variable, folder, leaf) in [
-        (
-            Provider::Claude,
-            "claudeAgent",
-            "CLAUDE_CONFIG_DIR",
-            ".claude",
-            "projects",
-        ),
-        (Provider::Codex, "codex", "CODEX_HOME", ".codex", "sessions"),
-    ] {
-        let default = json!({"driver": driver});
-        let mut entries: Vec<&Value> = instances
-            .into_iter()
-            .flatten()
-            .map(|(_, instance)| instance)
-            .filter(|instance| instance["driver"] == driver)
-            .collect();
-        if !instances.is_some_and(|map| map.contains_key(driver)) {
-            entries.push(&default);
-        }
-        for instance in entries {
-            let config = &instance["config"];
-            if instance["enabled"] == false || config["enabled"] == false {
-                continue;
-            }
-            let configured = config["homePath"]
-                .as_str()
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(|path| expand_home(path, home));
-            let from_environment = || {
-                if provider == Provider::Codex && config["setupMode"] == "managed" {
-                    return None;
-                }
-                let own = instance["environment"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|entry| entry["name"].as_str() == Some(variable))
-                    .and_then(|entry| entry["value"].as_str().map(str::to_owned));
-                own.or_else(|| std::env::var(variable).ok())
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-                    .map(|value| expand_home(&value, home))
-            };
-            let root = configured
-                .or_else(from_environment)
-                .unwrap_or_else(|| home.join(folder));
-            let dir = absolute(root.join(leaf));
-            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            if !dirs.contains(&(provider, dir.clone())) {
-                dirs.push((provider, dir));
-            }
-        }
+/// The provider drivers the summary covers, with the provider name their sources report.
+const DRIVERS: [(&str, &str); 7] = [
+    ("claudeAgent", "claude"),
+    ("codex", "codex"),
+    ("pi", "pi"),
+    ("opencode", "opencode"),
+    ("muse", "muse"),
+    ("antigravity", "antigravity"),
+    ("cursor", "cursor"),
+];
+
+/// The enabled instances of `driver`, its default instance included unless settings configure
+/// one under the driver's own id. Claude and Codex instances are enabled unless turned off;
+/// other drivers' only when turned on.
+fn enabled_instances(settings: &Value, driver: &str) -> Vec<(String, Value)> {
+    let mut entries: Vec<(String, Value)> = settings["providerInstances"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, instance)| instance["driver"] == driver)
+        .map(|(id, instance)| (id.clone(), instance.clone()))
+        .collect();
+    if !entries.iter().any(|(id, _)| id == driver) {
+        entries.push((driver.to_owned(), json!({"driver": driver})));
     }
-    dirs
+    let default_enabled = matches!(driver, "codex" | "claudeAgent");
+    entries.retain(|(_, instance)| {
+        instance["enabled"].as_bool().unwrap_or(default_enabled)
+            && instance["config"]["enabled"] != false
+    });
+    entries
 }
 
-fn sources(settings: &Value) -> Vec<Source> {
-    let home = home_dir();
-    let mut sources: Vec<Source> = transcript_dirs(settings, &home)
-        .into_iter()
-        .map(|(provider, dir)| Source {
-            provider_name: provider.as_str(),
-            provider: Some(provider),
-            volume_id: scan::volume_id(&dir),
-            dir,
-        })
-        .collect();
-    for (provider_name, dir) in [
-        ("grok", ".grok/sessions"),
-        ("pi", ".pi/agent/sessions"),
-        ("opencode", ".local/share/opencode"),
-        ("antigravity", ".gemini/antigravity"),
-        ("antigravity", ".gemini/antigravity-cli"),
-        ("antigravity", ".gemini/antigravity-ide"),
-        ("antigravity", ".gemini/antigravity-backup"),
-        ("antigravity", ".config/antigravity"),
-    ] {
-        sources.push(Source {
-            provider_name,
-            provider: None,
-            dir: home.join(dir),
-            volume_id: String::new(),
-        });
+/// A Claude or Codex instance's transcript folder: a configured home, else the instance's or
+/// host's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else `~/.claude` / `~/.codex`.
+fn transcript_dir(provider: Provider, instance: &Value, home: &Path) -> PathBuf {
+    let (variable, folder, leaf) = match provider {
+        Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "projects"),
+        Provider::Codex => ("CODEX_HOME", ".codex", "sessions"),
+    };
+    let config = &instance["config"];
+    let configured = config["homePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| expand_home(path, home));
+    let from_environment = || {
+        if provider == Provider::Codex && config["setupMode"] == "managed" {
+            return None;
+        }
+        let own = instance["environment"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["name"].as_str() == Some(variable))
+            .and_then(|entry| entry["value"].as_str().map(str::to_owned));
+        own.or_else(|| std::env::var(variable).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| expand_home(&value, home))
+    };
+    let root = configured
+        .or_else(from_environment)
+        .unwrap_or_else(|| home.join(folder));
+    let dir = absolute(root.join(leaf));
+    std::fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+/// The folders an instance of `driver` keeps transcripts in. Only Claude's and Codex's are read.
+fn instance_dirs(driver: &str, instance: &Value, home: &Path) -> Vec<PathBuf> {
+    match driver {
+        "claudeAgent" => vec![transcript_dir(Provider::Claude, instance, home)],
+        "codex" => vec![transcript_dir(Provider::Codex, instance, home)],
+        "pi" => vec![home.join(".pi/agent/sessions")],
+        "opencode" => vec![home.join(".local/share/opencode")],
+        "antigravity" => [
+            ".gemini/antigravity",
+            ".gemini/antigravity-cli",
+            ".gemini/antigravity-ide",
+            ".gemini/antigravity-backup",
+            ".config/antigravity",
+        ]
+        .iter()
+        .map(|dir| home.join(dir))
+        .collect(),
+        _ => Vec::new(),
     }
-    sources
+}
+
+/// The sources of the enabled instances whose `usageAccess` is `allowed`, and a
+/// `UsageAccessRequest` for each enabled instance that has not been asked yet. An instance
+/// whose access was refused is neither read nor asked about.
+fn sources(settings: &Value, home: &Path) -> (Vec<Source>, Vec<Value>) {
+    let mut sources: Vec<Source> = Vec::new();
+    let mut access_requests = Vec::new();
+    for (driver, provider_name) in DRIVERS {
+        let provider = match driver {
+            "claudeAgent" => Some(Provider::Claude),
+            "codex" => Some(Provider::Codex),
+            _ => None,
+        };
+        for (instance_id, instance) in enabled_instances(settings, driver) {
+            let dirs = instance_dirs(driver, &instance, home);
+            match instance.get("usageAccess").and_then(Value::as_str) {
+                Some("allowed") => {
+                    for dir in dirs {
+                        if sources.iter().any(|source| {
+                            source.provider_name == provider_name && source.dir == dir
+                        }) {
+                            continue;
+                        }
+                        sources.push(Source {
+                            provider_name,
+                            provider,
+                            volume_id: provider.map(|_| scan::volume_id(&dir)).unwrap_or_default(),
+                            dir,
+                        });
+                    }
+                }
+                None => access_requests.push(json!({
+                    "instanceId": instance_id,
+                    "driver": driver,
+                    "provider": provider_name,
+                    "paths": dirs,
+                })),
+                Some(_) => {}
+            }
+        }
+    }
+    (sources, access_requests)
+}
+
+/// The summary's `revision`, derived from the request.
+fn revision(params: &Value) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest as _, Sha256};
+    let field = |key: &str| params.get(key).cloned().unwrap_or(Value::Null);
+    let payload = json!([
+        USAGE_CONTRACT_VERSION,
+        params["timeZone"],
+        params["sinceDay"],
+        params["untilDay"],
+        params["resolution"].as_str().unwrap_or("day"),
+        field("sinceTime"),
+        field("untilTime"),
+        field("modelFilter"),
+        []
+    ])
+    .to_string();
+    URL_SAFE_NO_PAD.encode(Sha256::digest(payload.as_bytes()))
 }
 
 /// `T3CODE_HOST_ID`, else the identity saved in the base directory, else the hostname.
@@ -303,13 +362,11 @@ async fn summarize(
         filter: input.filter.clone(),
     };
 
+    let (sources, access_requests) = sources(&settings, &home_dir());
+
     let _scanning = service.scan_lock.lock().await;
     let collect = tokio::task::spawn_blocking(move || {
-        let scanned = scan::collect(
-            &service.files,
-            sources(&settings),
-            scan_settings.window_start_ms,
-        );
+        let scanned = scan::collect(&service.files, sources, scan_settings.window_start_ms);
         let prepared = scan::prepare(&service.files, scanned, &scan_settings);
         (prepared, scan_settings)
     });
@@ -337,6 +394,8 @@ async fn summarize(
         "sources": aggregated.sources,
         "pricing": rates.pricing,
         "scanDurationMs": crate::platform::monotonic_ms().saturating_sub(started),
+        "accessRequests": access_requests,
+        "revision": revision(params),
     });
     if let Some(filter) = &input.filter {
         summary["modelFilter"] = filter.to_json();
@@ -392,19 +451,44 @@ mod tests {
     fn resolves_configured_environment_and_default_homes() {
         let home = Path::new("/home/someone");
         let settings = json!({"providerInstances":{
-            "work":{"driver":"claudeAgent","config":{"homePath":"~/work-claude"}},
-            "off":{"driver":"codex","enabled":false,"config":{"homePath":"/off"}},
-            "other":{"driver":"codex","environment":[{"name":"CODEX_HOME","value":"/srv/codex"}]}
+            "work":{"driver":"claudeAgent","usageAccess":"allowed","config":{"homePath":"~/work-claude"}},
+            "off":{"driver":"codex","enabled":false,"usageAccess":"allowed","config":{"homePath":"/off"}},
+            "other":{"driver":"codex","usageAccess":"allowed","environment":[{"name":"CODEX_HOME","value":"/srv/codex"}]}
         }});
-        let dirs = transcript_dirs(&settings, home);
+        let (sources, _) = sources(&settings, home);
+        let dirs: Vec<(Option<Provider>, &Path)> = sources
+            .iter()
+            .map(|source| (source.provider, source.dir.as_path()))
+            .collect();
         assert!(dirs.contains(&(
-            Provider::Claude,
-            PathBuf::from("/home/someone/work-claude/projects")
+            Some(Provider::Claude),
+            Path::new("/home/someone/work-claude/projects")
         )));
-        assert!(dirs.contains(&(Provider::Codex, PathBuf::from("/srv/codex/sessions"))));
+        assert!(dirs.contains(&(Some(Provider::Codex), Path::new("/srv/codex/sessions"))));
         assert!(!dirs.iter().any(|(_, dir)| dir.starts_with("/off")));
-        // The default instances are read unless settings configure them.
-        assert!(dirs.iter().filter(|(p, _)| *p == Provider::Claude).count() == 2);
+    }
+
+    #[test]
+    fn reads_only_instances_allowed_to_and_asks_the_rest() {
+        let home = Path::new("/home/someone");
+        let settings = json!({"providerInstances":{
+            "claudeAgent":{"driver":"claudeAgent","usageAccess":"allowed","config":{"homePath":"/c"}},
+            "codex":{"driver":"codex","usageAccess":"denied"},
+            "pi":{"driver":"pi","enabled":true},
+            "opencode":{"driver":"opencode"}
+        }});
+        let (sources, requests) = sources(&settings, home);
+        let read: Vec<(&str, &Path)> = sources
+            .iter()
+            .map(|source| (source.provider_name, source.dir.as_path()))
+            .collect();
+        assert_eq!(read, [("claude", Path::new("/c/projects"))]);
+        assert_eq!(
+            requests,
+            [
+                json!({"instanceId":"pi","driver":"pi","provider":"pi","paths":["/home/someone/.pi/agent/sessions"]})
+            ]
+        );
     }
 
     /// `T3_USAGE_SMOKE_ZONE=Asia/Shanghai cargo test --lib usage::tests::smoke -- --ignored --nocapture`

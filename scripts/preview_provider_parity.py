@@ -114,6 +114,10 @@ def stream(name, url, headers, target, tab, page, painted, result, call):
                 except TimeoutError:
                     break
                 if isinstance(message, bytes):
+                    if not message:
+                        # ServerBrowserStream sends a 0-byte binary latency probe before the first frame.
+                        viewer.send('{"type":"ack"}')
+                        continue
                     if color is not None:
                         with Image.open(BytesIO(message)) as frame:
                             if frame.format != "JPEG":
@@ -166,7 +170,7 @@ def stream(name, url, headers, target, tab, page, painted, result, call):
         if not painted.wait(30):
             raise RuntimeError("Page did not report its final paint")
         viewer.send('{"type":"ack"}')
-        result["settled JPEG"] = receive("settled paint", color=(34, 68, 136), size=(2560, 1600))
+        result["settled JPEG"] = receive("settled paint", color=(34, 68, 136), size=(1280, 800))
         click(25)
         chooser = receive("fileChooser")
         multipart = (b'--T3Fixture\r\nContent-Disposition: form-data; name="file"; '

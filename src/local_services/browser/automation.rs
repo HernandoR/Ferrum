@@ -940,6 +940,7 @@ async fn status_result(
     Ok(json!({
         "available":true,
         "visible":false,
+        "notVisibleReason":"No client has this tab on screen: the user is not looking at this thread, or its browser panel shows something else. The tab stays in this thread's browser panel. If the user should see it, tell them to open it there; opening it again will not show it.",
         "tabId":page.tab,
         "url":url,
         "title":state["title"],
