@@ -26,9 +26,10 @@ permissions:
   contents: read
 
 jobs:
-  # A pull request, or a push to main, that changes only README.md or docs/ skips Rust validation
-  # and the shards; the `parity` check still reports (and passes) so the pull request is not left
-  # without it. The nightly run and manual runs always run everything.
+  # scripts/ci_changes.py decides from the changed files which jobs a pull request or a push to
+  # main needs: docs-only changes skip everything, a change to agentd/ alone skips the shards, and
+  # a change to workers/ alone skips both. The `parity` check still reports (and passes) so the
+  # pull request is not left without it. The nightly run and manual runs always run everything.
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -37,9 +38,14 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      code: ${{ steps.files.outputs.code }}
+      rust: ${{ steps.files.outputs.rust }}
+      parity: ${{ steps.files.outputs.parity }}
     steps:
-      - name: Look for changes outside README.md and docs/
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Decide which jobs the changed files need
         id: files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,48 +54,12 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          # Both sides of a rename count.
-          files='.filename, (.previous_filename // empty)'
-          case "$EVENT" in
-            pull_request)
-              gh api "repos/$REPOSITORY/pulls/$PULL_REQUEST/files" --paginate \
-                --jq ".[] | $files" > "$RUNNER_TEMP/files"
-              ;;
-            push)
-              # Only a push that moves main forward from a commit it had is compared: a new branch
-              # (an all-zero `before`), a force push, or a compare that lists its maximum of 300
-              # files runs everything.
-              status=$(gh api "repos/$REPOSITORY/compare/$BEFORE...$AFTER" --jq .status || true)
-              if [ "$status" != ahead ]; then
-                echo "Push not comparable to its previous commit (${status:-no answer}): running everything."
-                echo "code=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              gh api "repos/$REPOSITORY/compare/$BEFORE...$AFTER" --paginate \
-                --jq ".files[] | $files" > "$RUNNER_TEMP/files"
-              if [ "$(grep -c . "$RUNNER_TEMP/files")" -ge 300 ]; then
-                echo "code=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              ;;
-            *)
-              echo "code=true" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          cat "$RUNNER_TEMP/files"
-          if [ ! -s "$RUNNER_TEMP/files" ] || grep -qvE '^(README\.md|docs/.*)$' "$RUNNER_TEMP/files"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Only README.md and docs/ changed: skipping Rust validation and the parity shards."
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 scripts/ci_changes.py
 
   rust:
     name: rust
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -150,7 +120,7 @@ jobs:
   shard:
     name: parity shard
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.parity == 'true'
     runs-on: ubuntu-24.04
     # Each shard takes about 11 minutes on main; the rest is headroom for new scenarios.
     timeout-minutes: 30
@@ -278,8 +248,8 @@ jobs:
           path: ${{ runner.temp }}/agent-mcp-diff.txt
           if-no-files-found: ignore
 
-  # One check that passes only when Rust validation and every shard passed.
-  # A docs-only pull request or push passes it without them.
+  # One check that passes only when every job the change needed passed: Rust validation and
+  # every shard, or the subset scripts/ci_changes.py chose (none for a docs-only change).
   parity:
     name: parity
     if: always()
@@ -287,17 +257,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require Rust validation and every parity shard
+      - name: Require every job the change needed
         env:
           CHANGES: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
+          NEED_RUST: ${{ needs.changes.outputs.rust }}
+          NEED_SHARDS: ${{ needs.changes.outputs.parity }}
           RUST: ${{ needs.rust.result }}
           SHARDS: ${{ needs.shard.result }}
         run: |
-          echo "changes: $CHANGES (code: $CODE), rust: $RUST, parity shards: $SHARDS"
+          echo "changes: $CHANGES (rust: $NEED_RUST, shards: $NEED_SHARDS), rust: $RUST, parity shards: $SHARDS"
           test "$CHANGES" = success
-          if [ "$CODE" = false ]; then
-            echo "Only README.md and docs/ changed; nothing to compare."
-            exit 0
-          fi
-          test "$RUST" = success && test "$SHARDS" = success
+          if [ "$NEED_RUST" = true ]; then test "$RUST" = success; fi
+          if [ "$NEED_SHARDS" = true ]; then test "$SHARDS" = success; fi
