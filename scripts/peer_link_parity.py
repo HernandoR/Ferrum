@@ -134,7 +134,12 @@ def main():
         with running(rust, home, secret, key) as (url, cookie):
             reference_rest, reference_added = capabilities_added_upstream(reference_descriptor)
             rust_rest, rust_added = capabilities_added_upstream(descriptor(url))
+            # The fork reports the newest migration it opens a home at, which may be
+            # past the pinned reference's (parity_gaps.json): compared apart from the rest.
+            reference_migration = reference_rest[2].pop("databaseMigration", None)
+            rust_migration = rust_rest[2].pop("databaseMigration", None)
             same("descriptor on the same home", reference_rest, rust_rest)
+            same("descriptor database migration", reference_migration, rust_migration)
             same("descriptor capabilities added upstream", reference_added, rust_added)
             same("link issued by the reference", reference_live, call_mcp(url, reference_link))
             same("unknown credential", reference_forged, call_mcp(url, forged))
