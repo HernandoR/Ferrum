@@ -83,6 +83,7 @@ impl ProviderProcesses {
     /// The continuation for `wake` ended without starting.
     pub(crate) fn retire_wake(&self, wake: &crate::workspace::provider::ProviderWake) {
         self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        self.acp.retire_wake(&wake.app_thread_id, wake.token);
     }
 
     /// Stop them all (the server is shutting down), once their turns ended
@@ -189,6 +190,7 @@ pub(crate) fn start(
             responses,
             sink,
             processes.acp.clone(),
+            processes.claude.wake_sender(),
         ));
     } else {
         tokio::spawn(claude::run(

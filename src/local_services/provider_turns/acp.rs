@@ -168,10 +168,43 @@ pub(crate) struct Sessions {
     stopped: Mutex<HashMap<String, Stopped>>,
 }
 
+/// Each reported ACP idle wake's token, so retiring a stale one leaves a newer alone.
+static WAKE_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// An agent kept for its thread's next turn.
 struct Live {
-    agent: Agent,
+    /// Reads the agent's stdout while it is idle; told to stop, it hands the
+    /// agent back with any buffered lines still to be handled.
+    reader: tokio::task::JoinHandle<Agent>,
+    control: mpsc::UnboundedSender<Control>,
+    session: String,
     idle: tokio::task::JoinHandle<()>,
+}
+
+enum Control {
+    /// Stop reading and hand the agent back.
+    Stop,
+    /// The continuation run reported for wake `token` ended without starting.
+    Retire(u64),
+}
+
+impl Live {
+    async fn hand_back(self) -> Option<Agent> {
+        let _ = self.control.send(Control::Stop);
+        self.reader.await.ok()
+    }
+
+    async fn stop(self) {
+        if let Some(agent) = self.hand_back().await {
+            agent.stop().await;
+        }
+    }
+
+    async fn close(self) {
+        if let Some(agent) = self.hand_back().await {
+            agent.close().await;
+        }
+    }
 }
 
 /// What a Stop leaves of a thread's agent for its next turn.
@@ -194,7 +227,7 @@ impl Sessions {
     async fn take(&self, thread: &str, launch: &str, session: Option<&str>) -> Option<Agent> {
         let live = self.live().remove(thread)?;
         live.idle.abort();
-        let mut agent = live.agent;
+        let mut agent = live.hand_back().await?;
         if agent.launch == launch
             && agent.cli.alive()
             && session.is_none_or(|session| session == agent.session)
@@ -205,9 +238,19 @@ impl Sessions {
         None
     }
 
-    /// Keep `agent` for the thread's next turn; it closes after
-    /// [`IDLE_RELEASE_DELAY`] without one.
-    fn keep(self: &Arc<Self>, thread: String, agent: Agent) {
+    /// Keep `agent` for the thread's next turn, reading its stdout while idle so
+    /// unsolicited updates (e.g. a background task finishing after `end_turn`)
+    /// trigger a wake continuation. Closes after [`IDLE_RELEASE_DELAY`] without one.
+    fn keep(
+        self: &Arc<Self>,
+        thread: String,
+        driver: String,
+        agent: Agent,
+        wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
+    ) {
+        let session = agent.session.clone();
+        let (control, commands) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(read_idle(agent, commands, thread.clone(), driver, wakes));
         let sessions: Weak<Self> = Arc::downgrade(self);
         let key = thread.clone();
         let idle = tokio::spawn(async move {
@@ -215,13 +258,29 @@ impl Sessions {
             if let Some(sessions) = sessions.upgrade() {
                 let live = sessions.live().remove(&key);
                 if let Some(live) = live {
-                    live.agent.close().await;
+                    live.close().await;
                 }
             }
         });
-        if let Some(previous) = self.live().insert(thread, Live { agent, idle }) {
+        if let Some(previous) = self.live().insert(
+            thread,
+            Live {
+                reader,
+                control,
+                session,
+                idle,
+            },
+        ) {
             previous.idle.abort();
-            tokio::spawn(previous.agent.stop());
+            tokio::spawn(previous.stop());
+        }
+    }
+
+    /// The continuation run reported for `thread`'s wake `token` ended without
+    /// starting: drop the buffered wake so a later one can report.
+    pub(crate) fn retire_wake(&self, thread: &str, token: u64) {
+        if let Some(live) = self.live().get(thread) {
+            let _ = live.control.send(Control::Retire(token));
         }
     }
 
@@ -233,13 +292,13 @@ impl Sessions {
         let mut live = self.live();
         let threads: Vec<String> = live
             .iter()
-            .filter(|(_, live)| live.agent.session == session)
+            .filter(|(_, live)| live.session == session)
             .map(|(thread, _)| thread.clone())
             .collect();
         for thread in threads {
             if let Some(live) = live.remove(&thread) {
                 live.idle.abort();
-                tokio::spawn(live.agent.stop());
+                tokio::spawn(live.stop());
             }
         }
     }
@@ -249,8 +308,98 @@ impl Sessions {
         let all: Vec<Live> = self.live().drain().map(|(_, live)| live).collect();
         for live in all {
             live.idle.abort();
-            live.agent.close().await;
+            live.close().await;
         }
+    }
+}
+
+/// Whether a JSON-RPC line an ACP agent wrote while idle signals background
+/// work finishing or an unsolicited agent response that should wake a
+/// continuation turn.
+fn is_idle_wake_line(line: &str) -> bool {
+    let Ok(message) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if message["method"].as_str() != Some("session/update") {
+        return false;
+    }
+    let update = &message["params"]["update"];
+    match update["sessionUpdate"].as_str() {
+        Some("tool_call_update") => {
+            matches!(update["status"].as_str(), Some("completed" | "failed"))
+        }
+        Some("agent_message_chunk" | "agent_thought_chunk") => true,
+        _ => false,
+    }
+}
+
+/// Read an idle ACP agent's stdout until it is taken back for the next turn.
+/// Lines are buffered in order on `agent.cli` so the next turn processes them
+/// first; the first wake-worthy `session/update` reports a [`ProviderWake`]
+/// once until taken or retired.
+async fn read_idle(
+    mut agent: Agent,
+    mut commands: mpsc::UnboundedReceiver<Control>,
+    thread: String,
+    driver: String,
+    wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
+) -> Agent {
+    let mut reported: Option<u64> = None;
+    let mut open = true;
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(Control::Stop) | None => return agent,
+                Some(Control::Retire(token)) if reported == Some(token) => {
+                    agent.cli.drop_buffered_wake();
+                    reported = None;
+                }
+                Some(Control::Retire(_)) => {}
+            },
+            line = agent.cli.read_line(), if open => match line {
+                Some(line) => {
+                    let wake = is_idle_wake_line(&line);
+                    agent.cli.buffer_line(line);
+                    if wake && reported.is_none() {
+                        let token = WAKE_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if wakes
+                            .send(crate::workspace::provider::ProviderWake {
+                                driver: driver.clone(),
+                                app_thread_id: thread.clone(),
+                                native_thread_id: agent.session.clone(),
+                                token,
+                                detail: None,
+                                notification: None,
+                                delivery: None,
+                            })
+                            .is_ok()
+                        {
+                            reported = Some(token);
+                        }
+                    }
+                }
+                None => open = false,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_wake_tests {
+    use super::is_idle_wake_line;
+
+    #[test]
+    fn idle_wake_line_matches_completed_tool_and_agent_chunks() {
+        let completed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}}"#;
+        let failed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"failed"}}}"#;
+        let in_progress = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}}"#;
+        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}"#;
+        let usage = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}}"#;
+        assert!(is_idle_wake_line(completed));
+        assert!(is_idle_wake_line(failed));
+        assert!(is_idle_wake_line(chunk));
+        assert!(!is_idle_wake_line(in_progress));
+        assert!(!is_idle_wake_line(usage));
     }
 }
 
@@ -1428,6 +1577,7 @@ pub(super) async fn run(
     mut responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     sessions: Arc<Sessions>,
+    wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
 ) {
     let mut cancel = Some(cancel);
     let thread = provider.app_thread_id.clone();
@@ -1459,7 +1609,7 @@ pub(super) async fn run(
     match outcome {
         Ended::Settled(end) => {
             sink.finish(end);
-            sessions.keep(thread, agent);
+            sessions.keep(thread, provider.driver, agent, wakes);
         }
         Ended::Stopped => {
             sessions.stopped().insert(
