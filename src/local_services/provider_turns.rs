@@ -82,8 +82,11 @@ impl ProviderProcesses {
 
     /// The continuation for `wake` ended without starting.
     pub(crate) fn retire_wake(&self, wake: &crate::workspace::provider::ProviderWake) {
-        self.claude.retire_wake(&wake.native_thread_id, wake.token);
-        self.acp.retire_wake(&wake.app_thread_id, wake.token);
+        if crate::workspace::provider::is_acp(&wake.driver) {
+            self.acp.retire_wake(&wake.app_thread_id, wake.token);
+        } else {
+            self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        }
     }
 
     /// Stop them all (the server is shutting down), once their turns ended
@@ -664,6 +667,16 @@ impl Cli {
     /// The lines read while no turn ran, in order.
     pub(crate) fn buffered_lines(&self) -> impl Iterator<Item = &str> {
         self.buffered.iter().map(String::as_str)
+    }
+
+    /// Drop buffered ACP notifications when a wake is retired, keeping any
+    /// unanswered JSON-RPC requests (`id` + `method`) so the agent is not left
+    /// waiting forever.
+    pub(crate) fn drop_buffered_acp_updates(&mut self) {
+        self.buffered.retain(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|msg| msg.get("id").is_some() && msg.get("method").is_some())
+        });
     }
 
     /// Drop the buffered wake a continuation would have shown: through its

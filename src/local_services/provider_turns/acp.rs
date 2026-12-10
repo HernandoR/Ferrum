@@ -168,6 +168,10 @@ pub(crate) struct Sessions {
     stopped: Mutex<HashMap<String, Stopped>>,
 }
 
+/// How long a continuation turn waits for more idle ACP frames after the last
+/// one before settling.
+const IDLE_CONTINUATION_QUIET: Duration = Duration::from_millis(500);
+
 /// Each reported ACP idle wake's token, so retiring a stale one leaves a newer alone.
 static WAKE_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -238,9 +242,10 @@ impl Sessions {
         None
     }
 
-    /// Keep `agent` for the thread's next turn, reading its stdout while idle so
-    /// unsolicited updates (e.g. a background task finishing after `end_turn`)
-    /// trigger a wake continuation. Closes after [`IDLE_RELEASE_DELAY`] without one.
+    /// Keep `agent` for the thread's next turn, reading its stdout while idle
+    /// for Antigravity so unsolicited updates (e.g. a background task finishing
+    /// after `end_turn`) trigger a wake continuation. Closes after
+    /// [`IDLE_RELEASE_DELAY`] without one.
     fn keep(
         self: &Arc<Self>,
         thread: String,
@@ -250,7 +255,15 @@ impl Sessions {
     ) {
         let session = agent.session.clone();
         let (control, commands) = mpsc::unbounded_channel();
-        let reader = tokio::spawn(read_idle(agent, commands, thread.clone(), driver, wakes));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_idle(
+            agent,
+            commands,
+            ready_rx,
+            thread.clone(),
+            driver,
+            wakes,
+        ));
         let sessions: Weak<Self> = Arc::downgrade(self);
         let key = thread.clone();
         let idle = tokio::spawn(async move {
@@ -262,7 +275,7 @@ impl Sessions {
                 }
             }
         });
-        if let Some(previous) = self.live().insert(
+        let previous = self.live().insert(
             thread,
             Live {
                 reader,
@@ -270,7 +283,11 @@ impl Sessions {
                 session,
                 idle,
             },
-        ) {
+        );
+        // Allow the reader to emit wakes only after `Live` is registered so an
+        // immediate `retire_wake` cannot miss it.
+        let _ = ready_tx.send(());
+        if let Some(previous) = previous {
             previous.idle.abort();
             tokio::spawn(previous.stop());
         }
@@ -313,52 +330,76 @@ impl Sessions {
     }
 }
 
-/// Whether a JSON-RPC line an ACP agent wrote while idle signals background
-/// work finishing or an unsolicited agent response that should wake a
-/// continuation turn.
-fn is_idle_wake_line(line: &str) -> bool {
-    let Ok(message) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    if message["method"].as_str() != Some("session/update") {
+/// Whether a JSON-RPC message an idle Antigravity ACP agent wrote signals
+/// background work finishing, an unsolicited agent response, or a permission
+/// request that should wake a continuation turn.
+fn is_idle_wake_message(message: &Value, session: &str) -> bool {
+    if message["params"]["_meta"]["isReplay"] == true {
         return false;
     }
-    let update = &message["params"]["update"];
-    match update["sessionUpdate"].as_str() {
-        Some("tool_call_update") => {
-            matches!(update["status"].as_str(), Some("completed" | "failed"))
+    if let Some(sid) = message["params"]["sessionId"].as_str() {
+        if sid != session {
+            return false;
         }
-        Some("agent_message_chunk" | "agent_thought_chunk") => true,
+    }
+    match message["method"].as_str() {
+        Some("session/request_permission") => true,
+        Some("session/update") => {
+            let update = &message["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("tool_call" | "tool_call_update") => {
+                    matches!(update["status"].as_str(), Some("completed" | "failed"))
+                }
+                Some("agent_message_chunk" | "agent_thought_chunk") => true,
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
 
 /// Read an idle ACP agent's stdout until it is taken back for the next turn.
-/// Lines are buffered in order on `agent.cli` so the next turn processes them
-/// first; the first wake-worthy `session/update` reports a [`ProviderWake`]
-/// once until taken or retired.
+/// Only Antigravity enables post-settle wake continuations; other flavors wait
+/// quietly for `Control::Stop`.
 async fn read_idle(
     mut agent: Agent,
     mut commands: mpsc::UnboundedReceiver<Control>,
+    ready: oneshot::Receiver<()>,
     thread: String,
     driver: String,
     wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
 ) -> Agent {
+    let _ = ready.await;
+    let watch_wakes = agent.flavor == Flavor::Antigravity;
     let mut reported: Option<u64> = None;
-    let mut open = true;
+    let mut open = watch_wakes;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Control::Stop) | None => return agent,
                 Some(Control::Retire(token)) if reported == Some(token) => {
-                    agent.cli.drop_buffered_wake();
+                    agent.cli.drop_buffered_acp_updates();
                     reported = None;
                 }
                 Some(Control::Retire(_)) => {}
             },
             line = agent.cli.read_line(), if open => match line {
                 Some(line) => {
-                    let wake = is_idle_wake_line(&line);
+                    let parsed = serde_json::from_str::<Value>(&line).ok();
+                    if let Some(ref message) = parsed {
+                        // Refuse non-permission JSON-RPC requests arriving while
+                        // idle so the agent does not block waiting on a reply.
+                        if message.get("id").is_some()
+                            && message.get("method").is_some()
+                            && message["method"].as_str() != Some("session/request_permission")
+                        {
+                            agent.refuse(message).await;
+                            continue;
+                        }
+                    }
+                    let wake = parsed
+                        .as_ref()
+                        .is_some_and(|msg| is_idle_wake_message(msg, &agent.session));
                     agent.cli.buffer_line(line);
                     if wake && reported.is_none() {
                         let token = WAKE_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -386,20 +427,28 @@ async fn read_idle(
 
 #[cfg(test)]
 mod idle_wake_tests {
-    use super::is_idle_wake_line;
+    use super::is_idle_wake_message;
+    use serde_json::json;
 
     #[test]
-    fn idle_wake_line_matches_completed_tool_and_agent_chunks() {
-        let completed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}}"#;
-        let failed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"failed"}}}"#;
-        let in_progress = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}}"#;
-        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}"#;
-        let usage = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}}"#;
-        assert!(is_idle_wake_line(completed));
-        assert!(is_idle_wake_line(failed));
-        assert!(is_idle_wake_line(chunk));
-        assert!(!is_idle_wake_line(in_progress));
-        assert!(!is_idle_wake_line(usage));
+    fn idle_wake_message_matches_completed_tool_chunks_and_permissions() {
+        let completed = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}});
+        let failed = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","status":"failed"}}});
+        let in_progress = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}});
+        let chunk = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
+        let perm = json!({"jsonrpc":"2.0","id":"1","method":"session/request_permission","params":{"sessionId":"s1"}});
+        let usage = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}});
+        let wrong_session = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
+        let replay = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","_meta":{"isReplay":true},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}});
+
+        assert!(is_idle_wake_message(&completed, "s1"));
+        assert!(is_idle_wake_message(&failed, "s1"));
+        assert!(is_idle_wake_message(&chunk, "s1"));
+        assert!(is_idle_wake_message(&perm, "s1"));
+        assert!(!is_idle_wake_message(&in_progress, "s1"));
+        assert!(!is_idle_wake_message(&usage, "s1"));
+        assert!(!is_idle_wake_message(&wrong_session, "s1"));
+        assert!(!is_idle_wake_message(&replay, "s1"));
     }
 }
 
@@ -1583,29 +1632,44 @@ pub(super) async fn run(
     let thread = provider.app_thread_id.clone();
     let launch = launch_key(&spec, &provider);
     let resume = provider.resume.clone().filter(|id| !id.is_empty());
-    let agent = tokio::select! {
-        agent = open(&spec, &provider, &sessions, &thread, launch, resume.as_deref(),
-            sink.protocol_log(Protocol::Acp { provider: provider.driver.clone() }, &thread)) => agent,
-        _ = cancelled(&mut cancel) => {
-            return sink.finish(TurnEnd::interrupted(true));
+    let (mut agent, resumed) = if provider.continuation {
+        // A continuation run shows buffered idle activity on the thread's
+        // already-running agent without starting a new process or prompting it.
+        let Some(agent) = sessions.take(&thread, &launch, resume.as_deref()).await else {
+            return sink.finish(TurnEnd::completed());
+        };
+        if agent.cli.buffered_lines().next().is_none() {
+            sessions.keep(thread, provider.driver, agent, wakes);
+            return sink.finish(TurnEnd::completed());
         }
-    };
-    let (mut agent, resumed) = match agent {
-        Ok(opened) => opened,
-        Err(error) => {
-            // fx has no failure text of its own: an agent's refusal says the
-            // generic one (`makeProviderFailure`).
-            let failure = match &error {
-                AcpError::Rpc { .. } if Flavor::of(&provider) == Flavor::Fx => {
-                    antigravity_prompt_failure(&error)
-                }
-                _ => error.failure(),
-            };
-            return sink.finish(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+        (agent, false)
+    } else {
+        let agent = tokio::select! {
+            agent = open(&spec, &provider, &sessions, &thread, launch, resume.as_deref(),
+                sink.protocol_log(Protocol::Acp { provider: provider.driver.clone() }, &thread)) => agent,
+            _ = cancelled(&mut cancel) => {
+                return sink.finish(TurnEnd::interrupted(true));
+            }
+        };
+        match agent {
+            Ok(opened) => opened,
+            Err(error) => {
+                // fx has no failure text of its own: an agent's refusal says the
+                // generic one (`makeProviderFailure`).
+                let failure = match &error {
+                    AcpError::Rpc { .. } if Flavor::of(&provider) == Flavor::Fx => {
+                        antigravity_prompt_failure(&error)
+                    }
+                    _ => error.failure(),
+                };
+                return sink.finish(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+            }
         }
     };
     let mut turn = Turn::new(&spec, &provider, &sink, &agent, &mut responses);
-    let outcome = turn.run(&mut agent, &mut cancel, resumed).await;
+    let outcome = turn
+        .run(&mut agent, &mut cancel, resumed, provider.continuation)
+        .await;
     match outcome {
         Ended::Settled(end) => {
             sink.finish(end);
@@ -2269,6 +2333,7 @@ impl<'a> Turn<'a> {
         agent: &mut Agent,
         cancel: &mut Option<oneshot::Receiver<()>>,
         resumed: bool,
+        continuation: bool,
     ) -> Ended {
         self.resumed = resumed;
         // The thread first, as the turn's records hang from it (the
@@ -2297,6 +2362,9 @@ impl<'a> Turn<'a> {
             session: None,
             history_injected: false,
         });
+        if continuation {
+            return self.run_continuation(agent, cancel).await;
+        }
         let (prompt, state, notes) = self.prompt(agent);
         agent.prompts += 1;
         self.prompt_label = format!("t3-xai-prompt-{}", agent.prompts);
@@ -2406,6 +2474,78 @@ impl<'a> Turn<'a> {
             }
         }
         None
+    }
+
+    /// Drain buffered idle ACP frames (and any immediately following burst)
+    /// without sending a new `session/prompt`. Settles once a `usage_update`
+    /// arrives after assistant output or the stream goes quiet for
+    /// [`IDLE_CONTINUATION_QUIET`].
+    async fn run_continuation(
+        &mut self,
+        agent: &mut Agent,
+        cancel: &mut Option<oneshot::Receiver<()>>,
+    ) -> Ended {
+        let mut saw_assistant = false;
+        let mut quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+        loop {
+            let settle_at = if self.questions.is_empty() {
+                quiet_at
+            } else {
+                None
+            };
+            let line = tokio::select! {
+                line = agent.cli.next_line() => line,
+                _ = cancelled(cancel) => {
+                    self.cancel_pending(agent).await;
+                    if super::take_detached(&self.sink.turn_id) {
+                        return Ended::Detached;
+                    }
+                    self.finalize(TurnStatus::Interrupted);
+                    return Ended::Settled(TurnEnd::interrupted(true));
+                }
+                response = next_response(self.responses) => {
+                    self.respond(agent, response).await;
+                    quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+                    continue;
+                }
+                _ = super::sleep_until(self.flush_at) => {
+                    self.flush();
+                    continue;
+                }
+                _ = super::sleep_until(settle_at) => {
+                    self.finalize(TurnStatus::Completed);
+                    return Ended::Settled(TurnEnd::completed());
+                }
+            };
+            let Some(line) = line else {
+                let status = agent.cli.exit_status().await;
+                self.cancel_pending(agent).await;
+                self.close_streams();
+                return Ended::Crashed(super::acp_crashed(status));
+            };
+            quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let kind = (message["method"] == "session/update")
+                .then(|| message["params"]["update"]["sessionUpdate"].as_str())
+                .flatten()
+                .map(str::to_owned);
+            if matches!(
+                kind.as_deref(),
+                Some("agent_message_chunk" | "agent_thought_chunk")
+            ) {
+                saw_assistant = true;
+            }
+            if let Some(end) = self.handle(agent, message).await {
+                return end;
+            }
+            if saw_assistant && kind.as_deref() == Some("usage_update") && self.questions.is_empty()
+            {
+                self.finalize(TurnStatus::Completed);
+                return Ended::Settled(TurnEnd::completed());
+            }
+        }
     }
 
     /// Send Kiro the steering messages held for the prompt's start
