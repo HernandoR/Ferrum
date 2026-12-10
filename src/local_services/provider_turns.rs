@@ -82,7 +82,11 @@ impl ProviderProcesses {
 
     /// The continuation for `wake` ended without starting.
     pub(crate) fn retire_wake(&self, wake: &crate::workspace::provider::ProviderWake) {
-        self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        if crate::workspace::provider::is_acp(&wake.driver) {
+            self.acp.retire_wake(&wake.app_thread_id, wake.token);
+        } else {
+            self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        }
     }
 
     /// Stop them all (the server is shutting down), once their turns ended
@@ -189,6 +193,7 @@ pub(crate) fn start(
             responses,
             sink,
             processes.acp.clone(),
+            processes.claude.wake_sender(),
         ));
     } else {
         tokio::spawn(claude::run(
@@ -670,6 +675,12 @@ impl Cli {
     /// The lines read while no turn ran, in order.
     pub(crate) fn buffered_lines(&self) -> impl Iterator<Item = &str> {
         self.buffered.iter().map(String::as_str)
+    }
+
+    /// Drop all buffered ACP lines when a wake is retired (after any buffered
+    /// requests have already been refused).
+    pub(crate) fn drop_buffered_acp_updates(&mut self) {
+        self.buffered.clear();
     }
 
     /// Drop the buffered wake a continuation would have shown: through its
