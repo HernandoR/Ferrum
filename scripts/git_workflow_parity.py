@@ -178,7 +178,9 @@ def observe(server, root, provider):
         git(repo, "branch", "-D", "pull-three")
         old_repo = repo
         repo = root / "github-repo"
-        shutil.copytree(old_repo, repo)
+        # A server's background status refresh can create and remove a temporary index
+        # (.git/index.t3-refresh-*) while the copy runs; it is not repository state.
+        shutil.copytree(old_repo, repo, ignore=shutil.ignore_patterns("index.t3-refresh-*"))
         git(repo, "remote", "set-url", "origin", f"git@github.com:{REPO}.git")
         PR["headRefOid"] = git(repo, "rev-parse", "HEAD").decode().strip()
         PR["headRepository"]["name"] = "parity"
