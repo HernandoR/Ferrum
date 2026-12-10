@@ -17,26 +17,6 @@ fn family(slug: &str) -> &str {
     }
 }
 
-/// `formatCodexModelName`: `gpt-6-luna` reads `GPT-6-Luna`.
-fn display_name(name: &str) -> String {
-    let name = match name.get(..3) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("gpt") => format!("GPT{}", &name[3..]),
-        _ => name.to_owned(),
-    };
-    let mut out = String::with_capacity(name.len());
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '-' {
-            if let Some(next) = chars.peek().copied().filter(char::is_ascii_lowercase) {
-                out.push(next.to_ascii_uppercase());
-                chars.next();
-            }
-        }
-    }
-    out
-}
-
 fn effort_label(effort: &str) -> String {
     match effort {
         "none" => "None",
@@ -165,7 +145,7 @@ pub(crate) fn from_model_list(entries: &[Value]) -> Vec<Value> {
             let name = model["displayName"].as_str().unwrap_or(slug);
             let mut row = Map::new();
             row.insert("slug".into(), slug.into());
-            row.insert("name".into(), display_name(name).into());
+            row.insert("name".into(), name.into());
             row.insert("isCustom".into(), false.into());
             if model["isDefault"] == true {
                 row.insert("isDefault".into(), true.into());
@@ -288,7 +268,7 @@ mod tests {
     fn model_list_entries_become_provider_models() {
         let models = from_model_list(&[entry("gpt-6-luna", true)]);
         assert_eq!(models[0]["slug"], "gpt-6-luna");
-        assert_eq!(models[0]["name"], "GPT-6-Luna");
+        assert_eq!(models[0]["name"], "gpt-6-luna");
         assert_eq!(models[0]["isDefault"], true);
         let descriptors = &models[0]["capabilities"]["optionDescriptors"];
         assert_eq!(descriptors[0]["id"], "reasoningEffort");

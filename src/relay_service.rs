@@ -6,11 +6,13 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration as StdDuration,
 };
 use time::OffsetDateTime;
 
 mod account_deletion;
 pub(crate) mod activity;
+pub(crate) mod host_requests;
 pub(crate) mod links;
 pub(crate) mod tokens;
 
@@ -20,6 +22,10 @@ pub struct RelayService {
     pub(crate) keys: Arc<tokens::Keys>,
     pub(crate) issuer: String,
     clerk_webhook_secret: Option<Arc<str>>,
+    clerk_secret_key: Option<Arc<str>>,
+    clerk_api_url: Arc<str>,
+    http: reqwest::Client,
+    host_request_rate_limiter: Arc<host_requests::CreateRateLimiter>,
 }
 
 pub(crate) use crate::dpop_proof::hash;
@@ -46,7 +52,11 @@ impl RelayService {
         CREATE TABLE IF NOT EXISTS activity(id TEXT,pubkey TEXT,thread TEXT,state TEXT NOT NULL,PRIMARY KEY(id,pubkey,thread));
         CREATE TABLE IF NOT EXISTS consent(owner TEXT,id TEXT,live INTEGER NOT NULL,notify INTEGER NOT NULL,PRIMARY KEY(owner,id));
         CREATE TABLE IF NOT EXISTS link(owner TEXT,id TEXT,pubkey TEXT NOT NULL,label TEXT NOT NULL,endpoint TEXT NOT NULL,created TEXT NOT NULL,hold INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,id));
-        CREATE TABLE IF NOT EXISTS credential(id TEXT, pubkey TEXT, hash TEXT NOT NULL UNIQUE,PRIMARY KEY(id,pubkey));")?;
+        CREATE TABLE IF NOT EXISTS credential(id TEXT, pubkey TEXT, hash TEXT NOT NULL UNIQUE,PRIMARY KEY(id,pubkey));
+        CREATE TABLE IF NOT EXISTS host_request(request_id TEXT PRIMARY KEY,environment_id TEXT NOT NULL,environment_public_key TEXT NOT NULL,host_key_thumbprint TEXT NOT NULL,address_digest TEXT NOT NULL,managed_tunnels_enabled INTEGER NOT NULL,reported_json TEXT NOT NULL,observed_json TEXT,status TEXT NOT NULL,approver_user_id TEXT,created_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,expires_at TEXT NOT NULL,decided_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_host_request_address ON host_request(address_digest,created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_host_request_active_key ON host_request(environment_id,host_key_thumbprint) WHERE status IN ('pending','approved');
+        CREATE INDEX IF NOT EXISTS idx_host_request_expires ON host_request(expires_at);")?;
         let issuer = env::var("RELAY_ISSUER")
             .unwrap_or_else(|_| format!("http://{listen}"))
             .trim()
@@ -60,12 +70,28 @@ impl RelayService {
                 && url.fragment().is_none(),
             "invalid RELAY_ISSUER"
         );
+        let clerk_api_url = env::var("CLERK_API_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "https://api.clerk.com".to_owned());
+        let http = reqwest::Client::builder()
+            .timeout(StdDuration::from_secs(8))
+            .build()?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             clerk_webhook_secret: env::var("CLERK_WEBHOOK_SIGNING_SECRET")
                 .ok()
                 .filter(|secret| !secret.trim().is_empty())
                 .map(Arc::from),
+            clerk_secret_key: env::var("CLERK_SECRET_KEY")
+                .ok()
+                .map(|secret| secret.trim().to_owned())
+                .filter(|secret| !secret.is_empty())
+                .map(Arc::from),
+            clerk_api_url: Arc::from(clerk_api_url),
+            http,
+            host_request_rate_limiter: Arc::new(host_requests::CreateRateLimiter::default()),
             keys: Arc::new(tokens::Keys::from_env()?),
             issuer,
         })
@@ -78,12 +104,18 @@ impl RelayService {
             .query_row("SELECT 1", [], |_| Ok(json!({"ok":true,"service":"relay"})))
     }
     pub(crate) fn consume(&self, key: &str, jti: &str, expiry: i64) -> rusqlite::Result<bool> {
+        self.consume_at(key, jti, expiry, OffsetDateTime::now_utc().unix_timestamp())
+    }
+    pub(crate) fn consume_at(
+        &self,
+        key: &str,
+        jti: &str,
+        expiry: i64,
+        now_secs: i64,
+    ) -> rusqlite::Result<bool> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        tx.execute(
-            "DELETE FROM proof WHERE expires<=?",
-            [OffsetDateTime::now_utc().unix_timestamp()],
-        )?;
+        tx.execute("DELETE FROM proof WHERE expires<=?", [now_secs])?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO proof VALUES(?,?,?)",
             params![key, jti, expiry],

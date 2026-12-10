@@ -66,7 +66,7 @@ def snapshot_pair(frames, stream):
     select(label+".observability", [a["observability"],b["observability"]],
            ("localTracingEnabled","otlpTracesEnabled","otlpMetricsEnabled","otlpLogsEnabled"))
     rows = [parts(obj["providers"]) for obj in (a,b)]
-    assert len(rows[0]) == len(rows[1]) == 10
+    assert len(rows[0]) == len(rows[1]) == 9
     for pair in zip(*rows):
         provider = json.loads(pair[0])
         keys = ["instanceId","driver","displayName","showInteractionModeToggle","setup","enabled",
@@ -110,7 +110,7 @@ for(const [type,data] of JSON.parse(fs.readFileSync(0,"utf8"))){
   const value=schema.decodeUnknownSync(contracts[type])(data);
   // Provider arrays are forward-compatible. A silently dropped entry is not success.
   const config=type==="ServerConfig"?value:value.config;
-  if(config && config.providers.length!==10) throw new Error("schema dropped a provider");
+  if(config && config.providers.length!==9) throw new Error("schema dropped a provider");
 }
 """
     # parity-env: Node reading the reference's config, not a T3 server

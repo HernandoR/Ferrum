@@ -99,13 +99,14 @@ fn node_executable(env: &ProcessEnv) -> Result<PathBuf, Failure> {
 /// The profile `prepareAntigravityProfile` prepares.
 struct Profile {
     gemini_home: PathBuf,
+    #[allow(dead_code)]
     temp_directory: PathBuf,
     browser_command: String,
     ca_bundle: Option<String>,
 }
 
 /// `antigravityEnvironment`.
-fn environment(profile: &Profile, base: &ProcessEnv, auth: &Auth, temp: &Path) -> ProcessEnv {
+fn environment(profile: &Profile, base: &ProcessEnv, auth: &Auth) -> ProcessEnv {
     let mut env: ProcessEnv = base
         .iter()
         .filter(|(key, _)| !REMOVED_ENV.contains(&key.to_uppercase().as_str()))
@@ -142,11 +143,10 @@ fn environment(profile: &Profile, base: &ProcessEnv, auth: &Auth, temp: &Path) -
         profile.gemini_home.display().to_string(),
     );
     env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-    env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
+    env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
     env.insert("BROWSER".into(), profile.browser_command.clone());
     env.insert("PYTHONUNBUFFERED".into(), "1".into());
     env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
-    env.insert("TMPDIR".into(), temp.display().to_string());
     env
 }
 
@@ -177,7 +177,7 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
         let linked = (|| -> std::io::Result<()> {
             if !target.exists() {
                 if std::fs::read_link(&link).is_ok() {
-                    std::fs::remove_file(&link)?;
+                    remove_symlink(&link)?;
                 }
                 return Ok(());
             }
@@ -193,7 +193,7 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
                 return Ok(());
             }
             if existing.is_some() {
-                std::fs::remove_file(&link)?;
+                remove_symlink(&link)?;
             }
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -204,6 +204,16 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
             tracing::warn!("Antigravity user skills are not linked into the profile.");
         }
     }
+}
+
+fn remove_symlink(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if std::fs::symlink_metadata(link)?.is_dir() {
+            return std::fs::remove_dir(link);
+        }
+    }
+    std::fs::remove_file(link)
 }
 
 #[cfg(unix)]
@@ -218,6 +228,14 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     } else {
         std::os::windows::fs::symlink_file(target, link)
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -276,7 +294,7 @@ async fn prepare_profile(
         browser_command,
         ca_bundle,
     };
-    let preflight_env = environment(&profile, base, auth, &profile.temp_directory);
+    let preflight_env = environment(&profile, base, auth);
     let unverified = || Failure::detail("Antigravity browser suppression could not be verified.");
     let mut command = tokio::process::Command::new(&node);
     command
@@ -523,13 +541,13 @@ pub(crate) async fn turn_launch(
         config["binaryPath"].as_str().unwrap_or(""),
         env,
         manifest,
-    )?;
+    )
+    .await?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     let profile = prepare_profile(&gemini_home, &runtime_temp, env, &auth)
         .await
         .map_err(Failure::message)?;
-    let mut spawn_env = environment(&profile, env, &auth, &runtime_temp);
-    spawn_env.remove("TMPDIR");
+    let spawn_env = environment(&profile, env, &auth);
     Ok(TurnLaunch {
         program: executable.path.display().to_string(),
         args: vec![
@@ -611,15 +629,11 @@ async fn run(
         env,
         manifest,
     )
+    .await
     .map_err(Failure::Detail)?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     let profile = prepare_profile(&gemini_home, &runtime_temp, env, &auth).await?;
-    let run_temp = tempfile::Builder::new()
-        .prefix("run-")
-        .rand_bytes(6)
-        .tempdir_in(&profile.temp_directory)
-        .map_err(|_| Failure::detail("Could not create an Antigravity runtime temp directory."))?;
-    let spawn_env = environment(&profile, env, &auth, run_temp.path());
+    let spawn_env = environment(&profile, env, &auth);
     let args: Vec<String> = vec![
         "acp".into(),
         "--gemini-dir".into(),
@@ -645,7 +659,6 @@ async fn run(
     if let Some(session_id) = &session_id {
         remove_session_files(&profile.gemini_home, session_id, cwd.path());
     }
-    drop(run_temp);
     let text = result?;
     if !has_only_runtime_directories(cwd.path()) {
         return Err(Failure::detail(
@@ -963,6 +976,7 @@ async fn catalog_run(
         env,
         manifest,
     )
+    .await
     .map_err(|_| detail(REFRESH_FAILED))?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     // Only a missing Node.js is reported; the profile's other failures are
@@ -975,12 +989,7 @@ async fn catalog_run(
             }
             _ => detail(REFRESH_FAILED),
         })?;
-    let run_temp = tempfile::Builder::new()
-        .prefix("run-")
-        .rand_bytes(6)
-        .tempdir_in(&profile.temp_directory)
-        .map_err(|_| detail("Could not create an Antigravity runtime temp directory."))?;
-    let spawn_env = environment(&profile, env, &auth, run_temp.path());
+    let spawn_env = environment(&profile, env, &auth);
     let args: Vec<String> = vec![
         "acp".into(),
         "--gemini-dir".into(),
@@ -1002,7 +1011,6 @@ async fn catalog_run(
     if let Some(session_id) = &session_id {
         remove_session_files(&profile.gemini_home, session_id, cwd.path());
     }
-    drop(run_temp);
     result
 }
 

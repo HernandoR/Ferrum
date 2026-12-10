@@ -59,6 +59,9 @@ const mocked = [
   ["vcs/VcsStatusBroadcaster.ts", "VcsStatusBroadcaster"],
   ["feedback/FeedbackStore.ts", "FeedbackStore"],
   ["workspace/TaskFolders.ts", "TaskFolders"],
+  ["workspace/WorkspaceFolders.ts", "WorkspaceFolders"],
+  ["orchestration-v2/ThreadViewers.ts", "ThreadViewers"],
+  ["peer/handoff/ThreadHandoff.ts", "ThreadHandoff"],
   ["git/GitManager.ts", "GitManager"],
 ];
 const layers = [Layer.mock(McpProviderSessions)({})];

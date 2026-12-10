@@ -37,7 +37,9 @@ use axum::{
 pub const ALLOWED_METHODS: &str = "GET, POST, OPTIONS";
 /// `browserApiCorsAllowedHeaders`, joined with `","` as Effect does.
 pub const ALLOWED_HEADERS: &str =
-    "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol";
+    "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol";
+/// `browserApiCorsExposedHeaders`, joined with `","` as Effect does.
+pub const EXPOSED_HEADERS: &str = "etag";
 pub const MAX_AGE: &str = "600";
 /// `MCP_HTTP_PATH`: compared against the path without its query.
 const MCP_HTTP_PATH: &str = "/mcp";
@@ -57,15 +59,20 @@ pub async fn browser_api(request: Request, next: Next) -> Response {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),
         );
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(EXPOSED_HEADERS),
+        );
     }
     response
 }
 
 fn preflight() -> Response {
-    // Header order follows the reference: origin, methods, max-age, headers.
+    // Header order follows the reference: origin, expose-headers, methods, max-age, headers.
     Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_HEADERS)
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, ALLOWED_METHODS)
         .header(header::ACCESS_CONTROL_MAX_AGE, MAX_AGE)
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, ALLOWED_HEADERS)

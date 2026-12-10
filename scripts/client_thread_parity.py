@@ -662,42 +662,9 @@ PROVIDER_SCENARIOS = [
     # The turn calls T3's tools on the MCP server its session's config names.
     {"name": "muse agent mcp", "instance": "muse", "enable": "muse", "model": "default", "scenario": "muse_mcp.json",
      "statusBeforeTurn": True},
-    # Grok over ACP: its turns run in the `grok agent stdio` session the thread keeps, and stream
-    # reasoning, a command and the reply.
-    {"name": "grok turn", "instance": "grok", "enable": "grok", "model": "grok-build", "scenario": "grok_turn.json"},
-    # The turn calls T3's tools through the stdio MCP bridge (`acp-mcp-bridge`) each server gave it.
-    {"name": "grok agent mcp", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_mcp.json"},
-    # A second turn goes to the agent the thread keeps, on its session, without the instructions.
-    {"name": "grok second turn", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_two_turns.json", "followUp": "Now append a line"},
-    # A model the session is not on is set before the prompt.
-    {"name": "grok model", "instance": "grok", "enable": "grok", "model": "grok-4-fast", "scenario": "grok_turn.json"},
-    # Supervised: Grok asks before it runs a command or edits, and each answer picks one of its options.
-    {"name": "grok approval", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_approval.json", "runtimeMode": "approval-required", "respond": {"decision": "accept"}},
-    {"name": "grok approval declined", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_approval.json", "runtimeMode": "approval-required", "respond": {"decision": "decline"}},
-    {"name": "grok approval cancelled", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_approval.json", "runtimeMode": "approval-required", "respond": {"decision": "cancel"}},
-    # Allowing all edits for the session is offered for Grok's edit approvals only.
-    {"name": "grok edit approval for session", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_edit_approval.json", "runtimeMode": "approval-required",
-     "respond": {"decision": "acceptForSession"}},
-    # Grok has no auto-accept-edits mode: its edits go to the user as in approval-required.
-    {"name": "grok auto-accept-edits", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_edit_approval.json", "runtimeMode": "auto-accept-edits", "respond": {"decision": "accept"}},
-    # Auto: every request Grok makes goes to the user.
-    {"name": "grok auto", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_edit_approval.json", "runtimeMode": "auto", "respond": {"decision": "accept"}},
-    # Stop kills Grok's process (no session/cancel): the running command and a waiting request end.
-    {"name": "grok interrupt", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_interrupt.json", "interrupt": "command"},
-    {"name": "grok approval interrupted", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_approval_interrupt.json", "runtimeMode": "approval-required", "interrupt": "request"},
-    # The turn after a Stop starts a new process, which loads the thread's session.
-    {"name": "grok stop then resume", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_stop_resume.json", "interrupt": "command", "followUp": "Now append a line"},
+    # Legacy Grok Build ACP was retired in T3 Code v0.1.15: both servers refuse
+    # turns on a `grok` thread with the retirement error and launch no CLI.
+    {"name": "grok retired", "instance": "grok", "enable": "grok", "model": "grok-build", "scenario": "grok_turn.json"},
     # OpenCode 1.x after a server restart: the fake `opencode serve` keeps its sessions and event
     # sequences (`serve.persist`), and the follow-up turn resumes ses_1 in its own directory.
     {"name": "opencode restart idle", "instance": "opencode", "enable": "opencode",
@@ -708,29 +675,9 @@ PROVIDER_SCENARIOS = [
     {"name": "opencode restart moved", "instance": "opencode", "enable": "opencode",
      "model": "anthropic/claude-opus-5-5", "scenario": "opencode_resume_move.json",
      "restart": {"after": "settled", "followUp": "Now append a line"}},
-    # After a server restart a new turn's process loads the thread's session (no session/new), with
-    # the plain item ids of a session that server did not create.
-    {"name": "grok restart idle", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_restart.json", "restart": {"after": "settled", "followUp": "Now append a line"}},
-    # A message steers the running turn (`_x.ai/interject`), which goes on to take it. This turn
-    # ends with Grok's completion notice, which settles a prompt before its reply does.
-    {"name": "grok steer", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_steer.json", "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}},
-    # A prompt Grok ends with an error fails the turn with Grok's own message.
-    {"name": "grok failed turn", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_failed.json"},
-    # A turn that fails while its command still runs: the reference's ACP adapter settles open
-    # tools only on a completed or interrupted turn, so the command item stays running.
     # A Claude turn that fails while its Bash call still runs.
     {"name": "claude failed turn with a running tool", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_failed_tool.json"},
-    {"name": "grok failed turn with a running tool", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_failed_tool.json"},
-    # A bash command that exits 0 with no output Grok shows stays running (`normalizeXAiAcpToolCallState`),
-    # so a stop once the turn is quiet ends it interrupted, not completed.
-    {"name": "grok silent command", "instance": "grok", "enable": "grok", "model": "grok-build",
-     "scenario": "grok_silent_bash.json", "change": {"type": "thread.stop"}, "changeAfter": "quiet"},
-    {"name": "grok missing", "instance": "grok", "enable": "grok", "model": "grok-build", "scenario": None},
     {"name": "claude turn", "instance": "claudeAgent", "model": "claude-opus-5-5", "scenario": "claude_turn.json"},
     # A second turn on the same server runs in the instance's shared app-server, on the thread it
     # still has loaded.
@@ -823,13 +770,6 @@ PROVIDER_SCENARIOS = [
                       "launch": "--no-tools", "records": ["set_model", "set_thinking_level", "prompt",
                                                           "get_last_assistant_text"],
                       "spec": PI_TITLE_SPEC}},
-    # Grok over ACP.
-    {"name": "grok title", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
-     "dispatch": {"titleSeed": "Run echo hi and write notes.txt"}, "title": "regenerate", "titleAfterTurn": True,
-     "textProvider": {"instance": "grok", "driver": "grok", "cli": "grok", "model": "grok-4-fast",
-                      "launch": "agent", "spec": GROK_TITLE_SPEC, "skip": "t3-code-provider-probe",
-                      "records": ["initialize", "authenticate", "session/new", "session/set_model",
-                                  "session/set_config_option", "session/prompt", "session/cancel"]}},
     # OpenCode 1.x through the server T3 starts for it.
     {"name": "opencode title", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "dispatch": {"titleSeed": "Run echo hi and write notes.txt"}, "title": "regenerate", "titleAfterTurn": True,
@@ -1761,6 +1701,20 @@ def agent_mcp(log, root):
                 text = "".join(part.get("text", "") for part in result["content"])
                 with contextlib.suppress(ValueError):
                     text = json.loads(text)
+                if (
+                    record.get("request", {}).get("tool") == "t3_environment_read"
+                    and isinstance(text, dict)
+                    and isinstance(text.get("machine"), dict)
+                ):
+                    # Live host utilization fluctuates between the two servers' calls.
+                    text["machine"] = {
+                        **text["machine"],
+                        **{
+                            k: "<num>"
+                            for k in ("cpuUsedPercent", "memoryAvailableGb", "diskFreeGb")
+                            if isinstance(text["machine"].get(k), (int, float))
+                        },
+                    }
                 answer = {"isError": result.get("isError", False), "content": text}
         out.append(json.dumps(mask({**record, "answer": answer}), sort_keys=True))
     return out
@@ -2347,7 +2301,7 @@ def restart_turn(args, command, root, credentials, env, checkouts, fake_bin, sce
         # Whatever the server is still recording about it lands before the stop. A turn the
         # restart cuts off still has its effects running.
         quiet(root, url, cookie, effects=False)
-        if restart.get("settings"):
+        if restart.get("settings") and "providerInstances" not in restart["settings"]:
             rpc(url, cookie, "server.updateSettings", {"patch": restart["settings"]})
         if restart.get("transcript"):
             # What Claude Code saved of the thread's session while the server was stopped: a
@@ -2363,6 +2317,23 @@ def restart_turn(args, command, root, credentials, env, checkouts, fake_bin, sce
     # Stopped as a service manager stops it.
     if restart.get("live"):
         watcher.join(90)
+    # Apply provider-instance setting changes while the server is stopped so disabling an
+    # instance does not race live-session retirement against SIGTERM.
+    if restart.get("settings") and "providerInstances" in restart["settings"]:
+        settings_path = root / "userdata" / "settings.json"
+        current = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+        for key, value in restart["settings"].items():
+            if isinstance(value, dict) and isinstance(current.get(key), dict):
+                merged = dict(current[key])
+                for sub_key, sub_val in value.items():
+                    if isinstance(sub_val, dict) and isinstance(merged.get(sub_key), dict):
+                        merged[sub_key] = {**merged[sub_key], **sub_val}
+                    else:
+                        merged[sub_key] = sub_val
+                current[key] = merged
+            else:
+                current[key] = value
+        settings_path.write_text(json.dumps(current, indent=2) + "\n")
     if restart.get("removeCli"):
         for cli in fake_bin.iterdir():
             cli.unlink()

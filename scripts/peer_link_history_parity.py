@@ -34,7 +34,7 @@ from peer_link_outgoing_parity import Server
 from peer_link_relay_parity import stream as relay_stream
 from peer_link_routes_parity import dispatch, link, post, set_linked_environments
 
-TURNS = 34
+TURNS = 54
 THREAD = "thread:history"
 
 

@@ -99,19 +99,14 @@ impl std::error::Error for OpenError {}
 /// Migrations that T3 Code servers newer than the pinned reference record after its head.
 /// This server opens a database whose ledger ends at any of them, but never records them
 /// itself: a database it creates ends at the reference's head, and a newer T3 Code server
-/// migrates it as usual. Each one only adds to the schema, and nothing this server reads or
-/// writes depends on what it adds:
-/// - `PeerLinkReachabilityErrors` only clears stored "did not answer" `last_error` values in
-///   `peer_environment_links`.
-/// - `AgentFeedbackErrorCode` adds the nullable `agent_feedback.error_code` and the index
-///   `agent_feedback_problem_idx`. This server names the `agent_feedback` columns it writes, so
-///   it leaves `error_code` NULL, in a database that has the column or not.
+/// migrates it as usual. Add one only when it only adds to the schema and nothing this server
+/// reads or writes depends on what it adds, with a statement for it in the tests'
+/// `later_migration`.
 ///
-/// Remove an entry when the pinned reference records it (a test fails until then).
-const LATER_MIGRATIONS: [(i64, &str); 2] = [
-    (120, "PeerLinkReachabilityErrors"),
-    (121, "AgentFeedbackErrorCode"),
-];
+/// Remove an entry when the pinned reference records it (a test fails until then). The
+/// reference pinned at v0.1.15 records 120 and 121, the two this list held before, so it is
+/// empty.
+const LATER_MIGRATIONS: [(i64, &str); 0] = [];
 
 /// The migrations the pinned reference records, in order.
 fn reference_migrations() -> Vec<(i64, String)> {
@@ -622,15 +617,10 @@ mod tests {
         );
     }
 
-    /// What each of [`LATER_MIGRATIONS`] changes. 121's statements turn the pinned reference's
-    /// schema into, object for object, the one T3 Code creates at 121; 120 changes rows only.
+    /// What each of [`LATER_MIGRATIONS`] changes: the statements that turn the pinned
+    /// reference's schema into, object for object, the one T3 Code creates at that migration.
     fn later_migration(id: i64) -> &'static str {
-        match id {
-            120 => "UPDATE peer_environment_links SET last_error = NULL WHERE last_error LIKE '%did not answer%';",
-            121 => "ALTER TABLE agent_feedback ADD COLUMN error_code TEXT;
-                    CREATE INDEX agent_feedback_problem_idx ON agent_feedback(subject, created_at);",
-            _ => panic!("no schema change for migration {id}"),
-        }
+        panic!("no schema change for migration {id}")
     }
 
     fn ledger_head(conn: &Connection) -> i64 {
@@ -719,28 +709,15 @@ mod tests {
     fn refuses_other_migration_heads_without_writing() {
         for (statement, expected) in [
             (
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 119",
+                "DELETE FROM effect_sql_migrations WHERE migration_id = 133",
                 "older",
             ),
             (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES
-                   (120, 'PeerLinkReachabilityErrors'), (121, 'AgentFeedbackErrorCode'), (122, 'Future')",
-                "newer",
-            ),
-            (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (122, 'Future')",
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (134, 'Future')",
                 "newer",
             ),
             (
                 "UPDATE effect_sql_migrations SET name = 'Other' WHERE migration_id = 60",
-                "does not recognise",
-            ),
-            (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (120, 'Other')",
-                "does not recognise",
-            ),
-            (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (121, 'AgentFeedbackErrorCode')",
                 "does not recognise",
             ),
         ] {

@@ -32,6 +32,8 @@ pub struct ControlState {
     pub store: RwLock<Store>,
     /// Serializes desktop launches while they provision a folder and record its thread.
     pub(crate) thread_launch: Mutex<()>,
+    /// Serializes `t3_thread_import` check-apply-create critical sections per imported `thread_id`.
+    thread_import_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Child results become visible before their checkpoint is captured. The next
     /// message to that child queues behind the checkpoint, as on the reference.
     pub(crate) checkpoint_pending: StdMutex<HashMap<String, Instant>>,
@@ -91,6 +93,7 @@ impl ControlState {
             auth,
             store: RwLock::new(store),
             thread_launch: Mutex::new(()),
+            thread_import_locks: StdMutex::new(HashMap::new()),
             checkpoint_pending: StdMutex::new(HashMap::new()),
             idle_snapshots: StdMutex::new(HashMap::new()),
             steering_restarts: Mutex::new(HashMap::new()),
@@ -125,6 +128,17 @@ impl ControlState {
         *self.shared.get_mut() = Some(shared);
         let next = self.next_event_id.get_mut();
         *next = (*next).max(sequence);
+    }
+
+    /// Per-thread lock serializing `t3_thread_import` check-apply-create
+    /// (`ThreadImportService.imports`).
+    pub(crate) fn thread_import_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
+        self.thread_import_locks
+            .lock()
+            .expect("thread_import_locks lock")
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Takes over the restart continuations the shared outbox owes for

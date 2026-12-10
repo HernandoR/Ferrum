@@ -152,23 +152,34 @@ fn default_variant(provider: &str, variants: &[String]) -> Option<String> {
     None
 }
 
+fn reasoning_variant_label(value: &str) -> String {
+    if value == "xhigh" {
+        "Extra High".to_owned()
+    } else {
+        title_case_slug(value)
+    }
+}
+
 fn variant_descriptor(provider: &str, variants: &[String]) -> Option<Value> {
     if variants.is_empty() {
         return None;
     }
     let default = default_variant(provider, variants);
-    let options: Vec<(String, String, Option<String>, bool)> = variants
-        .iter()
-        .map(|v| {
-            (
-                v.clone(),
-                title_case_slug(v),
-                None,
-                Some(v) == default.as_ref(),
-            )
-        })
-        .collect();
-    Some(select_descriptor("variant", "Reasoning", &options))
+    let mut options = vec![json!({"id": "t3:default", "label": "Default"})];
+    for v in variants {
+        let mut option = json!({"id": v, "label": reasoning_variant_label(v)});
+        if Some(v) == default.as_ref() {
+            option["isDefault"] = json!(true);
+        }
+        options.push(option);
+    }
+    Some(json!({
+        "id": "variant",
+        "label": "Reasoning",
+        "type": "select",
+        "options": options,
+        "currentValue": "t3:default",
+    }))
 }
 
 /// `openCodeCapabilitiesForModel` (1.x): variants and the primary agents.
@@ -1611,6 +1622,8 @@ async fn v2_usage(
         }
     }
     let mut limits = super::usage_limits(checked_at, windows);
+    limits["credentialFingerprint"] =
+        json!(format!("workspace:{}", workspace["id"].as_str().unwrap()));
     if let Some(external) = external {
         limits["externalUsage"] = external;
     }
@@ -1860,6 +1873,7 @@ pub(super) async fn check(
     config: &Value,
     env: &ProcessEnv,
     manifest: &Value,
+    usage_access: bool,
 ) -> Draft {
     let settings = Settings::of(config);
     let checked_at = now_iso();
@@ -1906,6 +1920,7 @@ pub(super) async fn check(
         &probe_result,
         &cwd,
         &checked_at,
+        usage_access,
     );
     let provider = provider(
         owners,
@@ -1930,6 +1945,7 @@ pub(super) async fn check(
 }
 
 /// `checkUsageLimits` (10s).
+#[allow(clippy::too_many_arguments)]
 async fn usage(
     owners: &Owners,
     instance_id: &str,
@@ -1938,11 +1954,17 @@ async fn usage(
     probe: &Result<Probed, String>,
     cwd: &str,
     checked_at: &str,
+    usage_access: bool,
 ) -> Value {
     let read = async {
         // The runtime must be known; a failed probe fails the read.
         let generation = probe.as_ref().map_err(Clone::clone)?.generation;
-        let legacy = || go_usage(true, settings.external(), env, checked_at);
+        let legacy = || async {
+            if !usage_access {
+                return super::needs_usage_access(checked_at);
+            }
+            go_usage(true, settings.external(), env, checked_at).await
+        };
         if generation == Generation::V1 {
             return Ok::<Value, String>(legacy().await);
         }

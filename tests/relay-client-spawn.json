@@ -19,6 +19,7 @@
     "envAdded": [
       "CLAUDE_AGENT_SDK_VERSION",
       "NoDefaultCurrentDirectoryInExePath",
+      "TUNNEL_POST_QUANTUM",
       "TUNNEL_TOKEN"
     ],
     "envChanged": [],

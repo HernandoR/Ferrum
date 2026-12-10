@@ -9,14 +9,14 @@ const root = resolve(checkout, "infra/relay");
 const require = createRequire(resolve(root, "package.json"));
 const pkg = (name) => import(pathToFileURL(name === "@t3tools/contracts/relay" ? resolve(checkout, "packages/contracts/src/relay.ts") : require.resolve(name)));
 const source = (path) => import(pathToFileURL(resolve(root, "src", path + ".ts")));
-const [Effect, Layer, HttpApi, Builder, Router, Server, contracts, api, config, db, devices, links, tokens, linker, endpoints, limits, chat, credentials, inbox] =
+const [Effect, Layer, HttpApi, Builder, Router, Server, contracts, api, config, db, devices, links, tokens, linker, endpoints, limits, chat, credentials, inbox, hostRequests] =
   await Promise.all([
     ...["effect/Effect", "effect/Layer", "effect/http-api/HttpApi", "effect/http-api/HttpApiBuilder",
         "effect/http/HttpRouter", "effect/http/HttpServer", "@t3tools/contracts/relay"].map(pkg),
     ...["http/Api", "Config", "db", "agentActivity/Devices", "environments/EnvironmentLinks",
         "auth/RelayTokens", "environments/EnvironmentLinker", "environments/ManagedEndpointProvider",
         "environments/ManagedTunnelLimits", "t3chat/T3ChatAccounts", "environments/EnvironmentCredentials",
-        "hooks/HookInbox"].map(source),
+        "hooks/HookInbox", "environments/HostRequests"].map(source),
   ]);
 const Redacted = await pkg("effect/Redacted");
 const settings = Layer.succeed(config.RelayConfiguration, {
@@ -36,7 +36,9 @@ const client = api.layerClientApi.pipe(
     Layer.mock(devices.Devices, { listForUser: () => Effect.succeed([]) }),
     Layer.mock(links.EnvironmentLinks, { listForUser: () => Effect.succeed([]) }),
     Layer.mock(limits.ManagedTunnelLimits, {getOverride: () => Effect.succeed(null)}),
-    Layer.mock(chat.T3ChatAccounts, {available: false}))),
+    Layer.mock(chat.T3ChatAccounts, {available: false}),
+    Layer.mock(hostRequests.HostRequests, {}),
+    hostRequests.layerAllowAllRateLimiter)),
   Layer.provideMerge(auth),
 );
 const nodeCrypto = await pkg("@effect/platform-node/NodeCrypto");

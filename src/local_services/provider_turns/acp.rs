@@ -347,26 +347,7 @@ impl Agent {
             Flavor::Kiro => ("kiro-cli", "", process_environment(provider)),
             Flavor::Fx => ("fx", "", process_environment(provider)),
         };
-        let mut extra_env = extra_env;
-        // Each Antigravity process gets a temporary folder of its own.
-        let run_temp = match provider.antigravity.as_ref() {
-            Some(launch) if flavor == Flavor::Antigravity => {
-                let parent = std::path::Path::new(&launch.run_temp_parent);
-                std::fs::create_dir_all(parent)?;
-                let temp = tempfile::Builder::new()
-                    .prefix("run-")
-                    .rand_bytes(6)
-                    .tempdir_in(parent)
-                    .map_err(|_| {
-                        std::io::Error::other(
-                            "Could not create an Antigravity runtime temp directory.",
-                        )
-                    })?;
-                extra_env.push(("TMPDIR".into(), temp.path().display().to_string()));
-                Some(temp)
-            }
-            _ => None,
-        };
+        let run_temp: Option<tempfile::TempDir> = None;
         if matches!(flavor, Flavor::Registry | Flavor::Antigravity)
             && provider.binary_path.trim().is_empty()
         {
@@ -1389,15 +1370,19 @@ fn mcp_servers(provider: &ProviderTurn) -> Value {
     let command = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "t3code-server".into());
+    let mut env = vec![
+        json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
+        json!({"name": "T3_ACP_MCP_ENDPOINT", "value": mcp.url}),
+        json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": mcp.authorization}),
+    ];
+    if Flavor::of(provider) == Flavor::Antigravity {
+        env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
+    }
     json!([{
         "name": "t3-code",
         "command": command,
         "args": ["acp-mcp-bridge"],
-        "env": [
-            {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-            {"name": "T3_ACP_MCP_ENDPOINT", "value": mcp.url},
-            {"name": "T3_ACP_MCP_AUTHORIZATION", "value": mcp.authorization},
-        ],
+        "env": env,
     }])
 }
 
@@ -1873,6 +1858,7 @@ enum Ended {
 }
 
 /// The open segment of one text stream.
+#[derive(Clone)]
 struct Segment {
     id: String,
     native: String,
@@ -1882,6 +1868,9 @@ struct Segment {
     /// segment stays open across tool calls, and a closed one reopens when
     /// its message streams again (`closedNamedSegments`).
     source: Option<String>,
+    /// Marked `phase: "final_answer"` when an assistant reply precedes another
+    /// closing assistant segment with no tool call in between.
+    final_answer: bool,
 }
 
 /// A tool call as its updates merged it.
@@ -1914,6 +1903,26 @@ struct Pending {
     offered: Vec<&'static str>,
 }
 
+/// First-person progress notes such as "Let me check" or "I'm running"
+/// (`looksLikeInterimNarration` in `orchestrationV2Timeline.ts`).
+fn looks_like_interim_narration(text: &str) -> bool {
+    use std::sync::LazyLock;
+    static INTERIM_NARRATION_START_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:now )?(?:let me|i(?:['’]ll| will| am|['’]m) (?:now |going to )?(?:check|read|look|inspect|run|search|edit|update|fix|test|verify|start|open|create|write|build|investigate|fetch|pull|push|commit|wait|watch|review|compare|trace|find|grep|scan|query|continue|proceed|try|clean|kill|stop)|i(?:['’]m| am) (?:now |still |currently )?(?:checking|reading|looking|inspecting|running|searching|editing|updating|fixing|testing|verifying|starting|opening|creating|writing|building|investigating|fetching|pulling|pushing|committing|waiting|watching|reviewing|comparing|tracing|finding|grepping|scanning|querying|continuing|proceeding|trying|cleaning|killing|stopping))\b",
+        )
+        .expect("interim narration regex")
+    });
+    static ANSWER_OPENER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:now )?let me\s+(?:just |briefly )?(?:take a (?:moment|second) to )?(?:know|be (?:clear|honest|direct|upfront|explicit)|summarize|explain|clarify|recap|answer|restate|reiterate)\b",
+        )
+        .expect("answer opener regex")
+    });
+    let trimmed = text.trim();
+    INTERIM_NARRATION_START_RE.is_match(trimmed) && !ANSWER_OPENER_RE.is_match(trimmed)
+}
+
 /// The text streams, in the order a turn's end closes them.
 const STREAMS: [&str; 2] = ["reasoning", "assistant"];
 
@@ -1937,6 +1946,8 @@ struct Turn<'a> {
     segments: HashMap<&'static str, Segment>,
     /// Named segments that closed, by stream and message id.
     closed_named: HashMap<(&'static str, String), Segment>,
+    /// Assistant segments closed since the last tool call (`closingAssistantSegments`).
+    closing_assistant_segments: Vec<Segment>,
     /// Segments opened per stream this turn.
     counters: HashMap<&'static str, u64>,
     flush_at: Option<Instant>,
@@ -2055,6 +2066,7 @@ impl<'a> Turn<'a> {
             prompt_label: String::new(),
             segments: HashMap::new(),
             closed_named: HashMap::new(),
+            closing_assistant_segments: Vec::new(),
             counters: HashMap::new(),
             flush_at: None,
             tools: indexmap::IndexMap::new(),
@@ -2321,6 +2333,7 @@ impl<'a> Turn<'a> {
                 &state.interaction_mode,
                 self.has_mcp,
                 self.has_device_tools,
+                self.flavor == Flavor::Antigravity,
             )
         };
         // Antigravity's prompt (`buildAttachmentPrompt`): its text trimmed,
@@ -2576,6 +2589,9 @@ impl<'a> Turn<'a> {
             }
         }
         self.close_streams();
+        if status == TurnStatus::Completed {
+            self.mark_closing_assistant_segments();
+        }
         let usage = match &self.prompt_usage {
             // Gemini's input counts its cached reads apart (`geminiPromptUsage`).
             Some(usage) => {
@@ -2878,6 +2894,7 @@ impl<'a> Turn<'a> {
                     text,
                     dirty: false,
                     source,
+                    final_answer: false,
                 }
             }
         };
@@ -2892,13 +2909,16 @@ impl<'a> Turn<'a> {
             "reasoning"
         };
         let status = if completed { "completed" } else { "running" };
-        let item = ProviderItem::new(segment.id.clone(), kind, status)
+        let mut item = ProviderItem::new(segment.id.clone(), kind, status)
             .with("text", segment.text.clone())
             .with("streaming", !completed)
             .with(
                 "nativeItemRef",
                 native_ref(self.flavor.driver(), &segment.native, "weak"),
             );
+        if stream == "assistant" && segment.final_answer {
+            item = item.with("phase", "final_answer");
+        }
         self.sink.send(ProviderEvent::TurnItem { item });
     }
 
@@ -2920,8 +2940,46 @@ impl<'a> Turn<'a> {
         if let Some(segment) = self.segments.remove(stream) {
             self.emit_segment(stream, &segment, true);
             if let Some(source) = segment.source.clone() {
-                self.closed_named.insert((stream, source), segment);
+                self.closed_named.insert((stream, source), segment.clone());
             }
+            if stream == "assistant" {
+                self.closing_assistant_segments
+                    .retain(|closed| closed.native != segment.native);
+                self.closing_assistant_segments.push(segment);
+            }
+        }
+    }
+
+    /// `markClosingAssistantSegments`: mark assistant replies that closed before
+    /// another closing assistant reply (with no tool call in between) as
+    /// `phase: "final_answer"`, except short interim narration superseded by a
+    /// much longer final reply.
+    fn mark_closing_assistant_segments(&mut self) {
+        if self.closing_assistant_segments.len() < 2 {
+            return;
+        }
+        let last_len = self
+            .closing_assistant_segments
+            .last()
+            .map_or(0, |segment| segment.text.trim().len());
+        let prior_count = self.closing_assistant_segments.len() - 1;
+        for index in 0..prior_count {
+            if self.closing_assistant_segments[index].final_answer {
+                continue;
+            }
+            let trimmed = self.closing_assistant_segments[index].text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() < 180
+                && last_len > trimmed.len() * 2
+                && looks_like_interim_narration(trimmed)
+            {
+                continue;
+            }
+            self.closing_assistant_segments[index].final_answer = true;
+            let segment = self.closing_assistant_segments[index].clone();
+            self.emit_segment("assistant", &segment, true);
         }
     }
 
@@ -2943,18 +3001,21 @@ impl<'a> Turn<'a> {
             return;
         };
         let id = id.to_owned();
-        // A tool call closes only the text that names no message
-        // (`emitTool`); a named message stays open across it.
-        for stream in STREAMS {
-            if self
-                .segments
-                .get(stream)
-                .is_some_and(|s| s.source.is_none())
-            {
-                self.close_stream(stream);
-            }
-        }
         let first = !self.tools.contains_key(&id);
+        // A new tool call closes only the text that names no message
+        // (`closeTextStreamsForNewTool`); a named message stays open across it.
+        if first {
+            for stream in STREAMS {
+                if self
+                    .segments
+                    .get(stream)
+                    .is_some_and(|s| s.source.is_none())
+                {
+                    self.close_stream(stream);
+                }
+            }
+            self.closing_assistant_segments.clear();
+        }
         let tool = self.tools.entry(id.clone()).or_default();
         tool.changed_paths.observe(update);
         if let Some(kind) = update["kind"]

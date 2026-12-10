@@ -63,6 +63,7 @@ pub mod login_shell;
 pub mod machine_kind;
 #[cfg(feature = "native")]
 pub mod managed_endpoint;
+pub(crate) mod mcp_gateway;
 pub mod mcp_oauth;
 mod model_manifest;
 #[cfg(feature = "native")]
@@ -85,10 +86,12 @@ mod wire_json;
 #[cfg(feature = "native")]
 pub use settings::policy::ManagedPolicyFileError;
 mod thread_events;
+pub(crate) mod thread_handoff;
 mod thread_history;
 mod thread_launch;
 mod thread_projection;
 mod title_generation;
+mod tool_output_images;
 mod turn;
 mod wire_items;
 use orchestration::dispatch_orchestration_command;

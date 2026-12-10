@@ -573,6 +573,11 @@ pub enum ProviderEvent {
         /// unread.)
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         untaken: bool,
+        /// Stop ended the run before the provider confirmed reading this steer:
+        /// place the "Steer delivery not confirmed" `system_notice` after this
+        /// many provider items of the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread_notice_after: Option<u64>,
     },
     /// The background tasks the provider thread runs now, after a change (the
     /// reference's roster `provider_thread.updated`): each task's id, kind and

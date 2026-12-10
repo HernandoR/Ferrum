@@ -503,7 +503,7 @@
      "item": {
       "type": "userMessage",
       "id": "01a1fbce-9a00-7000-8000-000000005001",
-      "clientId": null,
+      "clientId": "$params:turn/steer.clientUserMessageId",
       "content": [
        {
         "type": "text",
@@ -528,7 +528,7 @@
      "item": {
       "type": "userMessage",
       "id": "01a1fbce-9a00-7000-8000-000000005001",
-      "clientId": null,
+      "clientId": "$params:turn/steer.clientUserMessageId",
       "content": [
        {
         "type": "text",

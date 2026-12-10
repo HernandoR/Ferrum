@@ -273,31 +273,74 @@ fn prompt_of(reference: Option<&str>) -> Option<&str> {
     reference.filter(|id| id.starts_with("msg_"))
 }
 
-/// `boundaryAfter`: the first later turn's prompt that the session still holds. A later turn
-/// with neither a prompt nor a wake (an earlier T3 Code version's) cannot be cut.
-fn boundary_after(
+/// `isPrompt`: checks by message id whether OpenCode still holds a user/synthetic prompt.
+async fn is_prompt(shared: &Shared, session_path: &str, message_id: &str) -> Result<bool, String> {
+    match shared
+        .call(
+            reqwest::Method::GET,
+            &format!("{session_path}/message/{}", opencode::encode(message_id)),
+            None,
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    {
+        Ok(reply) => Ok(matches!(
+            reply["data"]["type"].as_str(),
+            Some("user" | "synthetic")
+        )),
+        Err(error) if error.tag.as_deref() == Some("MessageNotFoundError") => Ok(false),
+        Err(error) => Err(error.message),
+    }
+}
+
+/// `boundaryAfter`: the first later turn's prompt that the session still holds.
+async fn boundary_after(
+    shared: &Shared,
+    session_path: &str,
     later: &[Option<String>],
-    prompts: &HashSet<String>,
 ) -> Result<Option<String>, String> {
-    if later.iter().any(|reference| {
-        prompt_of(reference.as_deref()).is_none()
-            && !reference.as_deref().is_some_and(|id| id.contains(":wake:"))
-    }) {
+    const COMMAND_CURSOR: &str = "opencode2:command:";
+    for reference in later {
+        let id = reference.as_deref();
+        if id.is_some_and(|value| value.contains(":wake:")) {
+            continue;
+        }
+        if let Some(cursor) = id.and_then(|value| value.strip_prefix(COMMAND_CURSOR)) {
+            let query = if cursor.is_empty() {
+                "order=asc&limit=1".to_owned()
+            } else {
+                format!("cursor={}&limit=1", opencode::encode(cursor))
+            };
+            let page = shared
+                .call(
+                    reqwest::Method::GET,
+                    &format!("{session_path}/message?{query}"),
+                    None,
+                    None,
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(|error| error.message)?;
+            return Ok(page["data"][0]["id"].as_str().map(str::to_owned));
+        }
+        if let Some(prompt) = prompt_of(id) {
+            if is_prompt(shared, session_path, prompt).await? {
+                return Ok(Some(prompt.to_owned()));
+            }
+            continue;
+        }
         return Err(
-            "This OpenCode conversation has turns from an earlier T3 Code version, so it can't be cut there."
+            "T3 Code could not locate the exact turn boundary in this OpenCode conversation."
                 .into(),
         );
     }
-    Ok(later
-        .iter()
-        .filter_map(|reference| prompt_of(reference.as_deref()))
-        .find(|prompt| prompts.contains(*prompt))
-        .map(str::to_owned))
+    Ok(None)
 }
 
 /// `rollbackThread`: reverts the thread's OpenCode 2 session before the first dropped turn's
 /// prompt (`session.revert.stage` without files, then `commit`), once OpenCode says it is quiet,
-/// and reads its history back; the conversation's head is its last user message.
+/// and reads the new head (`GET .../message?type=user&order=desc&limit=1`).
 pub(super) async fn rollback(
     shared: &Shared,
     session: &str,
@@ -328,14 +371,8 @@ pub(super) async fn rollback(
             ));
         }
     }
-    let prompts: HashSet<String> = shared
-        .messages(&path, "limit=100")
-        .await?
-        .iter()
-        .filter(|message| matches!(message["type"].as_str(), Some("user" | "synthetic")))
-        .filter_map(|message| message["id"].as_str().map(str::to_owned))
-        .collect();
-    if let Some(boundary) = boundary_after(&rewind.later, &prompts)? {
+    let boundary = boundary_after(shared, &path, &rewind.later).await?;
+    if let Some(boundary) = &boundary {
         let staged = shared
             .call(
                 reqwest::Method::POST,
@@ -373,13 +410,24 @@ pub(super) async fn rollback(
             return Err(error.message);
         }
     }
-    let history = shared.messages(&path, "limit=100&order=asc").await?;
-    let head = history
-        .iter()
-        .rev()
-        .find(|message| message["type"] == "user")
-        .and_then(|message| message["id"].as_str())
-        .map(str::to_owned);
+    let read = shared
+        .call(
+            reqwest::Method::GET,
+            &format!("{path}/message?limit=1&order=desc&type=user"),
+            None,
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    // After a cut, a failed read must not fail the rollback; without one it is the only check.
+    let head = match read {
+        Ok(page) => page["data"][0]["id"].as_str().map(str::to_owned),
+        Err(error) if boundary.is_some() => {
+            tracing::warn!(session = %session, error = %error.message, "OpenCode rollback could not read the new conversation head");
+            None
+        }
+        Err(error) => return Err(error.message),
+    };
     Ok(crate::workspace::ProviderRewound {
         native_thread: None,
         head: Some(head),
@@ -387,36 +435,6 @@ pub(super) async fn rollback(
 }
 
 impl Shared {
-    /// A session's messages, page by page (`paginate`): later pages drop the order and follow
-    /// the cursor.
-    async fn messages(&self, path: &str, query: &str) -> Result<Vec<Value>, String> {
-        let mut out = Vec::new();
-        let mut query = query.to_owned();
-        loop {
-            let page = self
-                .call(
-                    reqwest::Method::GET,
-                    &format!("{path}/message?{query}"),
-                    None,
-                    None,
-                    REQUEST_TIMEOUT,
-                )
-                .await
-                .map_err(|error| error.message)?;
-            let data = page["data"].as_array().cloned().unwrap_or_default();
-            let next = page["cursor"]["next"].clone();
-            let empty = data.is_empty();
-            out.extend(data);
-            if empty || next.is_null() {
-                return Ok(out);
-            }
-            let cursor = next
-                .as_str()
-                .map_or_else(|| next.to_string(), str::to_owned);
-            query = format!("limit=100&cursor={}", opencode::encode(&cursor));
-        }
-    }
-
     fn dead(&self) -> Option<ProviderFailure> {
         self.failure
             .lock()
@@ -822,23 +840,9 @@ async fn pump(
     }
 }
 
-/// `t3McpServerName`: the thread's MCP server name, hashed when long
-/// (OpenCode hides tools of names over 64 characters).
+/// `t3McpServerName`: the thread's MCP server name, always hashed to a short
+/// prefix so `<server>_<tool>` stays under OpenCode's 64-character tool limit.
 fn mcp_server_name(thread: &str) -> String {
-    let name = format!(
-        "t3-code-{}",
-        thread
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    );
-    if name.len() <= 64 {
-        return name;
-    }
     use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(thread.as_bytes()));
     format!("t3-code-{}", &digest[..16])
@@ -850,7 +854,7 @@ fn rule(action: &str, effect: &str) -> Value {
 
 /// `sessionRules`, last match wins: the runtime mode's rules, the session's
 /// grants, plan mode's edit deny, the agents' own path allows, then T3's MCP
-/// servers denied but this thread's.
+/// servers denied but this thread's, and other threads' user MCP servers denied.
 fn session_rules(
     runtime_mode: &str,
     plan: bool,
@@ -881,6 +885,7 @@ fn session_rules(
     rules.extend(paths.iter().cloned());
     rules.push(json!({"action": "t3-code-*", "resource": "*", "effect": "deny"}));
     rules.push(json!({"action": format!("{mcp_name}_*"), "resource": "*", "effect": "allow"}));
+    rules.push(rule("t3u-*", "deny"));
     Value::Array(rules)
 }
 
@@ -1361,10 +1366,11 @@ impl Turn<'_> {
         let title = provider.thread_title.trim();
         // A session created with a title is never titled by OpenCode. The
         // reference's client sends the optional fields it leaves out as null.
+        // A session created with a title is never titled by OpenCode's own model, so leave it unset.
         let body = json!({
             "id": null,
             "parentID": null,
-            "title": if title.is_empty() { Value::Null } else { json!(title) },
+            "title": null,
             "agent": null,
             "model": model,
             "location": {"directory": spec.cwd},
@@ -2482,17 +2488,23 @@ mod tests {
         assert_eq!(rules[0], rule("shell", "ask"));
         assert_eq!(rules[1], rule("edit", "ask"));
         assert_eq!(
-            rules.last().unwrap(),
-            &json!({"action": "t3-code-thread_1_*", "resource": "*", "effect": "allow"})
+            rules[rules.len() - 2],
+            json!({"action": "t3-code-thread_1_*", "resource": "*", "effect": "allow"})
         );
+        assert_eq!(rules.last().unwrap(), &rule("t3u-*", "deny"));
         let full = session_rules("full-access", false, &[], &[], "t3-code-x");
         assert_eq!(full[0], rule("*", "allow"));
-        assert_eq!(full.as_array().unwrap().len(), 3);
+        assert_eq!(full.as_array().unwrap().len(), 4);
     }
 
     #[test]
-    fn long_thread_ids_are_hashed_into_the_mcp_name() {
-        assert_eq!(mcp_server_name("thread:abc"), "t3-code-thread_abc");
+    fn thread_ids_are_hashed_into_the_mcp_name() {
+        let short = mcp_server_name("thread:abc");
+        assert!(short.starts_with("t3-code-") && short.len() == 24);
+        assert_eq!(
+            mcp_server_name("thread:client-thread"),
+            "t3-code-b2b0be534035258b"
+        );
         let long = mcp_server_name(&"x".repeat(80));
         assert!(long.starts_with("t3-code-") && long.len() == 24);
     }

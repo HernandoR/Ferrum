@@ -96,6 +96,16 @@
   },
   {
     "group": "general",
+    "name": "threadsMoveWorkspace",
+    "tag": "threads.moveWorkspace",
+    "required": [
+      "threadId",
+      "target"
+    ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
     "name": "shellOpenInEditor",
     "tag": "shell.openInEditor",
     "required": [
@@ -290,6 +300,48 @@
     "required": [
       "threadId",
       "providerThreadId",
+      "server"
+    ],
+    "scope": "providers:manage"
+  },
+  {
+    "group": "general",
+    "name": "mcpGatewayServers",
+    "tag": "mcpGateway.servers",
+    "required": [],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "mcpServerIcons",
+    "tag": "mcpGateway.serverIcons",
+    "required": [],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "mcpGatewaySignInStart",
+    "tag": "mcpGateway.signIn.start",
+    "required": [
+      "server"
+    ],
+    "scope": "providers:manage"
+  },
+  {
+    "group": "general",
+    "name": "mcpGatewaySignInComplete",
+    "tag": "mcpGateway.signIn.complete",
+    "required": [
+      "server",
+      "callbackUrl"
+    ],
+    "scope": "providers:manage"
+  },
+  {
+    "group": "general",
+    "name": "mcpGatewaySignOut",
+    "tag": "mcpGateway.signOut",
+    "required": [
       "server"
     ],
     "scope": "providers:manage"
@@ -873,6 +925,20 @@
   },
   {
     "group": "general",
+    "name": "toolsList",
+    "tag": "tools.list",
+    "required": [],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "toolsAgentMcpServers",
+    "tag": "tools.agentMcpServers",
+    "required": [],
+    "scope": "providers:manage"
+  },
+  {
+    "group": "general",
     "name": "serverGetProviderRuntimeModeLimits",
     "tag": "server.getProviderRuntimeModeLimits",
     "required": [
@@ -978,6 +1044,43 @@
     "tag": "peerLinks.names",
     "required": [],
     "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "threadHandoffOptions",
+    "tag": "threadHandoff.options",
+    "required": [
+      "threadId"
+    ],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "threadHandoffStart",
+    "tag": "threadHandoff.start",
+    "required": [
+      "threadId",
+      "environmentId"
+    ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
+    "name": "threadHandoffCancel",
+    "tag": "threadHandoff.cancel",
+    "required": [
+      "threadId"
+    ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
+    "name": "threadHandoffAdopt",
+    "tag": "threadHandoff.adopt",
+    "required": [
+      "threadId"
+    ],
+    "scope": "orchestration:operate"
   },
   {
     "group": "general",
@@ -2275,6 +2378,16 @@
     "name": "subscribePreviewEvents",
     "tag": "subscribePreviewEvents",
     "required": [],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "subscribeHtmlPreviewTheme",
+    "tag": "subscribeHtmlPreviewTheme",
+    "required": [
+      "threadId",
+      "theme"
+    ],
     "scope": "orchestration:read"
   },
   {

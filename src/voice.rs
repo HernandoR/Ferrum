@@ -1,14 +1,24 @@
+pub(crate) mod openrouter_signin;
+pub(crate) mod synthesis;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{multipart, Client};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
+
+/// Controls v0.1.15 response fields (`"elevenlabs"` in `GET /api/voice/cloud/keys`
+/// and `"modelLoadState"` in `GET /api/voice/status`).
+pub(crate) const INCLUDE_V0115_VOICE_FIELDS: bool = true;
 
 pub const MAX_PCM: usize = 16000 * 4 * 60 * 5;
 pub const MAX_OPTIONS: usize = 128000;
@@ -47,6 +57,8 @@ pub enum SpeechError {
     Invalid(&'static str),
     Internal,
     Cloud(&'static str, &'static str),
+    Synthesis(&'static str, &'static str),
+    OpenRouterSignIn(openrouter_signin::OpenRouterSignInErrorReason),
 }
 
 pub(crate) fn provider(s: &str) -> Result<&'static str, SpeechError> {
@@ -54,6 +66,7 @@ pub(crate) fn provider(s: &str) -> Result<&'static str, SpeechError> {
         "openai" => Ok("openai"),
         "xai" => Ok("xai"),
         "openrouter" => Ok("openrouter"),
+        "elevenlabs" => Ok("elevenlabs"),
         _ => Err(SpeechError::Invalid("invalid_command")),
     }
 }
@@ -71,6 +84,8 @@ struct Options {
     #[serde(rename = "speechTranslateToEnglish")]
     _translate: bool,
     speech_custom_words: Vec<Word>,
+    #[serde(default, deserialize_with = "deserialize_optional_hints")]
+    speech_hints: Option<Vec<String>>,
     speech_remove_filler_words: bool,
     speech_correction_word: Option<String>,
     #[serde(default = "yes")]
@@ -78,6 +93,12 @@ struct Options {
 }
 fn yes() -> bool {
     true
+}
+fn deserialize_optional_hints<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 fn valid_words(words: &[Word]) -> bool {
     let mut seen = HashSet::new();
@@ -91,6 +112,25 @@ fn valid_words(words: &[Word]) -> bool {
                 })
         })
 }
+fn valid_hints(hints: &[String]) -> bool {
+    hints.len() <= 8
+        && hints.iter().all(|s| {
+            let len = s.encode_utf16().count();
+            (1..=50).contains(&len)
+        })
+}
+/// Hints first, so they survive the 100-term cap that cloud providers enforce.
+fn speech_recognition_words<'a>(
+    hints: Option<&'a [String]>,
+    words: &'a [Word],
+) -> impl Iterator<Item = &'a str> {
+    hints
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(words.iter().map(|w| w.term.as_str()))
+        .take(100)
+}
 fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
     let invalid = || SpeechError::Invalid("invalid_audio");
     let len = u32::from_le_bytes(data.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
@@ -100,6 +140,10 @@ fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
     let options: Options = serde_json::from_slice(&data[4..4 + len]).map_err(|_| invalid())?;
     if !(2..=16).contains(&options.speech_language.encode_utf16().count())
         || !valid_words(&options.speech_custom_words)
+        || options
+            .speech_hints
+            .as_deref()
+            .is_some_and(|hints| !valid_hints(hints))
         || options
             .speech_correction_word
             .as_ref()
@@ -144,6 +188,10 @@ pub struct VoiceService {
     http: Client,
     models: Mutex<Option<(Instant, Value)>>,
     installed: std::sync::Mutex<HashSet<String>>,
+    model_loaded: AtomicBool,
+    openrouter_signin: openrouter_signin::OpenRouterSignIn,
+    synthesis: Arc<synthesis::SynthesisService>,
+    endpoints: RwLock<synthesis::CloudEndpoints>,
 }
 impl VoiceService {
     pub(crate) fn new(settings: Arc<crate::settings::Settings>) -> Self {
@@ -156,8 +204,33 @@ impl VoiceService {
                 .expect("TLS client"),
             models: Mutex::new(None),
             installed: std::sync::Mutex::new(HashSet::new()),
+            model_loaded: AtomicBool::new(false),
+            openrouter_signin: openrouter_signin::OpenRouterSignIn::new(),
+            synthesis: Arc::new(synthesis::SynthesisService::new()),
+            endpoints: RwLock::new(synthesis::CloudEndpoints::default()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_cloud_endpoints(&self, xai: &str, openrouter: &str, elevenlabs: &str) {
+        let mut guard = self.endpoints.write().unwrap_or_else(|e| e.into_inner());
+        guard.xai = xai.to_owned();
+        guard.openrouter = openrouter.to_owned();
+        guard.elevenlabs = elevenlabs.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthesis_service(&self) -> &Arc<synthesis::SynthesisService> {
+        &self.synthesis
+    }
+
+    fn cloud_endpoints(&self) -> synthesis::CloudEndpoints {
+        self.endpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn internal_settings(&self) -> Result<Value, SpeechError> {
         self.settings.internal().map_err(|_| SpeechError::Internal)
     }
@@ -200,7 +273,7 @@ impl VoiceService {
             .lock()
             .map(|models| models.contains(selected))
             .unwrap_or(false);
-        Ok(json!({
+        let mut status = json!({
             "supported": true, "state": if installed { "ready" } else { "missing-model" }, "modelId": selected,
             "model": model["name"], "size": model["size"],
             "supportsStreaming": model["supportsStreaming"], "supportsBufferedStreaming": true,
@@ -208,7 +281,15 @@ impl VoiceService {
             "languages": model["languages"], "supportsLanguageDetection": model["supportsLanguageDetection"],
             "acceleration": settings["speechAcceleration"], "benchmarkTier": if settings["speechAcceleration"] == "cpu" {"cpu"} else {"accelerated"},
             "modelUnloadTimeout": settings["speechModelUnloadTimeout"], "gpuDevices": gpu_devices
-        }))
+        });
+        if INCLUDE_V0115_VOICE_FIELDS {
+            status["modelLoadState"] = json!(if self.model_loaded.load(Ordering::Relaxed) {
+                "loaded"
+            } else {
+                "unloaded"
+            });
+        }
+        Ok(status)
     }
 
     pub(crate) fn local_models(&self, benchmarks: bool) -> Result<Value, SpeechError> {
@@ -250,6 +331,7 @@ impl VoiceService {
                             })
                     })
                     .ok_or(SpeechError::Invalid("invalid_command"))?;
+                self.model_loaded.store(false, Ordering::Relaxed);
                 json!({"speechModelId": id})
             }
             "acceleration" => {
@@ -279,6 +361,7 @@ impl VoiceService {
                         .lock()
                         .map(|mut models| models.insert(model.to_owned()));
                 } else if action == "remove" {
+                    self.model_loaded.store(false, Ordering::Relaxed);
                     let _ = self.installed.lock().map(|mut models| models.remove(model));
                 }
                 json!({})
@@ -315,29 +398,232 @@ impl VoiceService {
     }
 
     pub(crate) fn prepare_local(&self) -> Result<(), SpeechError> {
+        self.model_loaded.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    pub async fn cloud_keys(&self) -> Result<Value, SpeechError> {
-        let settings = self.internal_settings()?;
-        let keys = &settings["cloudSpeechCredentials"];
-        let configured = |name: &str| {
-            keys[name].is_object() || keys[name].as_str().is_some_and(|s| !s.is_empty())
-        };
-        Ok(
-            json!({"openai":configured("openai"),"xai":configured("xai"),"openrouter":configured("openrouter")}),
-        )
+    pub(crate) fn unload_local(&self) -> Result<(), SpeechError> {
+        self.model_loaded.store(false, Ordering::Relaxed);
+        Ok(())
     }
-    pub async fn set_key(&self, kind: &str, key: &Value) -> Result<(), SpeechError> {
-        if !key.is_null()
-            && !key.as_str().is_some_and(valid_key)
-            && !crate::settings::secrets::reference(key)
-        {
-            return Err(SpeechError::Invalid("invalid_command"));
+
+    pub(crate) fn synthesis_models_local(&self, can_read_fs: bool) -> Value {
+        self.synthesis.local_catalog(can_read_fs)
+    }
+
+    pub(crate) async fn synthesis_models(
+        &self,
+        provider: &'static str,
+        can_read_fs: bool,
+    ) -> Result<Value, SpeechError> {
+        if provider == "local" {
+            return Ok(self.synthesis_models_local(can_read_fs));
         }
-        let empty = Value::String(String::new());
+        let endpoints = self.cloud_endpoints();
+        self.synthesis
+            .cloud_catalog(&self.http, &self.settings, &endpoints, provider)
+            .await
+    }
+
+    pub(crate) async fn start_synthesis(
+        &self,
+        provider: &'static str,
+        input: &Value,
+    ) -> Result<Value, SpeechError> {
+        let request = synthesis::parse_synthesis_request(input)?;
+        let endpoints = self.cloud_endpoints();
+        let token = self
+            .synthesis
+            .start_stream(
+                self.http.clone(),
+                self.settings.clone(),
+                endpoints,
+                provider,
+                request,
+            )
+            .await?;
+        Ok(json!({ "token": token }))
+    }
+
+    pub(crate) async fn synthesis_timings(&self, input: &Value) -> Result<Value, SpeechError> {
+        let (token, after, levels_after) = synthesis::parse_timings_request(input)?;
+        Ok(self.synthesis.timings(&token, after, levels_after).await)
+    }
+
+    pub(crate) fn read_synthesis_audio(
+        &self,
+        token: &str,
+        at: Option<f64>,
+    ) -> Option<impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static>
+    {
+        self.synthesis.read_audio(token, at)
+    }
+
+    pub(crate) fn prepare_synthesis_local(&self, input: &Value) -> Result<(), SpeechError> {
+        self.synthesis.prepare_local(input)
+    }
+
+    pub(crate) fn download_synthesis_local(
+        &self,
+        input: &Value,
+        can_read_fs: bool,
+    ) -> Result<Value, SpeechError> {
+        self.synthesis.download_local(input, can_read_fs)
+    }
+
+    pub(crate) fn cancel_synthesis_local(
+        &self,
+        input: &Value,
+        can_read_fs: bool,
+    ) -> Result<Value, SpeechError> {
+        self.synthesis.cancel_local(input, can_read_fs)
+    }
+
+    pub(crate) async fn link_synthesis_local(&self, input: &Value) -> Result<Value, SpeechError> {
+        self.synthesis.link_local(input).await
+    }
+
+    pub(crate) fn remove_synthesis_local(
+        &self,
+        input: &Value,
+        can_read_fs: bool,
+    ) -> Result<Value, SpeechError> {
+        self.synthesis.remove_local(input, can_read_fs)
+    }
+
+    pub(crate) fn start_openrouter_sign_in(
+        &self,
+        input: &Value,
+        env_label: &str,
+    ) -> Result<Value, SpeechError> {
+        let obj = input
+            .as_object()
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        let callback_val = obj
+            .get("callbackUrl")
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        let callback_url = if callback_val.is_null() {
+            None
+        } else {
+            let s = callback_val
+                .as_str()
+                .filter(|s| {
+                    s.encode_utf16().count() <= 2048 && openrouter_signin::is_openrouter_callback(s)
+                })
+                .ok_or(SpeechError::Invalid("invalid_command"))?;
+            Some(s)
+        };
+        let endpoints = self.cloud_endpoints();
+        let label = format!("T3 Code ({env_label})");
+        Ok(self
+            .openrouter_signin
+            .start(&endpoints.openrouter, callback_url, &label))
+    }
+
+    pub(crate) async fn finish_openrouter_sign_in(&self, input: &Value) -> Result<(), SpeechError> {
+        let obj = input
+            .as_object()
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                let len = s.encode_utf16().count();
+                (1..=128).contains(&len)
+            })
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        let code = obj
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 4096)
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        self.finish_openrouter_callback(state, code)
+            .await
+            .map_err(SpeechError::OpenRouterSignIn)
+    }
+
+    pub(crate) async fn finish_openrouter_callback(
+        &self,
+        state: &str,
+        code: &str,
+    ) -> Result<(), openrouter_signin::OpenRouterSignInErrorReason> {
+        let endpoints = self.cloud_endpoints();
+        self.openrouter_signin
+            .finish(
+                &self.http,
+                &endpoints.openrouter,
+                state,
+                code,
+                |key| async move {
+                    let trimmed = key.trim();
+                    if !valid_key(trimmed) {
+                        return Err(());
+                    }
+                    self.set_key("openrouter", &json!(trimmed))
+                        .await
+                        .map_err(|_| ())
+                },
+            )
+            .await
+    }
+
+    pub(crate) fn openrouter_sign_in_status(&self, input: &Value) -> Result<Value, SpeechError> {
+        let state = input
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                let len = s.encode_utf16().count();
+                (1..=128).contains(&len)
+            })
+            .ok_or(SpeechError::Invalid("invalid_command"))?;
+        Ok(json!({ "status": self.openrouter_signin.status(state) }))
+    }
+
+    pub async fn cloud_keys(&self) -> Result<Value, SpeechError> {
+        let configured = |name: &str| -> Result<bool, SpeechError> {
+            let value = self
+                .settings
+                .get_speech_key(name)
+                .map_err(|_| SpeechError::Internal)?;
+            Ok(value.is_object() || value.as_str().is_some_and(|s| !s.is_empty()))
+        };
+        let mut out = json!({
+            "openai": configured("openai")?,
+            "xai": configured("xai")?,
+            "openrouter": configured("openrouter")?,
+        });
+        if INCLUDE_V0115_VOICE_FIELDS {
+            out["elevenlabs"] = json!(configured("elevenlabs")?);
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn elevenlabs_configured(&self) -> Result<bool, SpeechError> {
+        let value = self
+            .settings
+            .get_speech_key("elevenlabs")
+            .map_err(|_| SpeechError::Internal)?;
+        Ok(value.is_object() || value.as_str().is_some_and(|s| !s.is_empty()))
+    }
+
+    pub async fn set_key(&self, kind: &str, key: &Value) -> Result<(), SpeechError> {
+        let normalized = if key.is_null() {
+            Value::String(String::new())
+        } else if let Some(raw) = key.as_str() {
+            let trimmed = raw.trim();
+            if !valid_key(trimmed) {
+                return Err(SpeechError::Invalid("invalid_command"));
+            }
+            Value::String(trimmed.to_owned())
+        } else if crate::settings::secrets::reference(key) {
+            key.clone()
+        } else {
+            return Err(SpeechError::Invalid("invalid_command"));
+        };
         self.settings
-            .set_speech_key(kind, if key.is_null() { &empty } else { key })
+            .set_speech_key(kind, &normalized)
             .map(|_| ())
             .map_err(|_| SpeechError::Internal)
     }
@@ -358,9 +644,13 @@ impl VoiceService {
             id: String,
             name: Option<String>,
         }
+        let endpoints = self.cloud_endpoints();
         let res = self
             .http
-            .get("https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true")
+            .get(format!(
+                "{}/api/v1/models?output_modalities=transcription&zdr=true",
+                endpoints.openrouter.trim_end_matches('/')
+            ))
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -382,7 +672,10 @@ impl VoiceService {
         body: &[u8],
     ) -> Result<Value, SpeechError> {
         let (options, pcm) = parse_recording(body)?;
-        let source = self.internal_settings()?["cloudSpeechCredentials"][kind].clone();
+        let source = self
+            .settings
+            .get_speech_key(kind)
+            .map_err(|_| SpeechError::Internal)?;
         if source.is_null() || source == "" {
             return Err(SpeechError::Cloud(kind, "missing-key"));
         }
@@ -394,6 +687,7 @@ impl VoiceService {
         let known="ar bg ca cs da de el en es fa fi fr hi hr hu id it ja ko mk ms nl pl pt ro ru sk sv th tr uk ur vi zh".split(' ').any(|l|l==language);
         let lang = if known { language } else { "auto" };
         let unavailable = || SpeechError::Cloud(kind, "unavailable");
+        let endpoints = self.cloud_endpoints();
         let req = if kind == "openrouter" {
             let models = self.cloud_models().await?;
             if !models["models"]
@@ -407,8 +701,35 @@ impl VoiceService {
                 request["language"] = json!(lang)
             }
             self.http
-                .post("https://openrouter.ai/api/v1/audio/transcriptions")
+                .post(format!(
+                    "{}/api/v1/audio/transcriptions",
+                    endpoints.openrouter.trim_end_matches('/')
+                ))
                 .json(&request)
+        } else if kind == "elevenlabs" {
+            let mut form = multipart::Form::new().text("model_id", "scribe_v3");
+            if known {
+                form = form.text("language_code", lang.to_owned());
+            }
+            for term in speech_recognition_words(
+                options.speech_hints.as_deref(),
+                &options.speech_custom_words,
+            ) {
+                if term.encode_utf16().count() <= 50 && term.split_whitespace().count() <= 5 {
+                    form = form.text("keyterms", term.to_owned());
+                }
+            }
+            form = form.text("tag_audio_events", "false");
+            let file = multipart::Part::bytes(audio)
+                .file_name("dictation.wav")
+                .mime_str("audio/wav")
+                .map_err(|_| unavailable())?;
+            self.http
+                .post(format!(
+                    "{}/v1/speech-to-text",
+                    endpoints.elevenlabs.trim_end_matches('/')
+                ))
+                .multipart(form.part("file", file))
         } else {
             let openai = kind == "openai";
             let mut form = multipart::Form::new().text(
@@ -425,13 +746,16 @@ impl VoiceService {
                     lang.to_owned(),
                 )
             }
-            for word in &options.speech_custom_words {
-                if openai && word.term.contains(['<', '>', '\r', '\n']) {
+            for term in speech_recognition_words(
+                options.speech_hints.as_deref(),
+                &options.speech_custom_words,
+            ) {
+                if openai && term.contains(['<', '>', '\r', '\n']) {
                     continue;
                 }
                 form = form.text(
                     if openai { "keywords[]" } else { "keyterm" },
-                    word.term.clone(),
+                    term.to_owned(),
                 );
             }
             if !openai {
@@ -457,9 +781,9 @@ impl VoiceService {
                 .map_err(|_| unavailable())?;
             self.http
                 .post(if openai {
-                    "https://api.openai.com/v1/audio/transcriptions"
+                    "https://api.openai.com/v1/audio/transcriptions".to_owned()
                 } else {
-                    "https://api.x.ai/v1/stt"
+                    format!("{}/v1/stt", endpoints.xai.trim_end_matches('/'))
                 })
                 .multipart(form.part("file", file))
         };
@@ -474,7 +798,10 @@ impl VoiceService {
             .await
             .filter(|s| valid_key(s))
             .ok_or(SpeechError::Cloud(kind, "unreadable-key"))?;
-        let now = self.internal_settings()?["cloudSpeechCredentials"][kind].clone();
+        let now = self
+            .settings
+            .get_speech_key(kind)
+            .map_err(|_| SpeechError::Internal)?;
         if now != source {
             return Err(SpeechError::Cloud(
                 kind,
@@ -485,11 +812,12 @@ impl VoiceService {
                 },
             ));
         }
-        let response = req
-            .bearer_auth(key)
-            .send()
-            .await
-            .map_err(|_| unavailable())?;
+        let req = if kind == "elevenlabs" {
+            req.header("xi-api-key", key)
+        } else {
+            req.bearer_auth(key)
+        };
+        let response = req.send().await.map_err(|_| unavailable())?;
         if !response.status().is_success() {
             return Err(SpeechError::Cloud(
                 kind,
@@ -512,7 +840,7 @@ impl VoiceService {
         Ok(json!({"text":text.trim()}))
     }
 }
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 4096
         && key.bytes().all(|b| b.is_ascii_graphic())
@@ -713,3 +1041,6 @@ pub async fn post_process(input: &Value, command: &[String]) -> Result<Value, Sp
         .trim();
     Ok(json!({"text":if text.is_empty(){transcript.to_owned()}else{aliases(text,&words)}}))
 }
+
+#[cfg(test)]
+mod tests;

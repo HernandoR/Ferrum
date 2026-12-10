@@ -2,6 +2,9 @@
   "acp auto": {
     "live": "The reference sends the command item's pending and running states, on either side of the automatic permission answer, where Ferrum's ACP read window takes them together with the completed state. Whether the reference's batch spans that answer depends on whether its worker is still busy then: in `fx full access` it does span it, and both servers send one update. No fixed rule to copy."
   },
+  "claude crash": {
+    "live": "Only the provider session's position differs: with every provider-session.updated left out, both streams match. On process exit the reference's reportCliGone writes provider-session.updated (startupPhase \"launch\") outside its provider commit batch, so it lands before the batched provider-thread.updated and provider-turn.updated records that preceded it; \"live content\" (#399) checks every record's transitions, and they match."
+  },
   "claude delegate": {
     "live": "Racy: the reference's provider commit batch (#39502) decides by timing whether a subagent's queued updates commit together: in 1 of 8 pinned local rounds it sent one more subagent.updated after the task's context-transfer.created than Rust. Matched in the other rounds."
   },
@@ -11,7 +14,7 @@
   },
   "claude delegate remote cancel": {
     "peer calls": "Racy: seen both matching and differing: when its wait there ends, a server's follower reads the thread's reply only if the cancel has not recorded the task's result yet (the reference races the wait with the task's result, `raceFirst(endedHere)`), so either server may skip that one t3_thread_read.",
-    "live": "#39502 (ProviderCommitBatch) combines queued snapshots, as in claude delegate live: the reference sends the steered delivery's card once with its message, where Rust also sends its pending and completed updates (two more turn-item.updated notification) and its provider thread's update after them. The runs and their checkpoint scope (once each) match, and so, in 5 of 6 local rounds, does the order of the first turn's checkpoint against the answering run."
+    "live": "Racy: seen both matching (PR #497 CI run 48230270975, thread-1-8) and differing (3 of 3 local runs). #39502 (ProviderCommitBatch) combines queued snapshots, as in claude delegate live: the reference sends the steered delivery's card once with its message, where Rust also sends its pending and completed updates (two more turn-item.updated notification) and its provider thread's update after them. The runs and their checkpoint scope (once each) match, and so, in 5 of 6 local rounds, does the order of the first turn's checkpoint against the answering run."
   },
   "claude delegate remote stop": {
     "live": "Racy: seen both matching (main 90670ba's CI, run 46373598551, thread-5-8) and differing (20 of 20 pinned local rounds). Ferrum captures the stopped run's checkpoint sooner than the reference, so the stopped task's subagent.updated (its stoppedThere) streams after the checkpoint and the run's end, where the reference's streams before them. Both sides stop the task there in about the same time (about 20 ms); Ferrum is not slowed down to match. The task's interrupted result, the stop through the link and the thread match."
@@ -25,9 +28,6 @@
     "live": "Racy: matched in 4 of 12 pinned local runs. Otherwise the reference steers the delegated result into the parent's running Claude turn (#39528) and queues the follow-up run while that turn still runs, sending the delivery's card once with its message and the queued run before the turn ends, where Rust also sends the card's pending and completed steer updates and creates the follow-up run after the turn ends. Which way it goes depends on whether the result arrives before the turn's last item.",
     "items": "Racy: in 1 of 10 pinned local rounds Rust steered the delegated result into the parent's running Claude turn, so its notification item came before the turn's assistant message, where the reference queued it as the follow-up run after the turn. Same race as the live entry: which happens depends on whether the result arrives before the turn's last item. Matched in the other rounds."
   },
-  "claude then codex": {
-    "cli launch": "The reference's Claude Agent SDK sets CLAUDE_AGENT_SDK_VERSION in the server's own process environment whenever it starts a query (`process.env.CLAUDE_AGENT_SDK_VERSION = ...`), so with Claude Code installed beside Codex the Codex app-server it starts afterwards inherits it; Rust sets it only for the Claude Code CLI it starts."
-  },
   "codex delegate": {
     "agent mcp": "Racy: on a blocking delegate_task wait, the reference's waitForTask races its outbox finalizer, so resultContextTransferId can already be populated on one server while still null on the other (seen both matching and differing).",
     "live": "Racy: seen both matching (7/8) and differing (1/8) under load: the reference sometimes omits one subagent.updated right after context-transfer.created when its provider commit batch (#39502) coalesces the task's updates."
@@ -35,21 +35,9 @@
   "codex delegate followup": {
     "live": "Racy: seen both matching (7/8) and differing (1/8) under load: the reference sometimes omits one subagent.updated right after the first task's context-transfer.created when its provider commit batch (#39502) coalesces the task's updates."
   },
-  "codex then claude": {
-    "cli launch": "The reference's Claude Agent SDK sets CLAUDE_AGENT_SDK_VERSION in the server's own process environment whenever it starts a query (`process.env.CLAUDE_AGENT_SDK_VERSION = ...`), so with Claude Code installed beside Codex the Codex app-server it starts afterwards inherits it; Rust sets it only for the Claude Code CLI it starts."
-  },
-  "codex then claude then codex": {
-    "cli launch": "The reference's Claude Agent SDK sets CLAUDE_AGENT_SDK_VERSION in the server's own process environment whenever it starts a query (`process.env.CLAUDE_AGENT_SDK_VERSION = ...`), so with Claude Code installed beside Codex the Codex app-server it starts afterwards inherits it; Rust sets it only for the Claude Code CLI it starts."
-  },
   "codex thread tools": {
     "live": "Racy: the reference's pull-request sync reactor reads a newly linked request on its own schedule, so in 1 of 10 pinned local runs its first link's synced and link-updated events landed a tool call earlier than Rust's. Matched in the other runs.",
     "linked pull request sync": "Racy: since #197 Rust reads a newly linked pull request right after the link commits, apart from the tool call, so the agent's next list_thread_pull_requests can come before that read and show the link without its branches and draft state (seen both matching and differing)."
-  },
-  "grok approval interrupted": {
-    "cli approvals": "Racy: on Stop the reference's cancelPendingRuntimeRequests only resolves the approval's decision to cancel; the permission handler writes the `cancelled` reply on its own fiber, which the process-group kill that follows does not wait for, so the reference's reply reaches the CLI on some runs and not others. Rust writes it before the kill (seen both matching and differing)."
-  },
-  "grok steer": {
-    "live": "Timing on the reference's side: whether its debounced assistant text flushes before the prompt's end is handled, which puts the assistant item before or after the command's completion at the turn's end, and whether its pipe reads the command's pending and running lines apart. Ferrum's order is fixed."
   },
   "claude plan mode": {
     "live": "Racy: matched in 7 of 8 pinned runs. After publishing the proposed plan, the reference sometimes skips the second running ExitPlanMode tool item before the failure arrives. Ferrum repeats it. Both agree on the plan and final tool state."

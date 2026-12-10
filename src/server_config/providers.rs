@@ -101,7 +101,6 @@ fn initial_status(driver: &str) -> Option<(bool, &'static str)> {
     match driver {
         "fx" => Some((true, "Checking fx CLI availability...")),
         "kiro" => Some((true, "Checking Kiro CLI availability...")),
-        "grok" => Some((true, "Checking Grok CLI availability...")),
         "pi" => Some((true, "Checking Pi CLI availability...")),
         "cursor" => Some((true, "Checking Cursor SDK availability...")),
         "antigravity" => Some((false, "Checking Antigravity availability.")),
@@ -153,6 +152,43 @@ pub(crate) fn list_with(
         let entry = &settings["providerInstances"][id];
         let driver = entry["driver"].as_str().unwrap_or(id);
         let Some(catalog) = stock.get(driver) else {
+            // `ProviderInstanceRegistry.buildEntry` + `buildUnavailableProviderSnapshot`:
+            // an unregistered or retired driver (such as legacy Grok ACP) stays visible as
+            // an unavailable, disabled row so existing threads remain readable.
+            let display_name = entry["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match driver {
+                    "grok" => "Grok Build (legacy ACP)",
+                    other => other,
+                });
+            let reason = if driver == "grok" {
+                "The legacy Grok Build ACP integration was retired. You can read existing threads and start new work with Grok Build.".to_owned()
+            } else {
+                format!("Driver '{driver}' is not registered in this build.")
+            };
+            let mut row = json!({
+                "instanceId": id,
+                "driver": driver,
+                "displayName": display_name,
+                "enabled": false,
+                "installed": false,
+                "version": Value::Null,
+                "status": "disabled",
+                "auth": {"status": "unknown"},
+                "checkedAt": started_at,
+                "message": reason,
+                "availability": "unavailable",
+                "unavailableReason": reason,
+                "models": [],
+                "slashCommands": [],
+                "skills": [],
+            });
+            if let Some(color) = entry.get("accentColor") {
+                row["accentColor"] = color.clone();
+            }
+            providers.push(row);
             continue;
         };
         let config = &entry["config"];
@@ -224,6 +260,36 @@ pub(crate) fn list_with(
             row["installed"] = installed.into();
             row["message"] = json!(message);
         }
+        if driver == "claudeAgent" {
+            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
+            row["setup"] = json!({
+                "canAuthenticate": true,
+                "canInstall": matches!(binary, "" | "claude"),
+            });
+        }
+        if driver == "codex" {
+            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
+            row["setup"] = json!({
+                "canAuthenticate": true,
+                "canInstall": matches!(binary, "" | "codex"),
+            });
+            if enabled && denied.is_none() {
+                row["slashCommands"] = json!([
+                    {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
+                    {"name": "goal", "description": "Set a goal Codex keeps working toward until it is done", "input": {"hint": "Objective, or pause, resume, clear"}},
+                    {"name": "feedback", "description": "Send this thread and Codex logs to OpenAI", "input": {"hint": "Describe the issue (optional)"}},
+                ]);
+            }
+        }
+        if driver == "antigravity" {
+            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
+            let supported = matches!(std::env::consts::OS, "macos" | "linux" | "windows")
+                && matches!(std::env::consts::ARCH, "x86_64" | "aarch64");
+            row["setup"] = json!({
+                "canAuthenticate": true,
+                "canInstall": supported && binary.is_empty(),
+            });
+        }
         if driver == "muse" && enabled && denied.is_none() {
             row["slashCommands"] = json!([{"name": "compact", "description": "Summarize the conversation and reduce context usage"}]);
         }
@@ -248,6 +314,18 @@ pub(crate) fn list_with(
             row["versionAdvisory"] = json!({"status":"unknown","currentVersion":null,"latestVersion":null,"updateCommand":null,"canUpdate":false,"canInstallVersion":false,"checkedAt":started_at,"message":null});
         }
         let mut row = overlay(id, row);
+        if driver == "claudeAgent"
+            && enabled
+            && row["message"]
+                .as_str()
+                .is_none_or(|m| !m.ends_with("has not been checked in this session yet."))
+        {
+            let can_install = matches!(
+                config["binaryPath"].as_str().unwrap_or("").trim(),
+                "" | "claude"
+            );
+            row["setup"] = json!({"canAuthenticate": true, "canInstall": can_install});
+        }
         if options["workspaceSnapshotsOnDemand"] == true {
             // `withoutWorkspaceSnapshots`: on-demand clients fetch a folder's snapshot.
             if let Some(object) = row.as_object_mut() {
@@ -257,8 +335,23 @@ pub(crate) fn list_with(
             row["workspaceSnapshots"] = json!([]);
         }
         if driver == "opencode" && row.get("usageLimits").is_none() {
-            row["usageLimits"] =
-                json!({"checkedAt":started_at,"windows":[],"unavailable":{"reason":"unsupported"}});
+            let usage_access = entry["usageAccess"] == "allowed";
+            row["usageLimits"] = if usage_access {
+                json!({"checkedAt":started_at,"windows":[],"unavailable":{"reason":"unsupported"}})
+            } else {
+                json!({"checkedAt":started_at,"windows":[],"needsUsageAccess":true})
+            };
+        }
+        if driver == "antigravity"
+            && row["auth"]["status"] == "authenticated"
+            && row.get("usageLimits").is_none()
+        {
+            let usage_access = entry["usageAccess"] == "allowed";
+            row["usageLimits"] = if usage_access {
+                json!({"checkedAt":started_at,"windows":[],"unavailable":{"reason":"unsupported"}})
+            } else {
+                json!({"checkedAt":started_at,"windows":[],"needsUsageAccess":true})
+            };
         }
         if options["workspaceSnapshotsOnDemand"] == true
             && options["providerCatalogsOnDemand"] == true

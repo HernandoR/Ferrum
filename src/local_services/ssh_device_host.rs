@@ -652,6 +652,10 @@ pub(super) async fn open_tunnel(
         [
             "-o",
             "ExitOnForwardFailure=yes",
+            // A user's config could clear the -L forwards, which ssh would then never bind
+            // while still running the command that prints the marker.
+            "-o",
+            "ClearAllForwardings=no",
             // Multiplexed clients exit after handing forwards to the master; own this connection.
             "-o",
             "ControlMaster=no",
@@ -679,20 +683,22 @@ pub(super) async fn open_tunnel(
     args.push(config.target.clone());
     // The server holds the only write end of this stdin, so when it exits for any reason the
     // remote `cat` sees EOF and ssh exits once its forwarded connections close.
+    const FORWARDS_HELD: &str = "t3-device-forwards-held";
     args.extend([
         "sh".into(),
         "-c".into(),
-        quote_remote_arg("exec cat >/dev/null"),
+        quote_remote_arg(&format!("echo {FORWARDS_HELD}; exec cat >/dev/null")),
     ]);
     let mut child = crate::login_shell::tokio_command("ssh")
         .args(&args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| host_error("forwarding ports", error.to_string()))?;
     let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
     let stderr = Arc::new(std::sync::Mutex::new(String::new()));
     if let Some(mut pipe) = child.stderr.take() {
         let stderr = stderr.clone();
@@ -717,6 +723,34 @@ pub(super) async fn open_tunnel(
         _stdin: stdin,
         stderr,
     };
+    let held = match stdout {
+        Some(pipe) => {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            tokio::time::timeout(Duration::from_secs(15), async move {
+                let mut lines = BufReader::new(pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim_end_matches('\r') == FORWARDS_HELD {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
+        }
+        None => false,
+    };
+    if !held {
+        let tail = tunnel.stderr.lock().unwrap().clone();
+        return Err(host_error(
+            "forwarding ports",
+            if tail.is_empty() {
+                "SSH did not confirm its forwarded ports.".to_owned()
+            } else {
+                tail
+            },
+        ));
+    }
     let mut endpoints = vec![(format!("http://127.0.0.1:{hub_port}"), "/readyz")];
     if started.daemon_port.is_some() && started.token.is_some() && started.entry_path.is_some() {
         endpoints.push((format!("http://127.0.0.1:{daemon_port}"), "/health"));

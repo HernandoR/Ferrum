@@ -81,6 +81,26 @@ pub(super) async fn handle<S: McpHost>(
     let sid = h.get("mcp-session-id").and_then(|v| v.to_str().ok());
     if let Some(sid) = sid {
         if !s.oauth().session_held(sid, token) {
+            if method == Method::POST {
+                let id = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32600,
+                            "message": "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session"
+                        }
+                    })
+                    .to_string(),
+                )
+                    .into_response();
+            }
             return StatusCode::NOT_FOUND.into_response();
         }
         if method == Method::DELETE {
@@ -106,7 +126,7 @@ pub(super) async fn handle<S: McpHost>(
             return rpc_error(id, -32603, "The session could not be opened.");
         };
         let mut r = body(
-            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.13"}}}),
+            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.15"}}}),
         );
         r.headers_mut()
             .insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());
@@ -121,21 +141,69 @@ pub(super) async fn handle<S: McpHost>(
     let result = match operation {
         "ping" => json!({}),
         "tools/list" => {
-            let deferred = h
-                .get("t3-tool-exposure")
+            let exposure = super::tools::ToolExposureMode::parse(
+                h.get("t3-tool-exposure").and_then(|v| v.to_str().ok()),
+            );
+            let direct_only = h
+                .get("t3-direct-tools")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v == "deferred");
-            json!({"tools":super::tools::listed(&*s, &granted, deferred, forge)})
+                .is_some_and(|v| v.trim() == "1");
+            json!({"tools":super::tools::listed(&*s, &granted, exposure, direct_only, forge)})
         }
         "tools/call" => {
-            let name = req["params"]["name"].as_str().unwrap_or("");
-            let a = &req["params"]["arguments"];
+            let exposure = super::tools::ToolExposureMode::parse(
+                h.get("t3-tool-exposure").and_then(|v| v.to_str().ok()),
+            );
+            let outer_name = req["params"]["name"].as_str().unwrap_or("");
+            let outer_args = &req["params"]["arguments"];
             let limit = h
                 .get(super::tools::MODE_LIMIT_HEADER)
                 .and_then(|v| v.to_str().ok());
             let scope = granted.thread.clone();
             let mut caller = super::tools::Caller::new(granted, limit);
             caller.origin = Some(issuer.clone());
+            caller.tool_exposure = exposure;
+            let (via_proxy, name, proxy_args_owned);
+            let a: &Value = if outer_name == "tool_call" {
+                via_proxy = true;
+                if caller.granted.thread.is_none() {
+                    return rpc_error(id, -32602, "tool_call requires an active T3 thread session.");
+                }
+                let inner_name = outer_args
+                    .as_object()
+                    .and_then(|obj| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if inner_name.is_empty() {
+                    return rpc_error(id, -32602, "name is required.");
+                }
+                if matches!(inner_name, "tool_call" | "tool_search") {
+                    return rpc_error(
+                        id,
+                        -32602,
+                        &format!("Cannot invoke '{inner_name}' via tool_call."),
+                    );
+                }
+                let raw_args = outer_args.as_object().and_then(|obj| obj.get("arguments"));
+                match raw_args {
+                    None => {
+                        proxy_args_owned = json!({});
+                    }
+                    Some(Value::Object(_)) => {
+                        proxy_args_owned = raw_args.unwrap().clone();
+                    }
+                    Some(_) => {
+                        return rpc_error(id, -32602, "arguments must be a JSON object.");
+                    }
+                }
+                name = inner_name;
+                &proxy_args_owned
+            } else {
+                via_proxy = false;
+                name = outer_name;
+                outer_args
+            };
             if let Some(scope) = &scope {
                 caller.thread =
                     super::on_this_thread(super::tools::thread_caller(&*s, scope)).await;
@@ -153,7 +221,7 @@ pub(super) async fn handle<S: McpHost>(
                         unreachable!()
                     };
                     return body(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":json!({"_tag":"OrchestratorMcpFailure","code":code,"message":msg}).to_string()}],"isError":true}}),
+                        json!({"jsonrpc":"2.0","id":id,"result":{"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":json!({"_tag":"OrchestratorMcpFailure","code":code,"message":msg}).to_string()}],"isError":true}}),
                     );
                 }
             }
@@ -168,9 +236,10 @@ pub(super) async fn handle<S: McpHost>(
                 Ok(None) => super::on_this_thread(super::tools::call(&s, &caller, name, a)).await,
             };
             match outcome {
-                // A search that loaded tools changes this session's tool list.
+                // A search that loaded tools changes this session's tool list (dynamic `deferred` mode only).
                 Ok(v)
                     if name == "tool_search"
+                        && exposure != super::tools::ToolExposureMode::DeferredProxy
                         && v["tools"].as_array().is_some_and(|t| !t.is_empty()) =>
                 {
                     let result = json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false});
@@ -186,22 +255,50 @@ pub(super) async fn handle<S: McpHost>(
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
                 }
+                Err(super::tools::Refusal::Rpc(-32602, message)) if via_proxy => {
+                    if let Some(schema) =
+                        super::tools::enabled_input_schema(&*s, &caller.granted, forge, name)
+                    {
+                        json!({
+                            "content": [{"type": "text", "text": format!("{message}\nExpected inputSchema: {schema}")}],
+                            "isError": true
+                        })
+                    } else {
+                        return rpc_error(id, -32602, &message);
+                    }
+                }
                 Err(super::tools::Refusal::Rpc(code, message)) => {
                     return rpc_error(id, code, &message)
                 }
                 Err(super::tools::Refusal::Text(message)) => {
                     json!({"content":[{"type":"text","text":message}],"isError":true})
                 }
-                Err(super::tools::Refusal::Failure(_, msg)) if super::tools::text_errors(name) => {
-                    json!({"content":[{"type":"text","text":msg}],"isError":true})
+                Err(super::tools::Refusal::Tagged(tag, message)) => {
+                    #[cfg(feature = "native")]
+                    if tag != "cancelled" {
+                        if let Some(scope) = &caller.granted.thread {
+                            crate::feedback::note_tool_failure(&scope.thread_id, name, tag);
+                        }
+                    }
+                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":message}],"isError":true})
                 }
                 Err(super::tools::Refusal::Failure(code, msg)) => {
-                    let tag = if matches!(name, "t3_worktree_handoff" | "t3_worktree_status") {
-                        "WorktreeMcpFailure"
+                    #[cfg(feature = "native")]
+                    if code != "cancelled" {
+                        if let Some(scope) = &caller.granted.thread {
+                            crate::feedback::note_tool_failure(&scope.thread_id, name, code);
+                        }
+                    }
+                    if super::tools::text_errors(name) {
+                        json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":msg}],"isError":true})
                     } else {
-                        "OrchestratorMcpFailure"
-                    };
-                    json!({"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
+                        let tag = if matches!(name, "t3_worktree_handoff" | "t3_worktree_status") {
+                            "WorktreeMcpFailure"
+                        } else {
+                            "OrchestratorMcpFailure"
+                        };
+                        json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
+                    }
                 }
             }
         }

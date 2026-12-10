@@ -247,28 +247,6 @@ fn model_family(slug: &str) -> &str {
         .unwrap_or(slug)
 }
 
-/// `formatCodexModelName`.
-fn format_name(name: &str) -> String {
-    let mut out = String::new();
-    let rest = if name.len() >= 3 && name[..3].eq_ignore_ascii_case("gpt") {
-        out.push_str("GPT");
-        &name[3..]
-    } else {
-        name
-    };
-    let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '-' {
-            if let Some(next) = chars.peek().copied().filter(char::is_ascii_lowercase) {
-                out.push(next.to_ascii_uppercase());
-                chars.next();
-            }
-        }
-    }
-    out
-}
-
 /// `mapCodexModelCapabilities`.
 fn model_capabilities(model: &Value) -> Value {
     let slug = model["model"].as_str().unwrap_or("");
@@ -401,7 +379,7 @@ fn parse_models(response: &Value) -> Vec<Value> {
         .into_iter()
         .flatten()
         .map(|model| {
-            let mut row = json!({"slug": model["model"], "name": format_name(model["displayName"].as_str().unwrap_or("")),
+            let mut row = json!({"slug": model["model"], "name": model["displayName"].as_str().unwrap_or(""),
                 "isCustom": false});
             if model["isDefault"] == true {
                 row["isDefault"] = json!(true);
@@ -1184,6 +1162,16 @@ impl SkillsHelper {
     }
 }
 
+fn default_slash_commands() -> Vec<Value> {
+    vec![
+        compact_slash_command(),
+        json!({"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
+               "input": {"hint": "Objective, or pause, resume, clear"}}),
+        json!({"name": "feedback", "description": "Send this thread and Codex logs to OpenAI",
+               "input": {"hint": "Describe the issue (optional)"}}),
+    ]
+}
+
 pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) -> Draft {
     let Launch {
         env,
@@ -1210,6 +1198,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
         checked_at: checked_at.clone(),
         message: Some(message),
         models: empty_models.clone(),
+        slash_commands: default_slash_commands(),
         ..Default::default()
     };
     let snapshot = match result {
@@ -1273,6 +1262,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
         _ if account.is_null() => None,
         Some("apiKey") => Some("OpenAI API Key"),
         Some("amazonBedrock") => Some("Amazon Bedrock"),
+        Some("gcp") => Some("Google Cloud Vertex AI"),
         Some("chatgpt") => {
             let usage = if usage_plan == Some("unknown") {
                 None
@@ -1310,10 +1300,10 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
     } else if snapshot.account["requiresOpenaiAuth"] == true {
         let message = match &home {
             Some(home) => format!(
-                "Codex CLI is not authenticated. Run `codex login` with CODEX_HOME set to {} and try again.",
+                "Codex CLI is not signed in. Sign in from Codex's provider settings, or run `codex login` with CODEX_HOME set to {}.",
                 json!(home)
             ),
-            None => "Codex CLI is not authenticated. Run `codex login` and try again.".into(),
+            None => "Codex CLI is not signed in. Sign in from Codex's provider settings, or run `codex login`.".into(),
         };
         ("error", json!({"status": "unauthenticated"}), Some(message))
     } else {
@@ -1363,13 +1353,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
         checked_at: checked_at.clone(),
         message,
         models,
-        slash_commands: vec![
-            compact_slash_command(),
-            json!({"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
-                   "input": {"hint": "Objective, or pause, resume, clear"}}),
-            json!({"name": "feedback", "description": "Send this thread and Codex logs to OpenAI",
-                   "input": {"hint": "Describe the issue (optional)"}}),
-        ],
+        slash_commands: default_slash_commands(),
         skills: snapshot.skills,
         usage_limits: Some(usage),
         ..Default::default()
@@ -1490,8 +1474,10 @@ mod tests {
 
     #[test]
     fn model_names_follow_the_reference() {
-        assert_eq!(format_name("gpt-6-astra"), "GPT-6-Astra");
-        assert_eq!(format_name("o4-mini"), "o4-Mini");
+        let parsed = parse_models(
+            &json!({"data": [{"model": "gpt-6-astra", "displayName": "gpt-6-astra", "supportedReasoningEfforts": []}]}),
+        );
+        assert_eq!(parsed[0]["name"], "gpt-6-astra");
     }
 
     #[test]

@@ -494,7 +494,7 @@ async fn read_usage(config: &Value, env: &ProcessEnv, api_key: &str) -> Value {
                 return Some(unavailable_usage(
                     &checked_at,
                     "unsupported",
-                    Some("Cursor usage for an API key requires the default Cursor endpoint."),
+                    Some("Grok Build usage for an API key requires the default Cursor endpoint."),
                 ));
             }
             token = Some(exchange_api_key(api_key).await?);
@@ -527,7 +527,7 @@ async fn read_usage(config: &Value, env: &ProcessEnv, api_key: &str) -> Value {
             unavailable_usage(
                 &checked_at,
                 "probeFailed",
-                Some("Cursor could not read usage limits."),
+                Some("Grok Build could not read usage limits."),
             )
         })
 }
@@ -579,7 +579,7 @@ pub(super) async fn check(
     let Some(api_key) = read_api_key(env, secrets, state_dir, instance_id) else {
         return failed(
             "unauthenticated",
-            "Sign in with Cursor or add CURSOR_API_KEY in provider settings.".into(),
+            "Sign in with Grok Build or add CURSOR_API_KEY in provider settings.".into(),
         );
     };
     let base = std::env::var("CURSOR_BACKEND_URL").unwrap_or_else(|_| DEFAULT_BACKEND_URL.into());
@@ -603,15 +603,15 @@ pub(super) async fn check(
         Ok(Err(error)) => {
             let message = if error.authentication_failure {
                 if browser {
-                    "Cursor sign-in expired or was rejected. Sign in again in provider settings."
+                    "Grok Build sign-in expired or was rejected. Sign in again in provider settings."
                 } else {
                     "Cursor SDK authentication failed. Check CURSOR_API_KEY."
                 }
             } else if error.plan_required() {
                 if browser {
-                    "Cursor needs a paid plan to run in T3 Code. Upgrade this account or sign in with a different one."
+                    "Grok Build needs a paid plan to run in T3 Code. Upgrade this account or sign in with a different one."
                 } else {
-                    "Cursor needs a paid plan to run in T3 Code. Upgrade the account that owns CURSOR_API_KEY or use a key from a paid account."
+                    "Grok Build needs a paid plan to run in T3 Code. Upgrade the account that owns CURSOR_API_KEY or use a key from a paid account."
                 }
             } else {
                 "Cursor SDK catalog request failed. Check server logs for details."
@@ -639,11 +639,11 @@ pub(super) async fn check(
         .map(str::trim)
         .filter(|n| !n.is_empty());
     let label = if browser {
-        "Cursor account".to_owned()
+        "Grok Build account".to_owned()
     } else {
         match key_name {
-            Some(name) => format!("Cursor API key ({name})"),
-            None => "Cursor API key".to_owned(),
+            Some(name) => format!("Grok Build API key ({name})"),
+            None => "Grok Build API key".to_owned(),
         }
     };
     let mut auth = json!({"status": "authenticated", "type": if browser { "browser" } else { "api-key" },

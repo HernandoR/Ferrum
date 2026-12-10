@@ -1036,9 +1036,21 @@ async fn reconcile_inner(
     if http2 {
         command.args(["--protocol", "http2"]);
     }
+    let has_post_quantum = std::env::var("TUNNEL_POST_QUANTUM")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || inner
+            .options
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "TUNNEL_POST_QUANTUM" && !v.to_string_lossy().trim().is_empty());
     command
         .arg("run")
-        .envs(inner.options.extra_env.iter().cloned())
+        .envs(inner.options.extra_env.iter().cloned());
+    if !has_post_quantum {
+        command.env("TUNNEL_POST_QUANTUM", "true");
+    }
+    command
         .env("TUNNEL_TOKEN", &config.connector_token)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

@@ -52,7 +52,9 @@ impl RelayService {
         if exp <= now {
             return Err(PublishError::Expired);
         }
-        let public = DecodingKey::from_ed_pem(key.as_bytes()).map_err(|_| PublishError::Invalid)?;
+        let normalized_key = key.replace("\\n", "\n");
+        let public = DecodingKey::from_ed_pem(normalized_key.trim().as_bytes())
+            .map_err(|_| PublishError::Invalid)?;
         let claims = verified(
             proof,
             &public,

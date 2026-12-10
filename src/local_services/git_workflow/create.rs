@@ -265,7 +265,7 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
             .to_owned();
     }
     if let Some(pr) = forge.find(&head, &source).await? {
-        return Ok(json!({"url":pr["url"],"created":false}));
+        return Ok(json!({"url":pr["url"],"headBranch":head,"created":false}));
     }
     let resolved = forge.base(&branch, upstream.as_deref(), cross).await;
     forge
@@ -282,5 +282,7 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
         .ok()
         .flatten()
         .unwrap_or_default();
-    Ok(json!({"url":listed["url"],"created":true,"draftOnCreate":forge.gh.is_some()}))
+    Ok(
+        json!({"url":listed["url"],"headBranch":head,"created":true,"draftOnCreate":forge.gh.is_some()}),
+    )
 }

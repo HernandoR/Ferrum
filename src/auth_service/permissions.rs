@@ -111,13 +111,22 @@ pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
         "/api/connect/link-state" | "/api/connect/reachability" => vec!["relay:read"],
         "/api/connect/link-proof" | "/api/connect/relay-config" => vec!["relay:configure"],
         p if p.starts_with("/api/connect/") => vec!["relay:write"],
-        "/api/voice/models/link" => vec![SETTINGS, FILES],
+        "/api/voice/models/link" | "/api/voice/synthesis/local/models/link" => {
+            vec![SETTINGS, FILES]
+        }
         "/api/voice/models/download"
         | "/api/voice/models/select"
         | "/api/voice/models/cancel"
         | "/api/voice/models/remove"
+        | "/api/voice/models/unload"
         | "/api/voice/acceleration"
-        | "/api/voice/model-unload-timeout" => vec![SETTINGS],
+        | "/api/voice/model-unload-timeout"
+        | "/api/voice/synthesis/local/models/download"
+        | "/api/voice/synthesis/local/models/cancel"
+        | "/api/voice/synthesis/local/models/remove"
+        | "/api/voice/cloud/openrouter/sign-in"
+        | "/api/voice/cloud/openrouter/sign-in/code"
+        | "/api/voice/cloud/openrouter/sign-in/status" => vec![SETTINGS],
         p if p.starts_with("/api/voice/cloud/") && p.ends_with("/key") => vec![SETTINGS],
         p if p.starts_with("/api/voice/") => vec![OPERATE],
         "/api/pull-requests/diff" => vec![READ],

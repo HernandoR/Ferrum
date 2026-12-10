@@ -1,6 +1,9 @@
-pub(crate) use crate::rpc_protocol::SOCKET_FRAME_PARTS_QUERY_PARAM;
 use crate::rpc_protocol::{
     js_template_string, request_key, split_socket_frame, Reply, SOCKET_FRAME_PART_BYTES,
+};
+pub(crate) use crate::rpc_protocol::{
+    parse_socket_ack_window, MAX_SOCKET_ACK_WINDOW, SOCKET_ACK_WINDOW_QUERY_PARAM,
+    SOCKET_FRAME_PARTS_QUERY_PARAM,
 };
 use crate::runtime::Runtime;
 use crate::subscription::{scheduled_public_task, thread_projection_error};
@@ -102,6 +105,7 @@ struct PendingCall {
     interrupt: oneshot::Sender<()>,
     window: Arc<Semaphore>,
     capacity: usize,
+    ack_credit: usize,
 }
 
 pub async fn session(
@@ -110,7 +114,9 @@ pub async fn session(
     principal: crate::auth_service::Session,
     references: bool,
     frame_parts: bool,
+    ack_window: usize,
 ) {
+    let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
     state.auth.socket_presence(&principal.id, true);
     let invalidated = state.auth.invalidated(&principal);
@@ -140,8 +146,13 @@ pub async fn session(
                 match request["_tag"].as_str() {
                     Some("Ping") => json!({"_tag":"Pong"}),
                     Some("Ack") => {
-                        if let Some(call) = request_key(&request["requestId"]).and_then(|key|pending.get(&key)) {
-                            if call.window.available_permits() < call.capacity { call.window.add_permits(1); }
+                        if let Some(call) = request_key(&request["requestId"]).and_then(|key| pending.get(&key)) {
+                            let credit = call
+                                .ack_credit
+                                .min(call.capacity.saturating_sub(call.window.available_permits()));
+                            if credit > 0 {
+                                call.window.add_permits(credit);
+                            }
                         }
                         continue
                     }
@@ -161,13 +172,28 @@ pub async fn session(
                         };
                         if pending.contains_key(&key) { continue; }
                         let method = request["tag"].as_str().unwrap_or("undefined").to_owned();
-                        let capacity = match method.as_str() {
-                            "terminal.observe"|"terminal.attach"|"orchestration.subscribeThread"|"peerLinks.subscribeThread"|"orchestration.subscribeShell"|"subscribeServerConfig" => 8,
-                            _ => 1,
+                        let (capacity, ack_credit) = match method.as_str() {
+                            // Byte-windowed terminal streams stay 1-for-1 on Ack.
+                            "terminal.observe" | "terminal.attach" => (8, 1),
+                            "orchestration.subscribeThread"
+                            | "peerLinks.subscribeThread"
+                            | "orchestration.subscribeShell"
+                            | "subscribeServerConfig" => (8, ack_window),
+                            // With windowed Acks negotiated, count-window every stream so batched Acks never stall.
+                            _ if ack_window > 1 => (8, ack_window),
+                            _ => (1, 1),
                         };
-                        let window=Arc::new(Semaphore::new(capacity));
+                        let window = Arc::new(Semaphore::new(capacity));
                         let (interrupt, rx) = oneshot::channel();
-                        pending.insert(key.clone(), PendingCall{interrupt,window:window.clone(),capacity});
+                        pending.insert(
+                            key.clone(),
+                            PendingCall {
+                                interrupt,
+                                window: window.clone(),
+                                capacity,
+                                ack_credit,
+                            },
+                        );
                         let state = state.clone();
                         let principal=principal.clone();
                         let chunks=chunks.clone();
@@ -347,12 +373,25 @@ async fn run_call(
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
     }
+    if let Some(reply) = crate::mcp_gateway::dispatch_rpc(state, method, params).await {
+        return reply;
+    }
     let send = |values| async {
         if let Ok(permit) = window.acquire().await {
             permit.forget();
             let _ = chunks.send((id.clone(), values)).await;
         }
     };
+    if method == "subscribeHtmlPreviewTheme" {
+        let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
+        {
+            Ok(parsed) => parsed,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let _guard = state.preview_themes.watch(thread_id, theme);
+        send(json!([true])).await;
+        return std::future::pending().await;
+    }
     if method == "peerLinks.names" {
         return match state.peer_links.names() {
             Ok(links) => Reply::Success(json!({"links": links.into_iter()
@@ -410,7 +449,73 @@ async fn run_call(
     ) {
         let stream = method.ends_with("Stream");
         let worker_state = state.clone();
-        let input = params.clone();
+        let mut input = params.clone();
+        if input.get("skills").is_none() {
+            let thread_id = input["threadId"].as_str().unwrap_or_default();
+            let (cwd, thread_instance) = {
+                let store = state.store.read().await;
+                match store.threads.get(thread_id) {
+                    Some(thread) => {
+                        let cwd = thread.row["worktreePath"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                store
+                                    .project_rows
+                                    .get(&thread.project_id)
+                                    .and_then(|p| p["workspaceRoot"].as_str())
+                                    .map(str::to_owned)
+                            });
+                        let instance = thread.row["modelSelection"]["instanceId"]
+                            .as_str()
+                            .or_else(|| thread.row["providerInstanceId"].as_str())
+                            .map(str::to_owned);
+                        (cwd, instance)
+                    }
+                    None => (None, None),
+                }
+            };
+            let target_instance = input["providerInstanceId"]
+                .as_str()
+                .map(str::to_owned)
+                .or(thread_instance);
+            if let Some(target_instance) = target_instance {
+                if let Ok(settings) = state.settings.client(false) {
+                    let providers =
+                        crate::server_config::providers::list(state, &settings, &json!({}));
+                    if let Some(provider) = providers
+                        .as_array()
+                        .and_then(|list| list.iter().find(|p| p["instanceId"] == target_instance))
+                    {
+                        let workspace_skills = cwd.as_deref().and_then(|cwd| {
+                            provider["workspaceSnapshots"]
+                                .as_array()
+                                .and_then(|snaps| snaps.iter().find(|s| s["cwd"] == cwd))
+                                .and_then(|s| s["skills"].as_array())
+                        });
+                        let raw_skills = workspace_skills
+                            .or_else(|| provider["skills"].as_array())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let skills: Vec<Value> = raw_skills
+                            .iter()
+                            .take(1_000)
+                            .filter_map(|skill| {
+                                let name: String =
+                                    skill["name"].as_str()?.chars().take(200).collect();
+                                let mut entry = json!({"name": name});
+                                if let Some(display) = skill["displayName"].as_str() {
+                                    let display: String = display.chars().take(200).collect();
+                                    entry["displayName"] = json!(display);
+                                }
+                                Some(entry)
+                            })
+                            .collect();
+                        input["skills"] = Value::Array(skills);
+                    }
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let job = tokio::task::spawn_blocking(move || {
             crate::thread_search::find_thread(
@@ -575,9 +680,37 @@ async fn run_call(
     if method == "git.runStackedAction" {
         let (tx, mut events) = mpsc::channel(1);
         let mut tools = state.workspace_settings(method).await.git;
+        let project_id = {
+            let store = state.store.read().await;
+            params["threadId"]
+                .as_str()
+                .and_then(|id| store.threads.get(id))
+                .map(|thread| thread.project_id.clone())
+                .or_else(|| {
+                    params["projectId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    let cwd = params["cwd"].as_str().filter(|c| !c.is_empty())?;
+                    store
+                        .projects
+                        .values()
+                        .find(|project| {
+                            project.path == cwd
+                                && store
+                                    .project_rows
+                                    .get(&project.id)
+                                    .is_none_or(|row| row["deletedAt"].is_null())
+                        })
+                        .map(|project| project.id.clone())
+                })
+                .unwrap_or_default()
+        };
         tools.generator = Some(crate::title_generation::git_text::generator(
             state,
-            params["projectId"].as_str().unwrap_or_default(),
+            &project_id,
         ));
         let workflow = state.workspace.stacked_action(params, &tools, tx);
         let forward = async {
@@ -863,6 +996,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Failure(
             json!({"_tag":"Fail","error":{"_tag":"OrchestrationDispatchCommandError","message":"Thread promotion is unavailable."}}),
         );
+    }
+    if method == "threads.moveWorkspace" {
+        return crate::thread_handoff::move_workspace(state, params).await;
+    }
+    if method == "threadHandoff.options" {
+        return crate::thread_handoff::options(state, params).await;
+    }
+    if method == "threadHandoff.start" {
+        return crate::thread_handoff::start(state, params).await;
+    }
+    if method == "threadHandoff.cancel" {
+        return crate::thread_handoff::cancel(state, params).await;
+    }
+    if method == "threadHandoff.adopt" {
+        return crate::thread_handoff::adopt(state, params).await;
     }
     if method == "agentSessions.import" {
         let id = params["projectId"].as_str().unwrap_or_default();
@@ -1225,16 +1373,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         && params.get("instanceId").is_some()
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             return Reply::Failure(
                 json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"consume-reset-credit","detail":"Provider instance not found."}}),
@@ -1271,16 +1424,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         )
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             let operation = match method {
                 "provider.auth.start" => "start",
@@ -1300,7 +1458,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 _ => "unknown",
             };
             let detail = if method.starts_with("provider.install.") {
-                "Managed installation is not available for this provider instance."
+                "Installation is not available for this provider instance."
             } else {
                 "This provider instance is no longer available."
             };
@@ -1332,7 +1490,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     "install"
                 };
                 return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Managed installation is not available for this provider instance."}}),
+                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Installation is not available for this provider instance."}}),
                 );
             }
             if driver == "codex" {

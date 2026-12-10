@@ -360,7 +360,16 @@ fn ranked<'a>(subjects: &'a [Subject], q: &Query) -> Vec<&'a Subject> {
 
 const COLUMNS: &str = "t.thread_id,t.payload_json,p.title,{LAST_USER},t.project_id";
 const VISIBLE: &str = "t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL
-        AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent' AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1";
+        AND (
+          json_valid(t.payload_json) IS NOT 1
+          OR (
+            json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
+            AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1
+            AND json_extract(t.payload_json,'$.lineage.workflowStep') IS NOT 1
+            AND json_type(t.payload_json,'$.delegatedFrom') IS NOT 'object'
+            AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+          )
+        )";
 
 pub(super) fn threads(
     db: &Connection,

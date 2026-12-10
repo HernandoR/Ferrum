@@ -232,7 +232,7 @@ def main():
             ("issues.update",{**ref,"labels":["missing"]},False),("issues.update",{**ref,"assignees":["a","b"]},False),
             *[("issues.detail",{**ref,"key":f"ENG-{n}"},False) for n in range(94,100)],("issues.detail",{**ref,"key":"bad"},False),
             ("issues.detail",ref,True),("issueTrackers.connect",{"tracker":"linear","token":None},True),
-            ("issues.detail",ref,False),
+            ("issues.detail",{**ref,"refresh":True},False),
         ]
         failures=0
         accounts=[None,None]

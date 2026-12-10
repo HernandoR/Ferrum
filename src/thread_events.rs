@@ -130,6 +130,8 @@ fn thread_event(before: &Value, after: &Value) -> &'static str {
         "thread.issue-synced"
     } else if changed("tags") {
         "thread.tags-updated"
+    } else if changed("toolOverrides") {
+        "thread.tool-overrides-updated"
     } else if changed("runtimeMode") {
         "thread.runtime-mode-updated"
     } else if changed("interactionMode") {
