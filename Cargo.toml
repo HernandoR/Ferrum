@@ -65,7 +65,7 @@ hmac = "0.12"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 getrandom = "0.2"
-rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+rusqlite = { version = "0.38", features = ["bundled", "backup"], optional = true }
 rand = "0.8"
 regex = "1"
 tempfile = "3"

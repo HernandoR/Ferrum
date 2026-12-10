@@ -164,7 +164,7 @@ A run can be continued only if it has all of these:
 
 ## 2. Decisions
 
-### 2.1 Rust never migrates, and refuses what it does not support
+### 2.1 Rust does not migrate on its own, and refuses what it does not support
 
 `src/statev2.rs` opens the database at start-up, before anything else reads state.
 
@@ -181,7 +181,7 @@ A run can be continued only if it has all of these:
 
 | Ledger | What Rust tells the user |
 |---|---|
-| Older than the pinned reference's head | Start a reference that migrates it to that head or later once. |
+| Older than the pinned reference's head | Start a reference that migrates it to that head or later once. When the ledger is one Rust can migrate (2.1.1), it also names `--migrate-database`. |
 | Newer than the last later migration, or unknown ids | Use the newer server. |
 | Same ids, different names, or a missing id | Start the build that wrote the database. |
 
@@ -201,6 +201,53 @@ A run can be continued only if it has all of these:
 - The database is built in `.statev2-create-<pid>-XXXXXX/` beside the target, then
   hard-linked into place. So a crash never leaves a partial database, and an existing
   database is never replaced.
+
+#### 2.1.1 Migrating an older home (Not3 fork addition)
+
+Not3 Code shipped Ferrum pinned at migration 119 (T3 Code v0.1.13) and accepting 120 and 121, so
+its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference refuses them
+(the table above). The fork can migrate them in place instead, keeping their history:
+
+- **Only when asked.** `--migrate-database` (or `T3CODE_MIGRATE_DATABASE=1`) turns it on. Without
+  it Rust behaves as above, so the reference, the parity checks and any other embedder see no
+  change. The Not3 shell passes it, after its own pre-flight: no other server owns the home, the
+  ledger is one Ferrum migrates, and the shell has copied the database.
+- **Which ledgers.** Exactly the pinned reference's first migrations, ids and names, ending at
+  119 (`OLDEST_MIGRATABLE` in `src/statev2/migrate.rs`) or later and below its head. A gap, an
+  unknown id, another name, or a head below 119 is refused as above, unchanged.
+- **Backup first.** Before the first write Rust copies the database beside it, as
+  `statev2-before-migration-<from>-to-<to>-<UTC time>.sqlite`, with SQLite's backup API: page
+  for page, so the message search index still matches the rowids it is keyed by. A caller that
+  has copied the database already names its copy with `--database-backup <path>`
+  (`T3CODE_DATABASE_BACKUP`); Rust checks that it exists and takes none of its own. If the copy
+  fails, nothing is migrated.
+- **The reference's migrations, ported.** `src/statev2/migrate.rs` holds each migration after
+  119: the same statements, in the same order, recorded under the same id and name. Two carry
+  data logic:
+  - 130 (`CleanMessageSearchIndex`) replaces the five message search triggers with the ones the
+    pinned schema holds, then empties the search index and refills it with the include
+    trigger's statement over every thread (`rebuildMessageSearch`).
+  - 133 (`StripStoredToolOutputImageBytes`) runs `stripUnservedToolOutputImageBytes`
+    (`src/tool_output_images.rs`) on each `dynamic_tool` turn item and `turn-item.updated` event
+    that mentions an image, and rewrites the ones it changed as `JSON.stringify` writes them
+    (`src/wire_json.rs`). A payload `serde_json` cannot read as `JSON.parse` does (a lone
+    surrogate escape, or nesting deeper than 128) keeps its bytes, with a warning.
+- **One transaction per migration**, `BEGIN IMMEDIATE`, as the reference's `runMigrations`. A
+  failure rolls back that migration only, and the error names it, the level the database is at,
+  and the backup. The next start continues from there. A transaction that finds another head than
+  the one before it stops the run.
+- **Proof.** `tests/fixtures/statev2_migration` holds a home at 119 as T3 Code v0.1.13 creates it
+  (`schema_119.sql`) with rows each migration reads or changes (`seed.sql`), and `expected.json`:
+  what the pinned reference's own migrator leaves when it migrates that home from 119, 120 and 121
+  (`scripts/update_statev2_migration_fixture.py`, checked in CI with `--check`). The tests migrate
+  the same home from each start and compare every schema object, in order, and every row,
+  including the search index's tables. A unit test fails when the pinned reference records a
+  migration the port lacks: port it, or such homes are refused again.
+
+After v0.1.13 upstream T3 Code changed `DEFERRED_COMMAND_MESSAGE_CONDITION`, which migrations 100
+and 107 build `orchestration_v2_projection_messages_deferred_command_idx` from. A v0.1.13 home
+keeps its older index after migrating, on the reference as here, so a migrated home's schema is
+not quite a fresh one's. That is why the tests compare with `expected.json`, not the fresh schema.
 
 **Only `state.sqlite`, and no `statev2.sqlite`:** Rust refuses to start. Creating
 `statev2.sqlite` would stop the reference from ever importing that home's V1 threads.

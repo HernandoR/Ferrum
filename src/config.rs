@@ -129,6 +129,10 @@ pub struct RuntimeConfig {
     pub dev_allowed_origins: Vec<String>,
     /// Built web client to serve at `/` (the reference's `staticDir`).
     pub static_dir: Option<PathBuf>,
+    /// Fork addition: whether start-up migrates an older `statev2.sqlite`
+    /// (`--migrate-database`, `T3CODE_MIGRATE_DATABASE`), and the copy the caller
+    /// already took (`--database-backup`, `T3CODE_DATABASE_BACKUP`).
+    pub older_database: crate::statev2::OlderDatabase,
 }
 
 fn bool_env(name: &str) -> Option<bool> {
@@ -167,7 +171,23 @@ impl RuntimeConfig {
             static_dir: env::var_os("T3CODE_STATIC_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            older_database: older_database(
+                bool_env("T3CODE_MIGRATE_DATABASE").unwrap_or(false),
+                env::var_os("T3CODE_DATABASE_BACKUP")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+            ),
         })
+    }
+}
+
+/// [`RuntimeConfig::older_database`] from the flag and the caller's backup, which means
+/// nothing without the flag.
+pub fn older_database(migrate: bool, backup: Option<PathBuf>) -> crate::statev2::OlderDatabase {
+    if migrate {
+        crate::statev2::OlderDatabase::Migrate { backup }
+    } else {
+        crate::statev2::OlderDatabase::Refuse
     }
 }
 
