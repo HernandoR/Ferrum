@@ -366,3 +366,104 @@ fn migrates_a_copy_of_a_real_home() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_copy_of_the_same_levels_is_reused_until_the_database_is_written() {
+    let home = home_at(120);
+    let path = home.path().join(FILE_NAME);
+    let conn = Connection::open(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let first = back_up(&conn, &path, 120, 133).unwrap();
+    let again = back_up(&conn, &path, 120, 133).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(backups(home.path()), vec![first.clone()]);
+    // Another level is another copy.
+    let other = back_up(&conn, &path, 121, 133).unwrap();
+    assert_ne!(other, first);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    conn.execute_batch("CREATE TABLE written_since (id INTEGER)")
+        .unwrap();
+    let fresh = back_up(&conn, &path, 120, 133).unwrap();
+    assert_ne!(fresh, first);
+    assert_eq!(backups(home.path()).len(), 3);
+}
+
+#[test]
+fn a_migration_that_fails_at_every_start_leaves_one_copy() {
+    let home = home_at(121);
+    // Migration 129 fails on this table, as in the test of a failing migration.
+    let conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    conn.execute_batch("CREATE TABLE pending_settle_scripts (thread_id TEXT)")
+        .unwrap();
+    drop(conn);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // The first start migrates 122 to 128 and stops; the next two start from 128 and find the
+    // copy they are to take is the copy of 128 once, then again.
+    open_with(home.path(), &migrate_on_open()).unwrap_err();
+    open_with(home.path(), &migrate_on_open()).unwrap_err();
+    open_with(home.path(), &migrate_on_open()).unwrap_err();
+
+    let names: Vec<String> = backups(home.path())
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].starts_with("statev2-before-migration-121-to-133-"));
+    assert!(names[1].starts_with("statev2-before-migration-128-to-133-"));
+}
+
+#[test]
+fn a_stored_tool_output_that_is_not_utf8_is_left_alone_and_does_not_stop_migration_133() {
+    let home = home_at(132);
+    let path = home.path().join(FILE_NAME);
+    let conn = Connection::open(&path).unwrap();
+    let insert = |id: &str, payload: &str| {
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+               (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+             VALUES (?1, 'thread-main', 'run-1', 50, 'dynamic_tool', 'completed', 'now',
+                     CAST(?2 AS TEXT))",
+            rusqlite::params![id, payload.as_bytes()],
+        )
+        .unwrap();
+    };
+    let mut broken = br#"{"id":"broken","type":"dynamic_tool","toolName":"Read","output":{"type":"image","data":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","note":""#.to_vec();
+    broken.extend_from_slice(&[0xff, 0xfe]);
+    broken.extend_from_slice(br#""}}"#);
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+         VALUES ('broken', 'thread-main', 'run-1', 49, 'dynamic_tool', 'completed', 'now',
+                 CAST(?1 AS TEXT))",
+        [&broken],
+    )
+    .unwrap();
+    insert(
+        "whole",
+        r#"{"id":"whole","type":"dynamic_tool","toolName":"Read","output":{"type":"image","data":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"}}"#,
+    );
+    drop(conn);
+
+    let conn = open_with(home.path(), &migrate_on_open()).unwrap();
+
+    assert_eq!(ledger(&conn), reference_migrations());
+    let left: Vec<u8> = conn
+        .query_row(
+            "SELECT CAST(payload_json AS BLOB) FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'broken'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, broken);
+    let whole: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'whole'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!whole.contains("AQEBAQEB"), "{whole}");
+}

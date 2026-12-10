@@ -296,16 +296,40 @@ fn strip_rows(tx: &Transaction<'_>, keys: &str, read: &str, write: &str) -> rusq
         .collect::<rusqlite::Result<_>>()?;
     let mut read = tx.prepare(read)?;
     let mut write = tx.prepare(write)?;
+    let mut unreadable = 0_usize;
     for key in keys {
+        // As bytes: a TEXT value that is not UTF-8 would make `get::<String>` fail, and with it
+        // this migration, at every start.
         let Some(payload) = read
-            .query_row([key], |row| row.get::<_, String>(0))
+            .query_row([key], |row| {
+                row.get_ref(0)?
+                    .as_bytes()
+                    .map(<[u8]>::to_vec)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+            })
             .optional()?
         else {
+            continue;
+        };
+        let Ok(payload) = String::from_utf8(payload) else {
+            unreadable += 1;
             continue;
         };
         if let Some(stripped) = stripped_payload(&payload) {
             write.execute(rusqlite::params![key, stripped])?;
         }
+    }
+    if unreadable > 0 {
+        tracing::warn!(
+            rows = unreadable,
+            "left stored tool outputs as they were: their text is not valid UTF-8"
+        );
     }
     Ok(())
 }
@@ -361,6 +385,10 @@ impl Backup {
 
 /// Copies the database beside it with SQLite's backup API, page for page, so the message
 /// search index still matches the rowids it is keyed by. Written under a temporary name first.
+///
+/// A copy of the same `from` and `to` already beside the database is reused when it is newer
+/// than the last write to the database and its `-wal`: a migration that fails is tried again at
+/// every connect, and each try would otherwise copy the home once more.
 pub(super) fn back_up(
     conn: &Connection,
     path: &Path,
@@ -368,6 +396,13 @@ pub(super) fn back_up(
     to: i64,
 ) -> std::io::Result<PathBuf> {
     let directory = path.parent().unwrap_or(Path::new("."));
+    if let Some(existing) = reusable_backup(directory, path, from, to) {
+        tracing::info!(
+            backup = %existing.display(),
+            "reusing the copy of the database made before an earlier attempt to migrate it"
+        );
+        return Ok(existing);
+    }
     let stamp = time::OffsetDateTime::now_utc()
         .format(time::macros::format_description!(
             "[year][month][day]T[hour][minute][second]Z"
@@ -387,6 +422,43 @@ pub(super) fn back_up(
         .map_err(std::io::Error::other)?;
     std::fs::rename(&partial, &target)?;
     Ok(target)
+}
+
+/// A WAL file with no frame is this long.
+const WAL_HEADER_BYTES: u64 = 32;
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// The newest finished copy for `from` to `to` that no write to the database is newer than. The
+/// modification time is the check because nothing cheaper persists: `PRAGMA data_version` is
+/// per connection. The `-wal` counts only when it holds frames (it is longer than its 32-byte
+/// header): opening the database creates it empty, and a migration that rolls back leaves it so.
+fn reusable_backup(directory: &Path, path: &Path, from: i64, to: i64) -> Option<PathBuf> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = Path::new(&wal);
+    let has_frames = std::fs::metadata(wal).is_ok_and(|meta| meta.len() > WAL_HEADER_BYTES);
+    let last_write = std::iter::once(modified(path))
+        .chain(has_frames.then(|| modified(wal)))
+        .flatten()
+        .max()?;
+    let prefix = format!("statev2-before-migration-{from}-to-{to}-");
+    std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|candidate| {
+            let name = candidate
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            name.starts_with(&prefix) && name.ends_with(".sqlite")
+        })
+        .filter_map(|candidate| Some((modified(&candidate)?, candidate)))
+        .filter(|(copied_at, _)| *copied_at > last_write)
+        .max()
+        .map(|(_, candidate)| candidate)
 }
 
 /// What a run did, for the log.
