@@ -68,6 +68,15 @@ struct Args {
     static_dir: Option<PathBuf>,
     #[arg(long, env = "T3_PROVIDER_COMMAND", value_delimiter = ' ')]
     provider_command: Option<Vec<String>>,
+    /// Fork addition: migrate an older `statev2.sqlite` whose ledger is exactly a
+    /// prefix of the reference's (from migration 119) to the reference's head,
+    /// after a backup. Without it such a database is refused, unchanged.
+    #[arg(long)]
+    migrate_database: bool,
+    /// With `--migrate-database`: a copy of `statev2.sqlite` the caller already
+    /// took, so this server takes none of its own.
+    #[arg(long, requires = "migrate_database")]
+    database_backup: Option<PathBuf>,
 }
 fn main() -> anyhow::Result<()> {
     // An ACP agent runs these for each session and tool call: they speak on
@@ -168,6 +177,9 @@ async fn serve(args: Args, bootstrap: Option<Bootstrap>) -> anyhow::Result<()> {
     let mut config = config::RuntimeConfig::load()?;
     if let Some(static_dir) = args.static_dir {
         config.static_dir = Some(static_dir);
+    }
+    if args.migrate_database {
+        config.older_database = config::older_database(true, args.database_backup);
     }
     config.mode = args.mode.unwrap_or_else(|| {
         if bootstrap.is_some() {

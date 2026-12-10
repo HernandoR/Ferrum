@@ -5,16 +5,21 @@
 //! This module opens the database the way the reference's
 //! `persistence/Sqlite.ts` does, and guards it:
 //!
-//! - It never migrates. A database whose migration ledger is not the pinned
-//!   reference's (`reference_schema.sql`), optionally continued by the later
-//!   migrations this server accepts ([`LATER_MIGRATIONS`]), is refused with a
-//!   message that says which server can open it, and is left untouched.
+//! - It does not migrate on its own. A database whose migration ledger is not
+//!   the pinned reference's (`reference_schema.sql`), optionally continued by
+//!   the later migrations this server accepts ([`LATER_MIGRATIONS`]), is
+//!   refused with a message that says which server can open it, and is left
+//!   untouched. Only when the caller asks ([`OlderDatabase::Migrate`], the
+//!   fork's `--migrate-database`) is an older ledger that is exactly a prefix of
+//!   the reference's, from [`migrate::OLDEST_MIGRATABLE`], brought to the
+//!   reference's head, after a backup ([`migrate`]).
 //! - A missing database is created with exactly the reference's schema at
 //!   the pinned migration head, built beside it and published only when
 //!   complete, as the reference publishes its V1 import.
 //! - A home that still has only the reference's V1 `state.sqlite` is refused:
 //!   the reference imports that file only when `statev2.sqlite` is absent, so
 //!   creating one here would hide its threads from the reference.
+pub mod migrate;
 pub mod outbox;
 pub mod read;
 pub(crate) mod scheduled_tasks;
@@ -42,10 +47,12 @@ const THREAD_PROJECTIONS: &str = "thread-projections";
 #[derive(Debug)]
 pub enum OpenError {
     /// The ledger is below the pinned reference's head: an older reference wrote it.
+    /// `migratable` when [`OlderDatabase::Migrate`] would migrate it.
     Older {
         path: PathBuf,
         recorded: i64,
         supported: i64,
+        migratable: bool,
     },
     /// The ledger records migrations this build does not know.
     Newer {
@@ -59,15 +66,31 @@ pub enum OpenError {
     UnimportedV1 { path: PathBuf },
     /// SQLite could not open or read it.
     Sqlite { path: PathBuf, source: String },
+    /// The copy taken before migrating failed; nothing was migrated.
+    BackupFailed { path: PathBuf, source: String },
+    /// A migration failed. Those before it are committed, so the ledger is at `head`.
+    MigrationFailed {
+        path: PathBuf,
+        at: String,
+        head: i64,
+        backup: PathBuf,
+        source: String,
+    },
 }
 
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpenError::Older { path, recorded, supported } => write!(
+            OpenError::Older { path, recorded, supported, migratable: true } => write!(
                 f,
                 "The T3 Code database at {} is at migration {recorded}, older than {supported}, the oldest migration this server opens. \
-                 This server never migrates the database: start a T3 Code server version that migrates it to {supported} or later once to upgrade it, then start this server again. The database was not changed.",
+                 Start this server with --migrate-database to back it up and migrate it to {supported}, or start a T3 Code server version that migrates it to {supported} or later once. The database was not changed.",
+                path.display()
+            ),
+            OpenError::Older { path, recorded, supported, migratable: false } => write!(
+                f,
+                "The T3 Code database at {} is at migration {recorded}, older than {supported}, the oldest migration this server opens. \
+                 This server does not migrate this database: start a T3 Code server version that migrates it to {supported} or later once to upgrade it, then start this server again. The database was not changed.",
                 path.display()
             ),
             OpenError::Newer { path, recorded, supported } => write!(
@@ -90,6 +113,17 @@ impl std::fmt::Display for OpenError {
             OpenError::Sqlite { path, source } => {
                 write!(f, "Could not open the T3 Code database at {}: {source}", path.display())
             }
+            OpenError::BackupFailed { path, source } => write!(
+                f,
+                "Could not back up the T3 Code database at {} before migrating it: {source}. The database was not changed.",
+                path.display()
+            ),
+            OpenError::MigrationFailed { path, at, head, backup, source } => write!(
+                f,
+                "Migrating the T3 Code database at {} failed at {at}: {source}. Each migration is its own transaction: the database is at migration {head}, and the copy taken before migrating is {}.",
+                path.display(),
+                backup.display()
+            ),
         }
     }
 }
@@ -169,6 +203,7 @@ fn check_ledger(path: &Path, recorded: &[(i64, String)]) -> Result<(), OpenError
             path: path.to_path_buf(),
             recorded: recorded_head,
             supported: oldest,
+            migratable: migrate::can_migrate(recorded, &reference_migrations()),
         });
     }
     let mismatched: Vec<String> = supported
@@ -325,10 +360,27 @@ fn iso_now() -> String {
         .unwrap_or_default()
 }
 
+/// What [`open_with`] does with a database below the pinned reference's head.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OlderDatabase {
+    /// Refuse it, unchanged.
+    #[default]
+    Refuse,
+    /// Migrate it when [`migrate`] can (fork addition, docs/shared-store.md 2.1.1). With
+    /// `backup`, the caller has already copied the database there; otherwise this server copies
+    /// it beside the database first.
+    Migrate { backup: Option<PathBuf> },
+}
+
 /// Opens `statev2.sqlite` in `state_dir` for reading and writing, creating it
 /// at the pinned reference's head when the home has none. Refuses (without
 /// writing) a database at a migration head it does not support.
 pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
+    open_with(state_dir, &OlderDatabase::Refuse)
+}
+
+/// [`open`], migrating an older database first when `older` says so.
+pub fn open_with(state_dir: &Path, older: &OlderDatabase) -> Result<Connection, OpenError> {
     let path = state_dir.join(FILE_NAME);
     if !path.exists() {
         if state_dir.join(V1_FILE_NAME).exists() {
@@ -338,11 +390,71 @@ pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
         }
         create(&path)?;
     }
-    check_ledger(&path, &recorded_migrations(&path)?)?;
-    let conn = Connection::open(&path).map_err(sqlite_error(&path))?;
+    let migrate_from = match check_ledger(&path, &recorded_migrations(&path)?) {
+        Ok(()) => None,
+        Err(OpenError::Older {
+            recorded,
+            migratable: true,
+            ..
+        }) if older != &OlderDatabase::Refuse => Some(recorded),
+        Err(error) => return Err(error),
+    };
+    let mut conn = Connection::open(&path).map_err(sqlite_error(&path))?;
     configure(&conn, false).map_err(sqlite_error(&path))?;
+    if let (Some(from), OlderDatabase::Migrate { backup }) = (migrate_from, older) {
+        migrate_older(&mut conn, &path, from, backup.as_deref())?;
+    }
     reset_statistics(&conn).map_err(sqlite_error(&path))?;
     Ok(conn)
+}
+
+/// Backs the database up (unless the caller did) and migrates it from `from` to the
+/// reference's head.
+fn migrate_older(
+    conn: &mut Connection,
+    path: &Path,
+    from: i64,
+    caller_backup: Option<&Path>,
+) -> Result<(), OpenError> {
+    let to = reference_head();
+    let backup = match caller_backup {
+        Some(backup) if backup.is_file() => migrate::Backup::Caller(backup.to_path_buf()),
+        Some(backup) => {
+            return Err(OpenError::BackupFailed {
+                path: path.to_path_buf(),
+                source: format!(
+                    "the backup {} the caller named does not exist",
+                    backup.display()
+                ),
+            })
+        }
+        None => migrate::back_up(conn, path, from, to)
+            .map(migrate::Backup::Taken)
+            .map_err(|error| OpenError::BackupFailed {
+                path: path.to_path_buf(),
+                source: error.to_string(),
+            })?,
+    };
+    tracing::info!(
+        from,
+        to,
+        backup = %backup.path().display(),
+        "migrating the T3 Code database"
+    );
+    let migrated = migrate::run(conn, from, to).map_err(|failed| OpenError::MigrationFailed {
+        path: path.to_path_buf(),
+        at: failed.at,
+        head: failed.head,
+        backup: backup.path().to_path_buf(),
+        source: failed.error.to_string(),
+    })?;
+    tracing::info!(
+        from = migrated.from,
+        to = migrated.to,
+        migrations = %migrated.ran.join(", "),
+        "migrated the T3 Code database"
+    );
+    Ok(())
 }
 
 /// What [`load_into`] took from the database.

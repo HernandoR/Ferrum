@@ -1,7 +1,8 @@
-//! `stripUnservedToolOutputImageBytes` (Migration 133 / `toolOutputImageBytes.ts`):
-//! strips unserved base64 image payloads from `dynamic_tool` turn items before
-//! persistence while keeping size-limited raster image blocks that the UI serves
-//! (unless `viewedImagePath` previews the image file directly).
+//! `stripUnservedToolOutputImageBytes` (`toolOutputImageBytes.ts`): strips unserved base64
+//! image payloads from `dynamic_tool` turn items before persistence while keeping size-limited
+//! raster image blocks that the UI serves (unless `viewedImagePath` previews the image file
+//! directly). Migration 133 applies it to the turn items and events a home stored before, so it
+//! follows the reference's JavaScript exactly: lengths in UTF-16 units, key order kept.
 use crate::workspace::provider::ProviderItem;
 use serde_json::{json, Value};
 
@@ -26,21 +27,49 @@ fn is_supported_raster_mime(mime: &str) -> bool {
     )
 }
 
+/// A string's JavaScript `length`.
+fn js_length(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// `String.prototype.trim`: JavaScript's white space and line terminators, which are not
+/// Rust's (U+FEFF is one, U+0085 is not).
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\u{9}'..='\u{d}'
+                | ' '
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        )
+    })
+}
+
+/// `viewedImagePreviewPath`.
 fn viewed_image_preview_path(path: Option<&Value>) -> Option<&str> {
-    let trimmed = path.and_then(Value::as_str)?.trim();
-    if trimmed.len() > 4096 || trimmed.contains(['\r', '\n']) {
+    let trimmed = js_trim(path.and_then(Value::as_str)?);
+    if js_length(trimmed) > 4096 || trimmed.contains(['\r', '\n']) {
         return None;
     }
     if has_non_file_scheme(trimmed) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_lowercase();
     WORKSPACE_IMAGE_PREVIEW_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext))
         .then_some(trimmed)
 }
 
+/// `/^(?!file:)[a-z][a-z\d+.-]+:\/\//i`: a scheme of two or more characters, other than `file`.
 fn has_non_file_scheme(text: &str) -> bool {
     let Some((scheme, _)) = text.split_once("://") else {
         return false;
@@ -49,7 +78,7 @@ fn has_non_file_scheme(text: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !first.is_ascii_alphabetic() {
+    if !first.is_ascii_alphabetic() || scheme.len() < 2 {
         return false;
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
@@ -104,7 +133,7 @@ impl ServedTarget {
             for (index, block) in blocks.iter().enumerate() {
                 if let Some(data) = read_tool_output_image(block) {
                     served_count += 1;
-                    if data.is_none_or(|d| d.len() <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH) {
+                    if data.is_none_or(|d| js_length(d) <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH) {
                         kept.push(index);
                     }
                     if served_count == MAX_TOOL_OUTPUT_IMAGES {
@@ -119,7 +148,7 @@ impl ServedTarget {
         } else if let Some(arr) = output.get("content").and_then(Value::as_array) {
             Self::ContentArray(collect(arr))
         } else if let Some(data) = read_tool_output_image(output) {
-            if data.is_none_or(|d| d.len() <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH) {
+            if data.is_none_or(|d| js_length(d) <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH) {
                 Self::Root
             } else {
                 Self::None
@@ -179,38 +208,61 @@ fn base64_decoded_length(encoded: &str) -> usize {
     (length * 3) / 4
 }
 
-fn strip_value(value: &mut Value, key: Option<&str>, depth: usize) {
+/// Removes the base64 image bodies under `value`, as the reference's `strip`. True when it
+/// removed one.
+fn strip_value(value: &mut Value, key: Option<&str>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return false;
     }
     match value {
         Value::Array(items) => {
+            let mut changed = false;
             for item in items.iter_mut() {
-                strip_value(item, None, depth + 1);
+                changed |= strip_value(item, None, depth + 1);
             }
+            changed
         }
-        Value::Object(map) => {
-            let image_body = is_image_body(map, key);
-            let mut removed_len: Option<usize> = None;
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for entry_key in keys {
-                if image_body && IMAGE_BODY_KEYS.contains(&entry_key.as_str()) {
-                    if let Some(encoded) = map.get(&entry_key).and_then(is_base64_body) {
-                        removed_len = Some(base64_decoded_length(encoded));
-                        map.remove(&entry_key);
-                        continue;
-                    }
-                }
-                if let Some(entry) = map.get_mut(&entry_key) {
-                    strip_value(entry, Some(&entry_key), depth + 1);
-                }
-            }
-            if let Some(size_bytes) = removed_len {
-                map.insert("sizeBytes".into(), json!(size_bytes));
-            }
-        }
-        _ => {}
+        Value::Object(map) => strip_record(map, key, depth, |_| None),
+        _ => false,
     }
+}
+
+/// [`strip_value`] for one record. `entry` may handle an entry itself (the served content
+/// blocks), returning whether it changed it.
+fn strip_record(
+    map: &mut serde_json::Map<String, Value>,
+    key: Option<&str>,
+    depth: usize,
+    mut entry: impl FnMut(&mut serde_json::Map<String, Value>) -> Option<bool>,
+) -> bool {
+    let image_body = is_image_body(map, key);
+    let mut changed = false;
+    let mut removed_len: Option<usize> = None;
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for entry_key in keys {
+        if entry_key == "content" {
+            if let Some(content_changed) = entry(map) {
+                changed |= content_changed;
+                continue;
+            }
+        }
+        if image_body && IMAGE_BODY_KEYS.contains(&entry_key.as_str()) {
+            if let Some(encoded) = map.get(&entry_key).and_then(is_base64_body) {
+                removed_len = Some(base64_decoded_length(encoded));
+                // `delete` keeps the other keys in their order.
+                map.shift_remove(&entry_key);
+                changed = true;
+                continue;
+            }
+        }
+        if let Some(value) = map.get_mut(&entry_key) {
+            changed |= strip_value(value, Some(&entry_key), depth + 1);
+        }
+    }
+    if let Some(size_bytes) = removed_len {
+        map.insert("sizeBytes".into(), json!(size_bytes));
+    }
+    changed
 }
 
 /// Strips unserved base64 image payloads from a `dynamic_tool` `ProviderItem` in place.
@@ -228,54 +280,43 @@ pub(crate) fn strip_unserved_provider_item(item: &mut ProviderItem) {
     strip_output(output, preview_blocks);
 }
 
-fn strip_output(output: &mut Value, preview_blocks_serving: bool) {
+/// `stripUnservedToolOutputImageBytes` on a stored turn item (an `OrchestrationV2TurnItem`'s
+/// JSON). True when it changed the item.
+pub(crate) fn strip_unserved_turn_item(item: &mut Value) -> bool {
+    let Some(item) = item.as_object_mut() else {
+        return false;
+    };
+    if item.get("type").and_then(Value::as_str) != Some("dynamic_tool") {
+        return false;
+    }
+    let preview_blocks = viewed_image_preview_path(item.get("viewedImagePath")).is_some();
+    match item.get_mut("output") {
+        Some(output @ (Value::Object(_) | Value::Array(_))) => strip_output(output, preview_blocks),
+        _ => false,
+    }
+}
+
+fn strip_output(output: &mut Value, preview_blocks_serving: bool) -> bool {
     let served = ServedTarget::from_output(output, preview_blocks_serving);
-    match served {
-        ServedTarget::Root => {}
-        ServedTarget::Array(kept) => {
-            if let Some(arr) = output.as_array_mut() {
-                for (index, entry) in arr.iter_mut().enumerate() {
-                    if !kept.contains(&index) {
-                        strip_value(entry, None, 1);
-                    }
-                }
+    let strip_unserved = |blocks: &mut Vec<Value>, kept: &[usize], depth: usize| {
+        let mut changed = false;
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if !kept.contains(&index) {
+                changed |= strip_value(block, None, depth);
             }
         }
-        ServedTarget::ContentArray(kept) => {
-            if let Some(map) = output.as_object_mut() {
-                let image_body = is_image_body(map, None);
-                let mut removed_len: Option<usize> = None;
-                let keys: Vec<String> = map.keys().cloned().collect();
-                for entry_key in keys {
-                    if entry_key == "content" {
-                        if let Some(arr) = map.get_mut("content").and_then(Value::as_array_mut) {
-                            for (index, entry) in arr.iter_mut().enumerate() {
-                                if !kept.contains(&index) {
-                                    strip_value(entry, None, 2);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if image_body && IMAGE_BODY_KEYS.contains(&entry_key.as_str()) {
-                        if let Some(encoded) = map.get(&entry_key).and_then(is_base64_body) {
-                            removed_len = Some(base64_decoded_length(encoded));
-                            map.remove(&entry_key);
-                            continue;
-                        }
-                    }
-                    if let Some(entry) = map.get_mut(&entry_key) {
-                        strip_value(entry, Some(&entry_key), 1);
-                    }
-                }
-                if let Some(size_bytes) = removed_len {
-                    map.insert("sizeBytes".into(), json!(size_bytes));
-                }
-            }
+        changed
+    };
+    match (served, output) {
+        (ServedTarget::Root, _) => false,
+        (ServedTarget::Array(kept), Value::Array(blocks)) => strip_unserved(blocks, &kept, 1),
+        (ServedTarget::ContentArray(kept), Value::Object(map)) => {
+            strip_record(map, None, 0, |map| match map.get_mut("content") {
+                Some(Value::Array(blocks)) => Some(strip_unserved(blocks, &kept, 2)),
+                _ => None,
+            })
         }
-        ServedTarget::None => {
-            strip_value(output, None, 0);
-        }
+        (_, output) => strip_value(output, None, 0),
     }
 }
 

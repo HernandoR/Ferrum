@@ -1,0 +1,368 @@
+use super::*;
+use crate::statev2::{open, open_with, reference_migrations, OlderDatabase, OpenError, FILE_NAME};
+use serde_json::{json, Value};
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/statev2_migration"
+);
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!("{FIXTURE}/{name}")).unwrap()
+}
+
+/// A home at migration 119 as T3 Code v0.1.13 left it, with the fixture's rows, then migrated
+/// by this module to `start`.
+fn home_at(start: i64) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    for name in ["schema_119.sql", "seed.sql"] {
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(&fixture(name)).unwrap();
+        tx.commit().unwrap();
+    }
+    run(&mut conn, OLDEST_MIGRATABLE, start).unwrap();
+    home
+}
+
+fn migrate_on_open() -> OlderDatabase {
+    OlderDatabase::Migrate { backup: None }
+}
+
+fn sql_value(value: rusqlite::types::ValueRef<'_>) -> Value {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(n) => json!(n),
+        ValueRef::Real(n) => json!(n),
+        ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
+        ValueRef::Blob(bytes) => json!({ "blob": hex::encode(bytes) }),
+    }
+}
+
+/// What `dump` in scripts/reference_statev2_migrate.mjs writes.
+fn dump(conn: &Connection) -> Value {
+    let schema: Vec<(String, String, String, String)> = conn
+        .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema
+             WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut rows = serde_json::Map::new();
+    for (kind, name, _, sql) in &schema {
+        if kind != "table" || sql.starts_with("CREATE VIRTUAL TABLE") {
+            continue;
+        }
+        let columns: Vec<String> = if name == "effect_sql_migrations" {
+            vec!["migration_id".into(), "name".into()]
+        } else {
+            conn.prepare(&format!("SELECT name FROM pragma_table_info('{name}')"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let select = columns
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let order = (1..=columns.len())
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = conn
+            .prepare(&format!("SELECT {select} FROM \"{name}\" ORDER BY {order}"))
+            .unwrap();
+        let table: Vec<Value> = statement
+            .query_map([], |row| {
+                Ok(Value::Array(
+                    (0..columns.len())
+                        .map(|i| sql_value(row.get_ref(i).unwrap()))
+                        .collect(),
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.insert(name.clone(), Value::Array(table));
+    }
+    json!({ "schema": schema.iter().map(|(a, b, c, d)| json!([a, b, c, d])).collect::<Vec<_>>(), "rows": rows })
+}
+
+/// The first difference between two dumps, for a readable failure.
+fn first_difference(path: &str, ours: &Value, reference: &Value) -> Option<String> {
+    match (ours, reference) {
+        (Value::Object(a), Value::Object(b)) => {
+            for key in a.keys().chain(b.keys()) {
+                let found = first_difference(
+                    &format!("{path}.{key}"),
+                    a.get(key).unwrap_or(&Value::Null),
+                    b.get(key).unwrap_or(&Value::Null),
+                );
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for i in 0..a.len().max(b.len()) {
+                let found = first_difference(
+                    &format!("{path}[{i}]"),
+                    a.get(i).unwrap_or(&Value::Null),
+                    b.get(i).unwrap_or(&Value::Null),
+                );
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        (a, b) if a == b => None,
+        (a, b) => Some(format!("{path}: ours {a}, the reference's {b}")),
+    }
+}
+
+fn ledger(conn: &Connection) -> Vec<(i64, String)> {
+    conn.prepare("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn backups(home: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("statev2-before-migration-")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn checkpointed_bytes(home: &Path) -> Vec<u8> {
+    let conn = Connection::open(home.join(FILE_NAME)).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    std::fs::read(home.join(FILE_NAME)).unwrap()
+}
+
+#[test]
+fn the_ported_migrations_are_the_reference_ledger_after_the_oldest_migratable() {
+    let reference = reference_migrations();
+    let after: Vec<(i64, String)> = reference
+        .iter()
+        .filter(|(id, _)| *id > OLDEST_MIGRATABLE)
+        .cloned()
+        .collect();
+    let ported: Vec<(i64, String)> = MIGRATIONS
+        .iter()
+        .map(|migration| (migration.id, migration.name.to_string()))
+        .collect();
+    assert_eq!(
+        ported, after,
+        "port each migration the pinned reference adds, or Not3 homes are refused again"
+    );
+}
+
+#[test]
+fn a_home_at_119_120_or_121_migrates_to_what_the_reference_leaves() {
+    let expected: Value = serde_json::from_str(&fixture("expected.json")).unwrap();
+    for start in [119, 120, 121] {
+        let home = home_at(start);
+        let conn = open_with(home.path(), &migrate_on_open()).unwrap();
+        let ours = dump(&conn);
+        if let Some(difference) = first_difference("", &ours, &expected) {
+            panic!("from {start}: {difference}");
+        }
+    }
+}
+
+#[test]
+fn a_migrated_home_opens_without_migrating_again() {
+    let home = home_at(121);
+    drop(open_with(home.path(), &migrate_on_open()).unwrap());
+    let before = checkpointed_bytes(home.path());
+    let conn = open(home.path()).unwrap();
+    assert_eq!(ledger(&conn), reference_migrations());
+    drop(conn);
+    assert_eq!(checkpointed_bytes(home.path()), before);
+    assert_eq!(backups(home.path()).len(), 1);
+}
+
+#[test]
+fn an_older_home_is_refused_unless_migration_is_asked_for() {
+    let home = home_at(121);
+    let before = checkpointed_bytes(home.path());
+    let error = open(home.path()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenError::Older {
+                recorded: 121,
+                migratable: true,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("--migrate-database"), "{error}");
+    assert_eq!(checkpointed_bytes(home.path()), before);
+    assert!(backups(home.path()).is_empty());
+}
+
+#[test]
+fn a_ledger_that_is_not_a_prefix_of_the_reference_is_refused_unchanged() {
+    for statement in [
+        // Below the oldest migratable head.
+        "DELETE FROM effect_sql_migrations WHERE migration_id = 119",
+        // Another name at a migrated id, or before it.
+        "UPDATE effect_sql_migrations SET name = 'Other' WHERE migration_id = 121",
+        "UPDATE effect_sql_migrations SET name = 'Other' WHERE migration_id = 60",
+        // A gap.
+        "DELETE FROM effect_sql_migrations WHERE migration_id = 100",
+        // An id the reference does not have.
+        "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (1000, 'Fork')",
+    ] {
+        let home = home_at(121);
+        let conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+        conn.execute_batch(statement).unwrap();
+        drop(conn);
+        let before = checkpointed_bytes(home.path());
+        let error = open_with(home.path(), &migrate_on_open()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OpenError::Older {
+                    migratable: false,
+                    ..
+                } | OpenError::Newer { .. }
+                    | OpenError::Divergent { .. }
+            ),
+            "{statement}: {error}"
+        );
+        assert!(error.to_string().contains("not changed"), "{error}");
+        assert_eq!(checkpointed_bytes(home.path()), before, "{statement}");
+        assert!(backups(home.path()).is_empty(), "{statement}");
+    }
+}
+
+#[test]
+fn a_backup_is_taken_first_and_holds_the_database_as_it_was() {
+    let home = home_at(120);
+    let before = dump(&Connection::open(home.path().join(FILE_NAME)).unwrap());
+    drop(open_with(home.path(), &migrate_on_open()).unwrap());
+    let taken = backups(home.path());
+    assert_eq!(taken.len(), 1);
+    let name = taken[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("statev2-before-migration-120-to-133-") && name.ends_with(".sqlite"),
+        "{name}"
+    );
+    assert_eq!(dump(&Connection::open(&taken[0]).unwrap()), before);
+}
+
+#[test]
+fn a_backup_the_caller_took_is_used_and_must_exist() {
+    let home = home_at(121);
+    let caller = home.path().join("caller-backup.sqlite");
+    let missing = OlderDatabase::Migrate {
+        backup: Some(caller.clone()),
+    };
+    let before = checkpointed_bytes(home.path());
+    let error = open_with(home.path(), &missing).unwrap_err();
+    assert!(matches!(error, OpenError::BackupFailed { .. }), "{error}");
+    assert_eq!(checkpointed_bytes(home.path()), before);
+
+    std::fs::write(&caller, b"the caller's copy").unwrap();
+    let conn = open_with(home.path(), &missing).unwrap();
+    assert_eq!(ledger(&conn), reference_migrations());
+    assert!(backups(home.path()).is_empty());
+}
+
+#[test]
+fn a_failing_migration_keeps_the_ones_before_it_and_rolls_itself_back() {
+    let home = home_at(121);
+    // Migration 129 creates this table; a table already there makes it fail.
+    let conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    conn.execute_batch("CREATE TABLE pending_settle_scripts (thread_id TEXT)")
+        .unwrap();
+    drop(conn);
+    let error = open_with(home.path(), &migrate_on_open()).unwrap_err();
+    let OpenError::MigrationFailed {
+        at, head, backup, ..
+    } = &error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!((at.as_str(), *head), ("129_PendingSettleScripts", 128));
+    assert!(backup.is_file());
+    let conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    assert_eq!(ledger(&conn), reference_migrations()[..128].to_vec());
+    // Nothing of 129 or later: the old search triggers are still there.
+    let include: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'orchestration_v2_message_search_thread_include')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!include);
+    drop(conn);
+    // The next start picks up from 128.
+    let conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    conn.execute_batch("DROP TABLE pending_settle_scripts")
+        .unwrap();
+    drop(conn);
+    let conn = open_with(home.path(), &migrate_on_open()).unwrap();
+    assert_eq!(ledger(&conn), reference_migrations());
+}
+
+#[test]
+fn a_database_changed_by_another_process_while_migrating_stops_the_run() {
+    let home = home_at(121);
+    let mut conn = Connection::open(home.path().join(FILE_NAME)).unwrap();
+    let failed = run(&mut conn, 120, 133).unwrap_err();
+    assert_eq!(
+        (failed.at.as_str(), failed.head),
+        ("121_AgentFeedbackErrorCode", 120)
+    );
+    assert_eq!(ledger(&conn).last().unwrap().0, 121);
+}
+
+/// Migrates the state directory `T3CODE_MIGRATE_PARITY_DIR` names (a copy of a real home's
+/// `userdata`, or one T3 Code wrote), for comparing with the reference's result.
+#[test]
+#[ignore]
+fn migrates_a_copy_of_a_real_home() {
+    let Ok(dir) = std::env::var("T3CODE_MIGRATE_PARITY_DIR") else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let conn = open_with(Path::new(&dir), &migrate_on_open()).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    eprintln!(
+        "migrated {dir} to {} in {:?}",
+        ledger(&conn).last().unwrap().0,
+        started.elapsed()
+    );
+}
