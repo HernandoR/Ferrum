@@ -241,7 +241,7 @@ pub(crate) fn parse_rate_table(document: &Value) -> RateTable {
         }
         let first_party = slash.is_some_and(|at| FIRST_PARTY_PROVIDERS.contains(&&key[..at]));
         match candidates.get_mut(alias) {
-            Some(held) if !(first_party && !held.1) => {
+            Some(held) if !first_party || held.1 => {
                 if let Some(held_rate) = held.0.as_ref().filter(|_| first_party == held.1) {
                     held.0 = merge_alias_rate(held_rate, rate);
                 }
