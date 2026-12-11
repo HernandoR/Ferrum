@@ -2341,6 +2341,27 @@ fn stored_repository_checkpoints(projection: &Value) -> Vec<crate::RepositoryChe
         .collect()
 }
 
+/// The runs whose provider took the prompt, as the shared database records
+/// it: a provider turn ran in one of the run's attempts. The slim records a
+/// thread starts with hold the attempts and provider turns, not the agent's
+/// messages, so this reads only those.
+fn stored_turn_runs(projection: &Value) -> std::collections::HashSet<uuid::Uuid> {
+    let list = |key: &str| projection[key].as_array().into_iter().flatten();
+    let turn_attempts: std::collections::HashSet<&str> = list("providerTurns")
+        .filter_map(|turn| turn["runAttemptId"].as_str())
+        .collect();
+    list("attempts")
+        .filter(|attempt| {
+            !attempt["providerTurnId"].is_null()
+                || attempt["id"]
+                    .as_str()
+                    .is_some_and(|id| turn_attempts.contains(id))
+        })
+        .filter_map(|attempt| attempt["runId"].as_str())
+        .map(crate::Run::uuid_for)
+        .collect()
+}
+
 /// What a thread read from the shared database tells the provider runtime:
 /// its provider thread record (named after the run that first used it) and
 /// the native thread the next turn resumes.
@@ -2349,7 +2370,10 @@ fn stored_provider(
     row: &Value,
     projection: &Value,
 ) -> crate::provider_state::ProviderState {
-    let mut state = crate::provider_state::ProviderState::default();
+    let mut state = crate::provider_state::ProviderState {
+        stored_turn_runs: stored_turn_runs(projection),
+        ..Default::default()
+    };
     let threads = projection["providerThreads"]
         .as_array()
         .cloned()
@@ -3010,5 +3034,24 @@ mod sender_note_tests {
             "placeholder ordinal 0 on system_notice must be assigned after user_message ({notice_ord} > {user_ord})"
         );
         assert_eq!(handoff_ord, 1_000_042);
+    }
+
+    #[test]
+    fn only_runs_with_a_provider_turn_count_as_started() {
+        let attempt = |run: &str| format!("run-attempt:{run}:attempt:1");
+        let projection = json!({
+            "attempts": [
+                {"id": attempt("run:t:1"), "runId": "run:t:1", "providerTurnId": null},
+                {"id": attempt("run:t:2"), "runId": "run:t:2", "providerTurnId": null},
+                {"id": attempt("run:t:3"), "runId": "run:t:3", "providerTurnId": "provider-turn:3"}
+            ],
+            "providerTurns": [{"id": "provider-turn:1", "runAttemptId": attempt("run:t:1")}]
+        });
+        let started = super::stored_turn_runs(&projection);
+        let expected: std::collections::HashSet<_> = ["run:t:1", "run:t:3"]
+            .into_iter()
+            .map(crate::Run::uuid_for)
+            .collect();
+        assert_eq!(started, expected);
     }
 }
