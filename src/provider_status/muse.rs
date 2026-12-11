@@ -339,7 +339,7 @@ async fn discover_models(binary: &str, env: &ProcessEnv, startup: Duration) -> O
 
 /// `museMaintenance`: mise, else the official launcher (updated by running
 /// it with `MUSE_SYNC_UPDATE=1`), else manual.
-async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
+pub(super) async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
     // `latestMuseVersion`: an installer without its own lookup is compared
     // with the release channel Muse's launcher follows.
     let channel = env

@@ -1040,9 +1040,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         };
     }
     if method == "server.updateProvider" {
-        return Reply::Failure(
-            json!({"_tag":"Fail","error":{"_tag":"ServerProviderUpdateError","provider":params["provider"],"reason":"This provider does not support one-click updates."}}),
-        );
+        return match crate::provider_status::update::update_provider(state, params).await {
+            Ok(providers) => Reply::Success(providers),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
     }
     if matches!(
         method,
