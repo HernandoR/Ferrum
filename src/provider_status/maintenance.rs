@@ -197,7 +197,7 @@ fn strings(args: &[&str]) -> Vec<String> {
 }
 
 /// `makeTargetedProviderUpdateAction`.
-fn targeted_update(capabilities: &Capabilities, version: &str) -> Option<Update> {
+pub(crate) fn targeted_update(capabilities: &Capabilities, version: &str) -> Option<Update> {
     if !Regex::new(r"^\d+\.\d+\.\d+$").unwrap().is_match(version) {
         return None;
     }
@@ -236,7 +236,10 @@ fn targeted_update(capabilities: &Capabilities, version: &str) -> Option<Update>
 }
 
 /// `resolveLatestProviderUpdateAction`.
-fn latest_update_action(capabilities: &Capabilities, latest: Option<&str>) -> Option<Update> {
+pub(crate) fn latest_update_action(
+    capabilities: &Capabilities,
+    latest: Option<&str>,
+) -> Option<Update> {
     let update = capabilities.update.as_ref()?;
     match latest {
         Some(latest) if update.lock_key == "pnpm-global" => {
@@ -1216,6 +1219,20 @@ async fn cached<F: std::future::Future<Output = Option<String>>>(
         (version.clone(), std::time::Instant::now() + ttl),
     );
     version
+}
+
+/// `invalidateLatestProviderVersion`: forget the latest-version answers
+/// `caps` would read (`latestProviderVersionCacheKeys`, and Muse's channel).
+pub(crate) fn invalidate_latest(caps: &Capabilities) {
+    let mut cache = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = [
+        caps.package_name.clone(),
+        installer_key(caps),
+        caps.muse_channel.as_ref().map(|url| format!("muse:{url}")),
+    ];
+    for key in keys.into_iter().flatten() {
+        cache.remove(&key);
+    }
 }
 
 /// `resolveLatestProviderVersion`.

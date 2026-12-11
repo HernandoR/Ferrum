@@ -108,7 +108,7 @@ pub(crate) fn models(config: &Value, discovered: Vec<Value>) -> Vec<Value> {
     models_from_settings(built_in, &config["customModels"], empty_capabilities())
 }
 
-fn binary(config: &Value) -> String {
+pub(super) fn binary(config: &Value) -> String {
     config["binaryPath"]
         .as_str()
         .map(str::trim)
@@ -831,7 +831,7 @@ async fn describe_unavailable_model(
 }
 
 /// The reference's Pi resolver: package-managed, with `pi update --self`.
-async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
+pub(super) async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
     let definition = maintenance::PackageDefinition {
         provider: "pi",
         npm_package_name: NPM_PACKAGE,
