@@ -76,6 +76,7 @@ pub(crate) mod muse;
 pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod reset_credits;
+pub(crate) mod update;
 
 use crate::server::AppState;
 use serde_json::{json, Map, Value};
@@ -178,6 +179,9 @@ pub(crate) struct ProviderStatus {
     checked: Mutex<HashMap<String, (Value, Value)>>,
     changes: tokio::sync::broadcast::Sender<()>,
     disabled: std::sync::atomic::AtomicBool,
+    /// How each instance's CLI was installed, as its last check found it.
+    maintenance: Mutex<HashMap<String, (Value, maintenance::Capabilities)>>,
+    updates: update::Updates,
 }
 
 impl ProviderStatus {
@@ -210,6 +214,8 @@ impl ProviderStatus {
             // Off until the server binary turns them on, so a test that
             // builds a server never runs the host's real provider CLIs.
             disabled: std::sync::atomic::AtomicBool::new(true),
+            maintenance: Mutex::default(),
+            updates: Default::default(),
         }
     }
 
@@ -236,14 +242,39 @@ impl ProviderStatus {
 
     /// The row to show for `instance_id`: its last check (or cached status)
     /// while its settings are unchanged, otherwise `pending`, the reference's
-    /// placeholder row.
+    /// placeholder row, with the instance's provider update state.
     pub(crate) fn overlay(&self, instance_id: &str, fingerprint: &Value, pending: Value) -> Value {
         self.hydrate_boot_cache_for(instance_id, fingerprint, &pending);
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match state.published.get(instance_id) {
-            Some(published) if published.fingerprint == *fingerprint => published.row.clone(),
-            _ => pending,
-        }
+        let row = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.published.get(instance_id) {
+                Some(published) if published.fingerprint == *fingerprint => published.row.clone(),
+                _ => pending,
+            }
+        };
+        self.updates.apply(instance_id, row)
+    }
+
+    /// `resolveMaintenance({fresh: true})`: how the instance's CLI is
+    /// installed now. OpenCode's depends on its probed generation, so it is
+    /// what the instance's last check found.
+    async fn resolve_maintenance(&self, instance: &Instance) -> Option<maintenance::Capabilities> {
+        let env = base_env(&instance.environment);
+        Some(match instance.driver.as_str() {
+            "codex" => codex_maintenance(&instance.config, &env).await,
+            "claudeAgent" => claude_maintenance(&instance.config, &env).await,
+            "pi" => pi::maintenance(&pi::binary(&instance.config), &env).await,
+            "fx" => fx::maintenance(&cli_binary(&instance.config, "fx"), &env).await,
+            "muse" => {
+                let env = muse::environment(&base_env(&[]), &instance.environment);
+                muse::maintenance(&cli_binary(&instance.config, "muse"), &env).await
+            }
+            _ => {
+                let cached = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+                let (fingerprint, caps) = cached.get(&instance.id)?;
+                return (*fingerprint == instance.fingerprint).then(|| caps.clone());
+            }
+        })
     }
 
     /// The reference's boot read of `<cacheDir>/<instanceId>.json`
@@ -380,6 +411,7 @@ impl ProviderStatus {
 
     fn publish(&self, instance_id: &str, fingerprint: Value, row: Value) {
         write_cache(&self.caches.join(format!("{instance_id}.json")), &row);
+        self.updates.settle_with(instance_id, &row);
         let changed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let previous = state.published.insert(
@@ -575,6 +607,16 @@ async fn check_instance(
             (None, "claudeAgent") => Some(claude_maintenance(&instance.config, &env).await),
             (None, _) => None,
         };
+        if let Some(capabilities) = &capabilities {
+            service
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    instance.id.clone(),
+                    (instance.fingerprint.clone(), capabilities.clone()),
+                );
+        }
         row = with_version_advisory(
             row,
             capabilities.as_ref(),
