@@ -60,11 +60,13 @@ pub(crate) fn continuation_summary(text: &str) -> &'static str {
     }
 }
 
-/// A run's provider turn: whether the provider took the run's prompt.
+/// A run's provider turn: whether the provider took the run's prompt, in
+/// this process or, for a thread read from the shared database, before it.
 fn turn_started(thread: &Thread, run: &Run) -> bool {
-    thread.provider.runs.get(&run.id).is_some_and(|record| {
-        record.turn_started || record.native_turn_id.is_some() || !record.items.is_empty()
-    })
+    thread.provider.stored_turn_runs.contains(&run.id)
+        || thread.provider.runs.get(&run.id).is_some_and(|record| {
+            record.turn_started || record.native_turn_id.is_some() || !record.items.is_empty()
+        })
 }
 
 /// How `run`'s provider turn stands, if it has one.
@@ -1081,6 +1083,36 @@ mod tests {
             },
             11,
         );
+    }
+
+    /// After an unclean stop, a thread read back from the database has no
+    /// provider turn records in memory: a run whose turn the database
+    /// records is cut off, not put back in the queue as if never sent.
+    #[test]
+    fn a_started_run_read_from_the_database_is_cut_not_requeued() {
+        let first = run("running");
+        let id = first.id;
+        let mut a = thread(vec![first]);
+        a.messages.push(crate::ConversationMessage {
+            id: "message:a".into(),
+            role: "user".into(),
+            content: "hi".into(),
+            created_at: 10,
+            creation_source: None,
+            scheduled_task_id: None,
+            follows_thread_selection: false,
+            notification: None,
+            steer: None,
+            wire: None,
+        });
+        a.provider.stored_turn_runs.insert(id);
+        let store = store(a);
+        let events = reconcile(&store, "startup", 20, "2026-01-01T00:00:00Z", &json!({}));
+        let [Event::ProviderRuntimeReconciled { cut, requeued, .. }] = &events[..] else {
+            panic!("one reconcile event");
+        };
+        assert!(requeued.is_empty());
+        assert_eq!(cut.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [id]);
     }
 
     #[test]

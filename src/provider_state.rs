@@ -70,6 +70,12 @@ pub struct ProviderState {
     /// the last turn that ran there on its native thread.
     pub prior_session_id: Option<String>,
     pub prior_usage: Option<(Option<String>, u64, Option<u64>)>,
+    /// For a thread read from the shared database: the runs whose provider
+    /// took the prompt there: a provider turn the database records in one
+    /// of the run's attempts. [`Self::runs`] starts empty for such a
+    /// thread, so a restart's recovery reads these to tell a started run
+    /// from one its provider never took.
+    pub stored_turn_runs: std::collections::HashSet<Uuid>,
     /// When a stop or interrupt asked each run to end, by run, and how many
     /// items its turn had reported then (where the request's card goes).
     pub interrupt_requests: HashMap<Uuid, (u64, usize)>,
