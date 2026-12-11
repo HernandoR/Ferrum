@@ -436,7 +436,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv) -> Draft {
 /// Homebrew install (and on macOS before Darwin 24, where fx after 0.0.13
 /// cannot run), Homebrew's `fx-agent` formula through brew, and otherwise
 /// `fx upgrade`, with fx's release channel for the latest version.
-async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
+pub(super) async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
     let lookup = || {
         Some(std::sync::Arc::new(maintenance::Lookup::FxRelease {
             url: LATEST_RELEASE_URL.into(),
