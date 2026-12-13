@@ -191,6 +191,19 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         });
         Box::pin(crate::dispatch_orchestration_command(host, command))
     }
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> crate::mcp_oauth::HostFuture<Result<Value, crate::orchestration::ForceStopError>> {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let host = Arc::new(PlaneCommands {
+            plane: self.clone(),
+        });
+        Box::pin(async move {
+            crate::orchestration::force_stop_thread(&host, &thread_id, run_id.as_deref()).await
+        })
+    }
     fn cancel_delegated_task(
         self: &Arc<Self>,
         parent_thread_id: String,

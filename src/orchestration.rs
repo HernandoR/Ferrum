@@ -982,7 +982,14 @@ pub(crate) async fn force_stop_thread<H: CommandHost>(
     thread_id: &str,
     expected_run_id: Option<&str>,
 ) -> Result<Value, ForceStopError> {
-    let (target, running_provider_turn, through_run_ids, has_background_tasks, own_sessions) = {
+    let (
+        target,
+        target_ordinal,
+        running_provider_turn,
+        mut through_run_ids,
+        has_background_tasks,
+        own_sessions,
+    ) = {
         let _guard = state.mutation_lock().lock().await;
         let store = state.store.read().await;
         let Some(thread) = store
@@ -1000,19 +1007,30 @@ pub(crate) async fn force_stop_thread<H: CommandHost>(
                 return Err(ForceStopError::Superseded);
             }
         }
-        let target_wire_id = target.as_ref().and_then(|r| r["id"].as_str());
-        // Runs up to and including `target` in thread order: teardown and
-        // background-work settlement never cancel runs admitted after `target`.
+        let target_ordinal = target
+            .as_ref()
+            .and_then(|r| r["ordinal"].as_u64())
+            .unwrap_or(0);
+        // Only non-queued runs with `ordinal <= target_ordinal` are in scope:
+        // a queued run sitting earlier in `thread.runs` may later be promoted
+        // with a higher ordinal and must never be cancelled by an older force-stop.
         let mut through_run_ids = std::collections::HashSet::new();
-        if let Some(target_wire_id) = target_wire_id {
+        if target_ordinal > 0 {
+            let wire_in_scope: std::collections::HashSet<&str> = all_runs
+                .iter()
+                .filter(|r| {
+                    r["status"].as_str() != Some("queued")
+                        && r["ordinal"].as_u64().unwrap_or(u64::MAX) <= target_ordinal
+                })
+                .filter_map(|r| r["id"].as_str())
+                .collect();
             for run in &thread.runs {
-                through_run_ids.insert(run.id);
-                if run.wire_id() == target_wire_id {
-                    break;
+                if wire_in_scope.contains(run.wire_id().as_str()) {
+                    through_run_ids.insert(run.id);
                 }
             }
-            if through_run_ids.is_empty() {
-                through_run_ids.insert(Run::uuid_for(target_wire_id));
+            for wire_id in wire_in_scope {
+                through_run_ids.insert(Run::uuid_for(wire_id));
             }
         }
         let running_provider_turn = target.as_ref().and_then(|run| {
@@ -1041,6 +1059,7 @@ pub(crate) async fn force_stop_thread<H: CommandHost>(
             .collect();
         (
             target,
+            target_ordinal,
             running_provider_turn,
             through_run_ids,
             has_background_tasks,
@@ -1090,17 +1109,38 @@ pub(crate) async fn force_stop_thread<H: CommandHost>(
     }
 
     // Hold `mutation_lock()` across both the later-run/shared-session check and
-    // scoped session teardown so ordinary dispatch cannot admit a newer run in
-    // between and have its turn cancelled by force stop.
+    // scoped session teardown so ordinary dispatch cannot admit or promote a newer
+    // run in between and have its turn cancelled by force stop.
     let shared_with = {
         let _guard = state.mutation_lock().lock().await;
         let (shared_with, later_run_active) = {
             let store = state.store.read().await;
             let shared = collect_shared_live_threads(&store, thread_id, &own_sessions);
             let later = store.threads.get(thread_id).is_some_and(|thread| {
-                thread.runs.iter().any(|run| {
-                    !through_run_ids.contains(&run.id) && is_active_run_status(&run.status)
-                })
+                let current_runs = thread.projection()["runs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut promoted_wire_ids = std::collections::HashSet::new();
+                let mut has_later = false;
+                for run in &current_runs {
+                    if run["ordinal"].as_u64().unwrap_or(0) > target_ordinal {
+                        if let Some(wid) = run["id"].as_str() {
+                            promoted_wire_ids.insert(wid.to_owned());
+                        }
+                        if run["status"].as_str().is_some_and(is_active_run_status) {
+                            has_later = true;
+                        }
+                    }
+                }
+                if !promoted_wire_ids.is_empty() {
+                    for run in &thread.runs {
+                        if promoted_wire_ids.contains(&run.wire_id()) {
+                            through_run_ids.remove(&run.id);
+                        }
+                    }
+                }
+                has_later
             });
             (shared, later)
         };
@@ -2237,6 +2277,7 @@ async fn apply_command<H: CommandHost>(
                     .id;
                 // Preparing runs have no running provider task yet, so end them
                 // immediately so `prepared-run.release` cannot launch them later.
+                let has_running_provider_turn = run_ids.len() > preparing_ids.len();
                 for prep_id in preparing_ids {
                     sequence = state
                         .commit(Event::RunFinished {
@@ -2257,10 +2298,11 @@ async fn apply_command<H: CommandHost>(
                 )
                 .await?;
                 // A stop's delegated tasks stop once its runs have ended,
-                // where the host can wait for that.
+                // where the host can wait for that. Only defer when an actual
+                // running provider turn will deliver the run-end callback.
                 if command_type == "thread.stop"
                     && command["stopDelegatedTasks"] != false
-                    && !run_ids.is_empty()
+                    && has_running_provider_turn
                     && state.hooks_run_ends()
                 {
                     delegation::defer_child_stop(
@@ -3047,6 +3089,9 @@ async fn apply_command<H: CommandHost>(
                                                         .filter(|m| {
                                                             m["role"].as_str() == Some("user")
                                                                 && m["notification"].is_null()
+                                                                && m["delegatedCompletion"]
+                                                                    .is_null()
+                                                                && m["scheduledTaskId"].is_null()
                                                         })
                                                         .filter_map(|m| m["runId"].as_str())
                                                         .collect();

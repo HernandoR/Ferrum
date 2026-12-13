@@ -3189,7 +3189,12 @@ fn run_ran_after(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn delegated_work_result(proj: &Value, anchor_run: &Value, scoped_to_run: bool) -> Option<Value> {
+fn delegated_work_result(
+    proj: &Value,
+    anchor_run: &Value,
+    scoped_to_run: bool,
+    has_pending_continuation: impl FnOnce(&std::collections::HashSet<&str>) -> bool,
+) -> Option<Value> {
     let all_runs = runs(proj);
     let all_messages = proj["messages"].as_array().cloned().unwrap_or_default();
     let all_subagents = proj["subagents"].as_array().cloned().unwrap_or_default();
@@ -3370,7 +3375,19 @@ fn delegated_work_result(proj: &Value, anchor_run: &Value, scoped_to_run: bool) 
     if active || awaits_user_run || subagent_holds || bg_holds {
         return None;
     }
-    result_run
+    let result_run = result_run?;
+    let result_id = result_run["id"].as_str().unwrap_or_default();
+    let check_ids: std::collections::HashSet<&str> = kept_runs
+        .iter()
+        .filter(|candidate| {
+            candidate["id"].as_str() == Some(result_id) || run_ran_after(candidate, &result_run)
+        })
+        .filter_map(|candidate| candidate["id"].as_str())
+        .collect();
+    if has_pending_continuation(&check_ids) {
+        return None;
+    }
+    Some(result_run)
 }
 
 async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
@@ -3406,7 +3423,7 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
     let deadline = crate::platform::now_ms() + timeout;
     let mut events = host.control_state().events.subscribe();
     loop {
-        let (run, proj, continuation_pending_fn_data) = {
+        let evaluated = {
             let store = host.control_state().store.read().await;
             let thread = find_thread(&store, &id)?;
             let proj = thread.projection();
@@ -3422,56 +3439,44 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                 ),
                 None => latest(&all).cloned(),
             };
-            let pending_continuations: std::collections::HashSet<String> = if until_delegated {
+            selected.map(|run| {
+                let status = run["status"].as_str().unwrap_or("failed").to_owned();
+                let owes_output = until_output
+                    && status == "completed"
+                    && run["outputSchema"].is_object()
+                    && run["output"].is_null();
+                let base_terminal = TERMINAL.contains(&status.as_str());
                 let settings = host.settings();
                 let now_iso = crate::auth_service::iso(crate::platform::now_ms());
-                all.iter()
-                    .filter_map(|r| r["id"].as_str())
-                    .filter(|rid| {
-                        crate::runtime_recovery::run_continuation_pending(
-                            thread, rid, &settings, &now_iso,
+                let pending_restart = base_terminal
+                    && run["id"].as_str().is_some_and(|rid| {
+                        let single: std::collections::HashSet<&str> = [rid].into_iter().collect();
+                        crate::runtime_recovery::any_run_continuation_pending(
+                            thread, &single, &settings, &now_iso,
                         )
-                    })
-                    .map(str::to_owned)
-                    .collect()
-            } else {
-                std::collections::HashSet::new()
-            };
-            (selected, proj, pending_continuations)
+                    });
+                let base_settled = base_terminal && !owes_output && !pending_restart;
+                let (settled, result_run) = if base_settled && until_delegated {
+                    let never_started =
+                        run["startedAt"].is_null() && run["ordinal"].as_u64() != Some(1);
+                    if run_id.is_some() && never_started {
+                        (true, Some(run.clone()))
+                    } else {
+                        let rr = delegated_work_result(&proj, &run, run_id.is_some(), |ids| {
+                            crate::runtime_recovery::any_run_continuation_pending(
+                                thread, ids, &settings, &now_iso,
+                            )
+                        });
+                        (rr.is_some(), rr)
+                    }
+                } else {
+                    (base_settled, None)
+                };
+                (run, status, settled, result_run)
+            })
         };
-        let Some(run) = run else {
+        let Some((run, status, settled, result_run)) = evaluated else {
             return Ok(json!({"threadId": id, "runId": null, "status": "idle", "timedOut": false}));
-        };
-        let status = run["status"].as_str().unwrap_or("failed").to_owned();
-        // With untilOutput, a completed run that still owes its result is not
-        // settled: a later turn may submit it.
-        let owes_output = until_output
-            && status == "completed"
-            && run["outputSchema"].is_object()
-            && run["output"].is_null();
-        // Settled once the run ends (`isTerminalRunStatus`): a run waiting on
-        // a question, an approval or background work is still going, as is one
-        // whose output was submitted while its completion is not yet recorded.
-        let base_settled = TERMINAL.contains(&status.as_str()) && !owes_output;
-        let (settled, result_run) = if base_settled && until_delegated {
-            let never_started = run["startedAt"].is_null() && run["ordinal"].as_u64() != Some(1);
-            if run_id.is_some() && never_started {
-                (true, Some(run.clone()))
-            } else {
-                let rr = delegated_work_result(&proj, &run, run_id.is_some()).filter(|rr| {
-                    let rr_id = rr["id"].as_str().unwrap_or_default();
-                    let all_runs = runs(&proj);
-                    !all_runs.iter().any(|candidate| {
-                        candidate["id"].as_str().is_some_and(|cid| {
-                            (cid == rr_id || run_ran_after(candidate, rr))
-                                && continuation_pending_fn_data.contains(cid)
-                        })
-                    })
-                });
-                (rr.is_some(), rr)
-            }
-        } else {
-            (base_settled, None)
         };
         let now = crate::platform::now_ms();
         if settled || now >= deadline {
@@ -4810,7 +4815,7 @@ mod large_list_check {
                 ]
             }]
         });
-        let settled = delegated_work_result(&proj_unawaited, &anchor, true);
+        let settled = delegated_work_result(&proj_unawaited, &anchor, true, |_| false);
         assert_eq!(
             settled.as_ref().and_then(|r| r["id"].as_str()),
             Some("run:1"),
@@ -4828,7 +4833,7 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_awaited, &anchor, true).is_none(),
+            delegated_work_result(&proj_awaited, &anchor, true, |_| false).is_none(),
             "awaited command task must hold completion"
         );
 
@@ -4843,8 +4848,36 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_subagent, &anchor, true).is_none(),
+            delegated_work_result(&proj_subagent, &anchor, true, |_| false).is_none(),
             "background subagent task must hold completion"
+        );
+
+        // An unrelated later user run with a pending restart continuation must
+        // not block a run-scoped wait on run:1.
+        let proj_dropped_later = json!({
+            "runs": [
+                anchor,
+                {
+                    "id": "run:2",
+                    "ordinal": 2,
+                    "status": "completed",
+                    "startedAt": "2026-01-01T00:00:05.000Z",
+                    "completedAt": "2026-01-01T00:00:06.000Z",
+                }
+            ],
+            "messages": [
+                {"id": "m2", "role": "user", "createdBy": "user", "runId": "run:2"}
+            ],
+            "subagents": [],
+            "providerThreads": []
+        });
+        let kept_only = delegated_work_result(&proj_dropped_later, &anchor, true, |ids| {
+            ids.contains("run:2")
+        });
+        assert_eq!(
+            kept_only.as_ref().and_then(|r| r["id"].as_str()),
+            Some("run:1"),
+            "dropped later user runs must not hold run-scoped continuation checks"
         );
     }
 }

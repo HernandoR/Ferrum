@@ -167,7 +167,7 @@ pub trait McpHost: AuthHost {
     {
         let host = self.clone();
         Box::pin(async move {
-            let (target, running_provider_turn) = {
+            let (target, running_provider_turn, through_run_ids) = {
                 let store = host.control_state().store.read().await;
                 let Some(thread) = store
                     .threads
@@ -206,6 +206,26 @@ pub trait McpHost: AuthHost {
                         return Err(crate::orchestration::ForceStopError::Superseded);
                     }
                 }
+                let target_ordinal = target
+                    .as_ref()
+                    .and_then(|r| r["ordinal"].as_u64())
+                    .unwrap_or(0);
+                let mut through_run_ids = Vec::new();
+                if target_ordinal > 0 {
+                    let wire_in_scope: std::collections::HashSet<&str> = runs
+                        .iter()
+                        .filter(|r| {
+                            r["status"].as_str() != Some("queued")
+                                && r["ordinal"].as_u64().unwrap_or(u64::MAX) <= target_ordinal
+                        })
+                        .filter_map(|r| r["id"].as_str())
+                        .collect();
+                    for run in &thread.runs {
+                        if wire_in_scope.contains(run.wire_id().as_str()) {
+                            through_run_ids.push(run.id.to_string());
+                        }
+                    }
+                }
                 let turn = target.as_ref().and_then(|run| {
                     let attempt_id = run["activeAttemptId"].as_str()?;
                     let is_active = !matches!(
@@ -228,7 +248,7 @@ pub trait McpHost: AuthHost {
                         })
                         .cloned()
                 });
-                (target, turn)
+                (target, turn, through_run_ids)
             };
             if let Some(run) = target.as_ref() {
                 let target_id = run["id"].as_str().unwrap_or_default();
@@ -267,16 +287,18 @@ pub trait McpHost: AuthHost {
                     })?;
                 }
                 if let Some(turn) = running_provider_turn.as_ref() {
-                    host.dispatch(json!({
+                    let mut settle_cmd = json!({
                         "type": "thread.background-work.settle",
                         "commandId": format!("{command_id}:bg"),
                         "threadId": thread_id,
                         "providerThreadId": turn["providerThreadId"],
                         "providerTurnId": turn["id"],
                         "reason": crate::orchestration::FORCE_STOP_REASON,
-                    }))
-                    .await
-                    .map_err(|e| {
+                    });
+                    if !through_run_ids.is_empty() {
+                        settle_cmd["throughRunIds"] = json!(through_run_ids);
+                    }
+                    host.dispatch(settle_cmd).await.map_err(|e| {
                         crate::orchestration::ForceStopError::Failed(
                             e["message"]
                                 .as_str()

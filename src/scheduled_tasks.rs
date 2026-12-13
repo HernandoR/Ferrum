@@ -111,6 +111,15 @@ fn workspace_path(task: &Value, project_path: Option<&str>) -> Option<String> {
     }
 }
 
+const HELD_OCCURRENCE_ERROR: &str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnfinishedOccurrence {
+    Held,
+    Queued,
+    Awaiting,
+}
+
 static GATE_IN_FLIGHT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -165,7 +174,9 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
             }
             match database.claim_due(task["id"].as_str().unwrap_or_default(), &now) {
                 Ok(Some(mut claimed_task)) => {
+                    claimed_task["_previousLastRunAt"] = task["lastRunAt"].clone();
                     claimed_task["_previousLastRunStatus"] = task["lastRunStatus"].clone();
+                    claimed_task["_previousLastRunError"] = task["lastRunError"].clone();
                     claimed.push(claimed_task)
                 }
                 Ok(None) => {}
@@ -236,25 +247,38 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
             }
             continue;
         }
-        if task["schedule"]["type"] != "once" && has_queued_occurrence(&state, &task).await {
-            let next = next_run_at(&task["schedule"], check_ms);
-            let changed = {
-                let mut database = state.scheduled_database.lock().await;
-                database
-                    .skip_queued_gate(
-                        &id,
-                        &expected_updated_at,
-                        &expected_next_run_at,
-                        &check_iso,
-                        next.as_deref(),
-                        "Skipped because the previous scheduled run is still queued.",
-                    )
-                    .unwrap_or(false)
-            };
-            if changed {
-                let _ = state.scheduled_task_events.send(());
+        if task["schedule"]["type"] != "once" {
+            if let Some(occurrence) = unfinished_occurrence(&state, &task).await {
+                let next = next_run_at(&task["schedule"], check_ms);
+                let changed = {
+                    let mut database = state.scheduled_database.lock().await;
+                    match occurrence {
+                        UnfinishedOccurrence::Held => database
+                            .fail_gate(
+                                &id,
+                                &expected_updated_at,
+                                &expected_next_run_at,
+                                &check_iso,
+                                next.as_deref(),
+                                HELD_OCCURRENCE_ERROR,
+                            )
+                            .unwrap_or(false),
+                        UnfinishedOccurrence::Queued | UnfinishedOccurrence::Awaiting => database
+                            .skip_gate(
+                                &id,
+                                &expected_updated_at,
+                                &expected_next_run_at,
+                                &check_iso,
+                                next.as_deref(),
+                            )
+                            .unwrap_or(false),
+                    }
+                };
+                if changed {
+                    let _ = state.scheduled_task_events.send(());
+                }
+                continue;
             }
-            continue;
         }
         let outcome = check_gate(&state, &task, &script).await;
         let after_ms = now_ms.max(platform::now_ms());
@@ -272,7 +296,9 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                     }
                 };
                 if let Some(mut claimed) = claimed {
+                    claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
                     claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
+                    claimed["_previousLastRunError"] = task["lastRunError"].clone();
                     let _ = dispatch_claimed(state.clone(), claimed, after_ms, "scheduled").await;
                 }
             }
@@ -325,23 +351,55 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
     }
 }
 
-async fn has_queued_occurrence(state: &Arc<AppState>, task: &Value) -> bool {
-    let Some(thread_id) = task["threadId"].as_str() else {
-        return false;
-    };
+async fn unfinished_occurrence(
+    state: &Arc<AppState>,
+    task: &Value,
+) -> Option<UnfinishedOccurrence> {
+    let thread_id = task["threadId"].as_str()?;
     let task_id = task["id"].as_str().unwrap_or_default();
+    let fresh_session = task["threadMode"].as_str() == Some("fresh_session");
     let store = state.store.read().await;
-    let Some(thread) = store.threads.get(thread_id) else {
-        return false;
+    let thread = store.threads.get(thread_id)?;
+    let is_task_run = |run: &crate::store::Run| {
+        run.user_message_id
+            .as_deref()
+            .and_then(|message_id| thread.messages.iter().find(|m| m.id == message_id))
+            .is_some_and(|message| message.scheduled_task_id.as_deref() == Some(task_id))
     };
-    thread.runs.iter().any(|run| {
-        run.status == "queued"
-            && run
-                .user_message_id
-                .as_deref()
-                .and_then(|message_id| thread.messages.iter().find(|m| m.id == message_id))
-                .is_some_and(|message| message.scheduled_task_id.as_deref() == Some(task_id))
-    })
+    let mut has_queued = false;
+    for run in &thread.runs {
+        if run.status == "queued" && is_task_run(run) {
+            if run.queue_held {
+                return Some(UnfinishedOccurrence::Held);
+            }
+            has_queued = true;
+        }
+    }
+    if has_queued {
+        return Some(UnfinishedOccurrence::Queued);
+    }
+    if fresh_session {
+        if let Some(provider_thread) = thread.provider.thread.as_ref() {
+            let awaiting_run_ids: std::collections::HashSet<uuid::Uuid> = provider_thread
+                .background_tasks
+                .iter()
+                .filter(|(bg, _)| {
+                    bg["awaited"] == true
+                        || matches!(bg["kind"].as_str(), Some("subagent" | "background_task"))
+                })
+                .map(|(_, run_id)| *run_id)
+                .collect();
+            if !awaiting_run_ids.is_empty()
+                && thread
+                    .runs
+                    .iter()
+                    .any(|run| awaiting_run_ids.contains(&run.id) && is_task_run(run))
+            {
+                return Some(UnfinishedOccurrence::Awaiting);
+            }
+        }
+    }
+    None
 }
 
 /// Runs an explicit task immediately. The caller has already applied its
@@ -427,25 +485,40 @@ async fn dispatch_claimed(
         return None;
     }
 
-    if trigger == "scheduled"
-        && task["schedule"]["type"] != "once"
-        && has_queued_occurrence(&state, &task).await
-    {
-        let next = next_run_at(&task["schedule"], started_ms);
-        let previous = task["_previousLastRunStatus"].as_str().unwrap_or("never");
-        let mut database = state.scheduled_database.lock().await;
-        if let Err(error) = database.release_claim(
-            &id,
-            &started_at,
-            previous,
-            &auth_service::iso(started_ms),
-            next.as_deref(),
-            Some("Skipped because the previous scheduled run is still queued."),
-        ) {
-            tracing::warn!(%error, task_id = %id, "could not release queued scheduled task");
+    if trigger == "scheduled" && task["schedule"]["type"] != "once" {
+        if let Some(occurrence) = unfinished_occurrence(&state, &task).await {
+            let next = next_run_at(&task["schedule"], started_ms);
+            let mut database = state.scheduled_database.lock().await;
+            let result = match occurrence {
+                UnfinishedOccurrence::Held => database.reschedule_missed(
+                    &id,
+                    &started_at,
+                    &auth_service::iso(started_ms),
+                    HELD_OCCURRENCE_ERROR,
+                    next.as_deref(),
+                ),
+                UnfinishedOccurrence::Queued | UnfinishedOccurrence::Awaiting => {
+                    let previous_at = task["_previousLastRunAt"].as_str();
+                    let previous_status =
+                        task["_previousLastRunStatus"].as_str().unwrap_or("never");
+                    let previous_error = task["_previousLastRunError"].as_str();
+                    database.release_claim(
+                        &id,
+                        &started_at,
+                        previous_at,
+                        previous_status,
+                        &auth_service::iso(started_ms),
+                        next.as_deref(),
+                        previous_error,
+                    )
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, task_id = %id, "could not release unfinished scheduled task");
+            }
+            let _ = state.scheduled_task_events.send(());
+            return None;
         }
-        let _ = state.scheduled_task_events.send(());
-        return None;
     }
 
     let outcome = dispatch_to_thread(state.clone(), &task, &started_at).await;

@@ -1598,8 +1598,11 @@ fn resolve_client_ip(
     for header in headers.get_all("x-forwarded-for").iter().rev() {
         if let Ok(xff) = header.to_str() {
             if let Some(last) = xff.split(',').next_back().map(str::trim) {
-                if let Some(ip) = parse_forwarded_for_ip(last) {
-                    return Some(ip.to_canonical());
+                if !last.is_empty() {
+                    if let Some(ip) = parse_forwarded_for_ip(last) {
+                        return Some(ip.to_canonical());
+                    }
+                    break;
                 }
             }
         }
