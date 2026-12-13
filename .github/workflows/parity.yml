@@ -19,7 +19,7 @@ on:
 
 # A newer push to a pull request supersedes its running checks; main runs every push.
 concurrency:
-  group: parity-${{ github.ref }}
+  group: parity-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   # scripts/ci_changes.py decides from the changed files which jobs a pull request or a push to
-  # main needs: docs-only changes skip everything, a change to agentd/ alone skips the shards, and
+  # main needs: ordinary prose skips everything, a change to agentd/ alone skips the shards, and
   # a change to workers/ alone skips both. The `parity` check still reports (and passes) so the
   # pull request is not left without it. The nightly run and manual runs always run everything.
   changes:
@@ -44,7 +44,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: scripts/ci_changes.py
+          sparse-checkout-cone-mode: false
       - name: Decide which jobs the changed files need
         id: files
         env:
@@ -265,5 +266,5 @@ jobs:
         run: |
           echo "changes: $CHANGES (rust: $NEED_RUST, shards: $NEED_SHARDS), rust: $RUST, parity shards: $SHARDS"
           test "$CHANGES" = success
-          if [ "$NEED_RUST" = true ]; then test "$RUST" = success; fi
-          if [ "$NEED_SHARDS" = true ]; then test "$SHARDS" = success; fi
+          test "$NEED_RUST" = false || { test "$NEED_RUST" = true && test "$RUST" = success; } || exit 1
+          test "$NEED_SHARDS" = false || { test "$NEED_SHARDS" = true && test "$SHARDS" = success; } || exit 1

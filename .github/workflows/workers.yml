@@ -14,7 +14,7 @@ on:
 
 # A newer push to a pull request supersedes its running checks; main runs every push.
 concurrency:
-  group: workers-${{ github.ref }}
+  group: workers-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -22,8 +22,7 @@ permissions:
 
 jobs:
   # scripts/ci_changes.py decides from the changed files whether the wasm32 build is needed: it
-  # is skipped when nothing it compiles or runs changed (docs, agentd/, parity suites the workers
-  # suites do not use). The `workers` check still reports (and passes).
+  # is skipped for changes confined to prose, agentd/ and native-only CI tooling.
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -37,7 +36,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: scripts/ci_changes.py
+          sparse-checkout-cone-mode: false
       - name: Decide which jobs the changed files need
         id: files
         env:
@@ -59,27 +59,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # worker-build is compiled once per version (about 2 minutes) and then restored.
-      - id: worker-build
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/worker-build
-          key: worker-build-0.9.0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-      - name: Install the wasm32 target and worker-build
-        env:
-          CACHED: ${{ steps.worker-build.outputs.cache-hit }}
-        run: |
-          rustup target add wasm32-unknown-unknown
-          if [ "$CACHED" != true ]; then
-            cargo install --locked worker-build@0.9.0
-          fi
       # The root crate's wasm32 check and native debug build, and workers/'s own target directory.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workers
+          shared-key: workers-0.9.0
           workspaces: |
             . -> target
             workers -> target
+      - name: Install the wasm32 target and worker-build
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install --locked worker-build@0.9.0
       - name: Check the workers feature for wasm32
         run: |
           cargo check --locked --no-default-features --features workers --target wasm32-unknown-unknown
@@ -134,4 +124,4 @@ jobs:
         run: |
           echo "changes: $CHANGES (workers: $NEED_BUILD), workers build: $BUILD"
           test "$CHANGES" = success
-          if [ "$NEED_BUILD" = true ]; then test "$BUILD" = success; fi
+          test "$NEED_BUILD" = false || { test "$NEED_BUILD" = true && test "$BUILD" = success; } || exit 1
