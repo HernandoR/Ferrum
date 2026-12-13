@@ -1595,14 +1595,11 @@ fn resolve_client_ip(
     }
     // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended,
     // including across duplicate header lines (RFC 9110 §5.3).
-    for header in headers.get_all("x-forwarded-for").iter().rev() {
+    if let Some(header) = headers.get_all("x-forwarded-for").iter().next_back() {
         if let Ok(xff) = header.to_str() {
             if let Some(last) = xff.split(',').next_back().map(str::trim) {
-                if !last.is_empty() {
-                    if let Some(ip) = parse_forwarded_for_ip(last) {
-                        return Some(ip.to_canonical());
-                    }
-                    break;
+                if let Some(ip) = parse_forwarded_for_ip(last) {
+                    return Some(ip.to_canonical());
                 }
             }
         }

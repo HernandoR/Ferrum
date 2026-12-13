@@ -116,6 +116,7 @@ impl Database {
     /// Claims one scheduled occurrence. The conditional update is important
     /// because both the control-plane and a restarted server can observe the
     /// same due row before either has dispatched it.
+    #[cfg(test)]
     pub fn claim_due(&mut self, id: &str, now: &str) -> anyhow::Result<Option<Value>> {
         let tx = self
             .conn
@@ -300,17 +301,36 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn clear_held_warning(
+        &mut self,
+        id: &str,
+        started_at: &str,
+        held_error: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_status='succeeded',last_run_error=NULL
+             WHERE task_id=?1 AND last_run_at=?2
+               AND last_run_status='failed' AND last_run_error=?3",
+            params![id, started_at, held_error],
+        )?;
+        Ok(changed != 0)
+    }
+
     pub fn record_failure(
         &mut self,
         id: &str,
         started_at: &str,
         error: &str,
+        held_error: &str,
     ) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET last_run_status='failed',last_run_error=?3
-             WHERE task_id=?1 AND last_run_status='succeeded' AND last_run_at=?2",
-            params![id, started_at, error],
+             WHERE task_id=?1 AND last_run_at=?2
+               AND (last_run_status='succeeded'
+                 OR (last_run_status='failed' AND last_run_error=?4))",
+            params![id, started_at, error, held_error],
         )?;
         Ok(changed != 0)
     }
@@ -525,13 +545,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _ = super::super::open(dir.path()).unwrap();
         let mut db = Database::open(dir.path(), None).unwrap();
-        let mut task = task("gated", "2026-01-01T00:00:00.000Z");
-        task["enabled"] = json!(true);
-        task["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
-        task["lastRunAt"] = json!("2026-01-01T00:00:30.000Z");
-        task["lastRunStatus"] = json!("failed");
-        task["lastRunError"] = json!("prior failure");
-        db.save(&task).unwrap();
+        let mut gated = task("gated", "2026-01-01T00:00:00.000Z");
+        gated["enabled"] = json!(true);
+        gated["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
+        gated["lastRunAt"] = json!("2026-01-01T00:00:30.000Z");
+        gated["lastRunStatus"] = json!("failed");
+        gated["lastRunError"] = json!("prior failure");
+        db.save(&gated).unwrap();
 
         assert!(db
             .skip_gate(
@@ -574,5 +594,80 @@ mod tests {
             after_fail["lastRunError"],
             "Gate script timed out after 60 seconds."
         );
+
+        // Pending outcome identifiers and lastRunAt survive skip_gate and held fail_gate,
+        // and held warnings clear on completion or yield to actual run failures.
+        let mut tracked = task("tracked", "2026-01-01T00:00:00.000Z");
+        tracked["enabled"] = json!(true);
+        tracked["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
+        db.save(&tracked).unwrap();
+        let _ = db
+            .claim_due("tracked", "2026-01-01T00:01:00.000Z")
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .complete(
+                "tracked",
+                "2026-01-01T00:01:00.000Z",
+                "2026-01-01T00:01:01.000Z",
+                "succeeded",
+                None,
+                Some("2026-01-01T00:02:01.000Z"),
+                Some(("thread:t1", "message:m1")),
+            )
+            .unwrap());
+        let held_msg = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+        assert!(db
+            .fail_gate(
+                "tracked",
+                "2026-01-01T00:01:01.000Z",
+                "2026-01-01T00:02:01.000Z",
+                "2026-01-01T00:02:05.000Z",
+                Some("2026-01-01T00:03:05.000Z"),
+                held_msg,
+            )
+            .unwrap());
+        assert_eq!(
+            db.pending_outcomes().unwrap(),
+            vec![(
+                "tracked".into(),
+                "2026-01-01T00:01:00.000Z".into(),
+                "thread:t1".into(),
+                "message:m1".into()
+            )]
+        );
+        assert_eq!(
+            db.get("tracked").unwrap().unwrap()["lastRunAt"],
+            "2026-01-01T00:01:00.000Z"
+        );
+        assert!(db
+            .clear_held_warning("tracked", "2026-01-01T00:01:00.000Z", held_msg)
+            .unwrap());
+        let cleared = db.get("tracked").unwrap().unwrap();
+        assert_eq!(cleared["lastRunStatus"], "succeeded");
+        assert!(cleared["lastRunError"].is_null());
+
+        // Held warning is also replaceable by a real run failure.
+        assert!(db
+            .fail_gate(
+                "tracked",
+                "2026-01-01T00:02:05.000Z",
+                "2026-01-01T00:03:05.000Z",
+                "2026-01-01T00:03:10.000Z",
+                Some("2026-01-01T00:04:10.000Z"),
+                held_msg,
+            )
+            .unwrap());
+        assert!(db
+            .record_failure(
+                "tracked",
+                "2026-01-01T00:01:00.000Z",
+                "The run failed.",
+                held_msg,
+            )
+            .unwrap());
+        let failed = db.get("tracked").unwrap().unwrap();
+        assert_eq!(failed["lastRunStatus"], "failed");
+        assert_eq!(failed["lastRunError"], "The run failed.");
     }
 }

@@ -3390,6 +3390,33 @@ fn delegated_work_result(
     Some(result_run)
 }
 
+/// Follows the `restartContinuationOfRunId` chain forward from `anchor` to the
+/// latest restart continuation (matching `ThreadManagementService.ts:latestRestartContinuation`).
+fn latest_restart_continuation(all_runs: &[Value], anchor: &Value) -> Value {
+    let mut current = anchor;
+    let mut visited = std::collections::HashSet::new();
+    if let Some(id) = current["id"].as_str() {
+        visited.insert(id.to_owned());
+    }
+    while let Some(current_id) = current["id"].as_str() {
+        let next = all_runs
+            .iter()
+            .filter(|r| {
+                r["restartContinuationOfRunId"].as_str() == Some(current_id)
+                    && r["id"].as_str().is_some_and(|id| !visited.contains(id))
+            })
+            .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0));
+        let Some(next_run) = next else {
+            break;
+        };
+        if let Some(id) = next_run["id"].as_str() {
+            visited.insert(id.to_owned());
+        }
+        current = next_run;
+    }
+    current.clone()
+}
+
 async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?.to_owned();
     let until_output = arg_bool(a, "untilOutput")? == Some(true);
@@ -3439,7 +3466,11 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                 ),
                 None => latest(&all).cloned(),
             };
-            selected.map(|run| {
+            selected.map(|anchor| {
+                // Follow any dispatched restart continuation for status, output,
+                // and settlement while keeping `anchor` for delegated-work lineage
+                // filtering (`ThreadManagementService.ts:1213-1221`).
+                let run = latest_restart_continuation(&all, &anchor);
                 let status = run["status"].as_str().unwrap_or("failed").to_owned();
                 let owes_output = until_output
                     && status == "completed"
@@ -3462,7 +3493,7 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                     if run_id.is_some() && never_started {
                         (true, Some(run.clone()))
                     } else {
-                        let rr = delegated_work_result(&proj, &run, run_id.is_some(), |ids| {
+                        let rr = delegated_work_result(&proj, &anchor, run_id.is_some(), |ids| {
                             crate::runtime_recovery::any_run_continuation_pending(
                                 thread, ids, &settings, &now_iso,
                             )
@@ -4879,5 +4910,15 @@ mod large_list_check {
             Some("run:1"),
             "dropped later user runs must not hold run-scoped continuation checks"
         );
+
+        // Multi-hop restart continuation chain resolves to the latest continuation run.
+        let chain = vec![
+            json!({"id": "run:1", "ordinal": 1, "status": "cancelled"}),
+            json!({"id": "run:2", "ordinal": 2, "status": "failed", "restartContinuationOfRunId": "run:1"}),
+            json!({"id": "run:3", "ordinal": 3, "status": "completed", "restartContinuationOfRunId": "run:2"}),
+        ];
+        let followed = latest_restart_continuation(&chain, &chain[0]);
+        assert_eq!(followed["id"], "run:3");
+        assert_eq!(followed["status"], "completed");
     }
 }

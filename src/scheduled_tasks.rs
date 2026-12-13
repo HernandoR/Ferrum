@@ -144,9 +144,9 @@ impl Drop for GateGuard {
 /// as an argument makes due-run behaviour deterministic in tests and avoids
 /// coupling the scheduler to a process-global clock.
 pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
-    let now = auth_service::iso(now_ms);
-    let (due, gated_ids) = {
-        let mut database = state.scheduled_database.lock().await;
+    let started = std::time::Instant::now();
+    let due_ids: Vec<String> = {
+        let database = state.scheduled_database.lock().await;
         let tasks = match database.list() {
             Ok(tasks) => tasks,
             Err(error) => {
@@ -154,41 +154,20 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                 return;
             }
         };
-        let mut claimed = Vec::new();
-        let mut gated_ids = Vec::new();
-        for task in tasks {
-            let Some(next) = task["nextRunAt"].as_str() else {
-                continue;
-            };
-            if parse_iso(next).is_none_or(|at| at > now_ms)
-                || task["enabled"] != true
-                || task["lastRunStatus"] == "running"
-            {
-                continue;
-            }
-            if task["gateScript"].is_string() {
-                if let Some(id) = task["id"].as_str() {
-                    gated_ids.push(id.to_owned());
-                }
-                continue;
-            }
-            match database.claim_due(task["id"].as_str().unwrap_or_default(), &now) {
-                Ok(Some(mut claimed_task)) => {
-                    claimed_task["_previousLastRunAt"] = task["lastRunAt"].clone();
-                    claimed_task["_previousLastRunStatus"] = task["lastRunStatus"].clone();
-                    claimed_task["_previousLastRunError"] = task["lastRunError"].clone();
-                    claimed.push(claimed_task)
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(%error, "could not claim scheduled task"),
-            }
-        }
-        (claimed, gated_ids)
+        tasks
+            .into_iter()
+            .filter(|task| {
+                task["nextRunAt"]
+                    .as_str()
+                    .and_then(parse_iso)
+                    .is_some_and(|at| at <= now_ms)
+                    && task["enabled"] == true
+                    && task["lastRunStatus"] != "running"
+            })
+            .filter_map(|task| task["id"].as_str().map(str::to_owned))
+            .collect()
     };
-    for task in due {
-        let _ = dispatch_claimed(state.clone(), task, now_ms, "scheduled").await;
-    }
-    for id in gated_ids {
+    for id in due_ids {
         {
             let mut in_flight = GATE_IN_FLIGHT.lock().await;
             if !in_flight.insert(id.clone()) {
@@ -196,9 +175,10 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
             }
         }
         let _gate_guard = GateGuard { id: id.clone() };
-        // Re-read the task immediately before running its gate so a delete,
-        // disable, or edit while an earlier task ran prevents running a stale script.
-        let check_ms = now_ms.max(platform::now_ms());
+        // Re-read each task immediately before checking eligibility or running
+        // its gate so deletes/disables/edits are respected and skipped occurrences
+        // never clear `pending_outcome_*` or overwrite `last_run_at`.
+        let check_ms = now_ms.saturating_add(started.elapsed().as_millis() as i64);
         let check_iso = auth_service::iso(check_ms);
         let task = {
             let database = state.scheduled_database.lock().await;
@@ -206,7 +186,7 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                 Ok(Some(task)) => task,
                 Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(%error, task_id = %id, "could not re-read gated scheduled task");
+                    tracing::warn!(%error, task_id = %id, "could not re-read due scheduled task");
                     continue;
                 }
             }
@@ -221,9 +201,6 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
         {
             continue;
         }
-        let Some(script) = task["gateScript"].as_str().map(str::to_owned) else {
-            continue;
-        };
         let expected_updated_at = task["updatedAt"].as_str().unwrap_or_default().to_owned();
         if task["schedule"]["type"] == "fixed_time"
             && due_at.is_some_and(|due| check_ms.saturating_sub(due) > MISSED_FIXED_TIME_GRACE_MS)
@@ -280,72 +257,92 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                 continue;
             }
         }
-        let outcome = check_gate(&state, &task, &script).await;
-        let after_ms = now_ms.max(platform::now_ms());
-        let after_iso = auth_service::iso(after_ms);
-        match outcome {
-            GateOutcome::Passed => {
-                let claimed = {
-                    let mut database = state.scheduled_database.lock().await;
-                    match database.claim_due_unchanged(&id, &after_iso, &expected_updated_at) {
-                        Ok(task) => task,
-                        Err(error) => {
-                            tracing::warn!(%error, task_id = %id, "could not claim gated scheduled task");
-                            None
+        if let Some(script) = task["gateScript"].as_str().map(str::to_owned) {
+            let outcome = check_gate(&state, &task, &script).await;
+            let after_ms = now_ms.saturating_add(started.elapsed().as_millis() as i64);
+            let after_iso = auth_service::iso(after_ms);
+            match outcome {
+                GateOutcome::Passed => {
+                    let claimed = {
+                        let mut database = state.scheduled_database.lock().await;
+                        match database.claim_due_unchanged(&id, &after_iso, &expected_updated_at) {
+                            Ok(task) => task,
+                            Err(error) => {
+                                tracing::warn!(%error, task_id = %id, "could not claim gated scheduled task");
+                                None
+                            }
                         }
+                    };
+                    if let Some(mut claimed) = claimed {
+                        claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
+                        claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
+                        claimed["_previousLastRunError"] = task["lastRunError"].clone();
+                        let _ =
+                            dispatch_claimed(state.clone(), claimed, after_ms, "scheduled").await;
                     }
-                };
-                if let Some(mut claimed) = claimed {
-                    claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
-                    claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
-                    claimed["_previousLastRunError"] = task["lastRunError"].clone();
-                    let _ = dispatch_claimed(state.clone(), claimed, after_ms, "scheduled").await;
+                }
+                GateOutcome::Skipped => {
+                    let next = next_run_at(&task["schedule"], after_ms);
+                    let changed = {
+                        let mut database = state.scheduled_database.lock().await;
+                        match database.skip_gate(
+                            &id,
+                            &expected_updated_at,
+                            &expected_next_run_at,
+                            &after_iso,
+                            next.as_deref(),
+                        ) {
+                            Ok(changed) => changed,
+                            Err(error) => {
+                                tracing::warn!(%error, task_id = %id, "could not skip gated scheduled task");
+                                false
+                            }
+                        }
+                    };
+                    if changed {
+                        let _ = state.scheduled_task_events.send(());
+                    }
+                }
+                GateOutcome::Error(err) => {
+                    let next = next_run_at(&task["schedule"], after_ms);
+                    let changed = {
+                        let mut database = state.scheduled_database.lock().await;
+                        match database.fail_gate(
+                            &id,
+                            &expected_updated_at,
+                            &expected_next_run_at,
+                            &after_iso,
+                            next.as_deref(),
+                            &err,
+                        ) {
+                            Ok(changed) => changed,
+                            Err(error) => {
+                                tracing::warn!(%error, task_id = %id, "could not record failed gate script");
+                                false
+                            }
+                        }
+                    };
+                    if changed {
+                        let _ = state.scheduled_task_events.send(());
+                    }
                 }
             }
-            GateOutcome::Skipped => {
-                let next = next_run_at(&task["schedule"], after_ms);
-                let changed = {
-                    let mut database = state.scheduled_database.lock().await;
-                    match database.skip_gate(
-                        &id,
-                        &expected_updated_at,
-                        &expected_next_run_at,
-                        &after_iso,
-                        next.as_deref(),
-                    ) {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            tracing::warn!(%error, task_id = %id, "could not skip gated scheduled task");
-                            false
-                        }
+        } else {
+            let claimed = {
+                let mut database = state.scheduled_database.lock().await;
+                match database.claim_due_unchanged(&id, &check_iso, &expected_updated_at) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        tracing::warn!(%error, task_id = %id, "could not claim scheduled task");
+                        None
                     }
-                };
-                if changed {
-                    let _ = state.scheduled_task_events.send(());
                 }
-            }
-            GateOutcome::Error(err) => {
-                let next = next_run_at(&task["schedule"], after_ms);
-                let changed = {
-                    let mut database = state.scheduled_database.lock().await;
-                    match database.fail_gate(
-                        &id,
-                        &expected_updated_at,
-                        &expected_next_run_at,
-                        &after_iso,
-                        next.as_deref(),
-                        &err,
-                    ) {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            tracing::warn!(%error, task_id = %id, "could not record failed gate script");
-                            false
-                        }
-                    }
-                };
-                if changed {
-                    let _ = state.scheduled_task_events.send(());
-                }
+            };
+            if let Some(mut claimed) = claimed {
+                claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
+                claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
+                claimed["_previousLastRunError"] = task["lastRunError"].clone();
+                let _ = dispatch_claimed(state.clone(), claimed, check_ms, "scheduled").await;
             }
         }
     }
@@ -791,17 +788,26 @@ async fn record_provider_outcome(
                 }
             };
             let mut database = state.scheduled_database.lock().await;
-            let _ = database.record_failure(&task_id, &started_at, error);
+            let updated = database
+                .record_failure(&task_id, &started_at, error, HELD_OCCURRENCE_ERROR)
+                .unwrap_or(false);
             let _ = database.clear_pending_outcome(&task_id, &message_id);
+            if updated {
+                let _ = state.scheduled_task_events.send(());
+            }
         } else {
             let mut database = state.scheduled_database.lock().await;
-            if database
+            let cleared = database
+                .clear_held_warning(&task_id, &started_at, HELD_OCCURRENCE_ERROR)
+                .unwrap_or(false);
+            let removed = database
                 .delete_completed_once(&task_id, &started_at)
-                .unwrap_or(false)
-            {
-                let _ = state.scheduled_task_events.send(());
-            } else {
+                .unwrap_or(false);
+            if !removed {
                 let _ = database.clear_pending_outcome(&task_id, &message_id);
+            }
+            if cleared || removed {
+                let _ = state.scheduled_task_events.send(());
             }
         }
         return;

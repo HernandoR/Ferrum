@@ -1141,6 +1141,9 @@ pub(crate) async fn force_stop_thread<H: CommandHost>(
                     }
                 }
                 has_later
+                    || thread.runs.iter().any(|run| {
+                        !through_run_ids.contains(&run.id) && is_active_run_status(&run.status)
+                    })
             });
             (shared, later)
         };
