@@ -108,6 +108,11 @@ impl SharedStore for Writer {
     }
 
     fn write(&mut self, commit: &SharedCommit) -> anyhow::Result<()> {
+        // A commit with nothing to write here (a command's output delta) takes no write
+        // lock: no row names its sequence, which is only the server's own counter.
+        if changes_nothing(&self.conn, commit)? {
+            return Ok(());
+        }
         // IMMEDIATE, as the reference's writer: take the write lock up front.
         let transaction = self
             .conn
@@ -195,6 +200,49 @@ impl SharedStore for Writer {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Whether `commit` can be left unwritten: it has no event, project, effect or receipt, and
+/// each thread write changes at most the thread's `updatedAt`, for a thread the database
+/// already holds (one it does not hold is written whole). A command's output delta is such a
+/// commit: it moves `updatedAt` and nothing else. The reference changes no row without an
+/// event, and the thread's next commit writes its row with the latest `updatedAt`.
+fn changes_nothing(conn: &Connection, commit: &SharedCommit) -> rusqlite::Result<bool> {
+    if !(commit.events.is_empty()
+        && commit.projects.is_empty()
+        && commit.effects.is_empty()
+        && commit.receipt.is_none())
+    {
+        return Ok(false);
+    }
+    for thread in &commit.threads {
+        let Some(before) = thread.before.as_ref().filter(|_| !thread.deleted) else {
+            return Ok(false);
+        };
+        let without_updated_at = |projection: &Value| {
+            let mut row = projection["thread"].clone();
+            if let Some(row) = row.as_object_mut() {
+                row.remove("updatedAt");
+            }
+            row
+        };
+        if without_updated_at(before) != without_updated_at(&thread.after)
+            || TABLES
+                .iter()
+                .any(|table| before[table.collection] != thread.after[table.collection])
+        {
+            return Ok(false);
+        }
+        let known = conn
+            .prepare_cached(
+                "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            )?
+            .exists([&thread.thread_id])?;
+        if !known {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn insert_event(conn: &Connection, event: &StoredEvent) -> rusqlite::Result<()> {
@@ -956,6 +1004,55 @@ mod tests {
         assert_eq!(inherited(), ["a".to_owned(), "b".to_owned()].into());
         writer.conn.execute("UPDATE orchestration_v2_projection_runs SET completed_at='2025-12-31T23:59:59Z' WHERE run_id='a'", []).unwrap();
         assert_eq!(inherited(), ["b".to_owned()].into());
+    }
+
+    #[test]
+    fn a_commit_that_changes_nothing_takes_no_write_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let mut writer = Writer::new(crate::statev2::open(home.path()).unwrap());
+        let projection = crate::shared_store::empty_projection(&thread("A"));
+        let unchanged = || ThreadWrite {
+            thread_id: "thread:w".into(),
+            before: Some(projection.clone()),
+            after: projection.clone(),
+            deleted: false,
+        };
+        // Not in the database yet: written whole, even unchanged.
+        writer.write(&commit(vec![unchanged()], vec![])).unwrap();
+        assert!(
+            crate::statev2::read::thread_projection(&writer.conn, "thread:w")
+                .unwrap()
+                .is_some()
+        );
+
+        // Another connection holds the write lock; the writer gives up at once.
+        let other = crate::statev2::maintenance::open(home.path())
+            .unwrap()
+            .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut empty = commit(vec![unchanged()], vec![]);
+        // A sequence the server took for an output delta: nothing in the database names it.
+        empty.sequence = 99;
+        writer.write(&empty).unwrap();
+        writer.write(&commit(vec![], vec![])).unwrap();
+        // An output delta moves only the thread's updatedAt.
+        let mut touched = unchanged();
+        touched.after["thread"]["updatedAt"] = json!("2026-01-01T00:00:09.000Z");
+        writer.write(&commit(vec![touched], vec![])).unwrap();
+        let mut changed = unchanged();
+        changed.after["thread"]["title"] = json!("B");
+        assert!(writer.write(&commit(vec![changed], vec![])).is_err());
+        let mut receipt = commit(vec![], vec![]);
+        receipt.receipt = Some(crate::shared_store::ReceiptWrite {
+            command_id: "c".into(),
+            aggregate: "thread",
+            aggregate_id: "thread:w".into(),
+            command_type: "thread.turn.start".into(),
+        });
+        assert!(writer.write(&receipt).is_err());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(crate::statev2::read::max_sequence(&writer.conn).unwrap(), 0);
     }
 
     #[test]

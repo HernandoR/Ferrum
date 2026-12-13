@@ -372,6 +372,41 @@ Every kind of home keeps working:
   capture, rollback, detach, stopping delegated tasks) stay `pending` for the reference.
   Rust never fails or deletes them.
 
+### 2.5 Keeping the database small
+
+Rust prunes and shrinks `statev2.sqlite` as the reference does, with the same metadata
+rows, so either server can maintain a database the other wrote
+(`src/statev2/maintenance.rs`).
+
+- **Events.** The hourly storage-cleanup pass runs `ProjectionMaintenance.ts`'s event
+  prune. A pass leaves `event-log-prune-mark` at the event head. The first pass a day
+  later publishes `event-log-pruned-through` (the mark, capped by `thread-projections`),
+  then deletes the events at or below it, except: application version 1 events,
+  `thread.created`, `run.updated` with status `running`, the newest event of each stream,
+  and every event a kept or later `turn-item.updated` or `subagent.updated` borrows its
+  prompt from (`promptSequence`). Command receipts stay. Nothing Rust reads needs the
+  deleted events: stream heads give `stream_version` and each stream's high water, the
+  shell replay answers a resume from before `event-log-pruned-through` with a snapshot,
+  and the archived shell snapshot is read from the store.
+- **Pace.** The pass runs on a connection of its own, on a blocking thread. It reads and
+  deletes 50 events per transaction and rests nine times as long as it works, so the
+  server's writer waits for one short step at most. Shutdown stops it at its next step.
+- **Space.** After a prune, free pages go back to the file system with
+  `PRAGMA incremental_vacuum`, 64 pages a step, when `auto_vacuum` is incremental, as it is
+  for every database Rust or a reference from 0.1.0 on created. Settings' Reclaim
+  (`server.reclaimDatabaseSpace`) runs a pass at once, unpaced. On a database without
+  incremental `auto_vacuum`, it writes `reclaim-requested` beside the database, as the
+  reference does, and asks for a restart. At its next start, before serving, Rust prunes,
+  sets `auto_vacuum = INCREMENTAL` and runs one `VACUUM`. One attempt per request; a
+  failure goes to `reclaim-failed`, which `server.getDatabaseStorage` reports.
+- **Empty commits.** A commit with no event, project, effect or receipt, whose thread
+  writes move at most the thread's `updatedAt` (a command's output delta), is not written:
+  it would take the write lock to change one timestamp that the reference changes only
+  with an event. The thread's next commit writes its row with the latest `updatedAt`.
+
+Not ported: the reference's purge of deleted threads' content, and its prune of imported
+legacy (version 1) history.
+
 ## 3. Pull requests
 
 1. **Schema and read path** (merged):

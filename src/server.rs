@@ -301,7 +301,13 @@ impl AppState {
         }
         // The orchestration database both servers share. An unsupported one
         // stops start-up here, unchanged (docs/shared-store.md).
-        let shared_store = crate::statev2::open(&dir)?;
+        let mut shared_store = crate::statev2::open(&dir)?;
+        // Settings' Reclaim on a database without incremental auto_vacuum: VACUUM it now,
+        // before serving.
+        crate::statev2::maintenance::convert_requested(
+            &mut shared_store,
+            &dir.join(crate::statev2::FILE_NAME),
+        );
         let webhook_denial = settings
             .policy
             .summary()
