@@ -74,7 +74,7 @@ fn triage_context(state: &crate::AppState, generated_at: &str, client: &Value) -
     let paths = &state.paths;
     let logs = paths.logs.display();
     let state_dir = paths.state_dir.display();
-    let db = paths.state_dir.join("statev2.sqlite").display().to_string();
+    let db = paths.statev2_database().display().to_string();
     let trace = paths.logs.join("server.trace.ndjson").display().to_string();
     let provider_events = paths.provider_logs.join("events.log").display().to_string();
     let desktop_glob = paths.logs.join("server-child*.log*").display().to_string();
@@ -431,7 +431,7 @@ async fn run_call(
         };
     }
     if method == "orchestration.searchThreads" {
-        let dir = state.data_dir.clone();
+        let dir = state.paths.database_dir.clone();
         let input = params.clone();
         let job =
             tokio::task::spawn_blocking(move || crate::thread_search::search_threads(&dir, &input));
@@ -519,7 +519,7 @@ async fn run_call(
         let (tx, rx) = oneshot::channel();
         let job = tokio::task::spawn_blocking(move || {
             crate::thread_search::find_thread(
-                &worker_state.data_dir,
+                &worker_state.paths.database_dir,
                 &worker_state.find_cache,
                 &input,
                 stream.then_some(tx),
@@ -858,8 +858,8 @@ async fn reclaim_database_space(state: &Arc<AppState>) -> Reply {
             json!({"_tag":"Fail","error":{"_tag":"DatabaseReclaimError","reason":reason}}),
         )
     };
-    let dir = state.paths.state_dir.clone();
-    let database = dir.join(crate::statev2::FILE_NAME);
+    let dir = state.paths.database_dir.clone();
+    let database = state.paths.statev2_database();
     let storage = tokio::task::spawn_blocking(move || match maintenance::open(&dir) {
         Ok(Some(conn)) => maintenance::storage(&conn).ok(),
         _ => None,
@@ -888,7 +888,7 @@ async fn reclaim_database_space(state: &Arc<AppState>) -> Reply {
     }
 }
 
-async fn dispatch(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
+pub(crate) async fn dispatch(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
     // As an MCP call: no request keeps more than a bounded number of threads
     // it read whole (`projection_eviction::bounded_reads`).
     let reply = crate::projection_eviction::bounded_reads(&state.control, method, async {
@@ -2279,8 +2279,8 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "server.getDatabaseStorage" {
         use crate::statev2::maintenance;
-        let dir = state.paths.state_dir.clone();
-        let database = dir.join(crate::statev2::FILE_NAME);
+        let dir = state.paths.database_dir.clone();
+        let database = state.paths.statev2_database();
         let storage = tokio::task::spawn_blocking(move || match maintenance::open(&dir) {
             Ok(Some(conn)) => maintenance::storage(&conn).ok(),
             _ => None,
@@ -2297,6 +2297,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         if let Some(failure) = maintenance::conversion_failure(&database) {
             status["reclaimFailure"] = json!(failure);
         }
+        // Fork additions: where the databases are, and their last live backup.
+        status["databaseDir"] = json!(state.paths.database_dir.display().to_string());
+        status["liveBackup"] = state
+            .live_backup
+            .as_ref()
+            .map_or(Value::Null, |backup| backup.status_json());
         return Reply::Chunk(json!([status]));
     }
     if method == "server.reclaimDatabaseSpace" {

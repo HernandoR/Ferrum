@@ -372,7 +372,7 @@ pub(super) fn clean(state: Arc<AppState>, settings: Value, now: i64) -> Vec<Valu
                 .push(json!({"id": project.id, "workspaceRoot": project.path}));
         }
     }
-    if let Ok(conn) = crate::statev2::open(&state.paths.state_dir) {
+    if let Ok(conn) = crate::statev2::open(&state.paths.database_dir) {
         if let Ok(projects) = crate::statev2::read::projects(&conn) {
             for project in projects {
                 if !snapshot

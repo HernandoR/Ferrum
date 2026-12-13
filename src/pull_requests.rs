@@ -246,7 +246,7 @@ async fn bitbucket_read(
         repository: named,
         host,
         project: p,
-        state_dir: &state.paths.state_dir,
+        database_dir: &state.paths.database_dir,
     };
     let activity = async {
         // The activity cache and commit lookup both hold the loader across awaits.

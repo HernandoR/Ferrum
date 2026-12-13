@@ -100,8 +100,8 @@ impl Pacer {
 }
 
 /// Opens the existing database for maintenance: no creating, no migrating.
-pub fn open(state_dir: &Path) -> rusqlite::Result<Option<Connection>> {
-    let path = state_dir.join(super::FILE_NAME);
+pub fn open(database_dir: &Path) -> rusqlite::Result<Option<Connection>> {
+    let path = database_dir.join(super::FILE_NAME);
     if !path.exists() {
         return Ok(None);
     }

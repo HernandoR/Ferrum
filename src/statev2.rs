@@ -387,11 +387,38 @@ pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
 
 /// [`open`], migrating an older database first when `older` says so.
 pub fn open_with(state_dir: &Path, older: &OlderDatabase) -> Result<Connection, OpenError> {
-    let path = state_dir.join(FILE_NAME);
+    open_in(&Location::in_one(state_dir), older)
+}
+
+/// Where [`open_in`] finds the database and puts what it writes beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Location<'a> {
+    /// The directory holding `statev2.sqlite` (`--database-dir`).
+    pub database_dir: &'a Path,
+    /// The state directory, where an unimported version 1 database would be.
+    pub state_dir: &'a Path,
+    /// Where a pre-migration backup goes.
+    pub backups: &'a Path,
+}
+
+impl<'a> Location<'a> {
+    /// Everything in one directory, as before `--database-dir`.
+    pub fn in_one(dir: &'a Path) -> Self {
+        Self {
+            database_dir: dir,
+            state_dir: dir,
+            backups: dir,
+        }
+    }
+}
+
+/// [`open_with`] for a database whose directory may differ from the state directory.
+pub fn open_in(location: &Location<'_>, older: &OlderDatabase) -> Result<Connection, OpenError> {
+    let path = location.database_dir.join(FILE_NAME);
     if !path.exists() {
-        if state_dir.join(V1_FILE_NAME).exists() {
+        if location.state_dir.join(V1_FILE_NAME).exists() {
             return Err(OpenError::UnimportedV1 {
-                path: state_dir.to_path_buf(),
+                path: location.state_dir.to_path_buf(),
             });
         }
         create(&path)?;
@@ -408,7 +435,7 @@ pub fn open_with(state_dir: &Path, older: &OlderDatabase) -> Result<Connection, 
     let mut conn = Connection::open(&path).map_err(sqlite_error(&path))?;
     configure(&conn, false).map_err(sqlite_error(&path))?;
     if let (Some(from), OlderDatabase::Migrate { backup }) = (migrate_from, older) {
-        migrate_older(&mut conn, &path, from, backup.as_deref())?;
+        migrate_older(&mut conn, &path, location.backups, from, backup.as_deref())?;
     }
     reset_statistics(&conn).map_err(sqlite_error(&path))?;
     Ok(conn)
@@ -419,6 +446,7 @@ pub fn open_with(state_dir: &Path, older: &OlderDatabase) -> Result<Connection, 
 fn migrate_older(
     conn: &mut Connection,
     path: &Path,
+    backups: &Path,
     from: i64,
     caller_backup: Option<&Path>,
 ) -> Result<(), OpenError> {
@@ -434,7 +462,7 @@ fn migrate_older(
                 ),
             })
         }
-        None => migrate::back_up(conn, path, from, to)
+        None => migrate::back_up(conn, path, backups, from, to)
             .map(migrate::Backup::Taken)
             .map_err(|error| OpenError::BackupFailed {
                 path: path.to_path_buf(),

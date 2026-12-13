@@ -77,6 +77,19 @@ struct Args {
     /// took, so this server takes none of its own.
     #[arg(long, requires = "migrate_database")]
     database_backup: Option<PathBuf>,
+    /// Fork addition: keep `statev2.sqlite` and `ferrum-private.sqlite` in this directory (an
+    /// absolute path) instead of the state directory. A missing database there is moved from
+    /// the state directory, or restored from the live backup, at start-up.
+    #[arg(long, env = "T3CODE_DATABASE_DIR")]
+    database_dir: Option<PathBuf>,
+    /// Fork addition: where the live backup copies the databases. Default:
+    /// `<state dir>/backups/live` with `--database-dir`, otherwise no live backup.
+    #[arg(long, env = "T3CODE_DATABASE_LIVE_BACKUP_DIR")]
+    database_live_backup_dir: Option<PathBuf>,
+    /// Fork addition: seconds between live backups (default 900). 0 turns the live backup
+    /// off; start-up still restores from the directory.
+    #[arg(long, env = "T3CODE_DATABASE_LIVE_BACKUP_INTERVAL")]
+    database_live_backup_interval: Option<u64>,
 }
 fn main() -> anyhow::Result<()> {
     // An ACP agent runs these for each session and tool call: they speak on
@@ -180,6 +193,15 @@ async fn serve(args: Args, bootstrap: Option<Bootstrap>) -> anyhow::Result<()> {
     }
     if args.migrate_database {
         config.older_database = config::older_database(true, args.database_backup);
+    }
+    if let Some(database_dir) = args.database_dir {
+        config.database_dir = Some(database_dir);
+    }
+    if let Some(backup_dir) = args.database_live_backup_dir {
+        config.live_backup.dir = Some(backup_dir);
+    }
+    if let Some(interval) = args.database_live_backup_interval {
+        config.live_backup.interval_seconds = interval;
     }
     config.mode = args.mode.unwrap_or_else(|| {
         if bootstrap.is_some() {

@@ -201,7 +201,7 @@ static ANSWERING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::defa
 
 fn open(state: &AppState) -> Result<Connection, Refused> {
     let conn = Connection::open_with_flags(
-        state.paths.state_dir.join(crate::statev2::FILE_NAME),
+        state.paths.statev2_database(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )
     .map_err(|_| storage())?;

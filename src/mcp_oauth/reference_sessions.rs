@@ -95,8 +95,16 @@ fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
 impl ReferenceSessions {
     pub(super) fn new(dir: &Path) -> Self {
         Self {
-            db: dir.join("statev2.sqlite"),
+            db: dir.join(crate::statev2::FILE_NAME),
             secrets: dir.join("secrets"),
+        }
+    }
+
+    /// These sessions read from `database` (`--database-dir`).
+    pub(super) fn with_database(self, database: PathBuf) -> Self {
+        Self {
+            db: database,
+            ..self
         }
     }
 

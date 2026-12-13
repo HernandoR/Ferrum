@@ -328,7 +328,8 @@ pub(super) struct Repository<'a> {
     pub host: &'a str,
     pub project: &'a Project,
     /// Where the shared database is, for the viewed files kept here.
-    pub state_dir: &'a std::path::Path,
+    /// Where `statev2.sqlite` is, which keeps viewed files.
+    pub database_dir: &'a std::path::Path,
 }
 
 impl Repository<'_> {
@@ -1202,9 +1203,9 @@ async fn viewed_files(
     };
     match presses {
         Some(presses) => {
-            viewed::set_files_viewed(repo.state_dir, &key, &scope, presses, read_patch).await
+            viewed::set_files_viewed(repo.database_dir, &key, &scope, presses, read_patch).await
         }
-        None => viewed::files_viewed(repo.state_dir, &key, &scope, read_patch).await,
+        None => viewed::files_viewed(repo.database_dir, &key, &scope, read_patch).await,
     }
 }
 

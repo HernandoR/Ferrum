@@ -383,7 +383,8 @@ impl Backup {
     }
 }
 
-/// Copies the database beside it with SQLite's backup API, page for page, so the message
+/// Copies the database into `directory` (beside it, unless `--database-dir` moved it
+/// away from the state directory) with SQLite's backup API, page for page, so the message
 /// search index still matches the rowids it is keyed by. Written under a temporary name first.
 ///
 /// A copy of the same `from` and `to` already beside the database is reused when it is newer
@@ -392,10 +393,11 @@ impl Backup {
 pub(super) fn back_up(
     conn: &Connection,
     path: &Path,
+    directory: &Path,
     from: i64,
     to: i64,
 ) -> std::io::Result<PathBuf> {
-    let directory = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(directory)?;
     if let Some(existing) = reusable_backup(directory, path, from, to) {
         tracing::info!(
             backup = %existing.display(),

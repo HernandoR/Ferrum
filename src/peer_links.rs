@@ -29,7 +29,7 @@ const LINK_REDIRECT_URI: &str = "http://127.0.0.1/t3code-peer-link";
 const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const LINKED_ENVIRONMENTS_OFF: &str =
     "Linked environments is off on this machine. Turn it on in Settings → Labs.";
-const STATE_DB: &str = "statev2.sqlite";
+const STATE_DB: &str = crate::statev2::FILE_NAME;
 const OWN_DB: &str = "peer-links.sqlite";
 const ACCESS: [&str; 5] = [
     "read-only",
@@ -306,6 +306,8 @@ enum ProbeError {
 /// Peer links on one home.
 pub(crate) struct PeerLinks {
     state_dir: PathBuf,
+    /// Where `statev2.sqlite` is: the state directory unless `--database-dir`.
+    database_dir: PathBuf,
     secrets: PathBuf,
     http: reqwest::Client,
 }
@@ -321,8 +323,17 @@ impl PeerLinks {
             .expect("peer HTTP client");
         Self {
             state_dir: state_dir.to_owned(),
+            database_dir: state_dir.to_owned(),
             secrets: secrets.to_owned(),
             http,
+        }
+    }
+
+    /// Keeps the link table in the `statev2.sqlite` in `database_dir` (`--database-dir`).
+    pub(crate) fn with_database_dir(self, database_dir: &Path) -> Self {
+        Self {
+            database_dir: database_dir.to_owned(),
+            ..self
         }
     }
 
@@ -335,7 +346,7 @@ impl PeerLinks {
     /// The link table: in `statev2.sqlite` when this home has it, otherwise in
     /// this server's own `peer-links.sqlite`.
     fn open(&self) -> Result<Connection> {
-        let state = self.state_dir.join(STATE_DB);
+        let state = self.database_dir.join(STATE_DB);
         let own = self.state_dir.join(OWN_DB);
         let conn = if state.is_file() {
             // No SQLITE_OPEN_CREATE: the TypeScript server owns that database.
@@ -365,7 +376,7 @@ impl PeerLinks {
     /// Whether this home has anywhere links are kept. Reading a home without
     /// one finds no links and creates nothing.
     fn has_store(&self) -> bool {
-        self.state_dir.join(STATE_DB).is_file() || self.state_dir.join(OWN_DB).is_file()
+        self.database_dir.join(STATE_DB).is_file() || self.state_dir.join(OWN_DB).is_file()
     }
 
     fn secret_path(&self, name: &str) -> PathBuf {
