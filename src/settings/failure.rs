@@ -156,11 +156,13 @@ fn node_directory_error_includes_path() -> bool {
             return false;
         };
         let version = String::from_utf8_lossy(&output.stdout);
-        let major = version
-            .strip_prefix('v')
-            .and_then(|value| value.split('.').next())
-            .and_then(|value| value.parse::<u32>().ok());
-        major.is_some_and(|major| major >= 24)
+        let mut parts = version.trim().strip_prefix('v').unwrap_or("").split('.');
+        let major = parts.next().and_then(|value| value.parse::<u32>().ok());
+        let minor = parts
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        major.is_some_and(|major| (24..26).contains(&major) || (major == 26 && minor < 14))
     })
 }
 
