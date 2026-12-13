@@ -51,6 +51,7 @@ type HeldSummaries = indexmap::IndexMap<SummaryKey, (std::time::Instant, Value)>
 
 #[derive(Default, Debug)]
 pub struct PullRequestService {
+    pub(crate) links: crate::pull_request_links::Refreshes,
     summaries: tokio::sync::Mutex<HeldSummaries>,
     diffs: diff_cache::DiffCache,
     activity: activity_cache::ActivityCache,

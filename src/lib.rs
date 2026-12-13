@@ -112,6 +112,8 @@ pub mod provider_rpc;
 #[cfg(feature = "native")]
 mod provider_status;
 #[cfg(feature = "native")]
+mod pull_request_links;
+#[cfg(feature = "native")]
 pub mod pull_requests;
 #[cfg(feature = "native")]
 pub mod relay_client;

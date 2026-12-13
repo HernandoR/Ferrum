@@ -1631,6 +1631,38 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default().trim()
 }
 
+/// The snapshot fields a summary read gives a link.
+pub(crate) const SNAPSHOT_FIELDS: [&str; 16] = [
+    "state",
+    "title",
+    "headBranch",
+    "baseBranch",
+    "isDraft",
+    "updatedAt",
+    "closedAt",
+    "mergedAt",
+    "author",
+    "additions",
+    "deletions",
+    "changedFiles",
+    "reviewDecision",
+    "checksState",
+    "mergeability",
+    "rebaseRequired",
+];
+
+pub(crate) fn pull_request_snapshot(summary: &Value) -> Value {
+    let mut snapshot: Map<String, Value> = SNAPSHOT_FIELDS
+        .iter()
+        .filter_map(|&k| summary.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    snapshot.insert(
+        "syncedAt".into(),
+        json!(auth_service::iso(auth_service::now())),
+    );
+    Value::Object(snapshot)
+}
+
 pub(crate) fn same_link(a: &Value, b: &Value, issue: bool) -> bool {
     field(a, "host").eq_ignore_ascii_case(field(b, "host"))
         && if issue {

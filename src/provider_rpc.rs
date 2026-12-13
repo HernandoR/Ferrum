@@ -301,9 +301,14 @@ impl<'a> Github<'a> {
             )
             .await?;
         let response: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
-        if response["errors"].is_array() {
+        if let Some(errors) = response["errors"].as_array() {
+            let limited = errors.iter().any(|error| error["type"] == "RATE_LIMITED");
             return Err(RequestError {
-                kind: Failure::Refused,
+                kind: if limited {
+                    Failure::RateLimit
+                } else {
+                    Failure::Refused
+                },
                 http_status: None,
                 response: Some(response),
             });
