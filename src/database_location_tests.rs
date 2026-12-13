@@ -1,0 +1,351 @@
+use super::*;
+use crate::{
+    auth_service::AuthService,
+    config::{LiveBackupConfig, RuntimeConfig},
+    AppState, Event,
+};
+use std::os::unix::fs::PermissionsExt;
+use tempfile::TempDir;
+
+/// A home whose state directory and database directory are apart, as on a devpod whose
+/// home is on a network file system and whose databases are on local disk.
+struct Home {
+    _root: TempDir,
+    state_dir: PathBuf,
+    database_dir: PathBuf,
+    /// The default live backup directory for a separate database dir.
+    live: PathBuf,
+}
+
+fn home() -> Home {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let state_dir = base.join("userdata");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    Home {
+        live: state_dir.join("backups").join("live"),
+        database_dir: base.join("local").join("databases"),
+        state_dir,
+        _root: root,
+    }
+}
+
+impl Home {
+    async fn open(&self, database_dir: Option<&Path>) -> Arc<AppState> {
+        AppState::with_config(
+            &self.state_dir,
+            Vec::new(),
+            AuthService::new(),
+            RuntimeConfig {
+                database_dir: database_dir.map(Path::to_path_buf),
+                live_backup: LiveBackupConfig::default(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn open_separate(&self) -> Arc<AppState> {
+        self.open(Some(&self.database_dir)).await
+    }
+
+    /// Names in the state directory (not below it) that start with `prefix`.
+    fn state_files(&self, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.state_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn thread(id: &str) -> Event {
+    Event::ThreadCreated(
+        serde_json::from_value(json!({
+            "id": id, "project_id": "p1", "title": id, "cwd": "/tmp",
+            "status": "idle", "messages": [], "runs": [], "created_at": 1,
+            "archived": false, "settled": false, "snoozed_until": null,
+            "pinned": false, "unread": false, "tags": []
+        }))
+        .unwrap(),
+    )
+}
+
+fn is_database_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| DATABASES.iter().any(|database| name.starts_with(database)))
+}
+
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn every_database_file_is_in_the_database_dir() {
+    let home = home();
+    let state = home.open_separate().await;
+    state.commit_now(thread("t1")).unwrap();
+    crate::storage_cleanup::maintain_database_now(&state, false)
+        .await
+        .unwrap();
+    let crate::rpc_protocol::Reply::Chunk(reply) =
+        crate::rpc::dispatch(&state, "server.getDatabaseStorage", &json!({})).await
+    else {
+        panic!("server.getDatabaseStorage did not answer with a chunk");
+    };
+    assert_eq!(
+        reply[0]["databaseDir"],
+        json!(home.database_dir.display().to_string())
+    );
+    assert_eq!(
+        reply[0]["liveBackup"]["directory"],
+        json!(home.live.display().to_string())
+    );
+
+    // Nothing this process holds open below the state directory is a database.
+    let open: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .collect();
+    let open_in_state: Vec<_> = open
+        .iter()
+        .filter(|path| path.starts_with(&home.state_dir) && is_database_file(path))
+        .collect();
+    assert!(open_in_state.is_empty(), "{open_in_state:?}");
+    assert!(open
+        .iter()
+        .any(|path| path == &home.database_dir.join(crate::statev2::FILE_NAME)));
+    // Nor is any file there.
+    let in_state: Vec<_> = files_below(&home.state_dir)
+        .into_iter()
+        .filter(|path| is_database_file(path))
+        .collect();
+    assert!(in_state.is_empty(), "{in_state:?}");
+    for name in DATABASES {
+        assert!(home.database_dir.join(name).is_file(), "{name}");
+    }
+    let mode = std::fs::metadata(&home.database_dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    drop(state);
+
+    // The next start reads the thread back from there.
+    let state = home.open_separate().await;
+    assert!(state.store_now().threads.contains_key("t1"));
+}
+
+#[tokio::test]
+async fn a_separate_database_dir_takes_the_state_dirs_databases() {
+    let home = home();
+    {
+        let state = home.open(None).await;
+        state.commit_now(thread("t1")).unwrap();
+    }
+    assert!(home.state_dir.join(crate::statev2::FILE_NAME).is_file());
+
+    let state = home.open_separate().await;
+    assert!(state.store_now().threads.contains_key("t1"));
+    for name in DATABASES {
+        assert!(home.database_dir.join(name).is_file(), "{name}");
+        assert!(!home.state_dir.join(name).exists(), "{name}");
+        let moved = home.state_files(&format!("{name}.moved-"));
+        assert_eq!(moved.len(), 1, "{moved:?}");
+    }
+    assert!(home.state_files("statev2.sqlite-").is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_database_dir_is_restored_from_the_live_backup() {
+    let home = home();
+    {
+        let state = home.open_separate().await;
+        state.commit_now(thread("t1")).unwrap();
+        let backup = state.live_backup.clone().unwrap();
+        assert_eq!(backup.run_once().unwrap(), Ran::Written);
+    }
+    let manifest = Manifest::read(&home.live).unwrap();
+    assert!(manifest.last_event_sequence > 0);
+    assert!(manifest.migration_head > 0);
+    // The pod was recreated: local disk is empty.
+    std::fs::remove_dir_all(&home.database_dir).unwrap();
+
+    let state = home.open_separate().await;
+    assert!(state.store_now().threads.contains_key("t1"));
+    for name in DATABASES {
+        assert!(home.database_dir.join(name).is_file(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_live_backup_is_refused() {
+    let home = home();
+    {
+        let state = home.open_separate().await;
+        state.commit_now(thread("t1")).unwrap();
+        state.live_backup.clone().unwrap().run_once().unwrap();
+    }
+    std::fs::remove_dir_all(&home.database_dir).unwrap();
+    // Scribble over the copy's pages after the first, keeping its header.
+    let copy = home.live.join(crate::statev2::FILE_NAME);
+    let mut bytes = std::fs::read(&copy).unwrap();
+    assert!(bytes.len() > 8 * 4096);
+    for byte in &mut bytes[4096..8 * 4096] {
+        *byte = 0x5a;
+    }
+    std::fs::write(&copy, &bytes).unwrap();
+    assert!(verified(&copy).is_err());
+
+    let paths = ServerPaths::from_state_dir(&home.state_dir)
+        .with_database_dir(Some(home.database_dir.clone()));
+    assert_eq!(prepare(&paths, Some(&home.live)).unwrap(), Prepared::New);
+    // The damaged copy is left as it was, for whoever wants to look at it.
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    std::fs::remove_dir_all(&home.database_dir).unwrap();
+    let state = home.open_separate().await;
+    assert!(!state.store_now().threads.contains_key("t1"));
+}
+
+#[test]
+fn without_a_database_dir_a_missing_database_is_restored_when_a_backup_dir_is_named() {
+    let home = home();
+    let paths = ServerPaths::from_state_dir(&home.state_dir);
+    drop(crate::statev2::open(&home.state_dir).unwrap());
+    let backup = LiveBackup::new(
+        home.state_dir.clone(),
+        home.live.clone(),
+        Duration::from_secs(900),
+    );
+    backup.run_once().unwrap();
+    std::fs::remove_file(home.state_dir.join(crate::statev2::FILE_NAME)).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(home.state_dir.join(format!("statev2.sqlite{suffix}")));
+    }
+    assert!(matches!(
+        prepare(&paths, Some(&home.live)).unwrap(),
+        Prepared::Restored { .. }
+    ));
+    assert!(home.state_dir.join(crate::statev2::FILE_NAME).is_file());
+    // And no backup dir, no restore: a new database, as before.
+    std::fs::remove_file(home.state_dir.join(crate::statev2::FILE_NAME)).unwrap();
+    assert_eq!(prepare(&paths, None).unwrap(), Prepared::New);
+}
+
+/// A database the test writes to on its own connection, in the database dir.
+fn writable_database(dir: &Path) -> Connection {
+    std::fs::create_dir_all(dir).unwrap();
+    let conn = crate::statev2::open(dir).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE ticks (n INTEGER PRIMARY KEY, pad BLOB);
+         CREATE TABLE tally (total INTEGER NOT NULL);
+         INSERT INTO tally VALUES (0);",
+    )
+    .unwrap();
+    conn
+}
+
+fn tick(conn: &mut Connection) {
+    let transaction = conn.transaction().unwrap();
+    transaction
+        .execute("INSERT INTO ticks (pad) VALUES (randomblob(1024))", [])
+        .unwrap();
+    transaction
+        .execute("UPDATE tally SET total = total + 1", [])
+        .unwrap();
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn the_live_backup_copies_one_consistent_snapshot_while_writes_go_on() {
+    let root = tempfile::tempdir().unwrap();
+    let database_dir = root.path().join("db");
+    let mut conn = writable_database(&database_dir);
+    for _ in 0..3000 {
+        tick(&mut conn);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writer = {
+        let (stop, written) = (stop.clone(), written.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                tick(&mut conn);
+                written.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    // Slow, small steps, so the copy spans many of the writer's commits.
+    let backup = LiveBackup::new(
+        database_dir.clone(),
+        root.path().join("live"),
+        Duration::from_secs(900),
+    )
+    .with_pace(Pace {
+        pages_per_step: 8,
+        pause: Duration::from_millis(5),
+    });
+    let before = written.load(Ordering::Relaxed);
+    assert_eq!(backup.run_once().unwrap(), Ran::Written);
+    let during = written.load(Ordering::Relaxed) - before;
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    // The writer went on committing while the copy read its snapshot: it was not held.
+    assert!(during >= 5, "only {during} commits during the copy");
+
+    let copy = verified(&root.path().join("live").join(crate::statev2::FILE_NAME)).unwrap();
+    let (rows, total): (i64, i64) = copy
+        .query_row(
+            "SELECT (SELECT count(*) FROM ticks), (SELECT total FROM tally)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, total);
+    assert!(rows >= 3000);
+    assert!(Manifest::read(&root.path().join("live")).is_some());
+}
+
+#[test]
+fn the_live_backup_skips_an_interval_with_no_new_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let database_dir = root.path().join("db");
+    let mut conn = writable_database(&database_dir);
+    drop(crate::private_store::PrivateStore::open(&database_dir).unwrap());
+    let live = root.path().join("live");
+    let backup = LiveBackup::new(database_dir.clone(), live.clone(), Duration::from_secs(900));
+
+    assert_eq!(backup.run_once().unwrap(), Ran::Written);
+    for name in DATABASES {
+        assert!(live.join(name).is_file(), "{name}");
+    }
+    let first = Manifest::read(&live).unwrap();
+    assert_eq!(backup.run_once().unwrap(), Ran::Unchanged);
+    assert_eq!(Manifest::read(&live).unwrap(), first);
+    assert_eq!(backup.status_json()["writtenAt"], json!(first.written_at));
+
+    tick(&mut conn);
+    assert_eq!(backup.run_once().unwrap(), Ran::Written);
+    assert_eq!(backup.run_once().unwrap(), Ran::Unchanged);
+    // A copy that went missing is written again, commits or not.
+    std::fs::remove_file(live.join(crate::private_store::FILE_NAME)).unwrap();
+    assert_eq!(backup.run_once().unwrap(), Ran::Written);
+    assert!(live.join(crate::private_store::FILE_NAME).is_file());
+}

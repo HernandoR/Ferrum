@@ -711,6 +711,13 @@ impl OAuth {
             threads: Default::default(),
         })
     }
+    /// Reads the reference's sessions from `database` rather than from the
+    /// `statev2.sqlite` beside the state (`--database-dir`).
+    #[cfg(feature = "native")]
+    pub fn with_reference_database(mut self, database: std::path::PathBuf) -> Self {
+        self.reference = self.reference.with_database(database);
+        self
+    }
     /// agentd can keep a provider running while the control plane is asleep.
     pub(crate) fn restore_thread_credentials(&mut self) -> std::io::Result<()> {
         self.threads = thread_credentials::ThreadCredentials::open(

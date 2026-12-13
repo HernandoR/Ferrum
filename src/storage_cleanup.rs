@@ -88,7 +88,7 @@ pub(crate) async fn maintain_database_now(
         anyhow::bail!("storage cleanup is shutting down");
     }
     let stop = state.storage_cleanup.stopping.clone();
-    let dir = state.paths.state_dir.clone();
+    let dir = state.paths.database_dir.clone();
     let pass = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let mut pacer = if paced {
@@ -127,11 +127,12 @@ pub(crate) async fn run(
             .settings
             .client(false)
             .map_err(|error| Reply::Failure(json!({"_tag":"Fail","error":error})))?;
-        if let Err(error) = checkpoints::prune(&state.paths.state_dir) {
+        if let Err(error) = checkpoints::prune(&state.paths.database_dir) {
             tracing::warn!(%error, "checkpoint ref cleanup failed");
         }
         for (path, bytes) in crate::private_store::remove_retired_journals(
             &state.paths.state_dir,
+            &state.paths.database_dir,
             crate::private_store::RETIRED_JOURNAL_GRACE,
             std::time::SystemTime::now(),
         ) {

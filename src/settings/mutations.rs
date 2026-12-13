@@ -757,7 +757,7 @@ pub(super) fn migrate(
 ) -> anyhow::Result<()> {
     // Only the native host owns a legacy project/provider history database.
     #[cfg(feature = "native")]
-    let conn = match history_dir.map(|dir| dir.join("statev2.sqlite")) {
+    let conn = match history_dir.map(|dir| dir.join(crate::statev2::FILE_NAME)) {
         Some(path) if path.try_exists()? => Some(Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY,

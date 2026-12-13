@@ -374,18 +374,18 @@ fn a_copy_of_the_same_levels_is_reused_until_the_database_is_written() {
     let conn = Connection::open(&path).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
 
-    let first = back_up(&conn, &path, 120, 133).unwrap();
-    let again = back_up(&conn, &path, 120, 133).unwrap();
+    let first = back_up(&conn, &path, home.path(), 120, 133).unwrap();
+    let again = back_up(&conn, &path, home.path(), 120, 133).unwrap();
     assert_eq!(first, again);
     assert_eq!(backups(home.path()), vec![first.clone()]);
     // Another level is another copy.
-    let other = back_up(&conn, &path, 121, 133).unwrap();
+    let other = back_up(&conn, &path, home.path(), 121, 133).unwrap();
     assert_ne!(other, first);
 
     std::thread::sleep(std::time::Duration::from_millis(50));
     conn.execute_batch("CREATE TABLE written_since (id INTEGER)")
         .unwrap();
-    let fresh = back_up(&conn, &path, 120, 133).unwrap();
+    let fresh = back_up(&conn, &path, home.path(), 120, 133).unwrap();
     assert_ne!(fresh, first);
     assert_eq!(backups(home.path()).len(), 3);
 }

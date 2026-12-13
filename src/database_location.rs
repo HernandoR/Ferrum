@@ -1,0 +1,633 @@
+//! Fork addition: the databases in a directory of their own (`--database-dir`), and a live
+//! backup of them (docs/shared-store.md 2.7).
+//!
+//! `statev2.sqlite` and `ferrum-private.sqlite` can live apart from the state directory, for
+//! example on local disk while the home stays on a network file system, where one stalled
+//! write would hold every request. At start-up, before the database is opened or its ledger
+//! checked, [`prepare`] fills a database directory that has no `statev2.sqlite`: it moves the
+//! state directory's databases there, or restores the live backup's, or leaves it for a new
+//! one. While the server runs, [`LiveBackup`] copies the databases to the live backup
+//! directory at an interval and once more at a clean shutdown, so losing the database
+//! directory loses at most one interval.
+//!
+//! Every copy uses SQLite's backup API from one read snapshot, so it is consistent while the
+//! server goes on writing, and is written under a temporary name, synced, then renamed.
+
+use crate::config::ServerPaths;
+use rusqlite::{backup::StepResult, Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+/// What the live backup writes beside its copies once they are complete.
+pub const LIVE_MANIFEST: &str = "live.json";
+/// The databases [`prepare`] moves or restores and [`LiveBackup`] copies, in that order.
+const DATABASES: [&str; 2] = [crate::statev2::FILE_NAME, crate::private_store::FILE_NAME];
+/// The longest a clean shutdown waits for the last live backup. A launcher that restarts the
+/// server gives it 10 s after SIGTERM; the periodic copy already holds all but the last
+/// interval, so a slow final copy is skipped rather than waited for.
+pub const SHUTDOWN_BACKUP_LIMIT: Duration = Duration::from_secs(5);
+
+/// How a copy is spread out in time.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// Pages copied per step.
+    pub pages_per_step: i32,
+    /// The rest between steps.
+    pub pause: Duration,
+}
+
+impl Pace {
+    /// As fast as possible: nothing else is running yet (start-up).
+    pub const UNPACED: Pace = Pace {
+        pages_per_step: -1,
+        pause: Duration::ZERO,
+    };
+    /// The live backup: 4 MiB a step at the default 4 KiB page, then a short rest, so the
+    /// copy shares the disk and the CPU with the server. The server's writer never waits
+    /// for it: the copy reads one WAL snapshot, and a reader does not block a writer.
+    pub const LIVE: Pace = Pace {
+        pages_per_step: 1024,
+        pause: Duration::from_millis(25),
+    };
+}
+
+/// One copy of a database with the backup API, from a read snapshot of `source`.
+struct Copy<'a> {
+    source: &'a Connection,
+    pace: Pace,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl Copy<'_> {
+    /// Copies the snapshot to `target` through `<target>.partial`: synced, then renamed into
+    /// place and the directory synced. The copy is in rollback-journal mode, so it reads
+    /// without a `-shm` beside it.
+    fn to(&self, target: &Path) -> anyhow::Result<()> {
+        let directory = target.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(directory)?;
+        let partial = sibling(target, ".partial");
+        for leftover in [
+            partial.clone(),
+            sibling(&partial, "-journal"),
+            sibling(&partial, "-wal"),
+            sibling(&partial, "-shm"),
+        ] {
+            let _ = std::fs::remove_file(leftover);
+        }
+        let result = self.write(&partial);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+            return result;
+        }
+        std::fs::File::open(&partial)?.sync_all()?;
+        std::fs::rename(&partial, target)?;
+        sync_dir(directory);
+        Ok(())
+    }
+
+    fn write(&self, partial: &Path) -> anyhow::Result<()> {
+        let mut target = Connection::open(partial)?;
+        {
+            let backup = rusqlite::backup::Backup::new(self.source, &mut target)?;
+            loop {
+                if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                    anyhow::bail!("stopped before the copy finished");
+                }
+                match backup.step(self.pace.pages_per_step)? {
+                    StepResult::Done => break,
+                    StepResult::More => std::thread::sleep(self.pace.pause),
+                    StepResult::Busy | StepResult::Locked => {
+                        std::thread::sleep(self.pace.pause.max(Duration::from_millis(10)))
+                    }
+                    _ => std::thread::sleep(self.pace.pause.max(Duration::from_millis(10))),
+                }
+            }
+        }
+        let _: String = target.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        target.close().map_err(|(_, error)| error)?;
+        Ok(())
+    }
+}
+
+/// `path` with `suffix` added to its file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sync_dir(directory: &Path) {
+    if let Ok(dir) = std::fs::File::open(directory) {
+        let _ = dir.sync_all();
+    }
+}
+
+fn utc_stamp() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(time::macros::format_description!(
+            "[year][month][day]T[hour][minute][second]Z"
+        ))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+/// Holds `connection` on one read snapshot until dropped: a backup from it then copies that
+/// snapshot, however much the server writes meanwhile, instead of restarting.
+struct Snapshot<'a>(&'a Connection);
+
+impl<'a> Snapshot<'a> {
+    fn begin(connection: &'a Connection) -> rusqlite::Result<Self> {
+        connection.execute_batch("BEGIN DEFERRED")?;
+        let snapshot = Self(connection);
+        let _: i64 =
+            connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        Ok(snapshot)
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("COMMIT");
+    }
+}
+
+/// Whether the database at `path` opens and passes `PRAGMA integrity_check`.
+fn verified(path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut statement = conn.prepare("PRAGMA integrity_check")?;
+    let problems: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(statement);
+    if problems != ["ok"] {
+        anyhow::bail!(
+            "integrity_check failed: {}",
+            problems.into_iter().take(5).collect::<Vec<_>>().join("; ")
+        );
+    }
+    Ok(conn)
+}
+
+/// How [`prepare`] found the database directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prepared {
+    /// It held `statev2.sqlite` already.
+    Existing,
+    /// The state directory's databases were moved there.
+    Moved { took: Duration },
+    /// The live backup's copies were restored there.
+    Restored { from: PathBuf, took: Duration },
+    /// Nothing to move or restore: the server creates a new database.
+    New,
+}
+
+/// Start-up, before the database is opened: fills a database directory that has no
+/// `statev2.sqlite` (module docs). Run while this process owns the home.
+pub fn prepare(paths: &ServerPaths, live_backup: Option<&Path>) -> anyhow::Result<Prepared> {
+    crate::config::create_private_dir(&paths.database_dir)?;
+    Preparation {
+        paths,
+        live_backup,
+        stamp: utc_stamp(),
+    }
+    .run()
+}
+
+struct Preparation<'a> {
+    paths: &'a ServerPaths,
+    live_backup: Option<&'a Path>,
+    stamp: String,
+}
+
+impl Preparation<'_> {
+    fn run(&self) -> anyhow::Result<Prepared> {
+        let started = Instant::now();
+        let separate = self.paths.database_dir_is_separate();
+        let target = |name: &str| self.paths.database_dir.join(name);
+        let old = |name: &str| self.paths.state_dir.join(name);
+        let mut outcome = Prepared::Existing;
+        if !target(DATABASES[0]).exists() {
+            outcome = if separate && old(DATABASES[0]).exists() {
+                self.move_in(DATABASES[0])?;
+                Prepared::Moved {
+                    took: Duration::ZERO,
+                }
+            } else if let Some((from, source)) = self.restorable() {
+                self.restore_from(&source, &from, DATABASES[0])?;
+                Prepared::Restored {
+                    from,
+                    took: Duration::ZERO,
+                }
+            } else {
+                Prepared::New
+            };
+        }
+        // The other databases go with it. A move that stopped between the copies left the
+        // state directory's later ones behind: they are moved now.
+        for name in &DATABASES[1..] {
+            if target(name).exists() {
+                continue;
+            }
+            if separate && old(name).exists() {
+                self.move_in(name)?;
+            } else if let Prepared::Restored { from, .. } = &outcome {
+                if from.join(name).is_file() {
+                    self.restore(from, name)?;
+                }
+            }
+        }
+        // Only now, with every copy in place, does the state directory give its files up.
+        if separate {
+            for name in DATABASES {
+                if old(name).exists() && target(name).exists() {
+                    self.retire(&old(name))?;
+                }
+            }
+        }
+        Ok(match outcome {
+            Prepared::Moved { .. } => Prepared::Moved {
+                took: started.elapsed(),
+            },
+            Prepared::Restored { from, .. } => Prepared::Restored {
+                from,
+                took: started.elapsed(),
+            },
+            other => other,
+        })
+    }
+
+    /// The live backup directory and its `statev2.sqlite`, when that passes
+    /// `integrity_check`.
+    fn restorable(&self) -> Option<(PathBuf, Connection)> {
+        let dir = self.live_backup?;
+        let copy = dir.join(DATABASES[0]);
+        if !copy.is_file() {
+            return None;
+        }
+        match verified(&copy) {
+            Ok(source) => Some((dir.to_path_buf(), source)),
+            Err(error) => {
+                tracing::error!(
+                    copy = %copy.display(),
+                    error = %format!("{error:#}"),
+                    "the live backup of the database is damaged: not restoring it, starting with a new database"
+                );
+                None
+            }
+        }
+    }
+
+    fn restore(&self, from: &Path, name: &str) -> anyhow::Result<()> {
+        self.restore_from(&verified(&from.join(name))?, from, name)
+    }
+
+    /// Copies `source`, already checked, in as `name`.
+    fn restore_from(&self, source: &Connection, from: &Path, name: &str) -> anyhow::Result<()> {
+        self.set_aside_stale_journals(name)?;
+        let _snapshot = Snapshot::begin(source)?;
+        Copy {
+            source,
+            pace: Pace::UNPACED,
+            stop: None,
+        }
+        .to(&self.paths.database_dir.join(name))?;
+        tracing::info!(
+            from = %from.join(name).display(),
+            to = %self.paths.database_dir.join(name).display(),
+            "restored the database from its live backup"
+        );
+        Ok(())
+    }
+
+    fn move_in(&self, name: &str) -> anyhow::Result<()> {
+        let from = self.paths.state_dir.join(name);
+        let to = self.paths.database_dir.join(name);
+        let source = Connection::open_with_flags(
+            &from,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        source.busy_timeout(Duration::from_secs(5))?;
+        // Fold the WAL in first: the copy reads less, and the file renamed later is whole.
+        source.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.set_aside_stale_journals(name)?;
+        {
+            let _snapshot = Snapshot::begin(&source)?;
+            Copy {
+                source: &source,
+                pace: Pace::UNPACED,
+                stop: None,
+            }
+            .to(&to)?;
+        }
+        source.close().map_err(|(_, error)| error)?;
+        tracing::info!(
+            from = %from.display(),
+            to = %to.display(),
+            "moved the database to the database directory"
+        );
+        Ok(())
+    }
+
+    /// A `-wal` or `-shm` with no database beside it belongs to another file: SQLite would
+    /// apply it to the copy put there. It is renamed out of the way.
+    fn set_aside_stale_journals(&self, name: &str) -> anyhow::Result<()> {
+        let database = self.paths.database_dir.join(name);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let journal = sibling(&database, suffix);
+            if journal.exists() {
+                let aside = sibling(&journal, &format!(".stale-{}", self.stamp));
+                tracing::warn!(
+                    journal = %journal.display(),
+                    aside = %aside.display(),
+                    "set aside a journal with no database beside it"
+                );
+                std::fs::rename(&journal, &aside)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Renames the state directory's copy of a moved database to `*.moved-<UTC stamp>`, after
+    /// folding its WAL in and closing it, so nothing opens it by mistake.
+    fn retire(&self, old: &Path) -> anyhow::Result<()> {
+        if let Ok(conn) = Connection::open_with_flags(
+            old,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn.close();
+        }
+        let moved = format!(".moved-{}", self.stamp);
+        std::fs::rename(old, sibling(old, &moved))?;
+        for suffix in ["-wal", "-shm"] {
+            let journal = sibling(old, suffix);
+            if journal.exists() {
+                std::fs::rename(&journal, sibling(&journal, &moved))?;
+            }
+        }
+        tracing::info!(
+            old = %old.display(),
+            renamed = %sibling(old, &moved).display(),
+            "renamed the state directory's copy of a moved database"
+        );
+        Ok(())
+    }
+}
+
+/// What the last live backup wrote, as `live.json` holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub written_at: String,
+    pub last_event_sequence: u64,
+    pub migration_head: i64,
+}
+
+impl Manifest {
+    fn to_json(&self) -> Value {
+        json!({
+            "writtenAt": self.written_at,
+            "lastEventSequence": self.last_event_sequence,
+            "migrationHead": self.migration_head,
+            "files": DATABASES,
+        })
+    }
+
+    /// The manifest in `dir`, when there is a readable one.
+    pub fn read(dir: &Path) -> Option<Self> {
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(LIVE_MANIFEST)).ok()?).ok()?;
+        Some(Self {
+            written_at: value["writtenAt"].as_str()?.to_owned(),
+            last_event_sequence: value["lastEventSequence"].as_u64().unwrap_or(0),
+            migration_head: value["migrationHead"].as_i64().unwrap_or(0),
+        })
+    }
+
+    fn write(&self, dir: &Path) -> anyhow::Result<()> {
+        let target = dir.join(LIVE_MANIFEST);
+        let partial = sibling(&target, ".partial");
+        std::fs::write(&partial, serde_json::to_vec_pretty(&self.to_json())?)?;
+        std::fs::File::open(&partial)?.sync_all()?;
+        std::fs::rename(&partial, &target)?;
+        sync_dir(dir);
+        Ok(())
+    }
+}
+
+/// What one [`LiveBackup::run_once`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    /// At least one database had commits since the last copy: copied, `live.json` written.
+    Written,
+    /// No database had a commit since the last copy.
+    Unchanged,
+}
+
+/// One database's source connection, kept between runs: `PRAGMA data_version` on the same
+/// connection changes exactly when another connection committed.
+struct Source {
+    conn: Connection,
+    copied_version: Option<i64>,
+}
+
+#[derive(Default)]
+struct Status {
+    last: Option<Manifest>,
+    last_error: Option<String>,
+}
+
+/// The live backup of one home's databases (module docs).
+pub struct LiveBackup {
+    database_dir: PathBuf,
+    dir: PathBuf,
+    interval: Duration,
+    pace: Pace,
+    sources: Mutex<Vec<Option<Source>>>,
+    status: Mutex<Status>,
+    stop: AtomicBool,
+}
+
+impl LiveBackup {
+    /// The live backup of the databases in `database_dir` to `dir`, every `interval`
+    /// (zero: only when asked). It reports the copy `dir` already holds until it writes one.
+    pub fn new(database_dir: PathBuf, dir: PathBuf, interval: Duration) -> Self {
+        let last = Manifest::read(&dir);
+        Self {
+            database_dir,
+            dir,
+            interval,
+            pace: Pace::LIVE,
+            sources: Mutex::new(DATABASES.iter().map(|_| None).collect()),
+            status: Mutex::new(Status {
+                last,
+                last_error: None,
+            }),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    pub fn with_pace(self, pace: Pace) -> Self {
+        Self { pace, ..self }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// `server.getDatabaseStorage`'s `liveBackup`.
+    pub fn status_json(&self) -> Value {
+        let status = self.status.lock().unwrap();
+        let last = status.last.as_ref();
+        json!({
+            "directory": self.dir.display().to_string(),
+            "intervalSeconds": self.interval.as_secs(),
+            "writtenAt": last.map(|last| last.written_at.clone()),
+            "lastEventSequence": last.map(|last| last.last_event_sequence),
+            "migrationHead": last.map(|last| last.migration_head),
+            "lastError": status.last_error,
+        })
+    }
+
+    /// Copies each database that had a commit since its last copy, then writes `live.json`.
+    /// Blocking: run it on a blocking thread.
+    pub fn run_once(&self) -> anyhow::Result<Ran> {
+        self.run_once_paced(self.pace)
+    }
+
+    fn run_once_paced(&self, pace: Pace) -> anyhow::Result<Ran> {
+        let result = self.copy_changed(pace);
+        let mut status = self.status.lock().unwrap();
+        match &result {
+            Ok(Some(manifest)) => {
+                status.last = Some(manifest.clone());
+                status.last_error = None;
+            }
+            Ok(None) => status.last_error = None,
+            Err(error) => status.last_error = Some(format!("{error:#}")),
+        }
+        result.map(|written| match written {
+            Some(_) => Ran::Written,
+            None => Ran::Unchanged,
+        })
+    }
+
+    fn copy_changed(&self, pace: Pace) -> anyhow::Result<Option<Manifest>> {
+        let mut sources = self.sources.lock().unwrap();
+        crate::config::create_private_dir(&self.dir)?;
+        let mut manifest = None::<Manifest>;
+        for (name, slot) in DATABASES.iter().zip(sources.iter_mut()) {
+            let path = self.database_dir.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            if slot.is_none() {
+                let conn = Connection::open_with_flags(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                *slot = Some(Source {
+                    conn,
+                    copied_version: None,
+                });
+            }
+            let source = slot.as_mut().expect("opened above");
+            let version: i64 = source
+                .conn
+                .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            let target = self.dir.join(name);
+            if source.copied_version == Some(version) && target.is_file() {
+                continue;
+            }
+            let snapshot = Snapshot::begin(&source.conn)?;
+            if *name == crate::statev2::FILE_NAME {
+                manifest = Some(Manifest {
+                    written_at: String::new(),
+                    last_event_sequence: crate::statev2::read::max_sequence(&source.conn)?,
+                    migration_head: source.conn.query_row(
+                        "SELECT COALESCE(MAX(migration_id), 0) FROM effect_sql_migrations",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                });
+            }
+            Copy {
+                source: &source.conn,
+                pace,
+                stop: Some(&self.stop),
+            }
+            .to(&target)?;
+            drop(snapshot);
+            source.copied_version = Some(version);
+            // The statev2 numbers are kept from the last copy when only another database
+            // changed.
+            if manifest.is_none() {
+                manifest = Some(self.status.lock().unwrap().last.clone().unwrap_or_default());
+            }
+        }
+        let Some(mut manifest) = manifest else {
+            return Ok(None);
+        };
+        manifest.written_at = crate::statev2::iso(time::OffsetDateTime::now_utc());
+        manifest.write(&self.dir)?;
+        Ok(Some(manifest))
+    }
+
+    /// Runs [`Self::run_once`] every interval until the task is aborted.
+    pub async fn run(self: Arc<Self>) {
+        if self.interval.is_zero() {
+            return std::future::pending().await;
+        }
+        let mut ticks = tokio::time::interval(self.interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            let backup = self.clone();
+            match tokio::task::spawn_blocking(move || backup.run_once()).await {
+                Ok(Ok(Ran::Written)) => tracing::debug!("wrote the live backup of the database"),
+                Ok(Ok(Ran::Unchanged)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "could not write the live backup of the database"
+                ),
+                Err(error) => tracing::warn!(%error, "the live backup stopped"),
+            }
+        }
+    }
+
+    /// The last copy at a clean shutdown, unpaced, given at most `limit`.
+    pub async fn final_run(self: Arc<Self>, limit: Duration) {
+        let backup = self.clone();
+        let job = tokio::task::spawn_blocking(move || backup.run_once_paced(Pace::UNPACED));
+        match tokio::time::timeout(limit, job).await {
+            Ok(Ok(Ok(ran))) => tracing::info!(?ran, "live backup at shutdown"),
+            Ok(Ok(Err(error))) => tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not write the live backup at shutdown"
+            ),
+            Ok(Err(error)) => tracing::warn!(%error, "the live backup at shutdown stopped"),
+            Err(_) => {
+                self.stop.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    limit_seconds = limit.as_secs(),
+                    "the live backup at shutdown did not finish in time; the previous copy stays"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "database_location_tests.rs"]
+mod tests;

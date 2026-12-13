@@ -76,6 +76,8 @@ pub struct AppState {
     pub(crate) project_mutation_lock: Mutex<()>,
     pub(crate) find_cache: std::sync::Mutex<crate::thread_search::FindCache>,
     pub(crate) storage_cleanup: crate::storage_cleanup::Reports,
+    /// Fork addition: the live backup of the databases, when one is configured.
+    pub(crate) live_backup: Option<Arc<crate::database_location::LiveBackup>>,
     pub(crate) pull_request_refresh: Mutex<u64>,
     pub(crate) provider_install_states: Mutex<HashMap<String, serde_json::Value>>,
     pub(crate) provider_auth_states: Mutex<HashMap<String, serde_json::Value>>,
@@ -285,11 +287,47 @@ impl AppState {
         runtime_config: config::RuntimeConfig,
     ) -> anyhow::Result<Arc<Self>> {
         let dir = data_dir.into();
-        let paths = config::ServerPaths::from_state_dir(dir.clone());
+        if let Some(database_dir) = &runtime_config.database_dir {
+            anyhow::ensure!(
+                database_dir.is_absolute(),
+                "--database-dir must be an absolute path, not {}",
+                database_dir.display()
+            );
+        }
+        let paths = config::ServerPaths::from_state_dir(dir.clone())
+            .with_database_dir(runtime_config.database_dir.clone());
         paths.ensure()?;
+        // Before the database is opened or its ledger checked: move the state directory's
+        // databases into a separate database directory, or restore the live backup's.
+        let live_backup_dir = runtime_config.live_backup.resolve_dir(&paths);
+        {
+            let (moving, live_backup_dir) = (paths.clone(), live_backup_dir.clone());
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::database_location::prepare(&moving, live_backup_dir.as_deref())
+            })
+            .await??;
+            match prepared {
+                crate::database_location::Prepared::Existing => {}
+                prepared => tracing::info!(
+                    ?prepared,
+                    database_dir = %paths.database_dir.display(),
+                    "prepared the database directory"
+                ),
+            }
+        }
+        let interval = runtime_config.live_backup.interval_seconds;
+        let live_backup = live_backup_dir.filter(|_| interval > 0).map(|backup_dir| {
+            Arc::new(crate::database_location::LiveBackup::new(
+                paths.database_dir.clone(),
+                backup_dir,
+                std::time::Duration::from_secs(interval),
+            ))
+        });
         let documents: Arc<dyn persistence::DocumentStore> = Arc::new(persistence::FsStore);
         let settings = Arc::new(settings::Settings::open_in(&paths, documents.clone())?);
-        let auth = auth.open_in(documents.clone(), &dir)?;
+        let auth = auth
+            .open_in(documents.clone(), &dir)?
+            .with_external_pairing(paths.statev2_database());
         auth.revoke_disallowed(
             settings.policy.allows_client("remote"),
             settings.policy.allows_connect(),
@@ -302,12 +340,20 @@ impl AppState {
         }
         // The orchestration database both servers share. An unsupported one
         // stops start-up here, unchanged (docs/shared-store.md).
-        let mut shared_store = crate::statev2::open_with(&dir, &runtime_config.older_database)?;
+        let backups = paths.database_backups();
+        let mut shared_store = crate::statev2::open_in(
+            &crate::statev2::Location {
+                database_dir: &paths.database_dir,
+                state_dir: &dir,
+                backups: &backups,
+            },
+            &runtime_config.older_database,
+        )?;
         // Settings' Reclaim on a database without incremental auto_vacuum: VACUUM it now,
         // before serving.
         crate::statev2::maintenance::convert_requested(
             &mut shared_store,
-            &dir.join(crate::statev2::FILE_NAME),
+            &paths.statev2_database(),
         );
         let webhook_denial = settings
             .policy
@@ -315,12 +361,14 @@ impl AppState {
             .filter(|summary| summary["limits"]["webhookTasks"] == false)
             .map(|_| settings.policy.denial("webhook tasks"));
         let scheduled_database =
-            crate::statev2::scheduled_tasks::Database::open(&dir, webhook_denial)?;
+            crate::statev2::scheduled_tasks::Database::open(&paths.database_dir, webhook_denial)?;
         // What this server keeps beside the shared database: each thread's
         // private state, or the journal a home kept before it, read once.
-        let mut private_store = crate::private_store::PrivateStore::open(&dir)?;
+        let mut private_store =
+            crate::private_store::PrivateStore::open_in(&dir, &paths.database_dir)?;
         let log = private_store.log()?;
-        let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?;
+        let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?
+            .with_reference_database(paths.statev2_database());
         let mcp_gateway =
             crate::mcp_gateway::McpGatewayService::new(paths.secrets.clone(), documents.clone());
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
@@ -329,7 +377,7 @@ impl AppState {
         // What the database refused of a migrating journal's import.
         let mut refused = Vec::new();
         {
-            let database = dir.join(crate::statev2::FILE_NAME);
+            let database = paths.statev2_database();
             let read_error = |error: rusqlite::Error| {
                 anyhow::anyhow!("Could not read {}: {error}", database.display())
             };
@@ -460,7 +508,8 @@ impl AppState {
             environment_id: environment_http::identity(&dir)?,
             oauth,
             mcp_gateway,
-            peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets),
+            peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets)
+                .with_database_dir(&paths.database_dir),
             peer_mcp: Default::default(),
             link_answers: Default::default(),
             handoff: Default::default(),
@@ -484,6 +533,7 @@ impl AppState {
             project_mutation_lock: Mutex::new(()),
             find_cache: Default::default(),
             storage_cleanup: Default::default(),
+            live_backup,
             attachment_sweep_ms: Default::default(),
             pull_request_refresh: Mutex::new(0),
             provider_install_states: Mutex::new(HashMap::new()),
@@ -1630,6 +1680,10 @@ where
         }
     }
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
+    let live_backup = state
+        .live_backup
+        .clone()
+        .map(|backup| tokio::spawn(backup.run()));
     let eviction = tokio::spawn(crate::projection_eviction::run(state.clone()));
     let pull_request_links = tokio::spawn(crate::pull_request_links::run(state.clone()));
     let scheduled_tasks = crate::scheduled_tasks::spawn(state.clone());
@@ -1724,6 +1778,9 @@ where
     let (stopping_tx, stopping_rx) = oneshot::channel::<()>();
     let stopping_endpoint = endpoint.clone();
     let stopping_state = state.clone();
+    // The last live backup starts with the shutdown, beside the wait for open connections,
+    // so the two together stay inside a launcher's 10 s after SIGTERM.
+    let (final_backup_tx, final_backup_rx) = oneshot::channel::<tokio::task::JoinHandle<()>>();
     let server = axum::serve(
         listener,
         router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -1732,6 +1789,14 @@ where
         shutdown.await;
         info!("shutting down t3code server");
         stopping_state.stop_provider_runtime().await;
+        if let Some(task) = live_backup {
+            task.abort();
+        }
+        if let Some(backup) = stopping_state.live_backup.clone() {
+            let _ = final_backup_tx.send(tokio::spawn(
+                backup.final_run(crate::database_location::SHUTDOWN_BACKUP_LIMIT),
+            ));
+        }
         stopping_endpoint.begin_shutdown();
         let _ = stopping_tx.send(());
     });
@@ -1770,6 +1835,9 @@ where
     endpoint.shutdown().await;
     if let Err(error) = state.flush_log().await {
         tracing::warn!(%error, "could not write the private store before stopping");
+    }
+    if let Ok(final_backup) = final_backup_rx.await {
+        let _ = final_backup.await;
     }
     drop(ownership);
     result
@@ -2455,7 +2523,7 @@ impl mcp_oauth::McpHost for AppState {
         limit: usize,
         project: Option<String>,
     ) -> mcp_oauth::HostFuture<Result<Vec<serde_json::Value>, ()>> {
-        let dir = self.data_dir.clone();
+        let dir = self.paths.database_dir.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 crate::thread_search::search_agent_threads(&dir, &query, limit, project.as_deref())

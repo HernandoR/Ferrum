@@ -36,13 +36,13 @@ fn error(operation: &str, detail: &str) -> Reply {
 }
 
 fn commands(
-    state_dir: &Path,
+    database_dir: &Path,
     id: &str,
     project: Option<PathBuf>,
     approvals: Vec<Approval>,
 ) -> rusqlite::Result<Reply> {
     let mut conn = Connection::open_with_flags(
-        state_dir.join(crate::statev2::FILE_NAME),
+        database_dir.join(crate::statev2::FILE_NAME),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     crate::statev2::configure(&conn, false)?;
@@ -120,8 +120,10 @@ pub(super) async fn dispatch(state: &AppState, input: &Value, write: bool) -> Re
         .projects
         .get(id)
         .map(|p| PathBuf::from(&p.path));
-    let (state_dir, id) = (state.paths.state_dir.clone(), id.to_owned());
-    match tokio::task::spawn_blocking(move || commands(&state_dir, &id, project, approvals)).await {
+    let (database_dir, id) = (state.paths.database_dir.clone(), id.to_owned());
+    match tokio::task::spawn_blocking(move || commands(&database_dir, &id, project, approvals))
+        .await
+    {
         Ok(Ok(reply)) => reply,
         _ => error(
             "approve",

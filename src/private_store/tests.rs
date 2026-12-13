@@ -541,11 +541,18 @@ fn a_retired_journal_is_removed_a_week_after_its_last_write() {
     let now = std::time::SystemTime::now();
     let week_later = now + RETIRED_JOURNAL_GRACE;
     // Without a private store the journals are all the home has.
-    assert!(remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, week_later).is_empty());
+    assert!(
+        remove_retired_journals(dir.path(), dir.path(), RETIRED_JOURNAL_GRACE, week_later)
+            .is_empty()
+    );
     PrivateStore::open(dir.path()).unwrap();
     let day_later = now + std::time::Duration::from_secs(86_400);
-    assert!(remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, day_later).is_empty());
-    let mut removed = remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, week_later);
+    assert!(
+        remove_retired_journals(dir.path(), dir.path(), RETIRED_JOURNAL_GRACE, day_later)
+            .is_empty()
+    );
+    let mut removed =
+        remove_retired_journals(dir.path(), dir.path(), RETIRED_JOURNAL_GRACE, week_later);
     removed.sort();
     assert_eq!(removed, retired.map(|path| (path, 3)));
     assert!(other.exists());

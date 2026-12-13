@@ -25,9 +25,46 @@ pub struct ServerPaths {
     pub environment_id: PathBuf,
     pub anonymous_id: PathBuf,
     pub runtime_state: PathBuf,
+    /// Fork addition: where `statev2.sqlite` and `ferrum-private.sqlite` live
+    /// (`--database-dir`, `T3CODE_DATABASE_DIR`). The state directory unless set.
+    /// Open the databases through [`Self::statev2_database`] and
+    /// [`Self::private_database`], never by joining a name to `state_dir`.
+    pub database_dir: PathBuf,
 }
 
 impl ServerPaths {
+    /// The shared orchestration database, `statev2.sqlite`.
+    pub fn statev2_database(&self) -> PathBuf {
+        self.database_dir.join(crate::statev2::FILE_NAME)
+    }
+
+    /// This server's private store, `ferrum-private.sqlite`.
+    pub fn private_database(&self) -> PathBuf {
+        self.database_dir.join(crate::private_store::FILE_NAME)
+    }
+
+    /// Where the databases' own copies go (pre-migration backups, by default the live
+    /// backup): beside the databases when they sit in the state directory, as before,
+    /// otherwise `<state dir>/backups`, so they stay with the rest of the home.
+    pub fn database_backups(&self) -> PathBuf {
+        if self.database_dir == self.state_dir {
+            self.database_dir.clone()
+        } else {
+            self.state_dir.join("backups")
+        }
+    }
+
+    /// Whether the databases live outside the state directory.
+    pub fn database_dir_is_separate(&self) -> bool {
+        self.database_dir != self.state_dir
+    }
+
+    /// These paths with the databases in `database_dir` (`None`: the state directory).
+    pub fn with_database_dir(mut self, database_dir: Option<PathBuf>) -> Self {
+        self.database_dir = database_dir.unwrap_or_else(|| self.state_dir.clone());
+        self
+    }
+
     pub fn from_base(base_dir: impl Into<PathBuf>) -> Self {
         let base_dir = base_dir.into();
         let state_dir = base_dir.join("userdata");
@@ -49,6 +86,7 @@ impl ServerPaths {
             environment_id: state_dir.join("environment-id"),
             anonymous_id: state_dir.join("anonymous-id"),
             runtime_state: state_dir.join("server-runtime.json"),
+            database_dir: state_dir,
         }
     }
 
@@ -75,6 +113,7 @@ impl ServerPaths {
         paths.environment_id = state_dir.join("environment-id");
         paths.anonymous_id = state_dir.join("anonymous-id");
         paths.runtime_state = state_dir.join("server-runtime.json");
+        paths.database_dir = state_dir;
         paths
     }
 
@@ -93,8 +132,22 @@ impl ServerPaths {
         ] {
             fs::create_dir_all(path)?;
         }
+        create_private_dir(&self.database_dir)?;
         Ok(())
     }
+}
+
+/// Creates `dir` (and its parents) and, when it is new, gives it mode 700: it holds
+/// the databases, credentials included.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// The T3 home for a state directory: the parent of a reference-layout
@@ -133,6 +186,46 @@ pub struct RuntimeConfig {
     /// (`--migrate-database`, `T3CODE_MIGRATE_DATABASE`), and the copy the caller
     /// already took (`--database-backup`, `T3CODE_DATABASE_BACKUP`).
     pub older_database: crate::statev2::OlderDatabase,
+    /// Fork addition: where the databases live (`--database-dir`,
+    /// `T3CODE_DATABASE_DIR`). `None`: the state directory.
+    pub database_dir: Option<PathBuf>,
+    /// Fork addition: the live backup (`--database-live-backup-dir`,
+    /// `--database-live-backup-interval`).
+    pub live_backup: LiveBackupConfig,
+}
+
+/// Fork addition: periodic copies of the databases ([`crate::database_location`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveBackupConfig {
+    /// `--database-live-backup-dir`, `T3CODE_DATABASE_LIVE_BACKUP_DIR`. `None`:
+    /// `<state dir>/backups/live` when the database dir is separate, otherwise no backup.
+    pub dir: Option<PathBuf>,
+    /// `--database-live-backup-interval`, `T3CODE_DATABASE_LIVE_BACKUP_INTERVAL`, in
+    /// seconds. 0 turns the live backup off (start-up still restores from its directory).
+    pub interval_seconds: u64,
+}
+
+/// The live backup's default interval: 15 minutes.
+pub const DEFAULT_LIVE_BACKUP_INTERVAL_SECONDS: u64 = 900;
+
+impl Default for LiveBackupConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            interval_seconds: DEFAULT_LIVE_BACKUP_INTERVAL_SECONDS,
+        }
+    }
+}
+
+impl LiveBackupConfig {
+    /// The live backup directory for `paths`, when there is one.
+    pub fn resolve_dir(&self, paths: &ServerPaths) -> Option<PathBuf> {
+        self.dir.clone().or_else(|| {
+            paths
+                .database_dir_is_separate()
+                .then(|| paths.state_dir.join("backups").join("live"))
+        })
+    }
 }
 
 fn bool_env(name: &str) -> Option<bool> {
@@ -143,6 +236,12 @@ fn bool_env(name: &str) -> Option<bool> {
             "0" | "false" | "no" | "off" => Some(false),
             _ => None,
         })
+}
+
+fn path_env(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 impl RuntimeConfig {
@@ -177,6 +276,14 @@ impl RuntimeConfig {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from),
             ),
+            database_dir: path_env("T3CODE_DATABASE_DIR"),
+            live_backup: LiveBackupConfig {
+                dir: path_env("T3CODE_DATABASE_LIVE_BACKUP_DIR"),
+                interval_seconds: env::var("T3CODE_DATABASE_LIVE_BACKUP_INTERVAL")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(DEFAULT_LIVE_BACKUP_INTERVAL_SECONDS),
+            },
         })
     }
 }

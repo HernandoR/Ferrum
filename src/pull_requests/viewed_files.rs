@@ -74,9 +74,9 @@ fn store_error(operation: &str) -> Value {
     json!({"_tag": "PullRequestOperationError", "operation": operation, "detail": STORE_DETAIL})
 }
 
-fn open(state_dir: &Path) -> rusqlite::Result<Connection> {
+fn open(database_dir: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
-        state_dir.join(crate::statev2::FILE_NAME),
+        database_dir.join(crate::statev2::FILE_NAME),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     crate::statev2::configure(&conn, false)?;
@@ -84,8 +84,8 @@ fn open(state_dir: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// The scope's marks, by path, and whether there were more.
-fn marks(state_dir: &Path, scope: &Scope) -> rusqlite::Result<(Marks, bool)> {
-    let conn = open(state_dir)?;
+fn marks(database_dir: &Path, scope: &Scope) -> rusqlite::Result<(Marks, bool)> {
+    let conn = open(database_dir)?;
     let mut statement = conn.prepare(
         "SELECT path, revision FROM pull_request_files_viewed
          WHERE provider = ?1 AND host = ?2 AND repository = ?3 AND number = ?4 AND viewer = ?5
@@ -112,12 +112,12 @@ fn marks(state_dir: &Path, scope: &Scope) -> rusqlite::Result<(Marks, bool)> {
 /// Ticks (with their revision) and unticks, in one transaction; an unticked
 /// file's row is deleted rather than kept.
 fn write(
-    state_dir: &Path,
+    database_dir: &Path,
     scope: &Scope,
     files: &[(String, Option<String>, bool)],
     viewed_at: &str,
 ) -> rusqlite::Result<()> {
-    let mut conn = open(state_dir)?;
+    let mut conn = open(database_dir)?;
     let transaction = conn.transaction()?;
     for (path, revision, viewed) in files {
         if *viewed {
@@ -267,7 +267,7 @@ where
 /// `environmentFilesViewed`: the reader's marks, each `viewed`, or
 /// `dismissed` once the file's head moved on from the version ticked.
 pub(super) async fn files_viewed<F, Fut>(
-    state_dir: &Path,
+    database_dir: &Path,
     key: &Key,
     scope: &Scope<'_>,
     read_patch: F,
@@ -284,7 +284,7 @@ where
     {
         return Ok(result.clone());
     }
-    let (marks, truncated) = marks(state_dir, scope).map_err(|_| store_error("filesViewed"))?;
+    let (marks, truncated) = marks(database_dir, scope).map_err(|_| store_error("filesViewed"))?;
     let result = if marks.is_empty() {
         json!({"files": [], "truncated": truncated})
     } else {
@@ -358,7 +358,7 @@ pub(super) fn presses(input: &Value) -> Option<Vec<Press>> {
 /// `environmentSetFilesViewed`: each tick keeps the version shown (else the
 /// head's, read fresh; else none), each untick removes its row.
 pub(super) async fn set_files_viewed<F, Fut>(
-    state_dir: &Path,
+    database_dir: &Path,
     key: &Key,
     scope: &Scope<'_>,
     presses: Vec<Press>,
@@ -400,7 +400,7 @@ where
         .collect();
     let viewed_at = crate::auth_service::iso(crate::auth_service::now());
     let written =
-        write(state_dir, scope, &files, &viewed_at).map_err(|_| store_error("setFilesViewed"));
+        write(database_dir, scope, &files, &viewed_at).map_err(|_| store_error("setFilesViewed"));
     // What was read is read again; a version the reader was shown moves the
     // held revisions on too.
     forget(Some(key));

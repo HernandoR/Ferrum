@@ -908,7 +908,10 @@ pub struct Restored {
 
 /// The private store of one home at start-up.
 pub struct PrivateStore {
+    /// The state directory, where a home's journal (`events.jsonl`) is.
     dir: PathBuf,
+    /// Where `ferrum-private.sqlite` is (`--database-dir`).
+    database_dir: PathBuf,
     mode: Mode,
 }
 
@@ -928,8 +931,15 @@ impl PrivateStore {
     /// Opens the private store in `dir`. A home with neither it nor a
     /// journal gets an empty one; a home with only a journal migrates it.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_in(dir, dir)
+    }
+
+    /// [`PrivateStore::open`] with the database in `database_dir` and the journal in
+    /// the state directory `dir`.
+    pub fn open_in(dir: &Path, database_dir: &Path) -> anyhow::Result<Self> {
         let store = Self {
             dir: dir.to_path_buf(),
+            database_dir: database_dir.to_path_buf(),
             mode: Mode::Ready,
         };
         store.sweep_staged();
@@ -964,13 +974,13 @@ impl PrivateStore {
     }
 
     fn path(&self) -> PathBuf {
-        self.dir.join(FILE_NAME)
+        self.database_dir.join(FILE_NAME)
     }
 
     /// Removes what [`PrivateStore::create`] left staged when its process
     /// died before publishing, unless that process is still running.
     fn sweep_staged(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        let Ok(entries) = std::fs::read_dir(&self.database_dir) else {
             return;
         };
         for entry in entries.flatten() {
@@ -1114,7 +1124,7 @@ impl PrivateStore {
     fn create(&self, updates: &[Update]) -> anyhow::Result<()> {
         let scratch = tempfile::Builder::new()
             .prefix(&format!("{STAGED_PREFIX}{}-", std::process::id()))
-            .tempdir_in(&self.dir)?;
+            .tempdir_in(&self.database_dir)?;
         let staged = scratch.path().join(FILE_NAME);
         {
             let mut database = Database::open(&staged)?;
@@ -1157,15 +1167,17 @@ impl PrivateStore {
     }
 }
 
-/// Removes the journals [`PrivateStore::retire_legacy`] renamed, once they were last written
-/// `grace` before `now` and the private store exists. Gives each removed file and its size.
+/// Removes the journals [`PrivateStore::retire_legacy`] renamed in the state directory `dir`,
+/// once they were last written `grace` before `now` and the private store (in `database_dir`)
+/// exists. Gives each removed file and its size.
 pub fn remove_retired_journals(
     dir: &Path,
+    database_dir: &Path,
     grace: std::time::Duration,
     now: std::time::SystemTime,
 ) -> Vec<(PathBuf, u64)> {
     let mut removed = Vec::new();
-    if !dir.join(FILE_NAME).is_file() {
+    if !database_dir.join(FILE_NAME).is_file() {
         return removed;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
