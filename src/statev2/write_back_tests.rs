@@ -1377,3 +1377,60 @@ async fn batch_lock_hold_on_a_long_thread() {
     .unwrap();
     store_matches_database(&host, &conn, &id);
 }
+
+/// A command's output delta changes no row, so its commit takes no write lock: it goes
+/// through while another connection holds the lock, instead of waiting out the busy timeout.
+#[tokio::test(flavor = "current_thread")]
+async fn an_output_delta_commits_without_the_write_lock() {
+    let (home, conn, id) = super::lazy_tests::seeded_large(12, 40, 256);
+    let host = host(home.path(), &conn);
+    let _live = host.control.events.subscribe();
+    let _shell = host.control.shell_events.subscribe();
+    dispatch(
+        &host,
+        json!({"type": "message.dispatch", "commandId": "c:out", "threadId": id, "messageId": "message:out",
+        "text": "Run ls", "attachments": [], "createdBy": "user", "creationSource": "web"}),
+    )
+    .await;
+    let run = host.store_now().threads[&id].runs.last().unwrap().id;
+    let provider = |event| crate::Event::RunProvider {
+        visible_text: None,
+        run_id: run,
+        thread_id: id.clone(),
+        event,
+        position: None,
+    };
+    host.commit(provider(crate::workspace::ProviderEvent::TurnItem {
+        item: crate::workspace::provider::ProviderItem::new("ls", "command_execution", "running")
+            .with("command", "ls"),
+    }))
+    .await
+    .unwrap();
+    let before = snapshot(&conn);
+    let sequence = read::max_sequence(&conn).unwrap();
+    let other = maintenance::open(home.path()).unwrap().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    for chunk in ["a\n", "b\n"] {
+        host.commit(provider(
+            crate::workspace::ProviderEvent::CommandOutputDelta {
+                item_id: "ls".into(),
+                chunk: chunk.into(),
+            },
+        ))
+        .await
+        .unwrap();
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    other.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(snapshot(&conn), before);
+    assert_eq!(read::max_sequence(&conn).unwrap(), sequence);
+    // The next real change is written as usual, after the sequences the deltas took.
+    host.commit(provider(crate::workspace::ProviderEvent::TurnItem {
+        item: crate::workspace::provider::ProviderItem::new("ls", "command_execution", "completed")
+            .with("command", "ls"),
+    }))
+    .await
+    .unwrap();
+    assert!(read::max_sequence(&conn).unwrap() > sequence);
+}
