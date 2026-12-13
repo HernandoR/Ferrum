@@ -203,10 +203,10 @@ impl SharedStore for Writer {
 }
 
 /// Whether `commit` can be left unwritten: it has no event, project, effect or receipt, and
-/// each thread write changes at most the thread's `updatedAt`, for a thread the database
-/// already holds (one it does not hold is written whole). A command's output delta is such a
-/// commit: it moves `updatedAt` and nothing else. The reference changes no row without an
-/// event, and the thread's next commit writes its row with the latest `updatedAt`.
+/// each thread write leaves the thread's projection exactly as it was, for a thread the
+/// database already holds (one it does not hold is written whole). A write that moves even
+/// the thread's `updatedAt` is written: the database must hold what the server serves, or
+/// another server reading it would show the thread older.
 fn changes_nothing(conn: &Connection, commit: &SharedCommit) -> rusqlite::Result<bool> {
     if !(commit.events.is_empty()
         && commit.projects.is_empty()
@@ -219,14 +219,7 @@ fn changes_nothing(conn: &Connection, commit: &SharedCommit) -> rusqlite::Result
         let Some(before) = thread.before.as_ref().filter(|_| !thread.deleted) else {
             return Ok(false);
         };
-        let without_updated_at = |projection: &Value| {
-            let mut row = projection["thread"].clone();
-            if let Some(row) = row.as_object_mut() {
-                row.remove("updatedAt");
-            }
-            row
-        };
-        if without_updated_at(before) != without_updated_at(&thread.after)
+        if before["thread"] != thread.after["thread"]
             || TABLES
                 .iter()
                 .any(|table| before[table.collection] != thread.after[table.collection])
@@ -1036,10 +1029,10 @@ mod tests {
         empty.sequence = 99;
         writer.write(&empty).unwrap();
         writer.write(&commit(vec![], vec![])).unwrap();
-        // An output delta moves only the thread's updatedAt.
+        // A write that moves only the thread's updatedAt is still a change.
         let mut touched = unchanged();
         touched.after["thread"]["updatedAt"] = json!("2026-01-01T00:00:09.000Z");
-        writer.write(&commit(vec![touched], vec![])).unwrap();
+        assert!(writer.write(&commit(vec![touched], vec![])).is_err());
         let mut changed = unchanged();
         changed.after["thread"]["title"] = json!("B");
         assert!(writer.write(&commit(vec![changed], vec![])).is_err());

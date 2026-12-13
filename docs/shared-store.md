@@ -582,9 +582,10 @@ rows, so either server can maintain a database the other wrote
   sets `auto_vacuum = INCREMENTAL` and runs one `VACUUM`. One attempt per request; a
   failure goes to `reclaim-failed`, which `server.getDatabaseStorage` reports.
 - **Empty commits.** A commit with no event, project, effect or receipt, whose thread
-  writes move at most the thread's `updatedAt` (a command's output delta), is not written:
-  it would take the write lock to change one timestamp that the reference changes only
-  with an event. The thread's next commit writes its row with the latest `updatedAt`.
+  writes leave every projection row exactly as it was, is not written: it would take the
+  write lock to change nothing. A write that moves only the thread's `updatedAt` (a
+  command's output delta) is still written, so another server reading the database shows
+  the thread as this one serves it.
 
 Not ported: the reference's purge of deleted threads' content, and its prune of imported
 legacy (version 1) history.
