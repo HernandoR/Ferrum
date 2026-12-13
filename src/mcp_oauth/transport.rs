@@ -66,12 +66,15 @@ pub(super) async fn handle<S: McpHost>(
         return (StatusCode::UNAUTHORIZED,[("cache-control","no-store"),("vary","Accept-Encoding"),("www-authenticate",challenge.as_str())],
             Json(json!({"error":"invalid_mcp_credential","message":"A valid T3 Code MCP credential is required."}))).into_response();
     };
-    // The Linked environments beta is off here: links wait until it is on again.
+    // A managed policy turns links off here: they wait until it no longer does.
     if granted.peer_link && !s.linked_environments_enabled() {
+        let message = s.linked_environments_denial().unwrap_or_else(|| {
+            "Your organization's policy does not allow linked environments.".to_owned()
+        });
         return (
             StatusCode::FORBIDDEN,
             [("cache-control", "no-store"), ("vary", "Accept-Encoding")],
-            Json(json!({"error":"linked_environments_off","message":"Linked environments is off on this machine. Turn it on in its Settings → Labs."})),
+            Json(json!({"error":"linked_environments_off","message":message})),
         )
             .into_response();
     }
@@ -126,7 +129,7 @@ pub(super) async fn handle<S: McpHost>(
             return rpc_error(id, -32603, "The session could not be opened.");
         };
         let mut r = body(
-            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.15"}}}),
+            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.16"}}}),
         );
         r.headers_mut()
             .insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());

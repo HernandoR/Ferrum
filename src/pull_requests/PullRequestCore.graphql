@@ -84,6 +84,11 @@ query PullRequestCore(
           }
         }
       }
+      isInMergeQueue
+      mergeQueueEntry {
+        state
+        position
+      }
       viewerCanUpdate
       viewerDidAuthor
       viewerCanUpdateBranch

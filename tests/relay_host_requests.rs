@@ -200,7 +200,7 @@ fn create_proof(keys: &EdKeys, env_id: &str, address: &str, managed: bool) -> St
                 "hostName": "build-box",
                 "platform": "linux",
                 "arch": "x64",
-                "version": "0.1.15"
+                "version": "0.1.16"
             }
         }),
     )
@@ -250,7 +250,7 @@ fn link_proof(keys: &EdKeys, env_id: &str, challenge: &str, managed: bool) -> St
                 "environmentId": env_id,
                 "label": "build-box",
                 "platform": { "os": "linux", "arch": "x64" },
-                "serverVersion": "0.1.15",
+                "serverVersion": "0.1.16",
                 "capabilities": { "repositoryIdentity": true }
             },
             "endpoint": {
@@ -1220,7 +1220,7 @@ async fn forward_clock_skew_escaped_pem_and_padded_proofs_succeed_without_burnin
                 "hostName": "skew-box",
                 "platform": "linux",
                 "arch": "x64",
-                "version": "0.1.15"
+                "version": "0.1.16"
             }
         }),
     );
@@ -1292,7 +1292,7 @@ async fn forward_clock_skew_escaped_pem_and_padded_proofs_succeed_without_burnin
                 "environmentId": "env-skew",
                 "label": "skew-box",
                 "platform": { "os": "linux", "arch": "x64" },
-                "serverVersion": "0.1.15",
+                "serverVersion": "0.1.16",
                 "capabilities": { "repositoryIdentity": true }
             },
             "endpoint": {
@@ -1333,7 +1333,7 @@ async fn forward_clock_skew_escaped_pem_and_padded_proofs_succeed_without_burnin
                 "environmentId": "env-skew",
                 "label": "skew-box",
                 "platform": { "os": "linux", "arch": "x64" },
-                "serverVersion": "0.1.15",
+                "serverVersion": "0.1.16",
                 "capabilities": { "repositoryIdentity": true }
             },
             "endpoint": {

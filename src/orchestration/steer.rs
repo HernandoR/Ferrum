@@ -202,6 +202,20 @@ pub(super) async fn steer_with<H: CommandHost>(
         }
     }
     let provider_text = crate::thread_projection::with_message_sender_note(&sender, &text);
+    let mut steer_meta = target.steer;
+    if delivery.is_some() {
+        let is_codex = state
+            .store
+            .read()
+            .await
+            .threads
+            .get(thread_id)
+            .and_then(|t| t.provider.runs.get(&target.run))
+            .is_some_and(|r| r.driver == crate::workspace::provider::CODEX);
+        if is_codex {
+            steer_meta["status"] = json!("pending");
+        }
+    }
     let message = ConversationMessage {
         id: message_id.clone(),
         role: if delivery.is_some() {
@@ -217,7 +231,7 @@ pub(super) async fn steer_with<H: CommandHost>(
             .map(str::to_owned),
         notification: delivery.as_ref().map(|d| d.notification.clone()),
         wire: delivery.map(|d| Box::new(d.wire)),
-        steer: Some(Box::new(target.steer)),
+        steer: Some(Box::new(steer_meta)),
         ..Default::default()
     };
     let sequence = state

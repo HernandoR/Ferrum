@@ -24,7 +24,7 @@ use std::{
 use tokio::{process::Child, sync::broadcast};
 
 const HUB: (&str, &str, &str) = ("expo-device-hub", "0.26.1", "dist/server/cli.mjs");
-const AGENT: (&str, &str, &str) = ("agent-device", "0.21.41", "bin/agent-device.mjs");
+const AGENT: (&str, &str, &str) = ("agent-device", "0.22.0", "bin/agent-device.mjs");
 const HUB_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_TIMEOUT: Duration = Duration::from_secs(40);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1741,6 +1741,13 @@ impl DeviceService {
                         }
                         return Ok(self.current());
                     }
+                    if self.eas_config(id).is_some() {
+                        drop(runtime);
+                        if enabled {
+                            self.list_eas_host(id, dir).await;
+                        }
+                        return Ok(self.current());
+                    }
                     if self.ssh_config(id).is_none() {
                         return Err(bad_host(id));
                     }
@@ -2243,13 +2250,16 @@ impl DeviceService {
                 }));
             }
             let active_id = active_device["id"].as_str().unwrap_or(id);
-            let session = json!({
+            let mut session = json!({
                 "threadId": thread,
                 "hostId": host_id,
                 "deviceId": active_id,
-                "platform": active_device["platform"],
-                "openedAt": timestamp(),
             });
+            if active_id != id {
+                session["openedAs"] = json!(id);
+            }
+            session["platform"] = active_device["platform"].clone();
+            session["openedAt"] = json!(timestamp());
             let sessions = state["sessions"].as_array_mut().unwrap();
             sessions.retain(|s| {
                 s["threadId"] != thread || s["hostId"] != host_id || s["deviceId"] != active_id
@@ -4657,13 +4667,16 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
         let sessions = state["sessions"].as_array_mut().unwrap();
         sessions.retain(|s| {
@@ -5337,7 +5350,7 @@ impl DeviceService {
 
     /// The renewals due, as each lease's keep-alive does: renewed every two
     /// minutes until Simlock ends it (404) or it reaches its maximum age.
-    async fn renew_simlock_leases(&self) {
+    async fn renew_simlock_leases(&self, dir: &Path) {
         let now = Instant::now();
         let due: Vec<(SimlockConfig, Lease)> = self
             .simlock_hosts
@@ -5356,6 +5369,7 @@ impl DeviceService {
             if Instant::now() >= lease.deadline {
                 tracing::info!(lease = %lease.lease_id, "Releasing Simlock lease at its maximum age");
                 self.simlock_release_with(&config, lease).await;
+                self.list_simlock_host(&config.id, dir).await;
                 continue;
             }
             let route = format!(
@@ -5367,6 +5381,7 @@ impl DeviceService {
                     // Simlock ended it (lease_lost, an agent's close, or its TTL): stop listing it.
                     self.with_simlock(&config.id, |host| host.leases.shift_remove(&lease.lease_id));
                     let _ = tokio::fs::remove_dir_all(&lease.dir).await;
+                    self.list_simlock_host(&config.id, dir).await;
                     continue;
                 }
                 Err(error) => {
@@ -5485,13 +5500,16 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
         let sessions = state["sessions"].as_array_mut().unwrap();
         sessions.retain(|s| {
@@ -5770,7 +5788,7 @@ impl DeviceService {
 
     /// One second of SSH host supervision.
     async fn supervise_ssh_hosts(&self, dir: &Path, supervision: &mut Supervision) {
-        self.renew_simlock_leases().await;
+        self.renew_simlock_leases(dir).await;
         supervision.ticks += 1;
         let probe = supervision.ticks.is_multiple_of(10);
         let mut lost = Vec::new();
@@ -6026,6 +6044,19 @@ impl DeviceService {
     /// the headers that authorize it. `None` for a host whose hub takes every
     /// request; `Some(None)` for a request it does not route (answered 404).
     /// A Simlock lease's stream and input go to the gateway's routes for it.
+    /// Refresh a host that ends devices itself (Expo cloud or Simlock) after
+    /// the hub proxy gets a missing upstream route (`DeviceHubProxy` `retryHost`).
+    pub async fn refresh_missing_upstream(&self, host: Option<&str>, dir: &Path) {
+        let Some(host_id) = host else {
+            return;
+        };
+        if self.simlock_config(host_id).is_some() {
+            self.list_simlock_host(host_id, dir).await;
+        } else if self.eas_config(host_id).is_some() {
+            self.list_eas_host(host_id, dir).await;
+        }
+    }
+
     pub fn hub_upstream(
         &self,
         host: Option<&str>,

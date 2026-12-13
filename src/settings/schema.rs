@@ -326,6 +326,19 @@ impl Node {
                 if candidates.len() == 1 {
                     return candidates[0].decode_value(v, path);
                 }
+                if candidates.len() > 1 {
+                    let mut issues = Vec::new();
+                    for member in candidates {
+                        match member.decode(v, path) {
+                            Ok(Some(value)) => return Ok(value),
+                            Ok(None) => {}
+                            Err(e) => issues.push(e.display()),
+                        }
+                    }
+                    if !issues.is_empty() {
+                        return Err(Issue::new(issues.join("\n"), ""));
+                    }
+                }
                 let mut best = None;
                 for id in &self.members {
                     let member = &CONTRACT.nodes[*id];

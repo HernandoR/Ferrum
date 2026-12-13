@@ -160,7 +160,10 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         &self.config.environment_id
     }
     fn linked_environments_enabled(&self) -> bool {
-        self.settings()["linkedEnvironmentsEnabled"] == true
+        self.settings.policy.allows_linked_environments()
+    }
+    fn linked_environments_denial(&self) -> Option<String> {
+        self.settings.policy.linked_environments_denial()
     }
     fn control_state(&self) -> &ControlState {
         &self.state
@@ -907,7 +910,8 @@ impl ControlPlane {
             ..Default::default()
         };
         match provider {
-            Some((provider, env)) => {
+            Some((mut provider, env)) => {
+                provider.restart_continuation = run.restart_continuation_of.is_some();
                 spec.provider = Some(provider);
                 spec.env = env;
             }
@@ -1295,8 +1299,15 @@ impl ControlPlane {
             let host = Arc::new(PlaneCommands {
                 plane: self.clone(),
             });
+            let mut command = params.clone();
+            if command["type"] == "runtime-request.respond" {
+                if let Some(obj) = command.as_object_mut() {
+                    obj.entry("createdBy").or_insert_with(|| json!("user"));
+                    obj.entry("creationSource").or_insert_with(|| json!("web"));
+                }
+            }
             return Call::Done(
-                match crate::dispatch_orchestration_command(host, params.clone()).await {
+                match crate::dispatch_orchestration_command(host, command).await {
                     Ok(sequence) => Reply::Success(json!({ "sequence": sequence })),
                     Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
                 },
@@ -2895,7 +2906,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         documents
             .write(
                 &dir.join("settings.json"),
-                br#"{"linkedEnvironmentsEnabled":true}"#,
+                br#"{}"#,
                 crate::persistence::WriteMode::Replace,
             )
             .unwrap();
@@ -2982,7 +2993,19 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
 
     #[test]
     fn a_peer_link_is_refused_while_linked_environments_are_off() {
-        let plane = plane();
+        let mut cfg = config();
+        cfg.managed_policy = Some(json!({
+            "schemaVersion": 1,
+            "organization": "Example",
+            "limits": { "linkedEnvironments": false }
+        }));
+        let plane = ControlPlane::open(
+            cfg,
+            Arc::new(MemoryStore::new()),
+            Box::new(MemoryLog::default()),
+            host(&Arc::default()),
+        )
+        .unwrap();
         let (status, _, refused) = http(
             &plane,
             "POST",
@@ -4515,6 +4538,8 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
                 (1_000_002, "assistant_message", "failed"),
                 (1_000_003, "command_execution", "completed"),
                 (1_000_004, "error", "failed"),
+                // Every settled turn, failed included, captures a rollback checkpoint.
+                (1_000_005, "checkpoint", "completed"),
             ]
         );
         let error = &ended["turnItems"][3];
@@ -4532,7 +4557,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             "thr_1"
         );
         assert_eq!(ended["providerThreads"][0]["status"], "idle");
-        assert_eq!(ended["visibleTurnItems"].as_array().unwrap().len(), 4);
+        assert_eq!(ended["visibleTurnItems"].as_array().unwrap().len(), 5);
         assert!(agentd.turns_acked());
     }
 

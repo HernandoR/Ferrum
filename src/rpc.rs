@@ -115,6 +115,7 @@ pub async fn session(
     references: bool,
     frame_parts: bool,
     ack_window: usize,
+    direct_file_attachments: Option<Value>,
 ) {
     let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
@@ -197,9 +198,10 @@ pub async fn session(
                         let state = state.clone();
                         let principal=principal.clone();
                         let chunks=chunks.clone();
+                        let direct_file_attachments = direct_file_attachments.clone();
                         calls.push(async move {
                             let reply = tokio::select! {
-                                reply = run_call(&state,(&principal,references),&method,&request["payload"], &id, chunks, window) => reply,
+                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref()),&method,&request["payload"], &id, chunks, window) => reply,
                                 _ = rx => Reply::Failure(json!({"_tag":"Interrupt"})),
                             };
                             (key, id, reply)
@@ -311,14 +313,14 @@ fn on_demand_providers(providers: &Value, folder: Option<(&str, &str)>, params: 
 
 async fn run_call(
     state: &Arc<AppState>,
-    client: (&crate::auth_service::Session, bool),
+    client: (&crate::auth_service::Session, bool, Option<&Value>),
     method: &str,
     params: &Value,
     id: &Value,
     chunks: mpsc::Sender<(Value, Value)>,
     window: Arc<Semaphore>,
 ) -> Reply {
-    let (principal, references) = client;
+    let (principal, references, direct_file_attachments) = client;
     let decoded = match crate::dispatch::check(principal, method, params) {
         Ok(decoded) => decoded,
         Err(reply) => return reply,
@@ -660,7 +662,17 @@ async fn run_call(
     }
     if method == "server.getConfig" {
         return match crate::config_rpc::snapshot(state, references, &Value::Null).await {
-            Ok(v) => Reply::Success(v),
+            Ok(mut v) => {
+                if let Some(cap) = direct_file_attachments {
+                    if v["environment"]["capabilities"]
+                        .get("fileAttachments")
+                        .is_some()
+                    {
+                        v["environment"]["capabilities"]["fileAttachments"] = cap.clone();
+                    }
+                }
+                Reply::Success(v)
+            }
             Err(e) => Reply::Failure(json!({"_tag":"Fail","error":e})),
         };
     }
@@ -669,6 +681,14 @@ async fn run_call(
             Ok(sub) => sub,
             Err(e) => return Reply::Failure(json!({"_tag":"Fail","error":e})),
         };
+        if let Some(cap) = direct_file_attachments {
+            if sub.config["environment"]["capabilities"]
+                .get("fileAttachments")
+                .is_some()
+            {
+                sub.config["environment"]["capabilities"]["fileAttachments"] = cap.clone();
+            }
+        }
         send(json!([{"version":1,"type":"snapshot","config":sub.config}])).await;
         loop {
             match sub.next(state, references, params).await {
@@ -2532,6 +2552,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             environment_id: state.environment_id.clone(),
             label: descriptor["label"].as_str().unwrap_or("T3 Code").to_owned(),
         };
+        if let Some(denial) = state.settings.policy.linked_environments_denial() {
+            let e = crate::peer_links::PeerLinkError::new("disabled", denial);
+            return Reply::Failure(json!({"_tag":"Fail","error":e.to_json()}));
+        }
         let enabled = crate::mcp_oauth::McpHost::linked_environments_enabled(&**state);
         return match state.peer_links.link(enabled, &own, &input).await {
             Ok(link) => Reply::Success(link.to_json()),
@@ -2819,6 +2843,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         // become the thread's own attachments before it is dispatched, and
         // the copies go again if the dispatch is refused.
         let mut command = params.clone();
+        if command["type"] == "runtime-request.respond" {
+            if let Some(obj) = command.as_object_mut() {
+                obj.entry("createdBy").or_insert_with(|| json!("user"));
+                obj.entry("creationSource").or_insert_with(|| json!("web"));
+            }
+        }
         let mut claimed = Vec::new();
         let claim_failure = |command: &Value, detail: String| {
             Reply::Failure(json!({"_tag":"Fail","error":{
@@ -3073,7 +3103,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"OrchestrationGetTurnDiffError",
                         "message":"Failed to load turn diff",
-                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found.")}
+                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found."),"cause":{"name":"OrchestratorProjectionError","message":format!("Failed to load orchestration projection for thread {thread_id}."),"cause":{"name":"ProjectionStoreThreadNotFoundError","message":format!("No orchestration projection exists for thread {thread_id}.")}}}
                     }}));
                 };
                 let ready = thread
@@ -3158,7 +3188,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"OrchestrationGetFullThreadDiffError",
                         "message":"Failed to load full thread diff",
-                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found.")}
+                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found."),"cause":{"name":"OrchestratorProjectionError","message":format!("Failed to load orchestration projection for thread {thread_id}."),"cause":{"name":"ProjectionStoreThreadNotFoundError","message":format!("No orchestration projection exists for thread {thread_id}.")}}}
                     }}));
                 };
                 let ready = thread
@@ -3752,6 +3782,17 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         .and_then(|v| v["createdAt"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::auth_service::iso(now));
+    let gate_script = match params.get("gateScript") {
+        None => existing
+            .as_ref()
+            .and_then(|v| v["gateScript"].as_str().map(str::to_owned)),
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return scheduled_task_error("Invalid gateScript.", Some(&id)),
+    };
     let mut task = json!({
         "id":id,"title":params["title"],"prompt":params["prompt"],"enabled":enabled,"schedule":schedule,
         "projectId":params["projectId"],"threadId":thread_id,"threadMode":thread_mode,"workspaceStrategy":params["workspaceStrategy"],
@@ -3762,6 +3803,9 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         "lastRunAt":existing.as_ref().map(|v| v["lastRunAt"].clone()).unwrap_or(Value::Null),"lastRunStatus":existing.as_ref().and_then(|v| v["lastRunStatus"].as_str()).unwrap_or("never"),
         "lastRunError":existing.as_ref().map(|v| v["lastRunError"].clone()).unwrap_or(Value::Null),"runCount":existing.as_ref().and_then(|v| v["runCount"].as_i64()).unwrap_or(0)
     });
+    if let Some(script) = gate_script {
+        task["gateScript"] = json!(script);
+    }
     if schedule["type"] == "webhook" {
         let token = existing
             .as_ref()

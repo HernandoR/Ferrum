@@ -207,6 +207,8 @@ fn encode_document(raw: &Value) -> Value {
                 ("telemetry", same),
                 ("browserCookieImport", same),
                 ("previewTunnel", same),
+                ("worktreeLayoutCommands", same),
+                ("linkedEnvironments", same),
                 ("providers", providers),
                 ("updates", updates),
             ],
@@ -272,7 +274,18 @@ impl Policy {
         for key in ["settings", "limits", "supportUrl"] {
             ensure!(raw.get(key) != Some(&Value::Null), "{key} cannot be null");
         }
-        let doc: Document = serde_json::from_value(raw)?;
+        let mut doc: Document = serde_json::from_value(raw)?;
+        // Links were once a setting; a policy that locked it off still switches them off.
+        if let Some(retired) = doc.settings.remove("linkedEnvironmentsEnabled") {
+            let retired: Setting = serde_json::from_value(retired)?;
+            if retired.locked && retired.value == false {
+                let limits = doc.limits.get_or_insert_with(|| json!({}));
+                if let Some(map) = limits.as_object_mut() {
+                    map.entry("linkedEnvironments".to_owned())
+                        .or_insert_with(|| json!(false));
+                }
+            }
+        }
         ensure!(
             doc.schema_version == 1 && !doc.organization.trim().is_empty(),
             "invalid schemaVersion or organization"
@@ -370,6 +383,8 @@ impl Policy {
                     "telemetry",
                     "browserCookieImport",
                     "previewTunnel",
+                    "worktreeLayoutCommands",
+                    "linkedEnvironments",
                     "providers",
                     "updates",
                 ],
@@ -404,6 +419,8 @@ impl Policy {
                 "telemetry",
                 "browserCookieImport",
                 "previewTunnel",
+                "worktreeLayoutCommands",
+                "linkedEnvironments",
             ] {
                 if let Some(flag) = limits.get(key) {
                     ensure!(flag.is_boolean(), "invalid {key}");
@@ -477,6 +494,19 @@ impl Policy {
     pub(crate) fn allows_preview_tunnel(&self) -> bool {
         self.summary()
             .is_none_or(|v| v["limits"]["previewTunnel"] != false)
+    }
+    /// `limits.linkedEnvironments`: only an explicit `false` switches links off.
+    pub(crate) fn allows_linked_environments(&self) -> bool {
+        self.summary()
+            .is_none_or(|v| v["limits"]["linkedEnvironments"] != false)
+    }
+    pub(crate) fn linked_environments_denial(&self) -> Option<String> {
+        (!self.allows_linked_environments()).then(|| {
+            format!(
+                "{}'s policy does not allow linked environments.",
+                self.org()
+            )
+        })
     }
     pub(crate) fn allows_client(&self, kind: &str) -> bool {
         self.summary()

@@ -36,6 +36,8 @@ mod threads;
 const CHECKED: &[(&str, &[(&str, &str)])] = &[
     ("t3_thread_update", &[]),
     ("t3_thread_organize", &[]),
+    ("t3_thread_group", &[]),
+    ("t3_thread_force_stop", &[]),
     ("t3_thread_configure", &[]),
     (
         "t3_thread_transfer",
@@ -139,6 +141,7 @@ const SERVED: &[&str] = &[
     "t3_thread_send",
     "t3_thread_wait",
     "t3_thread_interrupt",
+    "t3_thread_force_stop",
     "t3_environment_links",
     "t3_environment_link",
     "t3_environment_unlink",
@@ -149,6 +152,7 @@ const SERVED: &[&str] = &[
     "t3_environment_read",
     "t3_thread_update",
     "t3_thread_organize",
+    "t3_thread_group",
     "t3_thread_configure",
     "t3_thread_transfer",
     "t3_queue",
@@ -402,6 +406,7 @@ pub(super) async fn thread_has_forge<S: McpHost>(host: &S, granted: &McpAccess) 
 fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
     match listed {
         LINKS_ONLY => host.linked_environments_enabled(),
+        "hiddenWhileThreadGroupsOff" => host.thread_groups_enabled(),
         "linkedCallersOnly" => granted.peer_link,
         "hiddenFromOutsideClients" => granted.thread.is_some(),
         // `hiddenWhileFeedbackOff`: listed while agent feedback is on.
@@ -506,6 +511,8 @@ pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Res
                     | "hiddenWhileFeedbackOff"
                     | "hiddenFromThreads"
                     | "linkedCallersOnly"
+                    | "hiddenWhileLinksOff"
+                    | "hiddenWhileThreadGroupsOff"
             )
             && !visible_to(host, &caller.granted, listed)
     });
@@ -572,8 +579,9 @@ const MAX_WAIT_TIMEOUT_MS: i64 = 45_000;
 const WAIT_POLL_MS: u64 = 250;
 const DEFAULT_THREAD_LIST_LIMIT: usize = 10;
 const DEFAULT_THREAD_READ_LIMIT: usize = 10;
-const DEFAULT_THREAD_RUN_LIMIT: usize = 10;
+const DEFAULT_THREAD_RUN_LIMIT: usize = 1;
 const DEFAULT_THREAD_ITEM_MAX_CHARS: usize = 500;
+const THREAD_READ_TRUNCATED_NOTE: &str = "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
 /// The header a peer link sends with each call: the calling agent's modes there.
 pub(super) const MODE_LIMIT_HEADER: &str = "t3-mode-limit";
 
@@ -933,6 +941,33 @@ pub(crate) fn pull_request_host(link: &Value) -> String {
     authority.unwrap_or(host).trim().to_lowercase()
 }
 
+fn is_provider_native_subagent(row: &Value) -> bool {
+    row["lineage"]["relationshipToParent"] == "subagent" && row["creationSource"] == "provider"
+}
+
+fn live_question_request_ids(projection: &Value) -> Vec<Value> {
+    let turns = projection["providerTurns"].as_array();
+    let running_turn = |turn_id: &str| {
+        turns.is_some_and(|turns| {
+            turns
+                .iter()
+                .any(|t| t["id"].as_str() == Some(turn_id) && t["status"] == "running")
+        })
+    };
+    projection["runtimeRequests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|req| {
+            req["status"] == "pending"
+                && req["kind"] == "user_input"
+                && req["responseCapability"]["type"] == "live"
+                && req["providerTurnId"].as_str().is_some_and(running_turn)
+        })
+        .map(|req| req["id"].clone())
+        .collect()
+}
+
 /// The fields a thread list item and a thread read share.
 fn thread_summary<S: McpHost>(host: &S, caller: &Caller, thread: &crate::Thread) -> Value {
     let row = thread.shell();
@@ -949,7 +984,7 @@ fn thread_summary<S: McpHost>(host: &S, caller: &Caller, thread: &crate::Thread)
         .or(selection["instanceId"].as_str())
         .unwrap_or("codex");
     let pull_requests = thread_pull_requests(&row["pullRequests"]);
-    json!({
+    let mut out = json!({
         "threadId": thread.id,
         "projectId": thread.project_id,
         "title": thread.title,
@@ -976,12 +1011,23 @@ fn thread_summary<S: McpHost>(host: &S, caller: &Caller, thread: &crate::Thread)
         "blockedOnThreadWait": crate::projection_shell::thread_blocked_on_wait(&thread.full_projection()),
         // This server runs no background tasks for a thread.
         "pendingBackgroundTasks": [],
+        "waitingForInput": !row["pendingRuntimeRequest"].is_null(),
         "parentThreadId": row["lineage"]["parentThreadId"],
         "relationshipToParent": row["lineage"]["relationshipToParent"],
         "itemCount": projection["visibleTurnItems"].as_array().map_or(0, Vec::len),
         "createdAt": row["createdAt"],
         "updatedAt": row["updatedAt"],
-    })
+    });
+    if host.thread_groups_enabled() && row["group"].is_object() {
+        out["group"] = row["group"].clone();
+    }
+    if is_provider_native_subagent(&row) {
+        out["readOnly"] = json!(true);
+    }
+    if let Some(from) = row.get("delegatedFrom").filter(|v| v.is_object()) {
+        out["delegatedFrom"] = from.clone();
+    }
+    out
 }
 
 /// `threadNotFound` for a thread a read names: where it is no longer, and
@@ -1112,10 +1158,12 @@ async fn call_tool<S: McpHost>(
         "t3_thread_handoff" => handoff::thread_handoff(host, caller, args).await,
         "t3_thread_import" => handoff::thread_import(host, caller, args).await,
         "t3_thread_send" => thread_send(host, caller, args).await,
-        "t3_thread_wait" => thread_wait(&**host, args).await,
+        "t3_thread_wait" => thread_wait(&**host, caller, args).await,
         "t3_thread_interrupt" => thread_interrupt(host, caller, args).await,
+        "t3_thread_force_stop" => thread_force_stop(host, caller, args).await,
         "t3_thread_update" => threads::update(host, caller, args).await,
         "t3_thread_organize" => threads::organize(host, caller, args).await,
+        "t3_thread_group" => threads::group(host, caller, args).await,
         "t3_thread_configure" => threads::configure(host, caller, args).await,
         "t3_thread_transfer" => threads::transfer(host, caller, args).await,
         "t3_queue" => threads::queue(host, caller, args).await,
@@ -1238,7 +1286,15 @@ async fn list_scheduled_tasks<S: McpHost>(host: &S, caller: &Caller, args: &Valu
         .iter()
         .filter(|task| project.is_none_or(|p| task["projectId"] == p))
         .filter(|task| id.is_none_or(|id| task["id"] == id))
-        .map(scheduled_task_summary)
+        .map(|task| {
+            let mut summary = scheduled_task_summary(task);
+            if id.is_none() {
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.shift_remove("prompt");
+                }
+            }
+            summary
+        })
         .collect();
     Ok(json!({"tasks": summaries}))
 }
@@ -1281,18 +1337,18 @@ fn scheduled_task_next_run(schedule: &Value, now_ms: i64) -> Option<String> {
             let now =
                 time::OffsetDateTime::from_unix_timestamp_nanos(now_ms as i128 * 1_000_000).ok()?;
             let weekdays = schedule["weekdays"].as_array();
-            for offset in 0..=7 {
+            for offset in -1..=7 {
                 let date = now.date().checked_add(time::Duration::days(offset))?;
+                let weekday = date.weekday().number_days_from_sunday() as i64;
+                if weekdays
+                    .is_some_and(|days| !days.iter().any(|day| day.as_i64() == Some(weekday)))
+                {
+                    continue;
+                }
                 let candidate =
                     time::PrimitiveDateTime::new(date, time::Time::from_hms(hour, minute, 0).ok()?)
                         .assume_utc();
                 if candidate <= now {
-                    continue;
-                }
-                let weekday = candidate.weekday().number_days_from_sunday() as i64;
-                if weekdays
-                    .is_some_and(|days| !days.iter().any(|day| day.as_i64() == Some(weekday)))
-                {
                     continue;
                 }
                 return Some(crate::auth_service::iso(
@@ -2218,9 +2274,11 @@ fn read_item(
         "title": item["title"],
         "text": text,
         "textTruncated": truncated,
-        "nextTextOffset": next,
         "updatedAt": item["updatedAt"],
     });
+    if let Some(next_offset) = next {
+        out["nextTextOffset"] = json!(next_offset);
+    }
     if item["type"] == "subagent" {
         out["subagentId"] = item["subagentId"].clone();
     }
@@ -2254,13 +2312,13 @@ async fn thread_read<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
     let before = arg_count(a, "beforePosition", 0)?;
     let limit =
         arg_count(a, "limit", 1)?.map_or(DEFAULT_THREAD_READ_LIMIT, |n| (n as usize).min(100));
-    let run_limit =
-        arg_count(a, "runLimit", 1)?.map_or(DEFAULT_THREAD_RUN_LIMIT, |n| (n as usize).min(50));
+    let explicit_run_limit = arg_count(a, "runLimit", 1)?.map(|n| (n as usize).min(50));
     let max_chars = arg_count(a, "maxCharsPerItem", 1)?
         .map_or(DEFAULT_THREAD_ITEM_MAX_CHARS, |n| (n as usize).min(20_000));
     let store = host.control_state().store.read().await;
     let thread = find_thread(&store, id).map_err(|_| no_longer_available(host, caller, id))?;
     let projection = thread.projection();
+    let full_projection = thread.full_projection();
     let row = thread.shell();
     let all_runs = runs(&projection);
     let texts = projection["messages"]
@@ -2320,69 +2378,114 @@ async fn thread_read<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
         let has_earlier = timeline.first().is_some_and(|e| position(e) < start);
         (page, has_more, has_earlier, 0)
     };
+    let first_page = after.is_none()
+        && item_id.is_none()
+        && before.is_none_or(|before| before as usize >= timeline.len());
+    let effective_run_limit = explicit_run_limit.unwrap_or(if first_page {
+        DEFAULT_THREAD_RUN_LIMIT
+    } else {
+        0
+    });
     let items = page
         .iter()
         .map(|e| read_item(thread, &texts, e, max_chars, offset))
         .collect::<Vec<_>>();
     let mut sorted = all_runs.clone();
     sorted.sort_by_key(|run| std::cmp::Reverse(run["ordinal"].as_u64()));
-    let turns = thread.full_projection()["providerTurns"].clone();
+    let turns = full_projection["providerTurns"].clone();
     let recent = sorted
         .iter()
-        .take(run_limit)
+        .take(effective_run_limit)
         .map(|run| {
-            json!({
+            let mut out = json!({
                 "runId": run["id"],
                 "ordinal": run["ordinal"],
                 "status": run["status"],
                 "providerInstanceId": run["providerInstanceId"],
                 "model": run["modelSelection"]["model"].as_str().unwrap_or("default"),
-                "executedModel": executed_model(&turns, run),
                 "requestedAt": run["requestedAt"],
                 "startedAt": run["startedAt"],
                 "completedAt": run["completedAt"],
-            })
+            });
+            let exec = executed_model(&turns, run);
+            if !exec.is_null() {
+                out["executedModel"] = exec;
+            }
+            out
         })
         .collect::<Vec<_>>();
     let mut detail = thread_summary(host, caller, thread);
     let extra = json!({
         "activeRunId": live(&all_runs).map(|run| run["id"].clone()),
         "titleRegeneration": row["titleRegeneration"],
-        "lastTitleRegeneration": row["lastTitleRegeneration"],
         "branch": row["branch"],
         "worktreePath": row["worktreePath"],
         "runCount": all_runs.len(),
         "pendingRequestCount": projection["runtimeRequests"].as_array().into_iter().flatten()
             .filter(|r| r["status"] == "pending").count(),
         "archived": thread.archived,
-        "pendingBackgroundTasks": [],
     });
     for (key, value) in extra.as_object().into_iter().flatten() {
         detail[key] = value.clone();
     }
-    // Optional, and omitted when absent: the reference's result schema rejects null.
-    if let Some(from) = row.get("delegatedFrom").filter(|v| v.is_object()) {
-        detail["delegatedFrom"] = from.clone();
+    if !row["lastTitleRegeneration"].is_null() {
+        detail["lastTitleRegeneration"] = row["lastTitleRegeneration"].clone();
     }
-    // Only the first page lists the thread's pull requests; a later one, or an item read by
-    // its id, counts them (`threadPullRequests(..., firstPage)`).
-    let first_page = after.is_none()
-        && item_id.is_none()
-        && before.is_none_or(|before| before as usize >= timeline.len());
-    if !first_page {
-        if let Some(fields) = detail.as_object_mut() {
+    let pending_questions = live_question_request_ids(&full_projection);
+    if !pending_questions.is_empty() {
+        detail["pendingQuestionRequestIds"] = Value::Array(pending_questions);
+    }
+    // `threadDetail` trims optional false/empty/zero fields to save tokens.
+    if let Some(fields) = detail.as_object_mut() {
+        fields.remove("waitingForInput");
+        if fields.get("pinned") == Some(&Value::Bool(false)) {
+            fields.remove("pinned");
+        }
+        if fields.get("blockedOnThreadWait") == Some(&Value::Bool(false)) {
+            fields.remove("blockedOnThreadWait");
+        }
+        if fields
+            .get("pendingBackgroundTasks")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            fields.remove("pendingBackgroundTasks");
+        }
+        let pr_count = fields
+            .get("pullRequestCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let open_pr_count = fields
+            .get("openPullRequestCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if pr_count == 0 {
+            fields.remove("pullRequests");
+            fields.remove("pullRequestCount");
+            fields.remove("openPullRequestCount");
+        } else if !first_page || open_pr_count == 0 {
             fields.remove("pullRequests");
             fields.remove("openPullRequestCount");
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "thread": detail,
         "recentRuns": recent,
         "nextPosition": items.last().map(|item| item["position"].clone()),
         "hasMore": has_more,
-        "earlierPosition": if has_earlier { items.first().map(|item| item["position"].clone()) } else { None },
         "items": items,
-    }))
+    });
+    if has_earlier {
+        if let Some(first_pos) = items.first().map(|item| item["position"].clone()) {
+            if !first_pos.is_null() {
+                out["earlierPosition"] = first_pos;
+            }
+        }
+    }
+    if items.iter().any(|item| item["textTruncated"] == true) {
+        out["note"] = json!(THREAD_READ_TRUNCATED_NOTE);
+    }
+    Ok(out)
 }
 
 /// The model a new thread in `project` starts with when the caller names none.
@@ -2719,6 +2822,14 @@ async fn thread_launch<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) ->
             if let Some(run_id) = preparing {
                 host.prepare_delegated_run(command_id.clone(), thread_id.clone(), run_id);
             }
+            // Auto-group the launched thread with its parent when Thread groups is on.
+            let is_delegated_or_workflow = a.get("delegatedFrom").is_some_and(Value::is_object)
+                || a.get("workflowRun").is_some_and(Value::is_object);
+            if !is_delegated_or_workflow {
+                if let Some(parent_scope) = caller.granted.thread.as_ref() {
+                    group_spawned_thread(host, &parent_scope.thread_id, &thread_id).await;
+                }
+            }
         }
     }
     let store = host.control_state().store.read().await;
@@ -2834,12 +2945,29 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
     if (output_schema.is_some() || fresh) && matches!(mode, "steer" | "restart") {
         mode = "queue";
     }
-    let (busy, steerable, own_queued, title, selection) = {
+    let (busy, steerable, live_questions, own_queued, title, selection) = {
         let store = host.control_state().store.read().await;
         let thread = find_thread(&store, &id)?;
         let row = thread.stored_row();
         within_limits(caller, &row)?;
         threads::same_link(&store, caller, &row)?;
+        if is_provider_native_subagent(&row) {
+            let parent_id = row["lineage"]["parentThreadId"].as_str();
+            let caller_id = caller.granted.thread.as_ref().map(|t| t.thread_id.as_str());
+            let next = if parent_id.is_some() && caller_id == parent_id {
+                " It is your own subagent: use your provider's subagent tool if it can still reach it.".to_owned()
+            } else if let Some(parent_id) = parent_id {
+                format!(" To change its work, message its parent thread {parent_id}.")
+            } else {
+                String::new()
+            };
+            return Err(failure(
+                "thread_not_sendable",
+                format!(
+                    "Nothing was sent: thread {id} is a subagent its provider runs, so it is read-only. Do not send to it again. t3_thread_read shows its work.{next}"
+                ),
+            ));
+        }
         if let Some(problem) = output_schema
             .as_ref()
             .and_then(|schema| crate::run_output::request_problem(schema, &text, 0))
@@ -2855,6 +2983,7 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
                     run.status == "running" && thread.projected_run_status(run).0 == "completed"
                 }),
             steerable_run(&projection),
+            live_question_request_ids(&projection),
             own_queued_message(&projection, sender),
             thread.title.clone(),
             row["modelSelection"].clone(),
@@ -2907,10 +3036,22 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
         ));
     }
     let dispatch_mode = match &steerable {
-        Some(target) if explicit || (mode == "auto" && !own_queued) => json!({
-            "type": if mode == "restart" { "restart_active" } else { "steer_active" },
-            "targetRunId": target,
-        }),
+        Some(target) if explicit || (mode == "auto" && !own_queued) => {
+            if mode != "restart" && !live_questions.is_empty() && !already {
+                let ids: Vec<&str> = live_questions.iter().filter_map(Value::as_str).collect();
+                return Err(failure(
+                    "thread_not_sendable",
+                    format!(
+                        "Nothing was sent: thread {id} is waiting on a question, and a message cannot reach it. Read the question with t3_pending_request action read, threadId {id}, and requestId {}. Answer it with action respond only when the answer follows from the user's instructions; otherwise ask the user. Never guess an answer.",
+                        ids.join(" or ")
+                    ),
+                ));
+            }
+            json!({
+                "type": if mode == "restart" { "restart_active" } else { "steer_active" },
+                "targetRunId": target,
+            })
+        }
         _ if mode == "queue" || busy => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
@@ -2995,8 +3136,29 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
         "status": reported_status,
         "delivery": reported_delivery,
     });
+    let full = thread.full_projection();
+    if reported_delivery == "steered" {
+        if let Some(turn_item) = full["turnItems"].as_array().and_then(|items| {
+            items
+                .iter()
+                .find(|i| i["type"] == "user_message" && i["messageId"] == message_id.as_str())
+        }) {
+            let parse_ms = |s: &str| {
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .map(|t| t.unix_timestamp_nanos() / 1_000_000)
+            };
+            let read = turn_item["status"] == "completed"
+                && turn_item["startedAt"]
+                    .as_str()
+                    .zip(turn_item["completedAt"].as_str())
+                    .and_then(|(s, c)| parse_ms(s).zip(parse_ms(c)))
+                    .is_some_and(|(started, completed)| completed > started);
+            answer["read"] = json!(read);
+        }
+    }
     // A send that started follow-up work names the task it became.
-    let task_id = thread.full_projection()["runs"]
+    let task_id = full["runs"]
         .as_array()
         .into_iter()
         .flatten()
@@ -3009,15 +3171,35 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
     Ok(answer)
 }
 
-async fn thread_wait<S: McpHost>(host: &S, a: &Value) -> Outcome {
+async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?.to_owned();
     let until_output = arg_bool(a, "untilOutput")? == Some(true);
     let run_id = arg_str(a, "runId")?.map(str::to_owned);
     let timeout = match a.get("timeoutMs") {
         None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_MS,
-        Some(v) => v.as_f64().ok_or_else(invalid_arguments)? as i64,
-    }
-    .clamp(1, MAX_WAIT_TIMEOUT_MS);
+        Some(v) => {
+            let raw = v.as_f64().ok_or_else(invalid_arguments)?;
+            if caller.granted.peer_link {
+                (raw as i64).clamp(1, MAX_WAIT_TIMEOUT_MS)
+            } else if !raw.is_finite() || raw < 1.0 {
+                return Err(failure(
+                    "invalid_request",
+                    format!(
+                        "timeoutMs ({v}) must be between 1 and {MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default {DEFAULT_WAIT_TIMEOUT_MS})."
+                    ),
+                ));
+            } else if raw > MAX_WAIT_TIMEOUT_MS as f64 {
+                return Err(failure(
+                    "invalid_request",
+                    format!(
+                        "timeoutMs ({v}) exceeds the {MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= {MAX_WAIT_TIMEOUT_MS} (default {DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout."
+                    ),
+                ));
+            } else {
+                raw as i64
+            }
+        }
+    };
     let deadline = crate::platform::now_ms() + timeout;
     let mut events = host.control_state().events.subscribe();
     loop {
@@ -3091,7 +3273,19 @@ async fn thread_interrupt<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value)
     }
     let target = {
         let store = host.control_state().store.read().await;
-        let thread = find_thread(&store, &id)?;
+        let Some(thread) = store
+            .threads
+            .get(&id)
+            .filter(|t| t.stored_row()["deletedAt"].is_null())
+        else {
+            return Err(threads::thread_not_found_hint(
+                host.as_ref(),
+                &store,
+                caller,
+                &id,
+                &format!("Thread {id} was not found."),
+            ));
+        };
         let row = thread.stored_row();
         within_limits(caller, &row)?;
         threads::same_link(&store, caller, &row)?;
@@ -3130,8 +3324,133 @@ async fn thread_interrupt<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value)
     Ok(json!({"threadId": id, "runId": run["id"], "status": "interrupt_requested"}))
 }
 
+async fn thread_force_stop<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> Outcome {
+    if caller.granted.thread.is_some() {
+        return Err(failure(
+            "capability_denied",
+            "Force stop requires an external MCP client.",
+        ));
+    }
+    let id = required(a, "threadId")?.to_owned();
+    let run_id = required(a, "runId")?.to_owned();
+    let target = {
+        let store = host.control_state().store.read().await;
+        let Some(thread) = store
+            .threads
+            .get(&id)
+            .filter(|t| t.stored_row()["deletedAt"].is_null())
+        else {
+            return Err(threads::thread_not_found_hint(
+                host.as_ref(),
+                &store,
+                caller,
+                &id,
+                &format!("Thread {id} was not found."),
+            ));
+        };
+        let row = thread.stored_row();
+        within_limits(caller, &row)?;
+        threads::same_link(&store, caller, &row)?;
+        let all = runs(&thread.projection());
+        let active_run = active(&all).cloned();
+        let latest_started = all
+            .iter()
+            .filter(|run| run["status"] != "queued")
+            .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0))
+            .cloned();
+        let chosen = active_run.or(latest_started);
+        if chosen.as_ref().and_then(|r| r["id"].as_str()) != Some(run_id.as_str()) {
+            return Err(failure(
+                "thread_not_interruptible",
+                "A new turn started, so nothing was force stopped.",
+            ));
+        }
+        chosen
+    };
+    if let Some(run) = target {
+        let status = run["status"].as_str().unwrap_or("failed");
+        if !TERMINAL.contains(&status) {
+            let command_id = format!("server:force-stop:{run_id}:{}", crate::platform::now_ms());
+            let _ = host
+                .dispatch(json!({
+                    "type": "thread.stop",
+                    "commandId": command_id,
+                    "threadId": id,
+                }))
+                .await;
+        }
+    }
+    Ok(json!({"outcome": "released", "sharedWithThreadIds": []}))
+}
+
+/// Auto-groups a newly spawned thread with `parent_id` when Labs → Thread groups is on
+/// (`SpawnGroup.groupSpawnedThread`).
+pub(super) async fn group_spawned_thread<S: McpHost>(
+    host: &Arc<S>,
+    parent_id: &str,
+    child_id: &str,
+) {
+    if !host.thread_groups_enabled() {
+        return;
+    }
+    let (parent_title, existing_group) = {
+        let store = host.control_state().store.read().await;
+        let Some(parent) = store.threads.get(parent_id) else {
+            return;
+        };
+        let row = parent.stored_row();
+        let existing = row.get("group").filter(|v| v.is_object()).cloned();
+        (parent.title.clone(), existing)
+    };
+    let group = match existing_group {
+        Some(group) => group,
+        None => {
+            let trimmed = parent_title.trim();
+            let name: String = if trimmed.is_empty() {
+                "Group".into()
+            } else {
+                trimmed.chars().take(60).collect()
+            };
+            let new_group = json!({
+                "id": crate::platform::uuid_v4().to_string(),
+                "name": name,
+            });
+            let _ = host
+                .dispatch(json!({
+                    "type": "thread.group.set",
+                    "commandId": format!("spawn-group:parent:{parent_id}:{child_id}"),
+                    "threadId": parent_id,
+                    "group": new_group,
+                    "expectedGroup": Value::Null,
+                }))
+                .await;
+            // Re-read parent in case a racing launch grouped it first.
+            let store = host.control_state().store.read().await;
+            store
+                .threads
+                .get(parent_id)
+                .and_then(|t| {
+                    t.stored_row()
+                        .get("group")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                })
+                .unwrap_or(new_group)
+        }
+    };
+    let _ = host
+        .dispatch(json!({
+            "type": "thread.group.set",
+            "commandId": format!("spawn-group:child:{child_id}"),
+            "threadId": child_id,
+            "group": group,
+            "expectedGroup": Value::Null,
+        }))
+        .await;
+}
+
 /// What an agent hears when it names another machine while the beta is off here.
-const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.";
+const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.";
 const FULL_ACCESS_REQUIRED: &str = "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.";
 const FORWARDED_DEFAULT_WAIT_MS: u64 = 30_000;
 const FORWARDED_MAX_WAIT_MS: u64 = 45_000;
@@ -3313,14 +3632,32 @@ pub(super) async fn forward<S: McpHost>(
         ));
     }
     if name == "t3_thread_wait" {
-        let asked = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(FORWARDED_DEFAULT_WAIT_MS);
-        args.insert(
-            "timeoutMs".into(),
-            json!(asked.clamp(1, FORWARDED_MAX_WAIT_MS)),
-        );
+        let timeout = match args.get("timeoutMs") {
+            None | Some(Value::Null) => FORWARDED_DEFAULT_WAIT_MS,
+            Some(v) => {
+                let raw = v.as_f64().ok_or_else(invalid_arguments)?;
+                if caller.granted.peer_link {
+                    (raw as u64).clamp(1, FORWARDED_MAX_WAIT_MS)
+                } else if !raw.is_finite() || raw < 1.0 {
+                    return Err(failure(
+                        "invalid_request",
+                        format!(
+                            "timeoutMs ({v}) must be between 1 and {MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default {DEFAULT_WAIT_TIMEOUT_MS})."
+                        ),
+                    ));
+                } else if raw > MAX_WAIT_TIMEOUT_MS as f64 {
+                    return Err(failure(
+                        "invalid_request",
+                        format!(
+                            "timeoutMs ({v}) exceeds the {MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= {MAX_WAIT_TIMEOUT_MS} (default {DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout."
+                        ),
+                    ));
+                } else {
+                    raw as u64
+                }
+            }
+        };
+        args.insert("timeoutMs".into(), json!(timeout));
     }
     let (runtime, interaction) = caller.limits();
     let sender = caller
@@ -3328,7 +3665,7 @@ pub(super) async fn forward<S: McpHost>(
         .as_ref()
         .map(|thread| (thread.id.as_str(), thread.title.as_str()));
     let request = Value::Object(args);
-    let sent = forward_as(
+    let mut sent = forward_as(
         host,
         target,
         name,
@@ -3338,6 +3675,21 @@ pub(super) async fn forward<S: McpHost>(
         sender,
     )
     .await?;
+    if !host.thread_groups_enabled() {
+        if name == "t3_thread_list" {
+            if let Some(items) = sent["threads"].as_array_mut() {
+                for item in items {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("group");
+                    }
+                }
+            }
+        } else if name == "t3_thread_read" {
+            if let Some(obj) = sent["thread"].as_object_mut() {
+                obj.remove("group");
+            }
+        }
+    }
     // There the thread's parent is here, so only this side can make a follow-up a task.
     if name == "t3_thread_send" {
         return delegation::remote_follow_up(host, caller, target, &request, sent).await;
@@ -3837,7 +4189,8 @@ mod sender_tests {
                             | "hiddenWithoutForge"
                             | "hiddenFromThreads"
                             | "hiddenWithoutBackgroundWait"
-                            | "hiddenWhileFeedbackOff",
+                            | "hiddenWhileFeedbackOff"
+                            | "hiddenWhileThreadGroupsOff",
                     )
                 ),
                 "{name} needs listing by caller"

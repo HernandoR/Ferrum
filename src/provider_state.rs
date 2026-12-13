@@ -1000,6 +1000,7 @@ pub(crate) fn thread_provider_turn(
             url: endpoint.to_owned(),
             authorization: format!("Bearer {token}"),
             device_tools: device,
+            browser_tools: browser,
         });
     }
     Ok(Some((provider, env)))
@@ -1065,7 +1066,8 @@ pub(crate) fn provider_turn(
     };
     let turn = ProviderTurn {
         driver: driver.to_owned(),
-        report_startup_phase: driver == provider::CLAUDE_AGENT,
+        report_startup_phase: matches!(driver, provider::CLAUDE_AGENT | provider::ANTIGRAVITY),
+        restart_continuation: false,
         instance_id: instance_id.to_owned(),
         binary_path: text("binaryPath"),
         launch_args: split_args(&text("launchArgs")),

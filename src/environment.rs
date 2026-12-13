@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// kind is unknown; `desktop_managed` marks a desktop-owned server.
 /// The reference's migration head, as its descriptor reports it. The native
 /// build checks it against the pinned ledger (`statev2::supported_head`).
-pub const DATABASE_MIGRATION: i64 = 133;
+pub const DATABASE_MIGRATION: i64 = 135;
 
 pub fn descriptor(
     environment_id: &str,
@@ -46,6 +46,7 @@ pub fn descriptor_with_link_routes(
     capability!("repositoryIdentity", true);
     capability!("connectionProbe", true);
     capability!("accessTokenRenewal", true);
+    capability!("sessionKeyPairing", true);
     capability!("attachmentUploads", true);
     capability!("questionAttachments", true);
     capabilities.insert("fileAttachments".into(), json!({"maxUploadBytes":52428800}));
@@ -62,6 +63,7 @@ pub fn descriptor_with_link_routes(
     capability!("storageCleanupRun", true);
     capability!("databaseStorage", true);
     capability!("otlpEndpointCheck", true);
+    capability!("textGeneratorUpdates", true);
     capability!("secretSourceCheck", true);
     capability!("projectWorktreeCleanup", true);
     capability!("settledWorktreeCleanup", true);
@@ -113,6 +115,7 @@ pub fn descriptor_with_link_routes(
     capability!("commandOutputStreaming", true);
     capability!("serverBrowser", true);
     capability!("peerLinks", true);
+    capability!("threadGroups", true);
     capability!("mcpModeLimitHeader", true);
     capability!("linkFence", true);
     // Served by the native server's `/api/links/thread/*` and `/api/peer-link/client-pairing`.
@@ -122,6 +125,7 @@ pub fn descriptor_with_link_routes(
         capability!("linkPairingForLink", true);
         capability!("threadImport", true);
     }
+    capability!("runScopedThreadWait", true);
     capability!("mcpApprovalCodes", true);
     capability!("peerLinkPairingCodes", true);
     capability!("mcpHostedApproval", true);
@@ -129,8 +133,10 @@ pub fn descriptor_with_link_routes(
     capability!("oneTimeSchedules", true);
     capability!("freshContext", true);
     capability!("scheduledTaskThreadModes", true);
+    capability!("scheduledTaskGateScripts", true);
     capability!("voiceTranscription", true);
     capability!("cloudVoiceTranscription", true);
+    capability!("voicePcm16", true);
     capability!("shellThreadFamilies", true);
     capability!("shellOlderSettled", true);
     capability!("htmlPreviewTheme", true);
@@ -147,7 +153,7 @@ pub fn descriptor_with_link_routes(
         capability!("issueTrackerAccounts", true);
     }
     capability!("wsAckWindow", 4);
-    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.15","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
+    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.16","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
 }
 
 pub(crate) fn project_shell(row: &Value) -> Value {

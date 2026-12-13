@@ -96,6 +96,12 @@
     "tag",
     "tagged"
   ],
+  "thread.group.set": [
+    "type",
+    "commandId",
+    "threadId",
+    "group"
+  ],
   "thread.tool-overrides.set": [
     "type",
     "commandId",

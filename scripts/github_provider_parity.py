@@ -50,7 +50,7 @@ PR.update({"body":"PR body","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","
            "closedAt":None,"headRefName":"feature","baseRefName":"main","headRefOid":"a"*40,
            "isCrossRepository":False,"maintainerCanModify":False,"headRepositoryOwner":{"__typename":"User","login":"tester"},
            "headRepository":{"viewerPermission":"WRITE","nameWithOwner":REPO,"id":"R1"},"headRef":{"id":"HD_3"},
-           "autoMergeRequest":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
+           "autoMergeRequest":None,"isInMergeQueue":False,"mergeQueueEntry":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
            "baseRef":{"compare":{"behindBy":0}},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
            "latestReviews":{"nodes":[]},"stack":None,"stackEntry":None,"commits":{"nodes":[{"commit":{
                "statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[{"__typename":"CheckRun","name":"build",

@@ -967,10 +967,8 @@ impl Store {
                             .iter_mut()
                             .find(|message| &message.id == message_id)
                         {
-                            let is_notification =
-                                message.role == crate::thread_projection::NOTIFICATION_ROLE;
                             if let Some(steer) = message.steer.as_mut() {
-                                if !is_notification {
+                                if steer["status"].as_str() != Some(status.as_str()) {
                                     steer["status"] = serde_json::json!(status);
                                     steer["statusAt"] = serde_json::json!(at);
                                 }

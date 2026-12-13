@@ -176,7 +176,7 @@ impl Session {
     }
 
     async fn evaluate(&mut self, args: &Value) -> Result<Value, String> {
-        let expression = args["expression"].as_str().unwrap_or_default();
+        let expression = args["expression"].as_str().unwrap_or_default().trim();
         let mut params = json!({"expression":expression, "awaitPromise":args["awaitPromise"].as_bool().unwrap_or(true),"returnByValue":true});
         let mut response = self.command("Runtime.evaluate", params.clone()).await?;
         let failure = &response["exceptionDetails"];

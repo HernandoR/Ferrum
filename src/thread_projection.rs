@@ -4,27 +4,16 @@ use serde_json::{json, Map, Value};
 const APP_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
 const SHELL_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2ThreadShell.rs"));
 
-/// Orders `OrchestrationV2AppThread` fields, inserting `toolOverrides` right
-/// after `tags` ONLY when present as an object (Phase-1 CI compatibility:
-/// threads without overrides serialize identically to `2e830d77`).
+/// Orders `OrchestrationV2AppThread` fields, omitting optional object fields
+/// (`group`, `toolOverrides`) when null or absent.
 fn ordered_app_thread(row: &Value) -> Value {
     let mut out = Map::new();
-    let mut inserted_overrides = false;
-    let overrides = row.get("toolOverrides").filter(|v| v.is_object());
     for &k in APP_FIELDS {
         if let Some(v) = row.get(k) {
-            out.insert(k.to_string(), v.clone());
-        }
-        if k == "tags" {
-            if let Some(ov) = overrides {
-                out.insert("toolOverrides".to_string(), ov.clone());
-                inserted_overrides = true;
+            if matches!(k, "group" | "toolOverrides") && !v.is_object() {
+                continue;
             }
-        }
-    }
-    if !inserted_overrides {
-        if let Some(ov) = overrides {
-            out.insert("toolOverrides".to_string(), ov.clone());
+            out.insert(k.to_string(), v.clone());
         }
     }
     Value::Object(out)
@@ -713,7 +702,11 @@ impl Thread {
                     "completedAt": completed_at,
                     "updatedAt": changed,
                     "type": "user_message",
-                    "createdBy": "user",
+                    "createdBy": message
+                        .wire
+                        .as_deref()
+                        .and_then(|w| w["createdBy"].as_str())
+                        .unwrap_or("user"),
                     "creationSource": message.creation_source.as_deref().unwrap_or("web"),
                     "messageId": message.id,
                     "inputIntent": "steer",

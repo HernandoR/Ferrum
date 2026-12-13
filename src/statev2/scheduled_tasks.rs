@@ -91,6 +91,9 @@ impl Database {
             "lastRunAt":text("last_run_at")?, "lastRunStatus":text("last_run_status")?, "lastRunError":text("last_run_error")?,
             "runCount":row.get::<_,i64>("run_count")?
         });
+        if let Some(gate_script) = text("gate_script")? {
+            task["gateScript"] = json!(gate_script);
+        }
         if task["schedule"]["type"] == "webhook" {
             if let Some(token) = text("webhook_token")? {
                 let secret = text("webhook_secret")?;
@@ -328,8 +331,8 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO scheduled_tasks (
         task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
         workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,
-        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,webhook_token,webhook_secret)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,gate_script,webhook_token,webhook_secret)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
         ON CONFLICT(task_id) DO UPDATE SET
         title=excluded.title, prompt=excluded.prompt, enabled=excluded.enabled, schedule_json=excluded.schedule_json,
         project_id=excluded.project_id, thread_id=excluded.thread_id, thread_mode=excluded.thread_mode,
@@ -337,12 +340,12 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
         runtime_mode=excluded.runtime_mode, interaction_mode=excluded.interaction_mode, creation_source=excluded.creation_source,
         updated_at=excluded.updated_at, next_run_at=excluded.next_run_at, last_run_at=excluded.last_run_at,
         last_run_status=excluded.last_run_status,last_run_error=excluded.last_run_error,run_count=excluded.run_count,
-        webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
+        gate_script=excluded.gate_script,webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
         params![text("id"),text("title"),text("prompt"),task["enabled"].as_bool(),task["schedule"].to_string(),
             text("projectId"),text("threadId"),mode,task["workspaceStrategy"].to_string(),task["modelSelection"].to_string(),
             text("runtimeMode"),text("interactionMode"),text("createdBy"),text("creationSource"),text("createdAt"),text("updatedAt"),
             text("nextRunAt"),text("lastRunAt"),text("lastRunStatus"),text("lastRunError"),task["runCount"].as_i64(),
-            text("_webhookToken"),text("_webhookSecret")])?;
+            text("gateScript"),text("_webhookToken"),text("_webhookSecret")])?;
     Ok(())
 }
 

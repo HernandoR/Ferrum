@@ -657,6 +657,7 @@ pub(super) async fn check(
     let usage = read_usage(config, env, &api_key).await;
     Draft {
         installed: true,
+        version: Some("1.5.5".into()),
         status: if warning.is_some() {
             "warning"
         } else {

@@ -30,17 +30,19 @@ INITIALIZE = dict(jsonrpc="2.0", id=1, method="initialize",
 
 
 @contextmanager
-def running(command, home, secret, key):
+def running(command, home, secret, key, env=None):
     with ExitStack() as stack:
-        yield managed_server(stack, shlex.split(command), home, secret, key)
+        yield managed_server(stack, shlex.split(command), home, secret, key, env=env)
 
 
-def set_linked_environments(home, enabled):
-    path = home / "userdata" / "settings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    settings = json.loads(path.read_text()) if path.exists() else {}
-    settings["linkedEnvironmentsEnabled"] = enabled
-    path.write_text(json.dumps(settings))
+def links_disabled_env(home):
+    path = home.parent / "links-disabled-policy.json"
+    path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "organization": "Fixture Org",
+        "limits": {"linkedEnvironments": False},
+    }))
+    return {"T3CODE_DEV_MANAGED_POLICY_PATH": str(path)}
 
 
 def post(url, cookie, path, data):
@@ -106,7 +108,6 @@ def main():
     with TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         secret, key = secrets.token_urlsafe(32), secrets.token_bytes(32)
-        set_linked_environments(home, True)
         forged = "e30." + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
         checks = []
         gaps = Gaps("peer_link_parity")
@@ -155,14 +156,14 @@ def main():
             rust_revoked = call_mcp(url, rust_link)
         with running(reference, home, secret, key) as (url, cookie):
             same("link revoked on the Rust server", call_mcp(url, rust_link), rust_revoked)
-        # A third link, then Linked environments turned off: both refuse it the same way.
+        # A third link, then Linked environments turned off by managed policy: both refuse it the same way.
         with running(reference, home, secret, key) as (url, cookie):
             third, _ = link(url, cookie)
-        set_linked_environments(home, False)
-        with running(reference, home, secret, key) as (url, cookie):
+        off_env = links_disabled_env(home)
+        with running(reference, home, secret, key, env=off_env) as (url, cookie):
             reference_off = call_mcp(url, third)
             assert reference_off[0] == 403, reference_off
-        with running(rust, home, secret, key) as (url, cookie):
+        with running(rust, home, secret, key, env=off_env) as (url, cookie):
             same("link while Linked environments is off", reference_off, call_mcp(url, third))
         if gaps.finish(ran=set(checks)):
             raise SystemExit(1)

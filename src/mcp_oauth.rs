@@ -120,8 +120,16 @@ pub trait McpHost: AuthHost {
     fn oauth(&self) -> &OAuth;
     fn environment_id(&self) -> &str;
     /// Whether another T3 Code server may link to this one
-    /// (`linkedEnvironmentsEnabled`).
+    /// (allowed unless `managedPolicy.limits.linkedEnvironments === false`).
     fn linked_environments_enabled(&self) -> bool;
+    /// Policy denial reason when linked environments are disabled.
+    fn linked_environments_denial(&self) -> Option<String> {
+        None
+    }
+    /// Whether the Thread groups beta (`threadGroupsEnabled`) is on.
+    fn thread_groups_enabled(&self) -> bool {
+        self.settings()["threadGroupsEnabled"] == true
+    }
     fn control_state(&self) -> &ControlState;
     /// A project row as MCP tools return it.
     fn project_row(&self, row: &Value) -> Value {
@@ -1113,10 +1121,10 @@ async fn register<S: McpHost>(State(s): State<Arc<S>>, Json(input): Json<Value>)
     }
     let peer_link = input["software_id"] == PEER_LINK_SOFTWARE_ID;
     if peer_link && !s.linked_environments_enabled() {
-        return error(
-            "invalid_client_metadata",
-            "Linked environments is off on that machine. Turn it on in its Settings → Labs.",
-        );
+        let message = s.linked_environments_denial().unwrap_or_else(|| {
+            "Your organization's policy does not allow linked environments.".to_owned()
+        });
+        return error("invalid_client_metadata", &message);
     }
     let name = input["client_name"]
         .as_str()

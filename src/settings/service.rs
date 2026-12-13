@@ -388,6 +388,7 @@ impl Settings {
                 safe["providerDisplayNamesMigrated"] = json!(true);
                 safe["sidebarAutoSettleAfterDays"] = Value::Null;
                 safe["sidebarAutoSettleOnMerge"] = json!(false);
+                safe["promptSuggestionsEnabled"] = json!(false);
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,

@@ -595,6 +595,7 @@ impl crate::orchestration::CommandHost for AppState {
                 // its install reused) and launched as its distribution says.
                 let mut provider = provider;
                 if let Ok(Some((turn, env))) = provider.as_mut() {
+                    turn.restart_continuation = run.restart_continuation_of.is_some();
                     if turn.driver == crate::workspace::provider::ACP_REGISTRY {
                         let roots = crate::acp_install::Roots {
                             caches: self.paths.caches.clone(),
@@ -1528,6 +1529,11 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
             .body(body.to_string().into())
             .expect("valid response");
     }
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let direct_file_attachments = direct_file_attachments_capability(peer_ip, request.headers());
     let auth = authorize_upgrade(&state, request.headers(), request.uri(), "rpc").await;
     let principal = match auth {
         Ok(s) => s,
@@ -1543,10 +1549,89 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
                     references,
                     frame_parts,
                     ack_window,
+                    direct_file_attachments,
                 )
             })
             .into_response(),
         Err(rejection) => rejection.into_response(),
+    }
+}
+
+fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0xc0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            a == 0xfd7a && b == 0x115c && c == 0xa1e0
+        }
+    }
+}
+
+fn resolve_client_ip(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer = peer?.to_canonical();
+    if !peer.is_loopback() && !peer.is_unspecified() {
+        return Some(peer);
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim) {
+            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+                return Some(ip.to_canonical());
+            }
+        }
+    }
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        for part in fwd.split([',', ';']) {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed
+                .strip_prefix("for=")
+                .or_else(|| trimmed.strip_prefix("FOR="))
+            {
+                let unquoted = val.trim_matches('"').trim_start_matches('[');
+                let host = unquoted
+                    .split(']')
+                    .next()
+                    .unwrap_or(unquoted)
+                    .split(':')
+                    .next()
+                    .unwrap_or(unquoted);
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    return Some(ip.to_canonical());
+                }
+            }
+        }
+    }
+    Some(peer)
+}
+
+fn direct_file_attachments_capability(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<serde_json::Value> {
+    if headers.contains_key("cf-ray") {
+        return None;
+    }
+    let resolved = resolve_client_ip(peer, headers)?;
+    if !(resolved.is_loopback() || is_tailscale_ip(resolved)) {
+        return None;
+    }
+    let tailscale_peer = peer.is_some_and(is_tailscale_ip)
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded");
+    if tailscale_peer {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES,
+            "tailscalePeer": true
+        }))
+    } else {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES
+        }))
     }
 }
 pub async fn run_server(state: Arc<AppState>, listen: std::net::SocketAddr) -> anyhow::Result<()> {
@@ -1827,9 +1912,15 @@ impl mcp_oauth::McpHost for AppState {
         &self.environment_id
     }
     fn linked_environments_enabled(&self) -> bool {
+        self.settings.policy.allows_linked_environments()
+    }
+    fn linked_environments_denial(&self) -> Option<String> {
+        self.settings.policy.linked_environments_denial()
+    }
+    fn thread_groups_enabled(&self) -> bool {
         self.settings
             .internal()
-            .is_ok_and(|settings| settings["linkedEnvironmentsEnabled"] == true)
+            .is_ok_and(|settings| settings["threadGroupsEnabled"] == true)
     }
     fn control_state(&self) -> &crate::control_state::ControlState {
         &self.control
@@ -1851,7 +1942,7 @@ impl mcp_oauth::McpHost for AppState {
                 )
             };
             match operation {
-                "prepare" => match crate::asset_http::upload_url(&state, &input) {
+                "prepare" => match crate::asset_http::upload_url_agent(&state, &input) {
                     crate::rpc_protocol::Reply::Success(result) => Ok(result),
                     // The input the upload's schema refuses, as its decoder words it.
                     crate::rpc_protocol::Reply::Failure(failure)

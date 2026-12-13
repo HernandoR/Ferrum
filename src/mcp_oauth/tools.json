@@ -2995,10 +2995,7 @@
       "type": "string"
      },
      "expression": {
-      "type": "string",
-      "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
-      "minLength": 1,
-      "maxLength": 64000
+      "type": "string"
      },
      "awaitPromise": {
       "type": "boolean",
@@ -4888,7 +4885,7 @@
   {
    "name": "t3_background_wait",
    "title": "Wait on background work",
-   "description": "Keep thread Working for a background shell/Monitor: pass `taskIds` once started (not subagents, delegates, dev servers). `waiting=false` clears.",
+   "description": "Keep thread Working for background shells/Monitors (not subagents, dev servers). `waiting=false` clears.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -4901,6 +4898,9 @@
       "maxItems": 20
      },
      "waiting": {
+      "type": "boolean"
+     },
+     "needsUserAction": {
       "type": "boolean"
      }
     },
@@ -5164,7 +5164,15 @@
       "type": "string"
      },
      "prompt": {
-      "type": "string"
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Lists omit it unless `scheduledTaskId` is given."
      },
      "enabled": {
       "type": "boolean"
@@ -5525,7 +5533,6 @@
     "required": [
      "scheduledTaskId",
      "title",
-     "prompt",
      "enabled",
      "projectId",
      "boundThreadId",
@@ -5577,7 +5584,15 @@
          "type": "string"
         },
         "prompt": {
-         "type": "string"
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Lists omit it unless `scheduledTaskId` is given."
         },
         "enabled": {
          "type": "boolean"
@@ -5938,7 +5953,6 @@
        "required": [
         "scheduledTaskId",
         "title",
-        "prompt",
         "enabled",
         "projectId",
         "boundThreadId",
@@ -6619,6 +6633,29 @@
           }
          ]
         },
+        "group": {
+         "anyOf": [
+          {
+           "type": "object",
+           "properties": {
+            "id": {
+             "type": "string"
+            },
+            "name": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "id",
+            "name"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
         "blockedOnThreadWait": {
          "anyOf": [
           {
@@ -6694,6 +6731,16 @@
           }
          ]
         },
+        "waitingForInput": {
+         "anyOf": [
+          {
+           "type": "boolean"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
         "parentThreadId": {
          "anyOf": [
           {
@@ -6717,6 +6764,20 @@
            "type": "null"
           }
          ]
+        },
+        "readOnly": {
+         "anyOf": [
+          {
+           "type": "boolean",
+           "enum": [
+            true
+           ]
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "A subagent its provider runs. Read it, but t3_thread_send refuses it; to change its work, message its parent thread. Absent when the thread takes messages."
         },
         "delegatedFrom": {
          "anyOf": [
@@ -7221,6 +7282,20 @@
          }
         ]
        },
+       "readOnly": {
+        "anyOf": [
+         {
+          "type": "boolean",
+          "enum": [
+           true
+          ]
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "A subagent its provider runs. Read it, but t3_thread_send refuses it; to change its work, message its parent thread. Absent when the thread takes messages."
+       },
        "delegatedFrom": {
         "anyOf": [
          {
@@ -7263,6 +7338,19 @@
         "minimum": 0,
         "maximum": 9007199254740991
        },
+       "pendingQuestionRequestIds": {
+        "anyOf": [
+         {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
        "archived": {
         "type": "boolean"
        },
@@ -7296,6 +7384,29 @@
         "anyOf": [
          {
           "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "group": {
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "id",
+           "name"
+          ],
+          "additionalProperties": true
          },
          {
           "type": "null"
@@ -7874,7 +7985,7 @@
   {
    "name": "t3_thread_send",
    "title": "Send to a T3 thread",
-   "description": "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
+   "description": "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -7967,6 +8078,16 @@
        "queued",
        "steered",
        "restarted"
+      ]
+     },
+     "read": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
       ]
      }
     },
@@ -8194,6 +8315,61 @@
    },
    "annotations": {
     "title": "Interrupt a T3 thread",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "t3_thread_force_stop",
+   "title": "Force stop a T3 thread",
+   "description": "Force stop a thread's specified run after it ignores Stop. Can kill the thread's agent process. Use only when the user asks to force stop. For a delegate, use `task_cancel`.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "environmentId": {
+      "type": "string"
+     },
+     "threadId": {
+      "type": "string"
+     },
+     "runId": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "threadId",
+     "runId"
+    ]
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "killed",
+       "released",
+       "releasing",
+       "shared"
+      ]
+     },
+     "sharedWithThreadIds": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "outcome",
+     "sharedWithThreadIds"
+    ],
+    "additionalProperties": true
+   },
+   "annotations": {
+    "title": "Force stop a T3 thread",
     "readOnlyHint": false,
     "destructiveHint": true,
     "idempotentHint": false,
@@ -8674,14 +8850,18 @@
      "modelSelection": {
       "type": "object",
       "properties": {
-       "provider": {},
-       "instanceId": {},
-       "model": {},
+       "instanceId": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
        "options": {
         "type": "object"
        }
       },
       "required": [
+       "instanceId",
        "model"
       ]
      }
@@ -8791,6 +8971,68 @@
    },
    "annotations": {
     "title": "Organize a thread",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "t3_thread_group",
+   "title": "Group a thread",
+   "description": "Put a thread in a group, or take it out. Omit `threadId` for this thread. `group` needs `group` {id, name}: threads that share an id form one group across projects and machines. Reuse a group that `t3_thread_list` shows, or use a new UUID and a short topic name. To organize loose threads, list with `allProjects` and group only threads that have no group. A thread in another group needs `ungroup` first.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "environmentId": {
+      "type": "string"
+     },
+     "threadId": {
+      "type": "string"
+     },
+     "action": {
+      "type": "string",
+      "enum": [
+       "group",
+       "ungroup"
+      ]
+     },
+     "group": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "name"
+      ]
+     }
+    },
+    "required": [
+     "action"
+    ]
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+     }
+    },
+    "required": [
+     "sequence"
+    ],
+    "additionalProperties": true
+   },
+   "annotations": {
+    "title": "Group a thread",
     "readOnlyHint": false,
     "destructiveHint": true,
     "idempotentHint": false,
@@ -8935,7 +9177,7 @@
   {
    "name": "t3_workflow",
    "title": "Workflow runs",
-   "description": "Durable workflow runs on this server. start: `workflow`, `input`, `idempotencyKey` (same key, same run). list: runs, by `status`, `tag` and `subject` (the web address or thread id a run is about). read: one run and its steps. questions: what runs ask a person, by `kind`. hooks: the URL paths that start runs. store: what workflows keep, under keys starting with `key`; store_set a `key` to `value`; store_delete. signal: wake a wait with `value`, addressed by `runId` and `wait`, or by `workflow` and `channel`; answers a question as `{choice, reason?}`. withdraw: end the question `wait` of `runId` unanswered, with an optional `reason`; its run goes on as if the question timed out. resume: run a paused run's failed step again. cancel.",
+   "description": "Durable workflow runs on this server. start: `workflow`, `input`, `idempotencyKey` (same key, same run). list: runs, newest first, by `status`, `tag` and `subject` (the web address or thread id a run is about); page with `limit` and `before` (the last run's id), and `more` says whether older runs follow (a page lists a skipped run no other run invoked only by `status`). read: one run and its steps. questions: what runs ask a person, by `kind`. hooks: the URL paths that start runs. store: what workflows keep, under keys starting with `key`; store_set a `key` to `value`; store_delete. signal: wake a wait with `value`, addressed by `runId` and `wait`, or by `workflow` and `channel`; answers a question as `{choice, reason?}`. withdraw: end the question `wait` of `runId` unanswered, with an optional `reason`; its run goes on as if the question timed out. resume: run a paused run's failed step again. cancel.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -9002,6 +9244,14 @@
      },
      "reason": {
       "type": "string"
+     },
+     "before": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
      }
     },
     "required": [
@@ -9719,6 +9969,16 @@
        }
       ]
      },
+     "more": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "questions": {
       "anyOf": [
        {
@@ -10167,14 +10427,18 @@
      "modelSelection": {
       "type": "object",
       "properties": {
-       "provider": {},
-       "instanceId": {},
-       "model": {},
+       "instanceId": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
        "options": {
         "type": "object"
        }
       },
       "required": [
+       "instanceId",
        "model"
       ]
      },
@@ -10310,6 +10574,10 @@
      },
      "clientRequestId": {
       "type": "string"
+     },
+     "notifyOnCompletion": {
+      "type": "boolean",
+      "description": "Wake you once when its first run ends, only to act on its result. Best effort."
      },
      "delegatedFrom": {
       "type": "object",
@@ -10497,6 +10765,21 @@
    "inputSchema": {
     "type": "object",
     "properties": {
+     "group": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "name"
+      ]
+     },
      "source": {
       "type": "object",
       "properties": {
@@ -10587,6 +10870,25 @@
        "tip",
        "snapshot"
       ]
+     },
+     "subagentBranches": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "branch": {
+         "type": "string"
+        },
+        "commit": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "branch",
+        "commit"
+       ]
+      },
+      "maxItems": 500
      },
      "messages": {
       "type": "array",
@@ -11830,14 +12132,18 @@
      "defaultModelSelection": {
       "type": "object",
       "properties": {
-       "provider": {},
-       "instanceId": {},
-       "model": {},
+       "instanceId": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
        "options": {
         "type": "object"
        }
       },
       "required": [
+       "instanceId",
        "model"
       ]
      },
@@ -12490,14 +12796,18 @@
      "defaultModelSelection": {
       "type": "object",
       "properties": {
-       "provider": {},
-       "instanceId": {},
-       "model": {},
+       "instanceId": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
        "options": {
         "type": "object"
        }
       },
       "required": [
+       "instanceId",
        "model"
       ]
      },
@@ -16567,6 +16877,17 @@
        }
       ]
      },
+     "snoozedUntil": {
+      "anyOf": [
+       {
+        "type": "string",
+        "description": "The thread stays snoozed until this time, so it is not back in the inbox yet."
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "next": {
       "anyOf": [
        {
@@ -16671,6 +16992,17 @@
          "failing",
          "pending"
         ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "snoozedUntil": {
+      "anyOf": [
+       {
+        "type": "string",
+        "description": "The thread stays snoozed until this time, so it is not back in the inbox yet."
        },
        {
         "type": "null"
@@ -20367,19 +20699,18 @@
   {
    "name": "html_render",
    "title": "Render HTML",
-   "description": "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
+   "description": "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, ~360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths; wrap wide tables in overflow-x:auto divs. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set height; vh or height:100% on html/body is rejected or loops. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "path": {
       "type": "string",
-      "description": "Absolute .html file path."
+      "description": "Absolute path to a full HTML document, not a fragment."
      },
      "html": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 512000,
-      "description": "Inline HTML."
+      "maxLength": 512000
      },
      "title": {
       "type": "string",
@@ -20484,13 +20815,12 @@
     "properties": {
      "path": {
       "type": "string",
-      "description": "Absolute .html file path."
+      "description": "Absolute path to a full HTML document, not a fragment."
      },
      "html": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 512000,
-      "description": "Inline HTML."
+      "maxLength": 512000
      },
      "width": {
       "type": "integer",
@@ -20546,6 +20876,7 @@
   "t3_thread_send": "everyone",
   "t3_thread_wait": "everyone",
   "t3_thread_interrupt": "everyone",
+  "t3_thread_force_stop": "hiddenFromThreads",
   "t3_environment_links": "hiddenWhileLinksOff",
   "t3_environment_link": "hiddenWhileLinksOff",
   "t3_environment_unlink": "hiddenWhileLinksOff",
@@ -20555,6 +20886,7 @@
   "t3_thread_configure": "everyone",
   "t3_thread_transfer": "everyone",
   "t3_thread_organize": "everyone",
+  "t3_thread_group": "hiddenWhileThreadGroupsOff",
   "t3_pending_request": "everyone",
   "t3_queue": "everyone",
   "t3_submit_output": "hiddenFromOutsideClients",

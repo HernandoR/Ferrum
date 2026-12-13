@@ -21,4 +21,9 @@ fragment PullRequestActionSummary on PullRequest {
   autoMergeRequest {
     mergeMethod
   }
+  isInMergeQueue
+  mergeQueueEntry {
+    state
+    position
+  }
 }

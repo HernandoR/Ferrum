@@ -44,14 +44,9 @@ fn fixed_time_next(schedule: &Value, from_ms: i64) -> Option<String> {
     }
     let now = OffsetDateTime::from_unix_timestamp_nanos(from_ms as i128 * 1_000_000).ok()?;
     let weekdays = schedule["weekdays"].as_array();
-    for offset in 0..=7 {
+    for offset in -1..=7 {
         let date = now.date().checked_add(Duration::days(offset))?;
-        let candidate =
-            PrimitiveDateTime::new(date, Time::from_hms(hour, minute, 0).ok()?).assume_utc();
-        if candidate.unix_timestamp_nanos() <= now.unix_timestamp_nanos() {
-            continue;
-        }
-        let weekday = match candidate.weekday() {
+        let weekday = match date.weekday() {
             Weekday::Sunday => 0,
             Weekday::Monday => 1,
             Weekday::Tuesday => 2,
@@ -62,6 +57,11 @@ fn fixed_time_next(schedule: &Value, from_ms: i64) -> Option<String> {
         };
         if weekdays.is_some_and(|days| !days.iter().any(|day| day.as_i64() == Some(weekday as i64)))
         {
+            continue;
+        }
+        let candidate =
+            PrimitiveDateTime::new(date, Time::from_hms(hour, minute, 0).ok()?).assume_utc();
+        if candidate.unix_timestamp_nanos() <= now.unix_timestamp_nanos() {
             continue;
         }
         return Some(auth_service::iso(
@@ -275,6 +275,44 @@ async fn dispatch_claimed(
         return None;
     }
 
+    if trigger == "scheduled" {
+        if let Some(script) = task["gateScript"].as_str() {
+            match check_gate(&state, &task, script).await {
+                GateOutcome::Passed => {}
+                GateOutcome::Skipped => {
+                    let next = next_run_at(&task["schedule"], platform::now_ms());
+                    let previous = task["_previousLastRunStatus"].as_str().unwrap_or("never");
+                    let mut database = state.scheduled_database.lock().await;
+                    let _ = database.release_claim(
+                        &id,
+                        &started_at,
+                        previous,
+                        &auth_service::iso(platform::now_ms()),
+                        next.as_deref(),
+                        None,
+                    );
+                    let _ = state.scheduled_task_events.send(());
+                    return None;
+                }
+                GateOutcome::Error(err) => {
+                    let next = next_run_at(&task["schedule"], platform::now_ms());
+                    let previous = task["_previousLastRunStatus"].as_str().unwrap_or("never");
+                    let mut database = state.scheduled_database.lock().await;
+                    let _ = database.release_claim(
+                        &id,
+                        &started_at,
+                        previous,
+                        &auth_service::iso(platform::now_ms()),
+                        next.as_deref(),
+                        Some(&err),
+                    );
+                    let _ = state.scheduled_task_events.send(());
+                    return None;
+                }
+            }
+        }
+    }
+
     let outcome = dispatch_to_thread(state.clone(), &task, &started_at).await;
     let completed_ms = platform::now_ms();
     let next = next_run_after_run(&task, started_ms, completed_ms);
@@ -307,6 +345,87 @@ async fn dispatch_claimed(
         }
     }
     thread_id
+}
+
+enum GateOutcome {
+    Passed,
+    Skipped,
+    Error(String),
+}
+
+async fn check_gate(state: &Arc<AppState>, task: &Value, script: &str) -> GateOutcome {
+    let thread_id = task["threadId"].as_str();
+    let project_id = task["projectId"].as_str().unwrap_or_default();
+    let (root, cwd) = {
+        let store = state.store.read().await;
+        let thread_info = if let Some(tid) = thread_id {
+            match store.threads.get(tid) {
+                Some(t) => Some((
+                    t.project_id.clone(),
+                    t.stored_row()["worktreePath"].as_str().map(str::to_owned),
+                )),
+                None => {
+                    return GateOutcome::Error(
+                        "Could not find the thread for the gate script.".into(),
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        let lookup_project_id = thread_info
+            .as_ref()
+            .map(|(pid, _)| pid.as_str())
+            .unwrap_or(project_id);
+        let root = store
+            .projects
+            .get(lookup_project_id)
+            .map(|p| p.path.clone());
+        let worktree_path = if let Some((_, wt)) = thread_info {
+            wt
+        } else if task["workspaceStrategy"]["type"] == "existing_worktree" {
+            task["workspaceStrategy"]["worktreePath"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let cwd = worktree_path.or_else(|| root.clone());
+        (root, cwd)
+    };
+    let Some(cwd) = cwd else {
+        return GateOutcome::Error("Could not find the project folder for the gate script.".into());
+    };
+    let run_in = |folder: String| {
+        let script = script.to_owned();
+        async move {
+            let mut cmd = if cfg!(windows) {
+                let mut c = tokio::process::Command::new("cmd.exe");
+                c.args(["/d", "/s", "/c", &script]);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("/bin/sh");
+                c.args(["-c", &script]);
+                c
+            };
+            cmd.current_dir(folder)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status()).await
+        }
+    };
+    let res = match run_in(cwd.clone()).await {
+        Ok(Err(_)) if thread_id.is_some() && root.as_deref().is_some_and(|r| r != cwd) => {
+            run_in(root.expect("checked")).await
+        }
+        other => other,
+    };
+    match res {
+        Err(_) => GateOutcome::Error("Gate script timed out after 60 seconds.".into()),
+        Ok(Err(err)) => GateOutcome::Error(format!("Gate script could not run: {err}")),
+        Ok(Ok(status)) if status.success() => GateOutcome::Passed,
+        Ok(Ok(_)) => GateOutcome::Skipped,
+    }
 }
 
 async fn dispatch_to_thread(

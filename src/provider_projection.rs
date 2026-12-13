@@ -284,6 +284,36 @@ impl Thread {
 }
 
 impl Thread {
+    pub(crate) fn failed_before_session_open(&self, run_id: uuid::Uuid) -> bool {
+        let Some(terminal) = self.provider.terminals.get(&run_id) else {
+            return false;
+        };
+        let Some(record) = self.provider.runs.get(&run_id) else {
+            return false;
+        };
+        self.failed_before_session_open_parts(&record.driver, record, terminal)
+    }
+
+    fn failed_before_session_open_parts(
+        &self,
+        driver: &str,
+        record: &RunRecord,
+        terminal: &Terminal,
+    ) -> bool {
+        terminal.status == TurnStatus::Failed
+            && (terminal
+                .failure
+                .as_ref()
+                .is_some_and(provider::is_workspace_missing)
+                || ((driver == provider::CODEX || provider::thread_session(driver))
+                    && !record.turn_started
+                    && self
+                        .provider
+                        .thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.native_id.is_none())))
+    }
+
     /// A provider thread's `lastRunOrdinal`: the last run on it, before any a rollback undid
     /// (the rollback's target; none when it went back to the thread's start).
     fn unrolled_ordinal(&self, last: usize) -> Value {
@@ -1423,7 +1453,8 @@ impl Thread {
         {
             session["status"] = json!("waiting");
         }
-        if claude && stopped.is_none() && !crashed {
+        let antigravity = thread.driver == provider::ANTIGRAVITY;
+        if (claude || antigravity) && stopped.is_none() && !crashed {
             if let Some((phase, at)) = &self.provider.session_startup {
                 session["updatedAt"] = json!(iso((*at).max(thread.created_at)));
                 if let Some(phase) = phase {
@@ -1773,17 +1804,7 @@ impl Thread {
             // whose process never opened a session: the reference reports
             // the session, not the turn, as failed.
             TurnStatus::Failed
-                if terminal
-                    .failure
-                    .as_ref()
-                    .is_some_and(provider::is_workspace_missing)
-                    || ((driver == provider::CODEX || provider::thread_session(driver))
-                        && !record.turn_started
-                        && self
-                            .provider
-                            .thread
-                            .as_ref()
-                            .is_some_and(|thread| thread.native_id.is_none())) =>
+                if self.failed_before_session_open_parts(driver, record, terminal) =>
             {
                 let session = if provider::thread_session(driver) && self.opencode2().is_none() {
                     acp_session_id(instance, &self.id, &ids.run)

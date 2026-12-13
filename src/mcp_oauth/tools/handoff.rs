@@ -167,7 +167,10 @@ pub(super) async fn thread_handoff<S: McpHost>(
     };
 
     if !host.linked_environments_enabled() {
-        return Err(failure("capability_denied", LINKS_OFF_HERE));
+        let message = host
+            .linked_environments_denial()
+            .unwrap_or_else(|| LINKS_OFF_HERE.to_owned());
+        return Err(failure("capability_denied", message));
     }
     threads::writing_caller(&**host, caller).await?;
     let (Some(thread_caller), Some(scope)) = (&caller.thread, &caller.granted.thread) else {
@@ -747,11 +750,8 @@ mod tests {
     async fn setup() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
-        // Turn on linked environments for handoff tool tests.
-        let _ = state.settings.update(
-            &json!({ "patch": { "linkedEnvironmentsEnabled": true } }),
-            false,
-        );
+        // Linked environments are enabled by default in v0.1.16 unless restricted by managed policy.
+        let _ = state.settings.update(&json!({ "patch": {} }), false);
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         state

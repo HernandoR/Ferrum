@@ -178,6 +178,7 @@ fn encoder_script() -> String {
             "${PROVIDER_SEND_TURN_MAX_FILE_BYTES}",
             &MAX_BYTES.to_string(),
         )
+        .replace("${RECORDING_CURSOR_GLIDE_MS}", "300")
 }
 
 impl Recording {

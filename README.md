@@ -103,7 +103,7 @@ Connect to `/ws?orchestrationProtocol=2` with a session cookie or WebSocket tick
 
 Parity is tested by running the original TypeScript server and the Rust server side by side and comparing their responses. Each server gets a fresh home directory, the same fake provider CLIs (replaying recorded Codex and Claude sessions, scripted ACP sessions for Grok, ACP Registry agents, Antigravity, Kiro and fx, Pi RPC sessions, Muse MSP hosts, and OpenCode servers), and local stand-ins for outside services. No test reaches the network or a real model.
 
-- **Pinned reference:** [upstream commit `d6af543d`](https://github.com/pingdotgg/t3code/tree/d6af543d8fe027daae8034d1edc6daa10ba3768b) (`d6af543d8fe027daae8034d1edc6daa10ba3768b`, v0.1.15). This is the only place the README names it.
+- **Pinned reference:** [upstream commit `3350c92f`](https://github.com/pingdotgg/t3code/tree/3350c92fbad649ae5d955a99afce9c9714c79ffb) (`3350c92fbad649ae5d955a99afce9c9714c79ffb`, v0.1.16). This is the only place the README names it.
 
 | Area | Current status |
 | --- | --- |

@@ -888,6 +888,9 @@ pub(super) async fn create_threads<S: McpHost>(
                 format!("Unable to create thread {number}: {}", reason(&error)),
             )
         })?;
+        if committed.is_none() {
+            super::group_spawned_thread(host, &scope.thread_id, &thread_id).await;
+        }
         // A receipt can appear after target resolution; use the committed thread's selection.
         let (resolved, has_run) = {
             let store = host.control_state().store.read().await;

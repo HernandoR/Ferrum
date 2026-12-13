@@ -121,6 +121,7 @@ impl AuthService {
                     purpose: None,
                     access: None,
                     binding: Some(binding.into()),
+                    session_key_bound: false,
                     pending_code: wait.then(|| code.clone()),
                 },
             );
@@ -152,8 +153,13 @@ impl AuthService {
         })
     }
     pub(super) fn remove_device(r: &mut Credentials, binding: &str) -> bool {
-        r.sessions
-            .retain(|_, s| s.proof_key.as_deref() != Some(binding));
+        r.sessions.retain(|k, s| {
+            let keep = s.proof_key.as_deref() != Some(binding);
+            if !keep {
+                r.revoked_tokens.insert(k.clone());
+            }
+            keep
+        });
         r.links.retain(|_, g| g.binding.as_deref() != Some(binding));
         r.device_rows.remove(binding);
         r.devices.remove(binding)

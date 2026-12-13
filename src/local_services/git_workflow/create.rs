@@ -81,7 +81,7 @@ impl Forge<'_> {
         } else if let Some(bb) = &self.bb {
             let filter = format!("source.branch.name = {} AND state = \"OPEN\"", json!(head));
             let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("pagelen", "1")
+                .append_pair("pagelen", "20")
                 .append_pair("sort", "-updated_on")
                 .append_pair("q", &filter)
                 .append_pair("state", "OPEN")

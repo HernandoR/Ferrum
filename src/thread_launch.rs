@@ -99,12 +99,15 @@ pub(crate) async fn launch<H: McpHost>(host: &Arc<H>, params: &Value) -> Reply {
             Some("worktree") => strategy["path"].as_str().map(str::to_owned).unwrap_or(root),
             _ => return failure(params, json!("Unknown workspace strategy.")),
         };
-        let create = json!({
+        let mut create = json!({
             "type":"thread.create","commandId":command_id,"threadId":thread_id,
             "projectId":project_id,"title":params["title"],"modelSelection":params["modelSelection"],
             "runtimeMode":params["runtimeMode"],"interactionMode":params["interactionMode"],
             "createdBy":"user","creationSource":source,"branch":branch,"worktreePath":path
         });
+        if let Some(group) = params.get("group").filter(|g| g.is_object()) {
+            create["group"] = group.clone();
+        }
         if let Err(error) = host.dispatch(create).await {
             return failure(params, error);
         }
@@ -218,13 +221,16 @@ async fn launch_in_worktree<H: McpHost>(
     if let Some(context) = initial.get("context") {
         message["context"] = context.clone();
     }
-    let create = json!({
+    let mut create = json!({
         "type":"thread.create","commandId":command_id,"threadId":thread_id,
         "projectId":params["projectId"],"title":params["title"],"modelSelection":params["modelSelection"],
         "runtimeMode":params["runtimeMode"],"interactionMode":params["interactionMode"],
         "createdBy":"user","creationSource":source,"branch":null,"worktreePath":null,
         "initialMessage":message
     });
+    if let Some(group) = params.get("group").filter(|g| g.is_object()) {
+        create["group"] = group.clone();
+    }
     let sequence = match host.dispatch(create).await {
         Ok(n) => n,
         Err(error) => return failure(params, error),

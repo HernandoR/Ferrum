@@ -238,6 +238,7 @@ SIDE_REPLIES = {
     "thread/unsubscribe": {},
     # Codex names a thread after its T3 thread (thread/name/set, upstream #37442).
     "thread/name/set": {},
+    "thread/goal/get": {"goal": None},
     "thread/backgroundTerminals/terminate": {"terminated": True},
     "turn/interrupt": {},
     **scenario.get("replies", {}),

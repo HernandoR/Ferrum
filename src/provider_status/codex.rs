@@ -24,7 +24,12 @@ const CONFIG_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CATALOG_REFRESH_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CATALOG_REFRESH_POLL: Duration = Duration::from_millis(100);
 const CLIENT_NAME: &str = "T3 Code";
-const PREFERRED_DEFAULT_MODELS: [&str; 3] = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"];
+const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
+    "gpt-6.3-astra",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+];
 
 /// Why the session failed, with the reference client's error messages.
 enum SessionError {
@@ -383,6 +388,12 @@ fn parse_models(response: &Value) -> Vec<Value> {
                 "isCustom": false});
             if model["isDefault"] == true {
                 row["isDefault"] = json!(true);
+            }
+            if model["inputModalities"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|v| v == "audio"))
+            {
+                row["supportsAudioInput"] = json!(true);
             }
             row["capabilities"] = model_capabilities(model);
             row
@@ -1190,16 +1201,20 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
     let cwd = std::env::current_dir().unwrap_or_default();
     let timeout = probe_timeout("codex", PROBE_TIMEOUT_MS, &env);
     let result = tokio::time::timeout(timeout, probe(&binary, &args, &env, &cwd, timeout)).await;
-    let failed = |installed: bool, version: Option<String>, message: String| Draft {
-        installed,
-        version,
-        status: "error",
-        auth: json!({"status": "unknown"}),
-        checked_at: checked_at.clone(),
-        message: Some(message),
-        models: empty_models.clone(),
-        slash_commands: default_slash_commands(),
-        ..Default::default()
+    let failed = |installed: bool, version: Option<String>, message: String| {
+        let mut draft = Draft {
+            installed,
+            version,
+            status: "error",
+            auth: json!({"status": "unknown"}),
+            checked_at: checked_at.clone(),
+            message: Some(message),
+            models: empty_models.clone(),
+            slash_commands: default_slash_commands(),
+            ..Default::default()
+        };
+        apply_catalog(&mut draft, manifest);
+        draft
     };
     let snapshot = match result {
         Err(_) => {

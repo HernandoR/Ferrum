@@ -33,18 +33,37 @@ _ids = itertools.count()
 
 
 def set_linked_environments(home, enabled):
-    path = home / "userdata" / "settings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    settings = json.loads(path.read_text()) if path.exists() else {}
-    settings["linkedEnvironmentsEnabled"] = enabled
-    path.write_text(json.dumps(settings))
+    policy = home / ".links-disabled-policy.json"
+    if enabled:
+        policy.unlink(missing_ok=True)
+    else:
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(json.dumps({
+            "schemaVersion": 1,
+            "organization": "Fixture Org",
+            "limits": {"linkedEnvironments": False},
+        }))
+
+
+def links_disabled_env(home):
+    path = home.parent / "links-disabled-policy.json"
+    path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "organization": "Fixture Org",
+        "limits": {"linkedEnvironments": False},
+    }))
+    return {"T3CODE_DEV_MANAGED_POLICY_PATH": str(path)}
 
 
 class Server:
     """One running server and an owner socket to it."""
 
-    def __init__(self, stack, command, home, secret, key):
-        self.url, self.cookie = managed_server(stack, shlex.split(command), home, secret, key)
+    def __init__(self, stack, command, home, secret, key, env=None):
+        policy = home / ".links-disabled-policy.json"
+        merged_env = dict(env or {})
+        if policy.exists() and "T3CODE_DEV_MANAGED_POLICY_PATH" not in merged_env:
+            merged_env["T3CODE_DEV_MANAGED_POLICY_PATH"] = str(policy)
+        self.url, self.cookie = managed_server(stack, shlex.split(command), home, secret, key, env=merged_env or None)
         self.home = home
         self.socket = stack.enter_context(connect(
             self.url.replace("http", "ws", 1) + "/ws?orchestrationProtocol=2",
@@ -72,9 +91,9 @@ class Server:
 
 
 @contextmanager
-def running(command, home, secret, key):
+def running(command, home, secret, key, env=None):
     with ExitStack() as stack:
-        yield Server(stack, command, home, secret, key)
+        yield Server(stack, command, home, secret, key, env=env)
 
 
 def ms(text):
@@ -145,8 +164,6 @@ def main():
         with TemporaryDirectory() as tmp, ExitStack() as round_stack:
             local_home, peer_home = Path(tmp) / "local", Path(tmp) / "peer"
             secret, key = secrets.token_urlsafe(32), secrets.token_bytes(32)
-            set_linked_environments(local_home, True)
-            set_linked_environments(peer_home, True)
             peer = Server(round_stack, servers[peer_kind], peer_home, secret, key)
             where = f"peer on {peer_kind}"
             # What each local server answers, in the same order, keyed by check.
@@ -200,11 +217,10 @@ def main():
                         dict(environmentId=peer.descriptor["environmentId"]))
                 with running(servers[kind], local_home, secret, key) as local:
                     ask(kind, "list after the other server forgot it", local, "peerLinks.list", {})
-                # Linked environments off: nothing is linked.
-                set_linked_environments(local_home, False)
-                with running(servers[kind], local_home, secret, key) as local:
+                # Linked environments off by managed policy: nothing is linked.
+                off_env = links_disabled_env(local_home)
+                with running(servers[kind], local_home, secret, key, env=off_env) as local:
                     ask(kind, "link while Linked environments is off", local, "peerLinks.link", link_input(peer.pairing_code()))
-                set_linked_environments(local_home, True)
 
             for name, both in answers.items():
                 if args.show:

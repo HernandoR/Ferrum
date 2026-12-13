@@ -1660,9 +1660,13 @@ async fn record<H: TurnHost>(
             completed.await;
         }
     }
-    // Stopped turns also leave a rollback point. A stopped provider run is
-    // already terminal in the projection; only a completed one waits for capture.
-    if matches!(run_status, "completed" | "interrupted" | "cancelled") {
+    // Every settled turn, failed or stopped included, leaves a rollback point,
+    // except runs that settled in `ProviderTurnStartService` before opening a
+    // provider session (missing CLI / workspace).
+    if matches!(
+        run_status,
+        "completed" | "interrupted" | "cancelled" | "failed"
+    ) {
         let turn_count = host
             .store
             .read()
@@ -1670,6 +1674,9 @@ async fn record<H: TurnHost>(
             .threads
             .get(&thread_id)
             .and_then(|thread| {
+                if run_status == "failed" && thread.failed_before_session_open(run.id) {
+                    return None;
+                }
                 // Later input may already be queued. The checkpoint belongs to this
                 // run's ordinal, including when its exit is replayed after a reconnect.
                 let ordinal = thread.runs.iter().position(|r| r.id == run.id)? as u64 + 1;

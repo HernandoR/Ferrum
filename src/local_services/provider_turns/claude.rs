@@ -276,8 +276,9 @@ struct Attempt<'a> {
     open_phase: &'static str,
     startup_phase: Option<&'static str>,
     mcp_registration: Option<String>,
-    /// Whether the CLI was given the SubagentStart hook that adds the device
-    /// text (the thread may use devices), which also numbers its Stop hook.
+    /// Whether the CLI was given the SubagentStart hook that adds browser/device
+    /// text, which also numbers its Stop hook.
+    browser_hook: bool,
     device_hook: bool,
     runtime_mode: String,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
@@ -600,6 +601,7 @@ impl<'a> Attempt<'a> {
             open_phase: if resume.is_some() { "resume" } else { "launch" },
             startup_phase: None,
             mcp_registration: None,
+            browser_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.browser_tools),
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             runtime_mode: provider.runtime_mode().to_owned(),
             responses,
@@ -692,13 +694,14 @@ impl<'a> Attempt<'a> {
         // prompt as the reference's query initializes it, once per CLI.
         if !self.reused {
             let mcp = spec.provider.as_ref().and_then(|p| p.mcp.as_ref());
+            let browser = mcp.is_some_and(|mcp| mcp.browser_tools);
             let device = mcp.is_some_and(|mcp| mcp.device_tools);
             let request_id = format!("t3-initialize-{}", self.next_control);
             self.next_control += 1;
             let mut init = json!({"subtype": "initialize", "hooks": {}});
-            let (subagent, stop) = hook_ids(device);
+            let (subagent, stop) = hook_ids(browser || device);
             // Native subagents start from their task, not this session's
-            // system prompt, so a SubagentStart hook gives them the device text.
+            // system prompt, so a SubagentStart hook gives them browser/device text.
             if let Some(subagent) = subagent {
                 init["hooks"]["SubagentStart"] = json!([{"hookCallbackIds": [subagent]}]);
             }
@@ -706,6 +709,7 @@ impl<'a> Attempt<'a> {
             init["hooks"]["Stop"] = json!([{"hookCallbackIds": [stop]}]);
             init["appendSystemPrompt"] = json!(crate::agent_instructions::claude_append(
                 mcp.is_some(),
+                browser,
                 device
             ));
             let request = json!({"type": "control_request", "request_id": request_id,
@@ -1496,21 +1500,25 @@ impl<'a> Attempt<'a> {
     async fn answer(&mut self, message: &Value) {
         let request = &message["request"];
         let request_id = message["request_id"].clone();
+        let has_subagent_hook = self.browser_hook || self.device_hook;
         let response = match request["subtype"].as_str() {
             Some("hook_callback")
-                if hook_ids(self.device_hook).0 == request["callback_id"].as_str() =>
+                if hook_ids(has_subagent_hook).0 == request["callback_id"].as_str() =>
             {
                 json!({"subtype": "success", "request_id": request_id, "response": {
                     "hookSpecificOutput": {
                         "hookEventName": "SubagentStart",
-                        "additionalContext": crate::agent_instructions::claude_subagent_device_context(),
+                        "additionalContext": crate::agent_instructions::claude_subagent_context(
+                            self.browser_hook,
+                            self.device_hook,
+                        ),
                     },
                 }})
             }
             // The reference's Stop hook keeps a Claude goal from re-prompting while T3
             // work that will wake the thread runs; Rust runs no Claude goals, so it
             // answers as the reference does without an active goal.
-            Some("hook_callback") if request["callback_id"] == hook_ids(self.device_hook).1 => {
+            Some("hook_callback") if request["callback_id"] == hook_ids(has_subagent_hook).1 => {
                 json!({"subtype": "success", "request_id": request_id, "response": {}})
             }
             Some("can_use_tool") => match self.can_use_tool(&request_id, request) {

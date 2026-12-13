@@ -815,6 +815,63 @@ async fn read_question<S: McpHost>(
     }
 }
 
+/// Unwraps literal double quotes that some MCP harnesses add around numeric or
+/// sentence-shaped question IDs (`normalizeAnswerKeys`).
+fn normalize_answer_keys(answers: &Value, item: &Value) -> Value {
+    let Some(map) = answers.as_object() else {
+        return answers.clone();
+    };
+    let question_ids: std::collections::HashSet<&str> = item["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| q["id"].as_str())
+        .collect();
+    if question_ids.is_empty() {
+        return answers.clone();
+    }
+    let unwrap_key = |key: &str| -> Option<String> {
+        if key.len() < 2 || !key.starts_with('"') || !key.ends_with('"') {
+            return None;
+        }
+        if let Ok(parsed) = serde_json::from_str::<String>(key) {
+            if question_ids.contains(parsed.as_str()) {
+                return Some(parsed);
+            }
+        }
+        let stripped = &key[1..key.len() - 1];
+        question_ids.contains(stripped).then(|| stripped.to_owned())
+    };
+    let mut remapped = std::collections::HashMap::<String, String>::new();
+    let mut target_counts = std::collections::HashMap::<String, usize>::new();
+    for key in map.keys() {
+        if question_ids.contains(key.as_str()) {
+            continue;
+        }
+        if let Some(unwrapped) = unwrap_key(key) {
+            if map.contains_key(&unwrapped) {
+                continue;
+            }
+            *target_counts.entry(unwrapped.clone()).or_insert(0) += 1;
+            remapped.insert(key.clone(), unwrapped);
+        }
+    }
+    if remapped.is_empty() {
+        return answers.clone();
+    }
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        if let Some(target) = remapped.get(key) {
+            if target_counts.get(target) == Some(&1) {
+                out.insert(target.clone(), value.clone());
+                continue;
+            }
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    Value::Object(out)
+}
+
 pub(super) async fn pending_request<S: McpHost>(
     host: &Arc<S>,
     caller: &Caller,
@@ -848,7 +905,8 @@ pub(super) async fn pending_request<S: McpHost>(
             check_targets(&**host, caller, &[thread_id]).await?;
             let request_id = needed(a, "requestId")?;
             let answers = needed(a, "answers")?;
-            let (id, _) = read_question(&**host, caller, thread_id, request_id).await?;
+            let (id, item) = read_question(&**host, caller, thread_id, request_id).await?;
+            let normalized = normalize_answer_keys(answers, &item);
             let sequence = dispatch(
                 host,
                 json!({
@@ -856,13 +914,79 @@ pub(super) async fn pending_request<S: McpHost>(
                     "threadId": id,
                     "commandId": new_command_id(),
                     "requestId": request_id,
-                    "answers": answers,
+                    "answers": normalized,
+                    "createdBy": "agent",
+                    "creationSource": "mcp",
                 }),
             )
             .await?;
             Ok(json!({"sequence": sequence}))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// t3_thread_group
+
+pub(super) async fn group<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> Outcome {
+    let action = one_of(a, "action", &["group", "ungroup"])?.ok_or_else(invalid_arguments)?;
+    let thread_id = arg_str(a, "threadId")?;
+    check_targets(&**host, caller, &[thread_id]).await?;
+    if !host.thread_groups_enabled() {
+        return Err(failure(
+            "capability_denied",
+            "Thread groups is off on this machine. The user can turn it on in its Settings → Labs.",
+        ));
+    }
+    let id = read_thread(&**host, caller, thread_id).await?;
+    let current = {
+        let store = host.control_state().store.read().await;
+        store.threads.get(&id).and_then(|t| {
+            t.stored_row()
+                .get("group")
+                .filter(|v| v.is_object())
+                .cloned()
+        })
+    };
+    let group_arg = a.get("group").filter(|v| v.is_object());
+    if action == "group" && group_arg.is_none() {
+        return Err(failure(
+            "invalid_request",
+            "group requires `group` with an id and name.",
+        ));
+    }
+    if action == "group" {
+        if let (Some(curr), Some(next)) = (&current, group_arg) {
+            if curr["id"] != next["id"] {
+                let curr_name = curr["name"].as_str().unwrap_or_default();
+                let curr_id = curr["id"].as_str().unwrap_or_default();
+                return Err(failure(
+                    "invalid_request",
+                    format!(
+                        "Thread is already in the group \"{curr_name}\" ({curr_id}). Use ungroup first to move it."
+                    ),
+                ));
+            }
+        }
+    }
+    let command = if action == "group" {
+        json!({
+            "type": "thread.group.set",
+            "commandId": new_command_id(),
+            "threadId": id,
+            "group": group_arg.expect("checked"),
+            "expectedGroup": current.unwrap_or(Value::Null),
+        })
+    } else {
+        json!({
+            "type": "thread.group.set",
+            "commandId": new_command_id(),
+            "threadId": id,
+            "group": Value::Null,
+        })
+    };
+    let sequence = dispatch(host, command).await?;
+    Ok(json!({"sequence": sequence}))
 }
 
 // ---------------------------------------------------------------------------

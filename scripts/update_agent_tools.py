@@ -44,6 +44,7 @@ LISTED_TO = {
     "hiddenFromOutsideClients": "threads only",
     "hiddenFromSubagents": "not subagents",
     "hiddenWhileLinksOff": "links beta on",
+    "hiddenWhileThreadGroupsOff": "thread groups beta on",
     "linkedCallersOnly": "linked callers only",
     "hiddenWithoutBackgroundWait": "threads that can wait",
     "hiddenFromThreads": "outside clients only",
@@ -112,7 +113,7 @@ def recording_encoder(checkout: pathlib.Path) -> str:
     end = source.index("})()`;", start) + len("})()")
     body = source[start:end]
     holes = set(re.findall(r"\$\{[^}]*\}", body))
-    if "\\" in body or "`" in body or holes != {"${frameRate}", "${PROVIDER_SEND_TURN_MAX_FILE_BYTES}"}:
+    if "\\" in body or "`" in body or holes != {"${frameRate}", "${PROVIDER_SEND_TURN_MAX_FILE_BYTES}", "${RECORDING_CURSOR_GLIDE_MS}"}:
         raise SystemExit("recordingEncoderScript is no longer a plain template; update update_agent_tools.py")
     return body + "\n"
 

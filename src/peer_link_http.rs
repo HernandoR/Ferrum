@@ -395,7 +395,12 @@ async fn client_pairing(
             .into_response();
     };
     if !state.linked_environments_enabled() {
-        return forbidden(LINKED_ENVIRONMENTS_OFF);
+        let message = state
+            .settings
+            .policy
+            .linked_environments_denial()
+            .unwrap_or_else(|| LINKED_ENVIRONMENTS_OFF.to_owned());
+        return forbidden(&message);
     }
     // A full-access link's agents already run as this machine's user, so minting here adds no
     // power. Any lower link would gain more than it holds, as would one an administrator's

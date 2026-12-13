@@ -277,7 +277,8 @@ impl VoiceService {
             "supported": true, "state": if installed { "ready" } else { "missing-model" }, "modelId": selected,
             "model": model["name"], "size": model["size"],
             "supportsStreaming": model["supportsStreaming"], "supportsBufferedStreaming": true,
-            "supportsModelLinking": true, "supportsTranslation": model["supportsTranslation"],
+            "supportsModelLinking": true, "supportsStreamPcm16": true, "supportsConcurrentPreparation": true,
+            "supportsTranslation": model["supportsTranslation"],
             "languages": model["languages"], "supportsLanguageDetection": model["supportsLanguageDetection"],
             "acceleration": settings["speechAcceleration"], "benchmarkTier": if settings["speechAcceleration"] == "cpu" {"cpu"} else {"accelerated"},
             "modelUnloadTimeout": settings["speechModelUnloadTimeout"], "gpuDevices": gpu_devices

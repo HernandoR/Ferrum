@@ -81,6 +81,143 @@ pub(crate) trait CommandHost:
     ) -> Result<(), String>;
 }
 
+pub(crate) fn validate_thread_group_at(
+    value: &Value,
+    parent: Option<&str>,
+) -> Result<Value, String> {
+    let path = |field: Option<&str>| match (parent, field) {
+        (Some(p), Some(f)) => format!("[\"{p}\"][\"{f}\"]"),
+        (Some(p), None) => format!("[\"{p}\"]"),
+        (None, Some(f)) => format!("[\"{f}\"]"),
+        (None, None) => String::new(),
+    };
+    let err = |msg: &str, field: Option<&str>| {
+        let p = path(field);
+        if p.is_empty() {
+            msg.to_owned()
+        } else {
+            format!("{msg}\n  at {p}")
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(err("Expected object", None));
+    };
+    let id_raw = match obj.get("id") {
+        None => return Err(err("Missing key", Some("id"))),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err("Expected string", Some("id")))?,
+    };
+    let id = crate::settings::schema::trim(id_raw);
+    if id.is_empty() {
+        return Err(err("Expected a non-blank string", Some("id")));
+    }
+    if id.encode_utf16().count() > 64 {
+        return Err(err(
+            "Expected a value with a length of at most 64",
+            Some("id"),
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(err(
+            "Expected a string matching the RegExp ^[a-zA-Z0-9_-]+$",
+            Some("id"),
+        ));
+    }
+    let name_raw = match obj.get("name") {
+        None => return Err(err("Missing key", Some("name"))),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err("Expected string", Some("name")))?,
+    };
+    let name = crate::settings::schema::trim(name_raw);
+    if name.is_empty() {
+        return Err(err("Expected a non-blank string", Some("name")));
+    }
+    if name.encode_utf16().count() > 80 {
+        return Err(err(
+            "Expected a value with a length of at most 80",
+            Some("name"),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(err(
+            "Expected a string matching the RegExp ^[^\\p{Cc}]+$",
+            Some("name"),
+        ));
+    }
+    Ok(json!({ "id": id, "name": name }))
+}
+
+pub(crate) fn validate_thread_group(value: &Value) -> Result<Value, String> {
+    validate_thread_group_at(value, None)
+}
+
+pub(crate) fn validate_thread_group_nullable_at(
+    value: &Value,
+    parent: Option<&str>,
+) -> Result<Option<Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    validate_thread_group_at(value, parent).map(Some)
+}
+
+pub(crate) fn validate_thread_group_nullable(value: &Value) -> Result<Option<Value>, String> {
+    validate_thread_group_nullable_at(value, None)
+}
+
+fn same_thread_group(a: Option<&Value>, b: Option<&Value>) -> bool {
+    fn norm(v: Option<&Value>) -> Option<(&str, &str)> {
+        let obj = v.filter(|v| v.is_object())?;
+        Some((obj.get("id")?.as_str()?, obj.get("name")?.as_str()?))
+    }
+    norm(a) == norm(b)
+}
+
+pub(crate) fn new_group_for_thread(row: &Value) -> Option<Value> {
+    let rel = row["lineage"]["relationshipToParent"].as_str();
+    if rel == Some("subagent") || row["delegatedFrom"].is_object() {
+        return None;
+    }
+    let title = row["title"].as_str().unwrap_or("");
+    let mut collapsed = String::new();
+    let mut in_space = false;
+    for ch in title.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                in_space = true;
+            }
+        } else {
+            if in_space {
+                collapsed.push(' ');
+                in_space = false;
+            }
+            collapsed.push(ch);
+        }
+    }
+    let mut name = String::new();
+    for ch in collapsed.trim().chars() {
+        if name.encode_utf16().count() + ch.len_utf16() > 80 {
+            break;
+        }
+        name.push(ch);
+    }
+    let name = name.trim();
+    let name = if name.is_empty() {
+        "Thread group"
+    } else {
+        name
+    };
+    Some(json!({
+        "id": crate::platform::uuid_v4().to_string(),
+        "name": name,
+    }))
+}
+
 pub(crate) async fn dispatch_orchestration_command<H: CommandHost>(
     state: Arc<H>,
     command: Value,
@@ -1395,6 +1532,17 @@ async fn apply_command<H: CommandHost>(
                 command,
                 &crate::auth_service::iso(crate::auth_service::now()),
             );
+            // Clients hide groups while the setting is off. A thread one still asks to group starts ungrouped.
+            if let Some(raw_group) = command.get("group").filter(|v| v.is_object()) {
+                let groups_on = state
+                    .effective_settings()
+                    .is_ok_and(|s| s["threadGroupsEnabled"] == true);
+                if groups_on {
+                    if let Ok(group) = validate_thread_group(raw_group) {
+                        row["group"] = group;
+                    }
+                }
+            }
             // A first message that waits for its workspace records what it
             // waits for on its run (`workspacePreparation`), which the run's
             // preparation reads.
@@ -2111,6 +2259,7 @@ async fn apply_command<H: CommandHost>(
         | "thread.model-selection.set"
         | "thread.tool-overrides.set"
         | "thread.tag.set"
+        | "thread.group.set"
         | "thread.auto-settle.set"
         | "thread.pin.reorder"
         | "thread.active.reorder"
@@ -2459,6 +2608,52 @@ async fn apply_command<H: CommandHost>(
                         }
                         row["tags"] = json!(tags);
                         patch.insert("tags".into(), serde_json::json!(tags));
+                    }
+                    "thread.group.set" => {
+                        let groups_on = state
+                            .effective_settings()
+                            .is_ok_and(|s| s["threadGroupsEnabled"] == true);
+                        if !groups_on {
+                            return Err(anyhow::anyhow!(
+                                "Thread groups is off on this machine. Turn it on in its Settings → Labs."
+                            ));
+                        }
+                        let next_group = validate_thread_group_nullable(&command["group"])
+                            .map_err(anyhow::Error::msg)?;
+                        if let Some(expected_raw) = command.get("expectedGroup") {
+                            let expected = validate_thread_group_nullable(expected_raw)
+                                .map_err(anyhow::Error::msg)?;
+                            if !same_thread_group(expected.as_ref(), existing_row.get("group")) {
+                                return Err(anyhow::anyhow!(
+                                    "The thread group changed. Review its membership and try again."
+                                ));
+                            }
+                        }
+                        if same_thread_group(next_group.as_ref(), existing_row.get("group")) {
+                            return Ok(state
+                                .commit_receipted(
+                                    Event::CommandDispatched {
+                                        command_id: receipt.command_id.clone(),
+                                        command_type: command_type.into(),
+                                        thread_id: Some(thread_id.to_owned()),
+                                        payload: command.clone(),
+                                    },
+                                    Some(receipt.clone()),
+                                )
+                                .await?
+                                .id);
+                        }
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.shift_remove("updatedAt");
+                            match next_group {
+                                Some(group) => {
+                                    obj.insert("group".into(), group);
+                                }
+                                None => {
+                                    obj.insert("group".into(), Value::Null);
+                                }
+                            }
+                        }
                     }
                     "thread.tool-overrides.set" => {
                         let overrides =
@@ -3032,7 +3227,7 @@ async fn apply_command<H: CommandHost>(
             let projection = source.full_projection();
             let source_run =
                 crate::thread_fork::source_run(&projection, &command["sourcePoint"]).cloned();
-            let row = crate::thread_fork::thread_row(
+            let mut row = crate::thread_fork::thread_row(
                 &source,
                 source_run.as_ref(),
                 target_thread_id,
@@ -3042,6 +3237,21 @@ async fn apply_command<H: CommandHost>(
                 &command["creationSource"],
                 &at,
             );
+            let groups_fork = !side_chat
+                && state
+                    .effective_settings()
+                    .is_ok_and(|s| s["threadGroupsEnabled"] == true);
+            let source_group = source.row.get("group").filter(|v| v.is_object()).cloned();
+            let made_group = if groups_fork && source_group.is_none() {
+                new_group_for_thread(&source.row)
+            } else {
+                None
+            };
+            if groups_fork {
+                if let Some(group) = source_group.or_else(|| made_group.clone()) {
+                    row["group"] = group;
+                }
+            }
             let transfer = crate::thread_fork::pending_transfer(
                 &source,
                 &projection,
@@ -3085,10 +3295,21 @@ async fn apply_command<H: CommandHost>(
                 stored: None,
                 revision: 0,
             };
-            return Ok(state
+            let seq = state
                 .commit_receipted(Event::ThreadCreated(thread), Some(receipt.clone()))
                 .await?
-                .id);
+                .id;
+            if let Some(made_group) = made_group {
+                let mut source_patch = serde_json::Map::new();
+                source_patch.insert("row".into(), json!({ "group": made_group }));
+                let _ = state
+                    .commit(Event::ThreadPatched {
+                        thread_id: source_thread_id.to_owned(),
+                        patch: source_patch.into(),
+                    })
+                    .await;
+            }
+            return Ok(seq);
         }
         "thread.merge_back" => {
             // Records a pending `merge_back` transfer on the thread merged
@@ -3764,21 +3985,51 @@ async fn respond_provider_request<H: CommandHost>(
         let Some(thread) = store.threads.get(thread_id) else {
             return Ok(None);
         };
-        let Some(record) = thread
-            .provider_records()
+        let records = thread.provider_records();
+        let Some(record) = records
             .runtime_requests
             .into_iter()
             .find(|record| record["id"] == request_id)
         else {
             return Ok(None);
         };
+        let question_item = records
+            .items
+            .into_iter()
+            .map(|(_, item)| item)
+            .find(|item| item["type"] == "user_input_request" && item["requestId"] == request_id);
         let uuid = request_id.rsplit(':').next().unwrap_or_default().to_owned();
         let Some((run_id, _)) = thread.provider.request(&uuid) else {
             return Ok(None);
         };
-        (record, uuid, run_id)
+        let run_wire = thread
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .map(|r| r.wire_id());
+        let after_message = thread.projection()["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .map(|message| message["id"].clone())
+            .unwrap_or(Value::Null);
+        let run_index = thread.runs.iter().position(|r| r.id == run_id).unwrap_or(0);
+        let after_slot = thread
+            .provider_records()
+            .items
+            .iter()
+            .filter(|(i, _)| *i == run_index)
+            .count();
+        (
+            record,
+            question_item,
+            uuid,
+            run_id,
+            run_wire,
+            after_message,
+            after_slot,
+        )
     };
-    let (record, uuid, run_id) = found;
+    let (record, question_item, uuid, run_id, run_wire, after_message, after_slot) = found;
     let status = record["status"].as_str().unwrap_or("resolved");
     if status != "pending" {
         anyhow::bail!("Runtime request {request_id} is {status}.");
@@ -3827,6 +4078,77 @@ async fn respond_provider_request<H: CommandHost>(
                 .collect();
             Value::Object(flat)
         });
+    // Record a live question's stamped answer as a user steer message for clients
+    // (`Orchestrator.ts` `userReply` on `runtime-request.respond`).
+    if capability["type"] == "live"
+        && record["kind"] == "user_input"
+        && !matches!(decision.as_deref(), Some("decline" | "cancel"))
+    {
+        if let (Some(created_by), Some(answer_map), Some(q_item), Some(run_wire_id)) = (
+            command["createdBy"].as_str(),
+            answers.as_ref().and_then(Value::as_object),
+            question_item.as_ref(),
+            run_wire.as_deref(),
+        ) {
+            let mut replies = Vec::new();
+            for q in q_item["questions"].as_array().into_iter().flatten() {
+                let Some(qid) = q["id"].as_str() else {
+                    continue;
+                };
+                let Some(ans) = answer_map.get(qid) else {
+                    continue;
+                };
+                let text = match ans {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    Value::Array(items) => {
+                        let joined: Vec<&str> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        (!joined.is_empty()).then(|| joined.join(", "))
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    let question_text = q["question"].as_str().unwrap_or_default();
+                    replies.push(format!("{question_text}\n{text}"));
+                }
+            }
+            if !replies.is_empty() {
+                let creation_source = command["creationSource"].as_str().unwrap_or("server");
+                let message = ConversationMessage {
+                    id: format!("async-answer:{request_id}"),
+                    role: "user".into(),
+                    content: replies.join("\n\n"),
+                    created_at: now(),
+                    creation_source: Some(creation_source.to_owned()),
+                    steer: Some(Box::new(json!({
+                        "runId": run_wire_id,
+                        crate::thread_projection::LINK_CARD_POSITION: after_slot,
+                        "nodeId": record["nodeId"],
+                        "providerThreadId": q_item["providerThreadId"],
+                        "providerTurnId": record["providerTurnId"],
+                        "afterMessageId": after_message,
+                        "status": "completed",
+                    }))),
+                    wire: Some(Box::new(json!({
+                        "createdBy": created_by,
+                        "creationSource": creation_source,
+                        "attachments": [],
+                    }))),
+                    ..Default::default()
+                };
+                let _ = state
+                    .commit(Event::MessageAdded {
+                        thread_id: thread_id.to_owned(),
+                        message,
+                    })
+                    .await;
+            }
+        }
+    }
     let sequence = state
         .commit_receipted(
             Event::RunProvider {

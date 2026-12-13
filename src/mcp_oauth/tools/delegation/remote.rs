@@ -682,13 +682,12 @@ async fn last_reply<S: McpHost>(
             .flatten();
     }
     if let Some(run) = &run {
-        // `withExecutedModelNote`.
-        if let Some(executed) = run["executedModel"].as_str() {
-            let requested = run["model"].as_str().unwrap_or_default();
-            if executed != requested {
-                text = format!("Requested model {requested}; the provider reported running {executed}.\n\n{text}");
-            }
-        }
+        let requested = run["model"].as_str().unwrap_or_default();
+        text = crate::orchestration::delegation::with_executed_model_note(
+            text,
+            requested,
+            run["executedModel"].as_str(),
+        );
     }
     Ok((Some(text), executed))
 }
@@ -1178,6 +1177,7 @@ pub(super) async fn read<S: McpHost>(
         "providerInstanceId": task["providerInstanceId"],
         "model": task["model"],
         "executedModel": task.get("executedModel").cloned().unwrap_or(Value::Null),
+        "options": task.get("options").cloned().unwrap_or_else(|| json!([])),
         "summary": task["result"],
         "resultContextTransferId": null,
         "latestTerminalRunId": null,

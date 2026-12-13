@@ -40,7 +40,7 @@ const FAILURE_CODES: [&str; 16] = [
 pub(crate) type Failure = (&'static str, String);
 
 const LINKED_ENVIRONMENTS_OFF_THERE: &str =
-    "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.";
+    "The linked environment has linked environments turned off, by its organization's policy or, on an older version, in its Settings → Labs.";
 const NO_LONGER_ACCEPTED: &str =
     "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
 const NOTHING_SENT: &str =
