@@ -335,51 +335,6 @@ impl Database {
         Ok(changed != 0)
     }
 
-    pub fn reschedule_missed(
-        &mut self,
-        id: &str,
-        started_at: &str,
-        updated_at: &str,
-        error: &str,
-        next_run_at: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE scheduled_tasks
-             SET updated_at=?3,next_run_at=?4,last_run_status='failed',last_run_error=?5
-             WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
-            params![id, started_at, updated_at, next_run_at, error],
-        )?;
-        Ok(changed != 0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn release_claim(
-        &mut self,
-        id: &str,
-        started_at: &str,
-        previous_last_run_at: Option<&str>,
-        previous_status: &str,
-        updated_at: &str,
-        next_run_at: Option<&str>,
-        error: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE scheduled_tasks
-             SET updated_at=?5,next_run_at=?6,last_run_at=?3,last_run_status=?4,last_run_error=?7
-             WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
-            params![
-                id,
-                started_at,
-                previous_last_run_at,
-                previous_status,
-                updated_at,
-                next_run_at,
-                error
-            ],
-        )?;
-        Ok(changed != 0)
-    }
-
     pub fn delete_completed_once(&mut self, id: &str, started_at: &str) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             "DELETE FROM scheduled_tasks

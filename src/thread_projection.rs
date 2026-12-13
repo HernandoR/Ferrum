@@ -507,7 +507,13 @@ impl Thread {
                     out["activeAttemptId"] = json!(ids.attempt);
                 }
                 if let Some(source) = run.restart_continuation_of {
-                    out["restartContinuationOfRunId"] = json!(source.to_string());
+                    let source_wire_id = self
+                        .runs
+                        .iter()
+                        .find(|r| r.id == source)
+                        .map(|r| r.wire_id())
+                        .unwrap_or_else(|| source.to_string());
+                    out["restartContinuationOfRunId"] = json!(source_wire_id);
                     out["workStartedAt"] = json!(iso(self.work_started_at(run)));
                 }
                 if let Some(schema) = &run.output_schema {
@@ -2881,5 +2887,62 @@ mod sender_note_tests {
             "placeholder ordinal 0 on system_notice must be assigned after user_message ({notice_ord} > {user_ord})"
         );
         assert_eq!(handoff_ord, 1_000_042);
+    }
+
+    #[test]
+    fn restart_continuation_projects_source_wire_id_matching_run_id() {
+        let mut thread = Thread::from_stored(
+            json!({"thread": {"id": "thread:cont", "projectId": "project:1", "title": "Cont"}}),
+            Some("/tmp"),
+        );
+        let run1_id = uuid::Uuid::new_v4();
+        let run2_id = uuid::Uuid::new_v4();
+        let run1_wire = "run:thread:thread%3Acont:ordinal:1";
+        let run2_wire = "run:thread:thread%3Acont:ordinal:2";
+        let mk_run = |id: uuid::Uuid,
+                      wire: &str,
+                      status: &str,
+                      ordinal: u64,
+                      cont_of: Option<uuid::Uuid>| crate::Run {
+            id,
+            thread_id: "thread:cont".into(),
+            provider: "codex".into(),
+            status: status.into(),
+            started_at: ordinal * 1_000,
+            finished_at: Some(ordinal * 1_000 + 500),
+            error: None,
+            user_message_id: Some(format!("m{ordinal}")),
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: cont_of,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some(wire.into()),
+            driver: Some("codex".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(ordinal as u32),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        thread
+            .runs
+            .push(mk_run(run1_id, run1_wire, "cancelled", 1, None));
+        thread
+            .runs
+            .push(mk_run(run2_id, run2_wire, "completed", 2, Some(run1_id)));
+
+        let projection = thread.computed_full_projection();
+        let runs = projection["runs"].as_array().unwrap();
+        assert_eq!(runs[0]["id"], run1_wire);
+        assert_eq!(runs[1]["id"], run2_wire);
+        assert_eq!(
+            runs[1]["restartContinuationOfRunId"], run1_wire,
+            "restartContinuationOfRunId must use the source run's wire_id, not its internal UUID"
+        );
     }
 }

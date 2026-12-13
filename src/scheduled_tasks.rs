@@ -87,6 +87,19 @@ fn dispatch_error(error: &Value) -> String {
         .unwrap_or_else(|| "Could not dispatch scheduled task.".into())
 }
 
+fn current_fixed_time_slot(schedule: &Value, now_ms: i64) -> Option<i64> {
+    if schedule["type"] != "fixed_time" {
+        return None;
+    }
+    // Search starts strictly after `from`, so start just before the earliest slot still in grace.
+    let slot = next_run_at(
+        schedule,
+        now_ms.saturating_sub(MISSED_FIXED_TIME_GRACE_MS + 1),
+    )?;
+    let slot_ms = parse_iso(&slot)?;
+    (slot_ms <= now_ms).then_some(slot_ms)
+}
+
 fn next_run_after_run(task: &Value, started_ms: i64, completed_ms: i64) -> Option<String> {
     let from = if task["schedule"]["type"] == "once" {
         started_ms
@@ -204,6 +217,7 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
         let expected_updated_at = task["updatedAt"].as_str().unwrap_or_default().to_owned();
         if task["schedule"]["type"] == "fixed_time"
             && due_at.is_some_and(|due| check_ms.saturating_sub(due) > MISSED_FIXED_TIME_GRACE_MS)
+            && current_fixed_time_slot(&task["schedule"], check_ms).is_none()
         {
             let next = next_run_at(&task["schedule"], check_ms);
             let changed = {
@@ -273,12 +287,8 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                             }
                         }
                     };
-                    if let Some(mut claimed) = claimed {
-                        claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
-                        claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
-                        claimed["_previousLastRunError"] = task["lastRunError"].clone();
-                        let _ =
-                            dispatch_claimed(state.clone(), claimed, after_ms, "scheduled").await;
+                    if let Some(claimed) = claimed {
+                        let _ = dispatch_claimed(state.clone(), claimed, after_ms).await;
                     }
                 }
                 GateOutcome::Skipped => {
@@ -338,11 +348,8 @@ pub(crate) async fn run_due_at(state: Arc<AppState>, now_ms: i64) {
                     }
                 }
             };
-            if let Some(mut claimed) = claimed {
-                claimed["_previousLastRunAt"] = task["lastRunAt"].clone();
-                claimed["_previousLastRunStatus"] = task["lastRunStatus"].clone();
-                claimed["_previousLastRunError"] = task["lastRunError"].clone();
-                let _ = dispatch_claimed(state.clone(), claimed, check_ms, "scheduled").await;
+            if let Some(claimed) = claimed {
+                let _ = dispatch_claimed(state.clone(), claimed, check_ms).await;
             }
         }
     }
@@ -412,7 +419,7 @@ pub(crate) async fn run_now(state: Arc<AppState>, id: &str) -> Result<Value, Val
             .map_err(|_| json!({"message":"Could not run scheduled task."}))?
             .ok_or_else(|| json!({"message":"Schedule task is already running."}))?
     };
-    let ran_on = dispatch_claimed(state.clone(), task, now_ms, "manual").await;
+    let ran_on = dispatch_claimed(state.clone(), task, now_ms).await;
     let task = state
         .scheduled_database
         .lock()
@@ -445,78 +452,20 @@ pub(crate) async fn run_webhook(state: Arc<AppState>, id: &str) {
         }
     };
     if let Some(task) = task {
-        let _ = dispatch_claimed(state, task, now_ms, "webhook").await;
+        let _ = dispatch_claimed(state, task, now_ms).await;
     }
 }
 
 /// Runs a claimed task; the thread it ran on, when it ran (`runTask`'s
-/// `threadId`).
-async fn dispatch_claimed(
-    state: Arc<AppState>,
-    task: Value,
-    started_ms: i64,
-    trigger: &str,
-) -> Option<String> {
+/// `threadId`). All scheduled-trigger eligibility checks (missed fixed-time
+/// grace, unfinished occurrences, and gate scripts) run before claiming so
+/// skipped runs never clear `pending_outcome_*` or overwrite `last_run_at`.
+async fn dispatch_claimed(state: Arc<AppState>, task: Value, started_ms: i64) -> Option<String> {
     let id = task["id"].as_str().unwrap_or_default().to_owned();
     let started_at = task["lastRunAt"]
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| auth_service::iso(started_ms));
-    let due_at = task["nextRunAt"].as_str().and_then(parse_iso);
-    if trigger == "scheduled"
-        && task["schedule"]["type"] == "fixed_time"
-        && due_at.is_some_and(|due| started_ms.saturating_sub(due) > MISSED_FIXED_TIME_GRACE_MS)
-    {
-        let next = next_run_at(&task["schedule"], started_ms);
-        let mut database = state.scheduled_database.lock().await;
-        if let Err(error) = database.reschedule_missed(
-            &id,
-            &started_at,
-            &auth_service::iso(started_ms),
-            "Missed a scheduled run because the server was not running at that time.",
-            next.as_deref(),
-        ) {
-            tracing::warn!(%error, task_id = %id, "could not record missed scheduled task");
-        }
-        let _ = state.scheduled_task_events.send(());
-        return None;
-    }
-
-    if trigger == "scheduled" && task["schedule"]["type"] != "once" {
-        if let Some(occurrence) = unfinished_occurrence(&state, &task).await {
-            let next = next_run_at(&task["schedule"], started_ms);
-            let mut database = state.scheduled_database.lock().await;
-            let result = match occurrence {
-                UnfinishedOccurrence::Held => database.reschedule_missed(
-                    &id,
-                    &started_at,
-                    &auth_service::iso(started_ms),
-                    HELD_OCCURRENCE_ERROR,
-                    next.as_deref(),
-                ),
-                UnfinishedOccurrence::Queued | UnfinishedOccurrence::Awaiting => {
-                    let previous_at = task["_previousLastRunAt"].as_str();
-                    let previous_status =
-                        task["_previousLastRunStatus"].as_str().unwrap_or("never");
-                    let previous_error = task["_previousLastRunError"].as_str();
-                    database.release_claim(
-                        &id,
-                        &started_at,
-                        previous_at,
-                        previous_status,
-                        &auth_service::iso(started_ms),
-                        next.as_deref(),
-                        previous_error,
-                    )
-                }
-            };
-            if let Err(error) = result {
-                tracing::warn!(%error, task_id = %id, "could not release unfinished scheduled task");
-            }
-            let _ = state.scheduled_task_events.send(());
-            return None;
-        }
-    }
 
     let outcome = dispatch_to_thread(state.clone(), &task, &started_at).await;
     let completed_ms = platform::now_ms();
@@ -911,5 +860,24 @@ mod tests {
             next_run_after_run(&task, started, completed),
             Some("2026-11-22T10:00:30.000Z".into())
         );
+    }
+
+    #[test]
+    fn current_fixed_time_slot_recovers_in_grace_slot_after_missed_earlier_day() {
+        let schedule = json!({
+            "type": "fixed_time",
+            "timeOfDay": "09:00",
+            "weekdays": [0, 1, 2, 3, 4, 5, 6]
+        });
+        // Tuesday 09:05 UTC is within the 10-minute grace window for Tuesday 09:00 UTC.
+        let tuesday_0905 = parse_iso("2026-11-24T09:05:00.000Z").unwrap();
+        let tuesday_0900 = parse_iso("2026-11-24T09:00:00.000Z").unwrap();
+        assert_eq!(
+            current_fixed_time_slot(&schedule, tuesday_0905),
+            Some(tuesday_0900)
+        );
+        // Tuesday 09:15 UTC is past the 10-minute grace window.
+        let tuesday_0915 = parse_iso("2026-11-24T09:15:00.000Z").unwrap();
+        assert_eq!(current_fixed_time_slot(&schedule, tuesday_0915), None);
     }
 }

@@ -4920,5 +4920,56 @@ mod large_list_check {
         let followed = latest_restart_continuation(&chain, &chain[0]);
         assert_eq!(followed["id"], "run:3");
         assert_eq!(followed["status"], "completed");
+
+        // Real projected Ferrum runs (with distinct internal UUIDs vs wire IDs)
+        // must connect via projected `restartContinuationOfRunId`.
+        let mut thread = crate::store::Thread::from_stored(
+            json!({"thread": {"id": "thread:proj-cont", "projectId": "project:1", "title": "Cont"}}),
+            Some("/tmp"),
+        );
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        let w1 = "run:thread:thread%3Aproj-cont:ordinal:1";
+        let w2 = "run:thread:thread%3Aproj-cont:ordinal:2";
+        let mk_run = |id: uuid::Uuid,
+                      wire: &str,
+                      status: &str,
+                      ordinal: u64,
+                      cont_of: Option<uuid::Uuid>| crate::Run {
+            id,
+            thread_id: "thread:proj-cont".into(),
+            provider: "codex".into(),
+            status: status.into(),
+            started_at: ordinal * 1_000,
+            finished_at: Some(ordinal * 1_000 + 500),
+            error: None,
+            user_message_id: Some(format!("m{ordinal}")),
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: cont_of,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some(wire.into()),
+            driver: Some("codex".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(ordinal as u32),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        thread.runs.push(mk_run(u1, w1, "cancelled", 1, None));
+        thread.runs.push(mk_run(u2, w2, "completed", 2, Some(u1)));
+        thread.stored = None;
+        let proj = thread.projection();
+        let proj_runs = runs(&proj);
+        assert_eq!(proj_runs.len(), 2);
+        assert_eq!(proj_runs[1]["restartContinuationOfRunId"], w1);
+        let followed_proj = latest_restart_continuation(&proj_runs, &proj_runs[0]);
+        assert_eq!(followed_proj["id"], w2);
+        assert_eq!(followed_proj["status"], "completed");
     }
 }
