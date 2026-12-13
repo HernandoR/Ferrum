@@ -238,8 +238,14 @@ impl AuthService {
             documents,
             &dir.join("environment-auth.json"),
         )?);
-        self.external_pairing = Some(dir.join("statev2.sqlite"));
+        self.external_pairing = Some(dir.join(crate::statev2::FILE_NAME));
         Ok(self)
+    }
+    /// Read `t3 auth pairing create`'s links from `database` rather than from the
+    /// `statev2.sqlite` beside the state (`--database-dir`).
+    pub fn with_external_pairing(mut self, database: PathBuf) -> Self {
+        self.external_pairing = Some(database);
+        self
     }
     /// Sessions, grants and keys as JSON, for hosts that keep them outside a
     /// state file (the WebAssembly build stores them in its SQL storage).

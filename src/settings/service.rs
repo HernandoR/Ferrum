@@ -123,7 +123,8 @@ impl Settings {
         Self::open(
             paths.settings.clone(),
             paths.secrets.clone(),
-            Some(paths.state_dir.clone()),
+            // Only read for its statev2.sqlite.
+            Some(paths.database_dir.clone()),
             documents,
             policy,
         )

@@ -70,6 +70,7 @@ Standard environment variables match the TypeScript server:
 - `T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD`, `T3CODE_LOG_WS_EVENTS`, `T3CODE_DEV_ALLOWED_ORIGINS`
 - `T3CODE_TAILSCALE_SERVE`, `T3CODE_TAILSCALE_SERVE_PORT`
 - `T3CODE_STATIC_DIR` (or `--static-dir`): serves the built web client at `GET /` when set, or a placeholder page otherwise
+- `T3CODE_DATABASE_DIR` (or `--database-dir`, an absolute path): keeps `statev2.sqlite` there instead of in `userdata/`, for example on local disk under a home on a network file system. Start-up moves the database there, or restores it from the live backup; `T3CODE_DATABASE_LIVE_BACKUP_DIR` / `T3CODE_DATABASE_LIVE_BACKUP_INTERVAL` (or `--database-live-backup-dir` / `--database-live-backup-interval`) copy it back every 15 minutes and at shutdown ([`docs/shared-store.md`](docs/shared-store.md) 2.6)
 
 ### Bootstrap and ownership
 

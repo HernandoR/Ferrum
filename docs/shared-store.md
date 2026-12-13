@@ -407,6 +407,55 @@ rows, so either server can maintain a database the other wrote
 Not ported: the reference's purge of deleted threads' content, and its prune of imported
 legacy (version 1) history.
 
+### 2.6 The database in a directory of its own
+
+`statev2.sqlite` can live apart from the state directory, for example on local disk while
+the home stays on a network file system: a commit is written while the store lock is held,
+so one stalled write there holds every request (`src/database_location.rs`).
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--database-dir <DIR>` (absolute) | `T3CODE_DATABASE_DIR` | the state directory |
+| `--database-live-backup-dir <DIR>` | `T3CODE_DATABASE_LIVE_BACKUP_DIR` | `<state dir>/backups/live` when the database dir differs from the state directory, otherwise none |
+| `--database-live-backup-interval <SECONDS>` | `T3CODE_DATABASE_LIVE_BACKUP_INTERVAL` | `900`; `0` turns the live backup off |
+
+- **What moves.** Only `statev2.sqlite`, with its `-wal` and `-shm`. The database dir is
+  created with mode 700. `server-owner.sqlite`, settings, secrets, logs and `events.jsonl`
+  stay in the state directory. Every path to the database comes from
+  `ServerPaths::statev2_database`.
+- **Start-up**, under the ownership lock, before the ledger is checked, when the database
+  dir has no `statev2.sqlite`:
+  1. **Move.** When the database dir differs and the state directory holds
+     `statev2.sqlite`, it is copied there. Once the copy is in place, the state directory's
+     file is renamed `statev2.sqlite.moved-<UTC stamp>`, after its WAL is folded in and its
+     connection is closed.
+  2. **Restore.** Otherwise, when the live backup dir's `statev2.sqlite` passes
+     `PRAGMA integrity_check`, it is copied in. A copy that fails the check is refused,
+     logged and left as it is.
+  3. **New.** Otherwise the server creates a new database, as before.
+
+  Without `--database-dir`, a missing `statev2.sqlite` is restored the same way when a live
+  backup dir is named. A `-wal` or `-shm` with no database beside it is renamed
+  `*.stale-<UTC stamp>` first, so SQLite cannot apply it to the copy.
+- **Live backup.** Every interval, on a blocking thread, when the database had a commit since
+  its last copy (its `PRAGMA data_version` moved, or the copy is missing), it is copied with
+  SQLite's backup API, 1024 pages a step with 25 ms rests, from one read snapshot: the copy
+  is consistent while the server goes on writing, and the server's writer never waits for
+  it. The copy goes to `statev2.sqlite.partial`, is synced and renamed; then `live.json` is
+  written (`writtenAt`, `lastEventSequence`, `migrationHead`, `files`). An interval with no
+  new commit writes nothing. A clean shutdown runs one more, unpaced, from the moment the signal arrives (beside the
+  wait for open connections), for at most 5 seconds: a slower copy is abandoned (the previous
+  one stays) and logged.
+- **Every copy** (move, restore, live backup) is written under a temporary name, synced, then
+  renamed, and is in rollback-journal mode, so it reads without a `-shm`.
+- **The reference does not know the flag.** After a move, a reference server started on the
+  same home finds no `statev2.sqlite` in the state directory and creates an empty one. To swap
+  servers on such a home, stop Rust and copy the database back to the state directory first.
+- **`server.getDatabaseStorage`** adds `databaseDir` and `liveBackup` (`null` without one,
+  otherwise `directory`, `intervalSeconds`, `writtenAt`, `lastEventSequence`,
+  `migrationHead`, `lastError`). Until this process writes a copy, it reports the
+  `live.json` it found.
+
 ## 3. Pull requests
 
 1. **Schema and read path** (merged):

@@ -302,11 +302,16 @@ pub(crate) fn iso(at: time::OffsetDateTime) -> String {
 /// when the home has none. Refuses (without writing) a database at any other
 /// migration head.
 pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
-    let path = state_dir.join(FILE_NAME);
+    open_in(&Location::in_one(state_dir))
+}
+
+/// [`open`] for a database whose directory may differ from the state directory.
+pub fn open_in(location: &Location<'_>) -> Result<Connection, OpenError> {
+    let path = location.database_dir.join(FILE_NAME);
     if !path.exists() {
-        if state_dir.join(V1_FILE_NAME).exists() {
+        if location.state_dir.join(V1_FILE_NAME).exists() {
             return Err(OpenError::UnimportedV1 {
-                path: state_dir.to_path_buf(),
+                path: location.state_dir.to_path_buf(),
             });
         }
         create(&path)?;
@@ -316,6 +321,25 @@ pub fn open(state_dir: &Path) -> Result<Connection, OpenError> {
     configure(&conn, false).map_err(sqlite_error(&path))?;
     reset_statistics(&conn).map_err(sqlite_error(&path))?;
     Ok(conn)
+}
+
+/// Where [`open_in`] finds the database.
+#[derive(Clone, Copy, Debug)]
+pub struct Location<'a> {
+    /// The directory holding `statev2.sqlite` (`--database-dir`).
+    pub database_dir: &'a Path,
+    /// The state directory, where an unimported version 1 database would be.
+    pub state_dir: &'a Path,
+}
+
+impl<'a> Location<'a> {
+    /// Everything in one directory, as before `--database-dir`.
+    pub fn in_one(dir: &'a Path) -> Self {
+        Self {
+            database_dir: dir,
+            state_dir: dir,
+        }
+    }
 }
 
 /// What [`load_into`] took from the database.

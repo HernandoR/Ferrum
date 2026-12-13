@@ -68,6 +68,19 @@ struct Args {
     static_dir: Option<PathBuf>,
     #[arg(long, env = "T3_PROVIDER_COMMAND", value_delimiter = ' ')]
     provider_command: Option<Vec<String>>,
+    /// Keep `statev2.sqlite` in this directory (an absolute path) instead of the state
+    /// directory. A missing database there is moved from the state directory, or restored
+    /// from the live backup, at start-up.
+    #[arg(long, env = "T3CODE_DATABASE_DIR")]
+    database_dir: Option<PathBuf>,
+    /// Where the live backup copies the database. Default: `<state dir>/backups/live` with
+    /// `--database-dir`, otherwise no live backup.
+    #[arg(long, env = "T3CODE_DATABASE_LIVE_BACKUP_DIR")]
+    database_live_backup_dir: Option<PathBuf>,
+    /// Seconds between live backups (default 900). 0 turns the live backup off; start-up
+    /// still restores from the directory.
+    #[arg(long, env = "T3CODE_DATABASE_LIVE_BACKUP_INTERVAL")]
+    database_live_backup_interval: Option<u64>,
 }
 fn main() -> anyhow::Result<()> {
     // An ACP agent runs these for each session and tool call: they speak on
@@ -168,6 +181,15 @@ async fn serve(args: Args, bootstrap: Option<Bootstrap>) -> anyhow::Result<()> {
     let mut config = config::RuntimeConfig::load()?;
     if let Some(static_dir) = args.static_dir {
         config.static_dir = Some(static_dir);
+    }
+    if let Some(database_dir) = args.database_dir {
+        config.database_dir = Some(database_dir);
+    }
+    if let Some(backup_dir) = args.database_live_backup_dir {
+        config.live_backup.dir = Some(backup_dir);
+    }
+    if let Some(interval) = args.database_live_backup_interval {
+        config.live_backup.interval_seconds = interval;
     }
     config.mode = args.mode.unwrap_or_else(|| {
         if bootstrap.is_some() {
