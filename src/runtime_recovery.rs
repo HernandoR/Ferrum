@@ -609,6 +609,56 @@ pub(crate) struct Continuation {
     pub due: u64,
 }
 
+/// Whether `run_wire_id` on `thread` is still owed a restart continuation
+/// (matching `Orchestrator.restartContinuationPending`).
+pub(crate) fn run_continuation_pending(
+    thread: &Thread,
+    run_wire_id: &str,
+    settings: &Value,
+    now_iso: &str,
+) -> bool {
+    if !continues_after_restart(settings, &thread.project_id) || put_away(thread, now_iso) {
+        return false;
+    }
+    let view = View::new(thread);
+    let Some((index, source)) = thread
+        .runs
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.wire_id() == run_wire_id)
+    else {
+        return false;
+    };
+    let losses = if let Some(losses) = source.owed_continuation() {
+        Some(losses)
+    } else if retry_delay(thread, source).is_some() {
+        source
+            .restart_continuation_of
+            .and_then(|id| effect_losses(thread, id))
+    } else {
+        return false;
+    };
+    let message_id = format!("message:restart-continuation:{}", source.wire_id());
+    if thread
+        .messages
+        .iter()
+        .any(|message| message.id == message_id)
+        || !(continuation_source_run(thread, source) || failed_before_prompt(thread, source))
+    {
+        return false;
+    }
+    if thread.runs[index + 1..].iter().any(|later| {
+        later.status != "queued" && !(later.status == "cancelled" && view.never_started(later))
+    }) {
+        return false;
+    }
+    let too_many = match losses {
+        Some(losses) => losses > MAX_PROCESS_LOSSES,
+        None => chain_length(thread, source) >= MAX_PROCESS_LOSSES,
+    };
+    !too_many
+}
+
 /// The `message.dispatch` commands that continue the runs a restart cut off
 /// or woke, and retry those that failed to start, each with the run it
 /// continues and when to send it, as the reference's `continueRestartedRun`

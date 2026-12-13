@@ -850,6 +850,27 @@ impl ProviderState {
         }
     }
 
+    /// Clears pending background work tasks (matching `thread.background-work.settle`),
+    /// optionally scoped to runs in `through_run_ids`.
+    pub(crate) fn settle_background_work(
+        &mut self,
+        at: u64,
+        through_run_ids: Option<&std::collections::HashSet<Uuid>>,
+    ) {
+        if let Some(thread) = self.thread.as_mut() {
+            let before = thread.background_tasks.len();
+            match through_run_ids {
+                Some(allowed) => thread
+                    .background_tasks
+                    .retain(|(_, run_id)| !allowed.contains(run_id)),
+                None => thread.background_tasks.clear(),
+            }
+            if thread.background_tasks.len() != before {
+                thread.updated_at = at;
+            }
+        }
+    }
+
     /// A thread change detached the provider session, stopping `runs`.
     pub(crate) fn detach_session(&mut self, at: u64, runs: &[Uuid], fresh: bool) {
         self.session_startup = None;

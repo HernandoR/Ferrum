@@ -3331,10 +3331,8 @@ fn delegated_work_result(proj: &Value, anchor_run: &Value, scoped_to_run: bool) 
             .flatten()
             .filter(|task| kept(task["runId"].as_str()))
             .any(|task| {
-                !matches!(
-                    task["status"].as_str(),
-                    Some("completed" | "failed" | "cancelled" | "interrupted")
-                )
+                task["awaited"] == true
+                    || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
             })
     });
 
@@ -3408,7 +3406,7 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
     let deadline = crate::platform::now_ms() + timeout;
     let mut events = host.control_state().events.subscribe();
     loop {
-        let (run, proj) = {
+        let (run, proj, continuation_pending_fn_data) = {
             let store = host.control_state().store.read().await;
             let thread = find_thread(&store, &id)?;
             let proj = thread.projection();
@@ -3424,7 +3422,22 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                 ),
                 None => latest(&all).cloned(),
             };
-            (selected, proj)
+            let pending_continuations: std::collections::HashSet<String> = if until_delegated {
+                let settings = host.settings();
+                let now_iso = crate::auth_service::iso(crate::platform::now_ms());
+                all.iter()
+                    .filter_map(|r| r["id"].as_str())
+                    .filter(|rid| {
+                        crate::runtime_recovery::run_continuation_pending(
+                            thread, rid, &settings, &now_iso,
+                        )
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            (selected, proj, pending_continuations)
         };
         let Some(run) = run else {
             return Ok(json!({"threadId": id, "runId": null, "status": "idle", "timedOut": false}));
@@ -3445,7 +3458,16 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
             if run_id.is_some() && never_started {
                 (true, Some(run.clone()))
             } else {
-                let rr = delegated_work_result(&proj, &run, run_id.is_some());
+                let rr = delegated_work_result(&proj, &run, run_id.is_some()).filter(|rr| {
+                    let rr_id = rr["id"].as_str().unwrap_or_default();
+                    let all_runs = runs(&proj);
+                    !all_runs.iter().any(|candidate| {
+                        candidate["id"].as_str().is_some_and(|cid| {
+                            (cid == rr_id || run_ran_after(candidate, rr))
+                                && continuation_pending_fn_data.contains(cid)
+                        })
+                    })
+                });
                 (rr.is_some(), rr)
             }
         } else {
@@ -4766,5 +4788,63 @@ mod large_list_check {
         assert_eq!(listed["total"].as_u64(), Some(threads as u64));
         assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
         assert!(grew_mb < 200, "RSS grew {grew_mb} MB");
+    }
+
+    #[test]
+    fn delegated_work_result_ignores_unawaited_command_and_holds_on_awaited_or_subagent() {
+        let anchor = json!({
+            "id": "run:1",
+            "ordinal": 1,
+            "status": "completed",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:01.000Z",
+        });
+        let proj_unawaited = json!({
+            "runs": [anchor],
+            "messages": [],
+            "subagents": [],
+            "providerThreads": [{
+                "pendingBackgroundTasks": [
+                    {"taskId": "cmd-1", "kind": "command", "runId": "run:1"},
+                    {"taskId": "mon-1", "kind": "monitor", "runId": "run:1"},
+                ]
+            }]
+        });
+        let settled = delegated_work_result(&proj_unawaited, &anchor, true);
+        assert_eq!(
+            settled.as_ref().and_then(|r| r["id"].as_str()),
+            Some("run:1"),
+            "unawaited command/monitor tasks must not block delegated wait"
+        );
+
+        let proj_awaited = json!({
+            "runs": [anchor],
+            "messages": [],
+            "subagents": [],
+            "providerThreads": [{
+                "pendingBackgroundTasks": [
+                    {"taskId": "cmd-2", "kind": "command", "awaited": true, "runId": "run:1"},
+                ]
+            }]
+        });
+        assert!(
+            delegated_work_result(&proj_awaited, &anchor, true).is_none(),
+            "awaited command task must hold completion"
+        );
+
+        let proj_subagent = json!({
+            "runs": [anchor],
+            "messages": [],
+            "subagents": [],
+            "providerThreads": [{
+                "pendingBackgroundTasks": [
+                    {"taskId": "sub-1", "kind": "subagent", "runId": "run:1"},
+                ]
+            }]
+        });
+        assert!(
+            delegated_work_result(&proj_subagent, &anchor, true).is_none(),
+            "background subagent task must hold completion"
+        );
     }
 }

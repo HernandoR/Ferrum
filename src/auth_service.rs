@@ -444,6 +444,18 @@ impl AuthService {
                         records.links.remove(&link_key).unwrap()
                     }
                     None => {
+                        // Reject a replayed DPoP proof before spending an external SQLite pairing
+                        // code, whose UPDATE commits outside `Storage::update`.
+                        if let Some(checked) = proof {
+                            let proof_key = key(&format!("{}:{}", checked.thumbprint, checked.jti));
+                            if records
+                                .used_proofs
+                                .get(&proof_key)
+                                .is_some_and(|expires| *expires > at / 1000)
+                            {
+                                return Err("replay");
+                            }
+                        }
                         let grant =
                             self.consume_external_pairing(credential, requested.as_deref(), at)?;
                         // The TypeScript exchange grants the overlap of the requested scopes.

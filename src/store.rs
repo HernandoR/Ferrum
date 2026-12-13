@@ -1154,6 +1154,17 @@ impl Store {
                                 .or_insert_with(|| reason.to_owned());
                         }
                     }
+                    if patch["settleBackgroundTasks"] == true {
+                        let through: Option<std::collections::HashSet<Uuid>> = patch
+                            .get("throughRunIds")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(|v| v.as_str()?.parse::<Uuid>().ok())
+                                    .collect()
+                            });
+                        thread.provider.settle_background_work(at, through.as_ref());
+                    }
                     if let Some(value) = patch.get("snoozed_until") {
                         thread.snoozed_until = value.as_str().map(str::to_owned);
                     }

@@ -1593,21 +1593,26 @@ fn resolve_client_ip(
     if !peer.is_loopback() && !peer.is_unspecified() {
         return Some(peer);
     }
-    // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(last) = xff.split(',').next_back().map(str::trim) {
-            if let Some(ip) = parse_forwarded_for_ip(last) {
-                return Some(ip.to_canonical());
+    // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended,
+    // including across duplicate header lines (RFC 9110 §5.3).
+    for header in headers.get_all("x-forwarded-for").iter().rev() {
+        if let Ok(xff) = header.to_str() {
+            if let Some(last) = xff.split(',').next_back().map(str::trim) {
+                if let Some(ip) = parse_forwarded_for_ip(last) {
+                    return Some(ip.to_canonical());
+                }
             }
         }
     }
-    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-        for element in fwd.rsplit(',') {
-            for param in element.split(';') {
-                let trimmed = param.trim();
-                if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("for=") {
-                    if let Some(ip) = parse_forwarded_for_ip(&trimmed[4..]) {
-                        return Some(ip.to_canonical());
+    for header in headers.get_all("forwarded").iter().rev() {
+        if let Ok(fwd) = header.to_str() {
+            for element in fwd.rsplit(',') {
+                for param in element.split(';') {
+                    let trimmed = param.trim();
+                    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("for=") {
+                        if let Some(ip) = parse_forwarded_for_ip(&trimmed[4..]) {
+                            return Some(ip.to_canonical());
+                        }
                     }
                 }
             }
@@ -2661,5 +2666,10 @@ mod direct_route_tests {
             loopback,
             &headers(&[("cf-ray", "12345-SJC")])
         ));
+        // Duplicate X-Forwarded-For header lines must trust the last appended header.
+        let mut dup = HeaderMap::new();
+        dup.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        dup.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert!(!is_direct_route_request(loopback, &dup));
     }
 }

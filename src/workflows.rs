@@ -996,6 +996,56 @@ pub(crate) async fn tool(
                         let all = runs(&conn, status, true).map_err(unavailable)?;
                         return Ok(json!({"runs": all}));
                     }
+                    if !paged && status.is_none() {
+                        // Skipped top-level runs keep their own 500-row budget even when filtering
+                        // by tag or subject, matching `WorkflowEngine.ts:1601-1611`.
+                        let base_query = |skipped_clause: &str| {
+                            format!(
+                                "SELECT r.*,
+                                   COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = r.run_id), r.result_json) AS result_json
+                                 FROM workflow_runs AS r
+                                 WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.tags_json) WHERE value = ?1))
+                                   AND (?2 IS NULL OR subject_key = ?2 OR subject_url = ?2 OR run_id IN (
+                                       SELECT run_id FROM workflow_run_references
+                                       WHERE kind IN ('issue', 'pullRequest') AND (url = ?2 OR key = ?2)
+                                   ))
+                                   {skipped_clause}
+                                 ORDER BY started_at DESC, rowid DESC LIMIT 500"
+                            )
+                        };
+                        let normal = select(
+                            &conn,
+                            &base_query(
+                                "AND NOT (r.status = 'skipped' AND r.parent_run_id IS NULL)",
+                            ),
+                            params![tag_arg, subject_arg],
+                        )
+                        .map_err(unavailable)?;
+                        let skipped = select(
+                            &conn,
+                            &base_query("AND (r.status = 'skipped' AND r.parent_run_id IS NULL)"),
+                            params![tag_arg, subject_arg],
+                        )
+                        .map_err(unavailable)?;
+                        let mut seen = std::collections::HashSet::new();
+                        let mut combined: Vec<Value> = normal
+                            .iter()
+                            .chain(skipped.iter())
+                            .filter(|row| {
+                                row["run_id"]
+                                    .as_str()
+                                    .is_some_and(|id| seen.insert(id.to_owned()))
+                            })
+                            .map(to_run)
+                            .collect();
+                        combined.sort_by(|a, b| {
+                            b["startedAt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .cmp(a["startedAt"].as_str().unwrap_or(""))
+                        });
+                        return Ok(json!({"runs": combined}));
+                    }
                     let limit = limit_arg.unwrap_or(500).clamp(1, 500);
                     let fetch_limit = if paged { limit + 1 } else { limit };
                     let skipped_clause = if status.is_none() && paged {

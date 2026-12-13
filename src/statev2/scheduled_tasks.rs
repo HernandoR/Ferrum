@@ -219,6 +219,35 @@ impl Database {
         Ok(changed != 0)
     }
 
+    /// Advances `next_run_at` and records a skip note for a gated task whose
+    /// previous occurrence is still queued, without altering `last_run_status`
+    /// or `last_run_at` and guarded by `expected_updated_at`.
+    pub fn skip_queued_gate(
+        &mut self,
+        id: &str,
+        expected_updated_at: &str,
+        expected_next_run_at: &str,
+        updated_at: &str,
+        next_run_at: Option<&str>,
+        error: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET updated_at=?4,next_run_at=?5,last_run_error=?6
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?2
+               AND next_run_at=?3 AND last_run_status <> 'running'",
+            params![
+                id,
+                expected_updated_at,
+                expected_next_run_at,
+                updated_at,
+                next_run_at,
+                error
+            ],
+        )?;
+        Ok(changed != 0)
+    }
+
     /// Claims an explicit manual run, even when the task is disabled. Webhook
     /// tasks are rejected by their callers before reaching this method.
     pub fn claim_manual(&mut self, id: &str, now: &str) -> anyhow::Result<Option<Value>> {
