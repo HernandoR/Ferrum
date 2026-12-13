@@ -47,7 +47,7 @@ pub(crate) fn models(config: &Value, built_in: Option<Vec<Value>>) -> Vec<Value>
 
 /// The configured binary, as given (the reference does not expand `~` for
 /// Grok), or `grok`.
-fn binary(config: &Value) -> String {
+pub(super) fn binary(config: &Value) -> String {
     config["binaryPath"]
         .as_str()
         .map(str::trim)
@@ -620,7 +620,7 @@ async fn read_account(env: &ProcessEnv) -> (Option<String>, Value) {
 /// The reference's Grok `UPDATE` resolver: mise, a Nix store or a Homebrew
 /// cask stay with their manager, anything else updates with `grok update`
 /// (in its own `$GROK_HOME` for a script install).
-async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
+pub(super) async fn maintenance(binary: &str, env: &ProcessEnv) -> maintenance::Capabilities {
     maintenance::with_configured_npm(
         resolve_maintenance(binary, env).await,
         &super::base_env(&[]),

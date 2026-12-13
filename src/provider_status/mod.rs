@@ -179,8 +179,6 @@ pub(crate) struct ProviderStatus {
     checked: Mutex<HashMap<String, (Value, Value)>>,
     changes: tokio::sync::broadcast::Sender<()>,
     disabled: std::sync::atomic::AtomicBool,
-    /// How each instance's CLI was installed, as its last check found it.
-    maintenance: Mutex<HashMap<String, (Value, maintenance::Capabilities)>>,
     updates: update::Updates,
 }
 
@@ -214,7 +212,6 @@ impl ProviderStatus {
             // Off until the server binary turns them on, so a test that
             // builds a server never runs the host's real provider CLIs.
             disabled: std::sync::atomic::AtomicBool::new(true),
-            maintenance: Mutex::default(),
             updates: Default::default(),
         }
     }
@@ -255,9 +252,7 @@ impl ProviderStatus {
         self.updates.apply(instance_id, row)
     }
 
-    /// `resolveMaintenance({fresh: true})`: how the instance's CLI is
-    /// installed now. OpenCode's depends on its probed generation, so it is
-    /// what the instance's last check found.
+    /// Resolve the current executable and its installer again after waiting.
     async fn resolve_maintenance(&self, instance: &Instance) -> Option<maintenance::Capabilities> {
         let env = base_env(&instance.environment);
         Some(match instance.driver.as_str() {
@@ -269,11 +264,9 @@ impl ProviderStatus {
                 let env = muse::environment(&base_env(&[]), &instance.environment);
                 muse::maintenance(&cli_binary(&instance.config, "muse"), &env).await
             }
-            _ => {
-                let cached = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-                let (fingerprint, caps) = cached.get(&instance.id)?;
-                return (*fingerprint == instance.fingerprint).then(|| caps.clone());
-            }
+            "grok" => grok::maintenance(&grok::binary(&instance.config), &env).await,
+            "opencode" => opencode::local_maintenance(&instance.config, &env).await?,
+            _ => return None,
         })
     }
 
@@ -607,16 +600,6 @@ async fn check_instance(
             (None, "claudeAgent") => Some(claude_maintenance(&instance.config, &env).await),
             (None, _) => None,
         };
-        if let Some(capabilities) = &capabilities {
-            service
-                .maintenance
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    instance.id.clone(),
-                    (instance.fingerprint.clone(), capabilities.clone()),
-                );
-        }
         row = with_version_advisory(
             row,
             capabilities.as_ref(),

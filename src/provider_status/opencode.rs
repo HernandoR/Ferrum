@@ -1326,6 +1326,25 @@ impl Owners {
         }
     }
 
+    /// Retire only idle processes. A live session still owns its server.
+    pub(super) async fn retire_idle(&self, instance: &str) {
+        self.probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(instance);
+        let mut servers = self.servers.lock().await;
+        for key in [format!("{instance}\0v1"), format!("{instance}\0v2")] {
+            if servers.get(&key).is_some_and(|s| s.borrowers == 0) {
+                if let Some(mut server) = servers.remove(&key) {
+                    if let Some(idle) = server.idle.take() {
+                        idle.abort();
+                    }
+                    let _ = server.child.start_kill();
+                }
+            }
+        }
+    }
+
     /// Stop every managed server now.
     #[cfg(test)]
     pub(crate) async fn stop_all(&self) {
@@ -1814,6 +1833,18 @@ fn is_native_command_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/").to_lowercase();
     normalized.ends_with("/.opencode/bin/opencode")
         || normalized.ends_with("/.opencode/bin/opencode.exe")
+}
+
+pub(super) async fn local_maintenance(
+    config: &Value,
+    env: &ProcessEnv,
+) -> Option<maintenance::Capabilities> {
+    let settings = Settings::of(config);
+    if settings.external() && !is_local_server_url(&settings.server_url) {
+        return None;
+    }
+    let probe = probe_binary(&settings.binary, &probe_env(env)).await.ok()?;
+    Some(maintenance_for(Some(probe.generation), &settings.binary, env).await)
 }
 
 /// `openCodeUpdateFor(generation)`.

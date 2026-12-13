@@ -7,16 +7,11 @@
 //! carries and config subscribers receive with `providerStatuses`. After
 //! the command the driver's instances are checked again, and the new
 //! version decides between `succeeded` and `unchanged`.
-//!
-//! Not ported: the reference's installation gate, which waits for the
-//! instance's running turns before an update; the provider's own
-//! post-update hook (OpenCode restarts its managed server); and the model
-//! manifest refetch, since this server uses the bundled manifest.
 use super::maintenance::{self, Capabilities, Update};
 use crate::server::AppState;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -46,7 +41,7 @@ pub(crate) struct Updates {
     /// Each instance's `updateState`, with the version it was asked for.
     states: Mutex<HashMap<String, (Value, Option<String>)>>,
     /// Instances with an update queued or running (`targetKey`).
-    running: Mutex<HashSet<String>>,
+    running: Mutex<HashMap<String, String>>,
     /// One lock per installation (`lockKey`).
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -101,11 +96,20 @@ impl Updates {
         }
     }
 
-    fn acquire_target(&self, instance_id: &str) -> bool {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(instance_id.to_owned())
+    fn acquire_target(&self, instance_id: &str, driver: &str, update: &Update) -> bool {
+        // An alias for the same package should not queue a second installation.
+        // Distinct packages can still share a package-manager lock.
+        let target = std::iter::once(driver)
+            .chain([update.lock_key.as_str(), update.executable.as_str()])
+            .chain(update.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\0");
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains_key(instance_id) || running.values().any(|key| *key == target) {
+            return false;
+        }
+        running.insert(instance_id.to_owned(), target);
+        true
     }
 
     fn release_target(&self, instance_id: &str) {
@@ -128,6 +132,10 @@ impl Updates {
 /// What the runner needs from the provider registry.
 pub(super) trait Host: Send + Sync + 'static {
     fn updates(&self) -> &Updates;
+    fn installation_gate(&self, driver: &str) -> Arc<tokio::sync::RwLock<()>>;
+    fn manifest(&self) -> Arc<Value> {
+        crate::model_manifest::BUNDLED.clone()
+    }
     /// Tell config subscribers the provider rows changed.
     fn changed(&self);
     /// The instance's maintenance capabilities as its CLI is installed now;
@@ -191,7 +199,10 @@ pub(super) async fn run<H: Host>(host: Arc<H>, params: &Value) -> Result<Value, 
     else {
         return Err(update_error(&provider, UNSUPPORTED));
     };
-    if !host.updates().acquire_target(&instance_id) {
+    if !host
+        .updates()
+        .acquire_target(&instance_id, &provider, &update)
+    {
         return Err(update_error(&provider, ALREADY_RUNNING));
     }
     let job = Run {
@@ -280,7 +291,17 @@ impl<H: Host> Run<H> {
         ));
         let lock = self.host.updates().lock_for(&update.lock_key);
         let _local = lock.lock().await;
-        let _machine = MachineLock::acquire(&update.lock_key).await;
+        let Some(_machine) = MachineLock::acquire(&update.lock_key).await else {
+            return self
+                .finish(update_state(
+                    "failed",
+                    None,
+                    Some(&super::now_iso()),
+                    Some("Could not lock the provider installation. Refresh and try again."),
+                    None,
+                ))
+                .await;
+        };
         self.update(&update).await
     }
 
@@ -303,11 +324,7 @@ impl<H: Host> Run<H> {
             .host
             .capabilities(&self.instance_id, &self.provider)
             .await
-            .filter(|caps| {
-                caps.update
-                    .as_ref()
-                    .is_some_and(|u| u.lock_key == update.lock_key)
-            });
+            .filter(|caps| caps.update.as_ref().is_some_and(|u| u == update));
         let Some(fresh) = fresh else {
             return self
                 .finish(failed(
@@ -326,7 +343,7 @@ impl<H: Host> Run<H> {
             }
         };
         let advisory = super::resolve_compatibility(
-            &crate::model_manifest::BUNDLED["compatibility"],
+            &self.host.manifest()["compatibility"],
             &self.provider,
             candidate.as_deref(),
         );
@@ -393,8 +410,24 @@ impl<H: Host> Run<H> {
             }
         }
 
+        self.running(&started_at, "Waiting for active turns to finish");
+        let gate = self.host.installation_gate(&self.provider);
+        let exclusive = gate.write().await;
+        let current = self
+            .host
+            .capabilities(&self.instance_id, &self.provider)
+            .await;
+        if current.as_ref().and_then(|caps| caps.update.as_ref()) != Some(update) {
+            return self
+                .finish(failed(
+                    "Provider installation changed. Refresh and try again.",
+                    None,
+                ))
+                .await;
+        }
         self.running(&started_at, &format!("Running {}", describe(&command)));
         let result = run_command(&command, |line| self.running(&started_at, &line)).await;
+        drop(exclusive);
         let finished_at = super::now_iso();
         let result = match result {
             Ok(result) => result,
@@ -711,8 +744,8 @@ fn failure_message(result: &CommandResult) -> String {
 
 /// The reference's `proper-lockfile` lease on
 /// `<tmp>/t3code-provider-updates/<sha256(lockKey)[..32]>`: a `.lock`
-/// directory whose mtime is refreshed while it is held, and taken over once
-/// it is stale. Without a usable lock directory the update runs anyway.
+/// directory whose mtime is refreshed while it is held. Refuse installation
+/// when exclusivity cannot be established.
 struct MachineLock {
     path: PathBuf,
     refresh: tokio::task::JoinHandle<()>,
@@ -730,40 +763,69 @@ impl MachineLock {
     async fn acquire(lock_key: &str) -> Option<Self> {
         let path = Self::path(lock_key);
         if let Some(parent) = path.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                tracing::warn!(lock_key, %error, "could not lock provider update across servers");
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(error) = builder.recursive(true).create(parent) {
+                tracing::warn!(%error, "could not lock provider update across servers");
                 return None;
+            }
+            let meta = parent.symlink_metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Never follow another user's lock paths in a shared temp directory.
+                if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+                    return None;
+                }
             }
         }
         loop {
             match std::fs::create_dir(&path) {
                 Ok(()) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > MACHINE_LOCK_STALE);
-                    if stale {
-                        let _ = std::fs::remove_dir(&path);
-                        continue;
+                    let meta = match path.symlink_metadata() {
+                        Ok(meta) if meta.is_dir() => meta,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        _ => return None,
+                    };
+                    if meta.modified().ok()?.elapsed().ok()? > MACHINE_LOCK_STALE {
+                        // Another owner may have replaced a stale directory since stat.
+                        // Never unlink a lock we did not create.
+                        return None;
                     }
                     tokio::time::sleep(MACHINE_LOCK_RETRY).await;
                 }
                 Err(error) => {
-                    tracing::warn!(lock_key, %error, "could not lock provider update across servers");
+                    tracing::warn!(%error, "could not lock provider update across servers");
                     return None;
                 }
             }
         }
-        let touched = path.clone();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x02000000).access_mode(0x100); // BACKUP_SEMANTICS, WRITE_ATTRIBUTES
+        }
+        let Ok(directory) = options.open(&path) else {
+            let _ = std::fs::remove_dir(&path);
+            return None;
+        };
         let refresh = tokio::spawn(async move {
             let mut interval = tokio::time::interval(MACHINE_LOCK_REFRESH);
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if let Ok(directory) = std::fs::File::open(&touched) {
-                    let _ = directory.set_modified(std::time::SystemTime::now());
+                if let Err(error) = directory.set_modified(std::time::SystemTime::now()) {
+                    tracing::warn!(%error, "could not refresh provider installation lock");
                 }
             }
         });
@@ -801,6 +863,14 @@ impl AppHost {
 }
 
 impl Host for AppHost {
+    fn installation_gate(&self, driver: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.0.local.installation_gate(driver)
+    }
+
+    fn manifest(&self) -> Arc<Value> {
+        self.0.model_manifest.current()
+    }
+
     fn updates(&self) -> &Updates {
         &self.0.provider_status.updates
     }
@@ -810,7 +880,12 @@ impl Host for AppHost {
     }
 
     async fn capabilities(&self, instance_id: &str, driver: &str) -> Option<Capabilities> {
-        let instance = self.instance(instance_id).filter(|i| i.driver == driver)?;
+        if self.0.settings.policy.provider_denial(driver).is_some() {
+            return None;
+        }
+        let instance = self
+            .instance(instance_id)
+            .filter(|i| i.enabled && i.driver == driver)?;
         self.0.provider_status.resolve_maintenance(&instance).await
     }
 
@@ -829,12 +904,20 @@ impl Host for AppHost {
     }
 
     async fn refresh_after_update(&self, driver: &str, instance_id: &str) -> Option<Value> {
+        let _ = self.0.model_manifest.force_refresh().await;
         let settings = self.0.settings.internal().ok()?;
         let instances: Vec<_> = super::instances(&self.0, &settings)
             .into_iter()
             .filter(|i| i.driver == driver && (i.enabled || i.id == instance_id))
             .collect();
         for instance in &instances {
+            if driver == "opencode" && instance.id == instance_id {
+                self.0
+                    .provider_status
+                    .opencode()
+                    .retire_idle(instance_id)
+                    .await;
+            }
             if let Some(caps) = self.0.provider_status.resolve_maintenance(instance).await {
                 maintenance::invalidate_latest(&caps);
             }
@@ -854,7 +937,7 @@ impl Host for AppHost {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -862,6 +945,7 @@ mod tests {
     /// A registry with one `pi` instance per entry of `caps`, whose version
     /// after an update is what its update script wrote to `version`.
     struct FakeHost {
+        gate: Arc<tokio::sync::RwLock<()>>,
         updates: Updates,
         caps: HashMap<String, Capabilities>,
         version: PathBuf,
@@ -893,6 +977,10 @@ mod tests {
     }
 
     impl Host for FakeHost {
+        fn installation_gate(&self, _: &str) -> Arc<tokio::sync::RwLock<()>> {
+            self.gate.clone()
+        }
+
         fn updates(&self) -> &Updates {
             &self.updates
         }
@@ -968,6 +1056,7 @@ mod tests {
 
         fn host(&self, caps: Vec<(&str, Capabilities)>) -> Arc<FakeHost> {
             Arc::new(FakeHost {
+                gate: Default::default(),
                 updates: Updates::default(),
                 caps: caps
                     .into_iter()
@@ -1004,7 +1093,7 @@ mod tests {
         assert_eq!(state["message"], "Provider updated.");
         assert_eq!(state["output"], "added 1 package");
         assert!(state["startedAt"].is_string() && state["finishedAt"].is_string());
-        assert!(!host.updates.running.lock().unwrap().contains("pi"));
+        assert!(!host.updates.running.lock().unwrap().contains_key("pi"));
     }
 
     #[tokio::test]
@@ -1101,6 +1190,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_machine_lock_fails_without_running_the_installer() {
+        let f = Fixture::new();
+        let script = f.script("update", "echo 2.0.0 > \"$VERSION_FILE\"");
+        let caps = f.caps(&script, "blocked");
+        let path = MachineLock::path(&caps.update.as_ref().unwrap().lock_key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(f.dir.path(), &path).unwrap();
+        let host = f.host(vec![("pi", caps)]);
+        let result = run(host, &json!({"provider":"pi"})).await.unwrap();
+        assert_eq!(state_of(&result, "pi")["status"], "failed");
+        assert!(!f.version().exists());
+        assert!(path.is_symlink());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn installation_waits_for_a_running_turn() {
+        let fixture = Fixture::new();
+        let script = fixture.script("update", "echo 2.0.0 > \"$VERSION_FILE\"");
+        let host = fixture.host(vec![("pi", fixture.caps(&script, "pi"))]);
+        let turn = host.gate.read().await;
+        let params = json!({"provider":"pi"});
+        let update = run(host.clone(), &params);
+        tokio::pin!(update);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut update)
+                .await
+                .is_err()
+        );
+        assert!(!fixture.version().exists());
+        drop(turn);
+        let reply = update.await.unwrap();
+        assert_eq!(state_of(&reply, "pi")["status"], "succeeded");
+    }
+
+    #[tokio::test]
     async fn updates_of_one_installation_run_one_at_a_time() {
         let fixture = Fixture::new();
         let log = fixture.dir.path().join("log");
@@ -1118,14 +1243,24 @@ mod tests {
             caps.update.as_mut().unwrap().args = vec![id.to_owned()];
             caps
         };
-        let host = fixture.host(vec![("a", caps("a")), ("b", caps("b"))]);
+        let host = fixture.host(vec![
+            ("a", caps("a")),
+            ("alias", caps("a")),
+            ("b", caps("b")),
+        ]);
         let first = tokio::spawn({
             let host = host.clone();
             async move { run(host, &json!({"provider": "pi", "instanceId": "a"})).await }
         });
-        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("start a")) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("start a")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first installer never started");
+        let alias = run(host.clone(), &json!({"provider":"pi","instanceId":"alias"})).await;
+        assert_eq!(alias.unwrap_err()["reason"], ALREADY_RUNNING);
         let second = tokio::spawn({
             let host = host.clone();
             async move { run(host, &json!({"provider": "pi", "instanceId": "b"})).await }
@@ -1135,7 +1270,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let providers = host.providers().await;
         assert_eq!(providers[0]["updateState"]["status"], "running");
-        assert_eq!(providers[1]["updateState"]["status"], "queued");
+        assert_eq!(providers[2]["updateState"]["status"], "queued");
         std::fs::write(&release, "").unwrap();
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();

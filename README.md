@@ -163,7 +163,7 @@ Based on `main` and the parity test suites:
 
 #### AI providers
 - **Cursor turns:** Cursor gets status checks, but cannot run agent turns yet.
-- **Provider updates:** A one-click update does not wait for the instance's running turns to finish before it replaces the CLI, and does not restart OpenCode's managed server after its CLI updates.
+- **Provider updates:** A one-click update waits for local turns of the same driver. OpenCode servers with live session leases keep running until those sessions release them.
 - **Grok extras:** `ask_user_question`, plan-mode exit, background tasks/monitors, subagents, `$skill` mentions, context usage, session titles, and mid-turn restart parity are not ported yet.
 - **ACP Registry extras:** Per-agent adapter quirks (Copilot/Command Code MCP over HTTP, Devin client terminals, Claude ACP subagents/work state, Kimi prompt-outcome watch, GLM per-turn usage, Mistral Vibe extensions, Hermes post-settle continuation, Droid/omp/OpenCode elicitation forms), ACP protocol v2, URL sign-in, plan-mode session modes, custom models, pre-turn status probes, and remote-workspace installation are not ported yet.
 - **Pi extras:** Extension dialogs (select/input/editor) are cancelled rather than asked; notices, extension errors, provider retries, `/compact`, service tier, `$skill` chips, subagents, steering status, rollback, workspace handoff, and non-image attachment path text are not ported yet.

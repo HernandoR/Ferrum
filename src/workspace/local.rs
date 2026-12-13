@@ -59,6 +59,13 @@ impl LocalWorkspace {
 }
 
 impl LocalWorkspace {
+    pub(crate) fn installation_gate(
+        &self,
+        driver: &str,
+    ) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.providers.installation_gate(driver)
+    }
+
     /// Run OpenCode turns on the managed servers the status checks keep.
     pub(crate) fn share_opencode_servers(&self, owners: crate::provider_status::opencode::Owners) {
         self.providers.share_opencode_servers(owners);
