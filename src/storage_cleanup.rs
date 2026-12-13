@@ -4,7 +4,6 @@ mod files;
 mod worktrees;
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -13,10 +12,6 @@ pub(crate) struct Reports {
     inner: Mutex<State>,
     /// Held for an entire sweep. Shutdown closes the executor before releasing home ownership.
     closed: Arc<tokio::sync::Mutex<bool>>,
-    /// Held for an entire database maintenance pass, apart from sweeps: a paced pass is long.
-    database_closed: Arc<tokio::sync::Mutex<bool>>,
-    /// Set when shutdown starts, so a database maintenance pass stops at its next step.
-    stopping: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -43,7 +38,6 @@ pub(crate) async fn automatic_runs(state: Arc<crate::AppState>) {
     let hour = std::time::Duration::from_secs(60 * 60);
     loop {
         run_automatic(&state).await;
-        maintain_database(&state).await;
         let timer = tokio::time::sleep(hour);
         tokio::pin!(timer);
         loop {
@@ -61,53 +55,6 @@ async fn run_automatic(state: &Arc<crate::AppState>) {
     if run(state.clone(), "automatic").await.is_err() {
         tracing::warn!("automatic storage cleanup failed");
     }
-}
-
-/// Prunes old events from `statev2.sqlite` and gives the freed pages back, on its own
-/// connection, at a tenth of the time, so the server's writer waits for one short step at most.
-async fn maintain_database(state: &Arc<crate::AppState>) {
-    if let Err(error) = maintain_database_now(state, true).await {
-        tracing::warn!(%error, "orchestration history compaction failed");
-    }
-}
-
-/// One maintenance pass ([`crate::statev2::maintenance::run_pass`]), paced in the background
-/// or not (Settings' Reclaim waits for it).
-pub(crate) async fn maintain_database_now(
-    state: &Arc<crate::AppState>,
-    paced: bool,
-) -> anyhow::Result<crate::statev2::maintenance::Pass> {
-    use crate::statev2::maintenance;
-    let guard = state
-        .storage_cleanup
-        .database_closed
-        .clone()
-        .lock_owned()
-        .await;
-    if *guard {
-        anyhow::bail!("storage cleanup is shutting down");
-    }
-    let stop = state.storage_cleanup.stopping.clone();
-    let dir = state.paths.state_dir.clone();
-    let pass = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        let mut pacer = if paced {
-            maintenance::Pacer::background(stop)
-        } else {
-            maintenance::Pacer::unpaced()
-        };
-        maintenance::run_pass(&dir, &mut pacer)
-    })
-    .await??;
-    if pass.pruned.deleted_event_count > 0 || pass.reclaimed_pages > 0 {
-        tracing::info!(
-            deleted_events = pass.pruned.deleted_event_count,
-            pruned_through = pass.pruned.pruned_through,
-            reclaimed_pages = pass.reclaimed_pages,
-            "compacted orchestration history"
-        );
-    }
-    Ok(pass)
 }
 
 pub(crate) async fn run(
@@ -179,9 +126,7 @@ fn report(trigger: &str, started: i64, mut entries: Vec<Value>) -> Value {
 
 impl Reports {
     pub(crate) async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
         *self.closed.lock().await = true;
-        *self.database_closed.lock().await = true;
     }
 
     /// Queue the current value (null until a run completes) and register for

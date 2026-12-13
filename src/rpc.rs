@@ -867,47 +867,6 @@ async fn run_call(
     }
 }
 
-/// Settings' Reclaim. A database with incremental auto_vacuum is pruned and its free pages
-/// given back now. One without it needs a `VACUUM`, which holds the database for as long as it
-/// rewrites it, so it is asked for and runs at the next start, before serving
-/// (`statev2::maintenance::convert_requested`), as the reference runs it at its restart.
-async fn reclaim_database_space(state: &Arc<AppState>) -> Reply {
-    use crate::statev2::maintenance;
-    let fail = |reason: &str| {
-        Reply::Failure(
-            json!({"_tag":"Fail","error":{"_tag":"DatabaseReclaimError","reason":reason}}),
-        )
-    };
-    let dir = state.paths.state_dir.clone();
-    let database = dir.join(crate::statev2::FILE_NAME);
-    let storage = tokio::task::spawn_blocking(move || match maintenance::open(&dir) {
-        Ok(Some(conn)) => maintenance::storage(&conn).ok(),
-        _ => None,
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(storage) = storage else {
-        return fail("Could not read the database. Check that this user can open it.");
-    };
-    match storage.auto_vacuum {
-        2 => match crate::storage_cleanup::maintain_database_now(state, false).await {
-            Ok(_) => Reply::Success(Value::Null),
-            Err(error) => {
-                tracing::warn!(%error, "database space reclamation failed");
-                fail("Could not reclaim the space. Try again.")
-            }
-        },
-        0 => match maintenance::request_conversion(&database) {
-            Ok(()) => fail(
-                "Restart T3 Code to finish: at its next start the server reclaims the space and makes this database shrink on its own.",
-            ),
-            Err(_) => fail("Could not prepare the repair. Try again."),
-        },
-        _ => fail("This database already shrinks on its own. Nothing to reclaim."),
-    }
-}
-
 async fn dispatch(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
     // As an MCP call: no request keeps more than a bounded number of threads
     // it read whole (`projection_eviction::bounded_reads`).
@@ -2425,30 +2384,49 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             Err(reply) => reply,
         };
     }
-    if method == "server.getDatabaseStorage" {
-        use crate::statev2::maintenance;
+    if matches!(
+        method,
+        "server.getDatabaseStorage" | "server.reclaimDatabaseSpace"
+    ) {
+        // Like a manually launched reference server, Ferrum has no restart supervisor.
+        // Never suggest running doctor against a different home (e.g. a development DB).
+        let base = &state.paths.base_dir;
+        let targets_database = state.paths.state_dir == base.join("userdata");
+        let command = format!(
+            "t3 doctor --base-dir '{}'",
+            base.to_string_lossy().replace('\'', "'\\''")
+        );
+        if method == "server.reclaimDatabaseSpace" {
+            let reason = if targets_database {
+                format!("Stop T3 Code on this machine, then run: {command}")
+            } else {
+                "This database cannot be repaired from Settings.".to_owned()
+            };
+            return Reply::Failure(
+                json!({"_tag":"Fail","error":{"_tag":"DatabaseReclaimError","reason":reason}}),
+            );
+        }
+        if !targets_database {
+            return Reply::Chunk(json!([null]));
+        }
         let dir = state.paths.state_dir.clone();
-        let database = dir.join(crate::statev2::FILE_NAME);
-        let storage = tokio::task::spawn_blocking(move || match maintenance::open(&dir) {
-            Ok(Some(conn)) => maintenance::storage(&conn).ok(),
-            _ => None,
+        let status = tokio::task::spawn_blocking(move || {
+            use crate::statev2::maintenance;
+            let conn = maintenance::open(&dir).ok()??;
+            let storage = maintenance::storage(&conn).ok()?;
+            let mut status = json!({"databaseBytes":storage.database_bytes,
+                "reclaimableBytes":storage.reclaimable_bytes,
+                "incrementalVacuumEnabled":storage.incremental(),
+                "compactCommand":command,"canReclaim":false});
+            if let Ok(reason) = std::fs::read_to_string(dir.join("reclaim-failed")) {
+                status["reclaimFailure"] = json!(reason);
+            }
+            Some(status)
         })
         .await
         .ok()
-        .flatten()
-        .unwrap_or_default();
-        let mut status = json!({"databaseBytes":storage.database_bytes,
-            "reclaimableBytes":storage.reclaimable_bytes,
-            "incrementalVacuumEnabled":storage.incremental(),
-            "compactCommand":format!("t3 doctor --base-dir {}",state.paths.base_dir.display()),
-            "canReclaim":true});
-        if let Some(failure) = maintenance::conversion_failure(&database) {
-            status["reclaimFailure"] = json!(failure);
-        }
+        .flatten();
         return Reply::Chunk(json!([status]));
-    }
-    if method == "server.reclaimDatabaseSpace" {
-        return reclaim_database_space(state).await;
     }
     if method == "peerLinks.list" {
         return match state.peer_links.list().await {

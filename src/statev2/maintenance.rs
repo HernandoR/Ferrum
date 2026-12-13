@@ -7,17 +7,14 @@
 //!   share one database.
 //! - [`reclaim_free_pages`] gives the pages a prune freed back to the file system, in small
 //!   steps, when the database has incremental `auto_vacuum`.
-//! - [`convert_requested`] switches a database without it to incremental `auto_vacuum`, at
-//!   start-up, when Settings asked for it (`reclaim-requested`, the reference's protocol).
 //!
 //! Each step is a short transaction of its own on a connection of its own, so the server's
 //! writer waits for one step at most, never for a whole pass.
 use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// The sequence through which events may be missing. A client that resumes from an older
 /// sequence takes a snapshot instead of a replay (`Writer::shell_replay` reads it).
@@ -34,10 +31,7 @@ const REFERENCE_SCAN_WINDOW: i64 = 1000;
 const VACUUM_PAGES_PER_STEP: i64 = 64;
 /// `ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION`, which the reference writes with its marks.
 const PROJECTION_SCHEMA_VERSION: i64 = 2;
-/// Written beside the database to ask for a conversion at the next start (Settings' Reclaim).
-pub const RECLAIM_REQUESTED: &str = "reclaim-requested";
-/// Why the last requested conversion failed, for Settings.
-pub const RECLAIM_FAILED: &str = "reclaim-failed";
+const RECLAIM_PAGES_PER_PASS: i64 = 1024;
 
 /// Rests between steps so background maintenance takes about a tenth of the
 /// time, as the reference's `betweenPages` does, and stops when asked.
@@ -45,32 +39,30 @@ pub struct Pacer {
     slice_started: Instant,
     /// The rest after a slice, as a multiple of the slice's work.
     rest_factor: u32,
-    stop: Option<Arc<AtomicBool>>,
+    stop: CancellationToken,
 }
 
 impl Pacer {
     /// Work slices of 25 ms or more are followed by nine times as much rest.
-    pub fn background(stop: Arc<AtomicBool>) -> Self {
+    pub fn background(stop: CancellationToken) -> Self {
         Self {
             slice_started: Instant::now(),
             rest_factor: 9,
-            stop: Some(stop),
+            stop,
         }
     }
 
-    /// No rest, no stop: start-up, before serving, and tests.
+    #[cfg(test)]
     pub fn unpaced() -> Self {
         Self {
             slice_started: Instant::now(),
             rest_factor: 0,
-            stop: None,
+            stop: CancellationToken::new(),
         }
     }
 
     fn stopped(&self) -> bool {
-        self.stop
-            .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        self.stop.is_cancelled()
     }
 
     /// Rests if the current slice is long enough. False when the pass must stop.
@@ -204,7 +196,7 @@ pub fn prune_event_store(
         }
         pruned.deleted_event_count = prune_events(conn, through, head, pacer)?;
     }
-    if mark.is_none() || due {
+    if !pacer.stopped() && (mark.is_none() || due) {
         write_metadata(conn, EVENT_LOG_PRUNE_MARK, head, &at)?;
     }
     Ok(pruned)
@@ -227,7 +219,7 @@ fn prompt_references(
     )?;
     let mut cursor = after;
     while cursor < through {
-        let window_end = (cursor + REFERENCE_SCAN_WINDOW).min(through);
+        let window_end = cursor.saturating_add(REFERENCE_SCAN_WINDOW).min(through);
         for sequence in statement.query_map([cursor, window_end], |row| row.get::<_, i64>(0))? {
             referenced.insert(sequence?);
         }
@@ -388,13 +380,15 @@ pub fn reclaim_free_pages(conn: &Connection, pacer: &mut Pacer) -> rusqlite::Res
         return Ok(0);
     }
     let before = pragma(conn, "page_count")?;
-    loop {
+    let mut remaining = RECLAIM_PAGES_PER_PASS;
+    while remaining > 0 && !pacer.stopped() {
         let free = pragma(conn, "freelist_count")?;
         if free == 0 {
             break;
         }
         // SQLite frees one page per step of this statement: step it to the end.
-        let pages = free.min(VACUUM_PAGES_PER_STEP);
+        let pages = free.min(VACUUM_PAGES_PER_STEP).min(remaining);
+        remaining -= pages;
         let mut statement = conn.prepare_cached(&format!("PRAGMA incremental_vacuum({pages})"))?;
         let mut rows = statement.query([])?;
         while rows.next()?.is_some() {}
@@ -405,84 +399,34 @@ pub fn reclaim_free_pages(conn: &Connection, pacer: &mut Pacer) -> rusqlite::Res
     Ok((before - pragma(conn, "page_count")?).max(0) as u64)
 }
 
-/// What a background pass did ([`run_pass`]).
-#[derive(Debug, Default)]
-pub struct Pass {
-    pub pruned: Pruned,
-    pub reclaimed_pages: u64,
-}
-
-/// One background pass: prune, then give the freed pages back.
-pub fn run_pass(state_dir: &Path, pacer: &mut Pacer) -> rusqlite::Result<Pass> {
-    let Some(mut conn) = open(state_dir)? else {
-        return Ok(Pass::default());
-    };
-    let pruned = prune_event_store(&mut conn, time::OffsetDateTime::now_utc(), pacer)?;
-    let reclaimed_pages = reclaim_free_pages(&conn, pacer)?;
-    Ok(Pass {
-        pruned,
-        reclaimed_pages,
-    })
-}
-
-fn reclaim_file(database: &Path, name: &str) -> PathBuf {
-    database.with_file_name(name)
-}
-
-/// Asks for [`convert_requested`] at the next start, as the reference's Settings do.
-pub fn request_conversion(database: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(reclaim_file(database, RECLAIM_FAILED));
-    let requested_at = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
-    std::fs::write(
-        reclaim_file(database, RECLAIM_REQUESTED),
-        requested_at.to_string(),
-    )
-}
-
-/// Why the last requested conversion failed, if it did.
-pub fn conversion_failure(database: &Path) -> Option<String> {
-    std::fs::read_to_string(reclaim_file(database, RECLAIM_FAILED)).ok()
-}
-
-/// At start-up, before serving: when Settings asked for it ([`request_conversion`]), prunes,
-/// then switches a database without incremental `auto_vacuum` to it with one `VACUUM`, as the
-/// reference's `DatabaseMaintenance.compact` does. One attempt per request; a failure is kept
-/// in `reclaim-failed` for Settings, and start-up goes on with the database as it was.
-pub fn convert_requested(conn: &mut Connection, database: &Path) {
-    let request = reclaim_file(database, RECLAIM_REQUESTED);
-    if !request.exists() {
-        return;
-    }
-    let _ = std::fs::remove_file(&request);
-    let result = (|| -> rusqlite::Result<(Pruned, u64, u64)> {
-        let pruned =
-            prune_event_store(conn, time::OffsetDateTime::now_utc(), &mut Pacer::unpaced())?;
-        let before = storage(conn)?.database_bytes;
-        if pragma(conn, "auto_vacuum")? != 2 {
-            // Only a VACUUM changes the mode of an existing database.
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
-        } else {
-            reclaim_free_pages(conn, &mut Pacer::unpaced())?;
+/// One owner for maintenance. Shutdown waits for the current blocking step before
+/// releasing the server's home lock. No reader or writer is held between passes.
+pub(crate) async fn run(dir: PathBuf, stop: CancellationToken) {
+    let mut next_prune = Instant::now();
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok((pruned, before, storage(conn)?.database_bytes))
-    })();
-    match result {
-        Ok((pruned, before, after)) => {
-            let _ = std::fs::remove_file(reclaim_file(database, RECLAIM_FAILED));
-            tracing::info!(
-                deleted_events = pruned.deleted_event_count,
-                before_bytes = before,
-                after_bytes = after,
-                "reclaimed database space"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(%error, "database space reclamation failed");
-            let _ = std::fs::write(
-                reclaim_file(database, RECLAIM_FAILED),
-                format!("Database compaction failed: {error}. Check that no other process has the database open and enough disk space is available."),
-            );
+        let prune = Instant::now() >= next_prune;
+        let path = dir.clone();
+        let mut pacer = Pacer::background(stop.clone());
+        let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let Some(mut conn) = open(&path)? else {
+                return Ok(());
+            };
+            if prune {
+                prune_event_store(&mut conn, time::OffsetDateTime::now_utc(), &mut pacer)?;
+            }
+            reclaim_free_pages(&conn, &mut pacer)?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) if prune => next_prune = Instant::now() + Duration::from_secs(6 * 3600),
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "database maintenance failed"),
+            Err(error) => tracing::warn!(%error, "database maintenance task failed"),
         }
     }
 }

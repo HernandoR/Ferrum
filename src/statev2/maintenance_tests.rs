@@ -231,7 +231,8 @@ fn a_prune_takes_pages_of_events_and_stops_when_asked() {
         event(&conn, sequence, "thread:a", "message.updated", json!({}));
     }
     prune(&mut conn, T0);
-    let stop = Arc::new(AtomicBool::new(true));
+    let stop = CancellationToken::new();
+    stop.cancel();
     let stopped = prune_event_store(
         &mut conn,
         T0 + time::Duration::days(1),
@@ -241,7 +242,7 @@ fn a_prune_takes_pages_of_events_and_stops_when_asked() {
     assert_eq!(stopped.deleted_event_count, 0);
     // The boundary is published, so the next pass goes on from it.
     assert_eq!(stopped.pruned_through, 3 * PAGE_SIZE as u64 + 7);
-    let pruned = prune(&mut conn, T0 + time::Duration::days(2));
+    let pruned = prune(&mut conn, T0 + time::Duration::days(1));
     assert_eq!(pruned.deleted_event_count, 3 * PAGE_SIZE as u64 + 6);
     assert_eq!(sequences(&conn), [3 * PAGE_SIZE as i64 + 7]);
 }
@@ -275,34 +276,15 @@ fn freed_pages_go_back_in_steps_when_auto_vacuum_is_incremental() {
 }
 
 #[test]
-fn a_requested_conversion_turns_on_incremental_auto_vacuum_before_serving() {
-    let home = tempfile::tempdir().unwrap();
-    drop(crate::statev2::open(home.path()).unwrap());
-    let database = home.path().join(crate::statev2::FILE_NAME);
-    {
-        let conn = Connection::open(&database).unwrap();
-        conn.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
-            .unwrap();
-        fill_and_free(&conn);
-        assert_eq!(storage(&conn).unwrap().auto_vacuum, 0);
-        // Nothing frees pages without incremental auto_vacuum.
-        assert_eq!(reclaim_free_pages(&conn, &mut Pacer::unpaced()).unwrap(), 0);
-    }
-    // Unasked, nothing changes.
-    let mut conn = crate::statev2::open(home.path()).unwrap();
-    convert_requested(&mut conn, &database);
-    assert_eq!(storage(&conn).unwrap().auto_vacuum, 0);
-    drop(conn);
-
-    request_conversion(&database).unwrap();
-    // Only the server's start-up converts, before serving.
-    let mut conn = crate::statev2::open(home.path()).unwrap();
-    assert_eq!(storage(&conn).unwrap().auto_vacuum, 0);
-    convert_requested(&mut conn, &database);
+fn one_pass_has_a_hard_page_budget() {
+    let (_home, conn) = home();
+    conn.execute_batch("CREATE TABLE waste (data BLOB); INSERT INTO waste VALUES (zeroblob(8388608)); DROP TABLE waste;").unwrap();
+    let before = storage(&conn).unwrap();
+    reclaim_free_pages(&conn, &mut Pacer::unpaced()).unwrap();
     let after = storage(&conn).unwrap();
-    assert!(after.incremental());
-    assert_eq!(after.reclaimable_bytes, 0);
-    assert!(!home.path().join(RECLAIM_REQUESTED).exists());
-    assert_eq!(conversion_failure(&database), None);
-    assert_eq!(sequences(&conn), [400]);
+    assert_eq!(
+        before.reclaimable_bytes - after.reclaimable_bytes,
+        RECLAIM_PAGES_PER_PASS as u64 * pragma(&conn, "page_size").unwrap() as u64
+    );
+    assert!(after.reclaimable_bytes > 0);
 }

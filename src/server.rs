@@ -301,13 +301,7 @@ impl AppState {
         }
         // The orchestration database both servers share. An unsupported one
         // stops start-up here, unchanged (docs/shared-store.md).
-        let mut shared_store = crate::statev2::open(&dir)?;
-        // Settings' Reclaim on a database without incremental auto_vacuum: VACUUM it now,
-        // before serving.
-        crate::statev2::maintenance::convert_requested(
-            &mut shared_store,
-            &dir.join(crate::statev2::FILE_NAME),
-        );
+        let shared_store = crate::statev2::open(&dir)?;
         let webhook_denial = settings
             .policy
             .summary()
@@ -1754,6 +1748,11 @@ where
             );
         }
     }
+    let stop_maintenance = tokio_util::sync::CancellationToken::new();
+    let maintenance = tokio::spawn(crate::statev2::maintenance::run(
+        state.paths.state_dir.clone(),
+        stop_maintenance.clone(),
+    ));
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
     let eviction = tokio::spawn(crate::projection_eviction::run(state.clone()));
     let scheduled_tasks = crate::scheduled_tasks::spawn(state.clone());
@@ -1883,10 +1882,12 @@ where
             Ok(())
         }
     };
+    stop_maintenance.cancel();
     cleanup.abort();
     eviction.abort();
     scheduled_tasks.abort();
     state.storage_cleanup.shutdown().await;
+    let _ = maintenance.await;
     // Stop what this server started on SSH device hosts, as the reference's host scopes do.
     state
         .local
