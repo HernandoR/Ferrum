@@ -30,6 +30,11 @@ pub(crate) use codex_server::Registry as CodexServers;
 /// instance's shared app-server, and each thread's Claude CLI.
 #[derive(Default)]
 pub(crate) struct ProviderProcesses {
+    // Sibling instances can share an executable. Only a local turn of the
+    // same driver has to wait while its installer owns the write side.
+    gates: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::RwLock<()>>>,
+    >,
     codex: std::sync::Arc<CodexServers>,
     claude: std::sync::Arc<claude_sessions::Sessions>,
     acp: std::sync::Arc<acp::Sessions>,
@@ -41,6 +46,18 @@ pub(crate) struct ProviderProcesses {
 }
 
 impl ProviderProcesses {
+    pub(crate) fn installation_gate(
+        &self,
+        driver: &str,
+    ) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(driver.to_owned())
+            .or_default()
+            .clone()
+    }
+
     /// Processes whose protocol frames go to `events`' per-thread logs.
     pub(crate) fn with_event_log(events: ProviderEventLog) -> Self {
         Self {
@@ -143,68 +160,82 @@ pub(crate) fn start(
         return Ok(receiver);
     }
     let responses = requests::register(&spec.turn_id);
-    if provider.driver == CODEX {
-        // A subagent that ends after its parent's turn wakes the parent.
-        processes.codex.share_wakes(processes.claude.wake_sender());
-        // What it does meanwhile is recorded as it arrives.
-        processes
-            .codex
-            .share_idle_events(processes.claude.idle_sender());
-        tokio::spawn(codex::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.codex.clone(),
-        ));
-    } else if provider.driver == crate::workspace::provider::PI {
-        tokio::spawn(pi::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.pi.clone(),
-        ));
-    } else if provider.driver == crate::workspace::provider::MUSE {
-        tokio::spawn(muse::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.muse.clone(),
-        ));
-    } else if provider.driver == crate::workspace::provider::OPENCODE {
-        tokio::spawn(opencode::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.opencode.clone(),
-        ));
-    } else if crate::workspace::provider::is_acp(&provider.driver) {
-        tokio::spawn(acp::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.acp.clone(),
-            processes.claude.wake_sender(),
-        ));
-    } else {
-        tokio::spawn(claude::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.claude.clone(),
-        ));
-    }
+    let gate = processes.installation_gate(&provider.driver);
+    tokio::spawn(async move {
+        let mut cancel = cancel;
+        let _turn = tokio::select! {
+            lease = gate.read() => lease,
+            _ = &mut cancel => return sink.finish(TurnEnd::interrupted(true)),
+        };
+        if provider.driver == CODEX {
+            // A subagent that ends after its parent's turn wakes the parent.
+            processes.codex.share_wakes(processes.claude.wake_sender());
+            // What it does meanwhile is recorded as it arrives.
+            processes
+                .codex
+                .share_idle_events(processes.claude.idle_sender());
+            Box::pin(codex::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.codex.clone(),
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::PI {
+            Box::pin(pi::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.pi.clone(),
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::MUSE {
+            Box::pin(muse::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.muse.clone(),
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::OPENCODE {
+            Box::pin(opencode::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.opencode.clone(),
+            ))
+            .await;
+        } else if crate::workspace::provider::is_acp(&provider.driver) {
+            Box::pin(acp::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.acp.clone(),
+                processes.claude.wake_sender(),
+            ))
+            .await;
+        } else {
+            Box::pin(claude::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.claude.clone(),
+            ))
+            .await;
+        }
+    });
     Ok(receiver)
 }
 
