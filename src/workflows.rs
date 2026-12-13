@@ -977,6 +977,25 @@ pub(crate) async fn tool(
                     let limit_arg = input.get("limit").and_then(Value::as_i64);
                     let before_arg = input.get("before").and_then(Value::as_str);
                     let paged = limit_arg.is_some() || before_arg.is_some();
+                    if let Some(before) = before_arg {
+                        let exists: Option<i64> = conn
+                            .query_row(
+                                "SELECT 1 FROM workflow_runs WHERE run_id = ?1",
+                                [before],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(unavailable)?;
+                        if exists.is_none() {
+                            return Err(invalid(format!("No run {before} to list after.")));
+                        }
+                    }
+                    let tag_arg = input["tag"].as_str();
+                    let subject_arg = input["subject"].as_str();
+                    if !paged && tag_arg.is_none() && subject_arg.is_none() {
+                        let all = runs(&conn, status, true).map_err(unavailable)?;
+                        return Ok(json!({"runs": all}));
+                    }
                     let limit = limit_arg.unwrap_or(500).clamp(1, 500);
                     let fetch_limit = if paged { limit + 1 } else { limit };
                     let skipped_clause = if status.is_none() && paged {
@@ -1006,13 +1025,7 @@ pub(crate) async fn tool(
                     let rows = select(
                         &conn,
                         &query,
-                        params![
-                            status,
-                            input["tag"].as_str(),
-                            input["subject"].as_str(),
-                            before_arg,
-                            fetch_limit
-                        ],
+                        params![status, tag_arg, subject_arg, before_arg, fetch_limit],
                     )
                     .map_err(unavailable)?;
                     let all: Vec<Value> = rows.iter().map(to_run).collect();

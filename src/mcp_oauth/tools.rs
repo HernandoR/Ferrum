@@ -3171,9 +3171,214 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
     Ok(answer)
 }
 
+fn run_ts(r: &Value) -> &str {
+    r["completedAt"]
+        .as_str()
+        .or_else(|| r["startedAt"].as_str())
+        .or_else(|| r["createdAt"].as_str())
+        .unwrap_or("")
+}
+
+fn run_ran_after(a: &Value, b: &Value) -> bool {
+    let a_ts = run_ts(a);
+    let b_ts = run_ts(b);
+    if a_ts != b_ts {
+        a_ts > b_ts
+    } else {
+        a["ordinal"].as_u64().unwrap_or(0) > b["ordinal"].as_u64().unwrap_or(0)
+    }
+}
+
+fn delegated_work_result(proj: &Value, anchor_run: &Value, scoped_to_run: bool) -> Option<Value> {
+    let all_runs = runs(proj);
+    let all_messages = proj["messages"].as_array().cloned().unwrap_or_default();
+    let all_subagents = proj["subagents"].as_array().cloned().unwrap_or_default();
+    let all_provider_threads = proj["providerThreads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let mut dropped = std::collections::HashSet::<String>::new();
+    if scoped_to_run {
+        let anchor_ordinal = anchor_run["ordinal"].as_u64().unwrap_or(0);
+        let runs_by_id: std::collections::HashMap<&str, &Value> = all_runs
+            .iter()
+            .filter_map(|r| Some((r["id"].as_str()?, r)))
+            .collect();
+        let mut continued = std::collections::HashSet::<String>::new();
+        let mut cursor = anchor_run["restartContinuationOfRunId"].as_str();
+        while let Some(ancestor) = cursor {
+            if !continued.insert(ancestor.to_owned()) {
+                break;
+            }
+            cursor = runs_by_id
+                .get(ancestor)
+                .and_then(|r| r["restartContinuationOfRunId"].as_str());
+        }
+        for run in &all_runs {
+            if let Some(rid) = run["id"].as_str() {
+                if run["ordinal"].as_u64().unwrap_or(0) < anchor_ordinal && !continued.contains(rid)
+                {
+                    dropped.insert(rid.to_owned());
+                }
+            }
+        }
+        let mut later_runs: Vec<&Value> = all_runs
+            .iter()
+            .filter(|r| r["ordinal"].as_u64().unwrap_or(0) > anchor_ordinal)
+            .collect();
+        later_runs.sort_by_key(|r| r["ordinal"].as_u64().unwrap_or(0));
+        let mut messages_by_run: std::collections::HashMap<&str, Vec<&Value>> =
+            std::collections::HashMap::new();
+        for msg in &all_messages {
+            if msg["role"].as_str() == Some("user") {
+                if let Some(rid) = msg["runId"].as_str() {
+                    messages_by_run.entry(rid).or_default().push(msg);
+                }
+            }
+        }
+        for run in later_runs {
+            let Some(rid) = run["id"].as_str() else {
+                continue;
+            };
+            if let Some(parent) = run["restartContinuationOfRunId"].as_str() {
+                if dropped.contains(parent) {
+                    dropped.insert(rid.to_owned());
+                }
+                continue;
+            }
+            let own = messages_by_run.get(rid).map(Vec::as_slice).unwrap_or(&[]);
+            let wakes: Vec<&str> = own
+                .iter()
+                .filter_map(|msg| {
+                    msg["delegatedCompletion"]["parentRunId"]
+                        .as_str()
+                        .or_else(|| msg["notification"]["sourceRunId"].as_str())
+                })
+                .collect();
+            if wakes.iter().any(|parent_id| !dropped.contains(*parent_id)) {
+                continue;
+            }
+            if !wakes.is_empty() || own.iter().any(|msg| msg["notification"].is_null()) {
+                dropped.insert(rid.to_owned());
+            }
+        }
+    }
+
+    let kept = |run_id: Option<&str>| run_id.is_none_or(|id| !dropped.contains(id));
+    let kept_runs: Vec<&Value> = all_runs.iter().filter(|r| kept(r["id"].as_str())).collect();
+    let kept_messages: Vec<&Value> = all_messages
+        .iter()
+        .filter(|m| kept(m["runId"].as_str()))
+        .collect();
+    let kept_subagents: Vec<&Value> = all_subagents
+        .iter()
+        .filter(|t| kept(t["runId"].as_str()))
+        .collect();
+
+    let monitor_update_ids: std::collections::HashSet<&str> = kept_messages
+        .iter()
+        .filter(|m| {
+            m["notification"]["source"]["kind"].as_str() == Some("monitor")
+                && m["notification"]["outcome"].as_str() == Some("updated")
+        })
+        .filter_map(|m| m["runId"].as_str())
+        .collect();
+    let monitor_runs: std::collections::HashSet<&str> = kept_runs
+        .iter()
+        .filter(|r| matches!(r["status"].as_str(), Some("completed" | "queued")))
+        .filter_map(|r| r["id"].as_str())
+        .filter(|id| monitor_update_ids.contains(id))
+        .collect();
+
+    let work_runs: Vec<&Value> = kept_runs
+        .iter()
+        .copied()
+        .filter(|r| {
+            r["status"].as_str() != Some("rolled_back")
+                && r["id"].as_str().is_none_or(|id| !monitor_runs.contains(id))
+        })
+        .collect();
+
+    let held = |r: &&Value| r["status"].as_str() == Some("queued") && r["queueHeld"] == true;
+    let active = work_runs.iter().any(|r| {
+        let status = r["status"].as_str().unwrap_or("failed");
+        !TERMINAL.contains(&status) && !held(r)
+    });
+    let user_run_ids: std::collections::HashSet<&str> = kept_messages
+        .iter()
+        .filter(|m| m["createdBy"].as_str() == Some("user") && m["notification"].is_null())
+        .filter_map(|m| m["runId"].as_str())
+        .collect();
+    let awaits_user_run = work_runs
+        .iter()
+        .any(|r| held(r) && r["id"].as_str().is_some_and(|id| user_run_ids.contains(id)));
+
+    let subagent_holds = kept_subagents.iter().any(|task| {
+        let status = task["status"].as_str().unwrap_or("");
+        let work_active = !TERMINAL.contains(&status) && status != "idle" && !status.is_empty();
+        let delivery_pending = status != "idle"
+            && matches!(
+                task["completionDelivery"]["state"].as_str(),
+                Some("pending" | "claimed")
+            );
+        work_active || delivery_pending
+    });
+    let bg_holds = all_provider_threads.iter().any(|pt| {
+        pt["pendingBackgroundTasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|task| kept(task["runId"].as_str()))
+            .any(|task| {
+                !matches!(
+                    task["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled" | "interrupted")
+                )
+            })
+    });
+
+    let mut candidate_results: Vec<&Value> = work_runs
+        .iter()
+        .copied()
+        .filter(|r| {
+            let status = r["status"].as_str().unwrap_or("");
+            TERMINAL.contains(&status)
+                && (r["startedAt"].is_string() || r["ordinal"].as_u64() == Some(1))
+        })
+        .collect();
+    candidate_results.sort_by(|a, b| {
+        if run_ran_after(a, b) {
+            std::cmp::Ordering::Less
+        } else if run_ran_after(b, a) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    let result_run = candidate_results.first().copied().cloned();
+
+    if result_run.is_none()
+        && kept_runs
+            .iter()
+            .all(|r| TERMINAL.contains(&r["status"].as_str().unwrap_or("")))
+    {
+        return kept_runs
+            .iter()
+            .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+            .copied()
+            .cloned();
+    }
+    if active || awaits_user_run || subagent_holds || bg_holds {
+        return None;
+    }
+    result_run
+}
+
 async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?.to_owned();
     let until_output = arg_bool(a, "untilOutput")? == Some(true);
+    let until_delegated = arg_bool(a, "untilDelegatedWorkSettled")? == Some(true);
     let run_id = arg_str(a, "runId")?.map(str::to_owned);
     let timeout = match a.get("timeoutMs") {
         None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_MS,
@@ -3203,11 +3408,12 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
     let deadline = crate::platform::now_ms() + timeout;
     let mut events = host.control_state().events.subscribe();
     loop {
-        let run = {
+        let (run, proj) = {
             let store = host.control_state().store.read().await;
             let thread = find_thread(&store, &id)?;
-            let all = runs(&thread.projection());
-            match run_id.as_deref() {
+            let proj = thread.projection();
+            let all = runs(&proj);
+            let selected = match run_id.as_deref() {
                 Some(wanted) => Some(
                     all.iter()
                         .find(|run| run["id"] == wanted)
@@ -3217,7 +3423,8 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                         })?,
                 ),
                 None => latest(&all).cloned(),
-            }
+            };
+            (selected, proj)
         };
         let Some(run) = run else {
             return Ok(json!({"threadId": id, "runId": null, "status": "idle", "timedOut": false}));
@@ -3232,7 +3439,18 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
         // Settled once the run ends (`isTerminalRunStatus`): a run waiting on
         // a question, an approval or background work is still going, as is one
         // whose output was submitted while its completion is not yet recorded.
-        let settled = TERMINAL.contains(&status.as_str()) && !owes_output;
+        let base_settled = TERMINAL.contains(&status.as_str()) && !owes_output;
+        let (settled, result_run) = if base_settled && until_delegated {
+            let never_started = run["startedAt"].is_null() && run["ordinal"].as_u64() != Some(1);
+            if run_id.is_some() && never_started {
+                (true, Some(run.clone()))
+            } else {
+                let rr = delegated_work_result(&proj, &run, run_id.is_some());
+                (rr.is_some(), rr)
+            }
+        } else {
+            (base_settled, None)
+        };
         let now = crate::platform::now_ms();
         if settled || now >= deadline {
             let mut answer = json!({
@@ -3241,6 +3459,12 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                 "status": status,
                 "timedOut": !settled,
             });
+            if let Some(rr) = result_run {
+                answer["resultRun"] = json!({
+                    "runId": rr["id"],
+                    "status": rr["status"],
+                });
+            }
             if run["output"].is_object() {
                 answer["output"] = run["output"]["value"].clone();
             }
@@ -3333,7 +3557,7 @@ async fn thread_force_stop<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value
     }
     let id = required(a, "threadId")?.to_owned();
     let run_id = required(a, "runId")?.to_owned();
-    let target = {
+    {
         let store = host.control_state().store.read().await;
         let Some(thread) = store
             .threads
@@ -3351,36 +3575,22 @@ async fn thread_force_stop<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value
         let row = thread.stored_row();
         within_limits(caller, &row)?;
         threads::same_link(&store, caller, &row)?;
-        let all = runs(&thread.projection());
-        let active_run = active(&all).cloned();
-        let latest_started = all
-            .iter()
-            .filter(|run| run["status"] != "queued")
-            .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0))
-            .cloned();
-        let chosen = active_run.or(latest_started);
-        if chosen.as_ref().and_then(|r| r["id"].as_str()) != Some(run_id.as_str()) {
-            return Err(failure(
-                "thread_not_interruptible",
-                "A new turn started, so nothing was force stopped.",
-            ));
-        }
-        chosen
-    };
-    if let Some(run) = target {
-        let status = run["status"].as_str().unwrap_or("failed");
-        if !TERMINAL.contains(&status) {
-            let command_id = format!("server:force-stop:{run_id}:{}", crate::platform::now_ms());
-            let _ = host
-                .dispatch(json!({
-                    "type": "thread.stop",
-                    "commandId": command_id,
-                    "threadId": id,
-                }))
-                .await;
-        }
     }
-    Ok(json!({"outcome": "released", "sharedWithThreadIds": []}))
+    match host.force_stop_thread(id.clone(), Some(run_id)).await {
+        Ok(result) => Ok(result),
+        Err(crate::orchestration::ForceStopError::NotFound) => Err(failure(
+            "thread_not_found",
+            format!("Thread {id} was not found."),
+        )),
+        Err(crate::orchestration::ForceStopError::Superseded) => Err(failure(
+            "thread_not_interruptible",
+            "A new turn started, so nothing was force stopped.",
+        )),
+        Err(crate::orchestration::ForceStopError::Failed(message)) => Err(failure(
+            "orchestration_error",
+            format!("Unable to force stop thread {id}: {message}"),
+        )),
+    }
 }
 
 /// Auto-groups a newly spawned thread with `parent_id` when Labs → Thread groups is on
@@ -3393,28 +3603,20 @@ pub(super) async fn group_spawned_thread<S: McpHost>(
     if !host.thread_groups_enabled() {
         return;
     }
-    let (parent_title, existing_group) = {
+    let parent_row = {
         let store = host.control_state().store.read().await;
         let Some(parent) = store.threads.get(parent_id) else {
             return;
         };
-        let row = parent.stored_row();
-        let existing = row.get("group").filter(|v| v.is_object()).cloned();
-        (parent.title.clone(), existing)
+        parent.stored_row()
     };
+    let existing_group = parent_row.get("group").filter(|v| v.is_object()).cloned();
     let group = match existing_group {
         Some(group) => group,
         None => {
-            let trimmed = parent_title.trim();
-            let name: String = if trimmed.is_empty() {
-                "Group".into()
-            } else {
-                trimmed.chars().take(60).collect()
+            let Some(new_group) = crate::orchestration::new_group_for_thread(&parent_row) else {
+                return;
             };
-            let new_group = json!({
-                "id": crate::platform::uuid_v4().to_string(),
-                "name": name,
-            });
             let _ = host
                 .dispatch(json!({
                     "type": "thread.group.set",
@@ -3522,6 +3724,8 @@ fn remote_check(caller: &Caller, name: &str, args: &Value) -> Result<(), Refusal
     match name {
         "t3_thread_send"
         | "t3_thread_interrupt"
+        | "t3_thread_force_stop"
+        | "t3_thread_group"
         | "t3_thread_organize"
         | "t3_thread_update"
         | "t3_workflow_stop" => caller.refuse_read_only(),
@@ -3585,12 +3789,10 @@ pub(super) async fn forward<S: McpHost>(
     args: &Value,
     target: &str,
 ) -> Outcome {
-    if !TOOLS
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
-    {
+    if !SERVED_TOOLS.iter().any(|(t, _)| t["name"] == name) {
         return Err(Refusal::Rpc(-32602, format!("Tool '{name}' not found")));
     }
+    callable(host.as_ref(), caller, name)?;
     if !host.linked_environments_enabled() {
         return Err(failure("capability_denied", LINKED_ENVIRONMENTS_OFF));
     }

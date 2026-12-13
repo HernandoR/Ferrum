@@ -39,6 +39,7 @@ const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(30 * 60);
 /// The environment the extension reads.
 const URL_ENV: &str = "T3_MCP_URL";
 const TOKEN_ENV: &str = "T3_MCP_BEARER_TOKEN";
+const BROWSER_TOOLS_ENV: &str = "T3_MCP_BROWSER_TOOLS";
 const RUNTIME_MODE_ENV: &str = "T3_PI_RUNTIME_MODE";
 /// Where the server wrote the extension (also the extension's own variable).
 pub(crate) const EXTENSION_PATH_ENV: &str = "T3_PI_MCP_EXTENSION_PATH";
@@ -479,11 +480,17 @@ async fn spawn(
             .strip_prefix("Bearer ")
             .unwrap_or(&mcp.authorization);
         extra_env.push((TOKEN_ENV.into(), token.to_owned()));
+        if mcp.browser_tools {
+            extra_env.push((BROWSER_TOOLS_ENV.into(), "1".into()));
+        }
     }
     let mut spec = spec.clone();
     // Only this turn's MCP endpoint, never one the server inherited.
-    spec.env_remove
-        .extend([URL_ENV.to_owned(), TOKEN_ENV.to_owned()]);
+    spec.env_remove.extend([
+        URL_ENV.to_owned(),
+        TOKEN_ENV.to_owned(),
+        BROWSER_TOOLS_ENV.to_owned(),
+    ]);
     let cli = Cli::spawn(
         &spec,
         Launch {

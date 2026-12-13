@@ -136,6 +136,89 @@ impl Database {
         self.get(id)
     }
 
+    /// Claims one scheduled occurrence only if its `updated_at` has not changed
+    /// since the gate script started, preventing dispatch after a concurrent edit
+    /// or disable while the gate ran.
+    pub fn claim_due_unchanged(
+        &mut self,
+        id: &str,
+        now: &str,
+        expected_updated_at: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+                 pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?3 AND next_run_at IS NOT NULL
+               AND next_run_at <= ?2 AND last_run_status <> 'running'",
+            params![id, now, expected_updated_at],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.commit()?;
+        self.get(id)
+    }
+
+    /// Advances `next_run_at` after a gate script exited non-zero without
+    /// altering `last_run_at`, `last_run_status`, `last_run_error`, or pending
+    /// outcome fields.
+    pub fn skip_gate(
+        &mut self,
+        id: &str,
+        expected_updated_at: &str,
+        expected_next_run_at: &str,
+        updated_at: &str,
+        next_run_at: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET updated_at=?4,next_run_at=?5
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?2
+               AND next_run_at=?3 AND last_run_status <> 'running'",
+            params![
+                id,
+                expected_updated_at,
+                expected_next_run_at,
+                updated_at,
+                next_run_at
+            ],
+        )?;
+        Ok(changed != 0)
+    }
+
+    /// Records a gate script failure (`failed` + error message) and advances
+    /// `next_run_at`, guarded by `expected_updated_at`.
+    pub fn fail_gate(
+        &mut self,
+        id: &str,
+        expected_updated_at: &str,
+        expected_next_run_at: &str,
+        updated_at: &str,
+        next_run_at: Option<&str>,
+        error: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET updated_at=?4,next_run_at=?5,last_run_status='failed',last_run_error=?6
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?2
+               AND next_run_at=?3 AND last_run_status <> 'running'",
+            params![
+                id,
+                expected_updated_at,
+                expected_next_run_at,
+                updated_at,
+                next_run_at,
+                error
+            ],
+        )?;
+        Ok(changed != 0)
+    }
+
     /// Claims an explicit manual run, even when the task is disabled. Webhook
     /// tasks are rejected by their callers before reaching this method.
     pub fn claim_manual(&mut self, id: &str, now: &str) -> anyhow::Result<Option<Value>> {
@@ -432,5 +515,61 @@ mod tests {
         assert_eq!(stored["lastRunStatus"], "succeeded");
         assert_eq!(stored["runCount"], 1);
         assert_eq!(stored["nextRunAt"], "2026-01-01T00:03:01.000Z");
+    }
+
+    #[test]
+    fn gate_skip_preserves_prior_status_and_post_gate_edit_blocks_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::open(dir.path()).unwrap();
+        let mut db = Database::open(dir.path(), None).unwrap();
+        let mut task = task("gated", "2026-01-01T00:00:00.000Z");
+        task["enabled"] = json!(true);
+        task["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
+        task["lastRunAt"] = json!("2026-01-01T00:00:30.000Z");
+        task["lastRunStatus"] = json!("failed");
+        task["lastRunError"] = json!("prior failure");
+        db.save(&task).unwrap();
+
+        assert!(db
+            .skip_gate(
+                "gated",
+                "2026-01-01T00:00:00.000Z",
+                "2026-01-01T00:01:00.000Z",
+                "2026-01-01T00:01:05.000Z",
+                Some("2026-01-01T00:02:05.000Z"),
+            )
+            .unwrap());
+        let after_skip = db.get("gated").unwrap().unwrap();
+        assert_eq!(after_skip["lastRunAt"], "2026-01-01T00:00:30.000Z");
+        assert_eq!(after_skip["lastRunStatus"], "failed");
+        assert_eq!(after_skip["lastRunError"], "prior failure");
+        assert_eq!(after_skip["nextRunAt"], "2026-01-01T00:02:05.000Z");
+
+        // Concurrent edit changes updatedAt -> claim_due_unchanged aborts cleanly.
+        assert!(db
+            .claim_due_unchanged(
+                "gated",
+                "2026-01-01T00:03:00.000Z",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap()
+            .is_none());
+        // Gate error records failed status and error message.
+        assert!(db
+            .fail_gate(
+                "gated",
+                "2026-01-01T00:01:05.000Z",
+                "2026-01-01T00:02:05.000Z",
+                "2026-01-01T00:02:10.000Z",
+                Some("2026-01-01T00:03:10.000Z"),
+                "Gate script timed out after 60 seconds.",
+            )
+            .unwrap());
+        let after_fail = db.get("gated").unwrap().unwrap();
+        assert_eq!(after_fail["lastRunStatus"], "failed");
+        assert_eq!(
+            after_fail["lastRunError"],
+            "Gate script timed out after 60 seconds."
+        );
     }
 }

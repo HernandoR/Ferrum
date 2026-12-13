@@ -895,6 +895,201 @@ async fn thread_has_unfinished_work<H: CommandHost>(state: &Arc<H>, thread_id: &
         })
 }
 
+pub(crate) const FORCE_STOP_REASON: &str = "Force-stopped by the user.";
+
+#[derive(Debug)]
+pub enum ForceStopError {
+    NotFound,
+    Superseded,
+    Failed(String),
+}
+
+static FORCE_STOP_LOCKS: std::sync::LazyLock<
+    tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+async fn force_stop_thread_lock(thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = FORCE_STOP_LOCKS.lock().await;
+    map.entry(thread_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn is_terminal_run_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
+    )
+}
+
+fn is_active_run_status(status: &str) -> bool {
+    !is_terminal_run_status(status) && status != "queued"
+}
+
+fn select_force_stop_target(runs: &[Value]) -> Option<Value> {
+    let active = runs
+        .iter()
+        .filter(|run| run["status"].as_str().is_some_and(is_active_run_status))
+        .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0))
+        .cloned();
+    if active.is_some() {
+        return active;
+    }
+    runs.iter()
+        .filter(|run| run["status"].as_str() != Some("queued"))
+        .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0))
+        .cloned()
+}
+
+/// Shared, run-scoped `forceStopThread` implementation used by both RPC
+/// (`orchestration.forceStopThread`) and MCP (`t3_thread_force_stop`), matching
+/// `ThreadManagementService.forceStopThread`.
+pub(crate) async fn force_stop_thread<H: CommandHost>(
+    state: &Arc<H>,
+    thread_id: &str,
+    expected_run_id: Option<&str>,
+) -> Result<Value, ForceStopError> {
+    let lock = force_stop_thread_lock(thread_id).await;
+    let _guard = lock.lock().await;
+
+    let (target, running_provider_turn, target_ordinal, shared_with) = {
+        let store = state.store.read().await;
+        let Some(thread) = store
+            .threads
+            .get(thread_id)
+            .filter(|t| t.stored_row()["deletedAt"].is_null())
+        else {
+            return Err(ForceStopError::NotFound);
+        };
+        let proj = thread.projection();
+        let all_runs = proj["runs"].as_array().cloned().unwrap_or_default();
+        let target = select_force_stop_target(&all_runs);
+        if let Some(expected) = expected_run_id {
+            if target.as_ref().and_then(|r| r["id"].as_str()) != Some(expected) {
+                return Err(ForceStopError::Superseded);
+            }
+        }
+        let target_ordinal = target
+            .as_ref()
+            .and_then(|r| r["ordinal"].as_u64())
+            .unwrap_or(0);
+        let running_provider_turn = target.as_ref().and_then(|run| {
+            let attempt_id = run["activeAttemptId"].as_str()?;
+            let active = run["status"].as_str().is_some_and(is_active_run_status);
+            proj["providerTurns"]
+                .as_array()?
+                .iter()
+                .rfind(|turn| {
+                    turn["runAttemptId"].as_str() == Some(attempt_id)
+                        && (!active || turn["status"].as_str() == Some("running"))
+                })
+                .cloned()
+        });
+        let own_sessions: std::collections::HashSet<String> = proj["providerThreads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|pt| pt["appThreadId"].as_str() == Some(thread_id))
+            .filter_map(|pt| pt["providerSessionId"].as_str().map(str::to_owned))
+            .collect();
+        let mut shared_with = Vec::new();
+        if !own_sessions.is_empty() {
+            for (other_id, other) in &store.threads {
+                if other_id == thread_id || !other.stored_row()["deletedAt"].is_null() {
+                    continue;
+                }
+                let other_proj = other.projection();
+                let other_active = other_proj["runs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["status"].as_str().is_some_and(is_active_run_status));
+                if !other_active {
+                    continue;
+                }
+                let shares = other_proj["providerThreads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pt| pt["providerSessionId"].as_str())
+                    .any(|sid| own_sessions.contains(sid));
+                if shares {
+                    shared_with.push(other_id.clone());
+                }
+            }
+        }
+        (target, running_provider_turn, target_ordinal, shared_with)
+    };
+
+    if let Some(run) = target.as_ref() {
+        let run_id = run["id"].as_str().unwrap_or_default();
+        let active = run["status"].as_str().is_some_and(is_active_run_status);
+        let command_id = format!("server:force-stop:{run_id}:{}", crate::platform::now_ms());
+        if active {
+            dispatch_command(
+                state.clone(),
+                json!({
+                    "type": "run.interrupt",
+                    "commandId": command_id,
+                    "threadId": thread_id,
+                    "runId": run_id,
+                    "reason": FORCE_STOP_REASON,
+                    "allowAlreadySettled": true,
+                }),
+                None,
+            )
+            .await
+            .map_err(|e| ForceStopError::Failed(e.to_string()))?;
+        }
+        if let Some(turn) = running_provider_turn.as_ref() {
+            dispatch_command(
+                state.clone(),
+                json!({
+                    "type": "thread.background-work.settle",
+                    "commandId": format!("{command_id}:bg"),
+                    "threadId": thread_id,
+                    "providerThreadId": turn["providerThreadId"],
+                    "providerTurnId": turn["id"],
+                    "reason": FORCE_STOP_REASON,
+                }),
+                None,
+            )
+            .await
+            .map_err(|e| ForceStopError::Failed(e.to_string()))?;
+        }
+    }
+
+    let later_run_active = {
+        let store = state.store.read().await;
+        store.threads.get(thread_id).is_some_and(|thread| {
+            thread.projection()["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|run| {
+                    run["ordinal"].as_u64().unwrap_or(0) > target_ordinal
+                        && run["status"].as_str().is_some_and(is_active_run_status)
+                })
+        })
+    };
+
+    if shared_with.is_empty() && !later_run_active {
+        detach_session(state, thread_id, FORCE_STOP_REASON, false)
+            .await
+            .map_err(|e| ForceStopError::Failed(e.to_string()))?;
+    }
+
+    let outcome = if !shared_with.is_empty() {
+        "shared"
+    } else {
+        "released"
+    };
+    Ok(json!({
+        "outcome": outcome,
+        "sharedWithThreadIds": shared_with,
+    }))
+}
+
 /// Detach the thread's live provider session, as the reference does for a
 /// thread change: record it, then stop the turns it was running.
 pub(crate) async fn detach_session<H: CommandHost>(
@@ -1930,6 +2125,9 @@ async fn apply_command<H: CommandHost>(
                 }
             }
             if let Some(thread_id) = thread_id {
+                let wanted_run_id = (command_type == "run.interrupt")
+                    .then(|| command["runId"].as_str())
+                    .flatten();
                 let (run_ids, wire_ids) = state
                     .store
                     .read()
@@ -1937,13 +2135,34 @@ async fn apply_command<H: CommandHost>(
                     .threads
                     .get(thread_id)
                     .map(|thread| {
-                        let running = thread.runs.iter().filter(|run| run.status == "running");
+                        let running = thread.runs.iter().filter(|run| {
+                            run.status == "running"
+                                && wanted_run_id.is_none_or(|wanted| run.wire_id() == wanted)
+                        });
                         (
                             running.clone().map(|run| run.id).collect::<Vec<_>>(),
                             running.map(|run| run.wire_id()).collect::<Vec<_>>(),
                         )
                     })
                     .unwrap_or_default();
+                if run_ids.is_empty()
+                    && command_type == "run.interrupt"
+                    && command["allowAlreadySettled"] == true
+                {
+                    let sequence = state
+                        .commit_receipted(
+                            Event::CommandDispatched {
+                                command_id: receipt.command_id.clone(),
+                                command_type: command_type.into(),
+                                thread_id: Some(thread_id.to_owned()),
+                                payload: command.clone(),
+                            },
+                            Some(receipt.clone()),
+                        )
+                        .await?
+                        .id;
+                    return Ok(sequence);
+                }
                 let requested: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
                 // The request is recorded before the runs are told to stop, so
                 // its card comes before what the stop ends, as the
@@ -2630,21 +2849,157 @@ async fn apply_command<H: CommandHost>(
                             }
                         }
                         if same_thread_group(next_group.as_ref(), existing_row.get("group")) {
-                            return Ok(state
-                                .commit_receipted(
-                                    Event::CommandDispatched {
-                                        command_id: receipt.command_id.clone(),
-                                        command_type: command_type.into(),
-                                        thread_id: Some(thread_id.to_owned()),
-                                        payload: command.clone(),
-                                    },
-                                    Some(receipt.clone()),
-                                )
-                                .await?
-                                .id);
+                            return Ok(state.record_noop_receipt(receipt.clone()).await);
+                        }
+                        let mut inherited_snooze: Option<String> = None;
+                        let now_ms = crate::auth_service::now();
+                        let parse_iso_ms = |s: &str| {
+                            time::OffsetDateTime::parse(
+                                s,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok()
+                            .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
+                        };
+                        if let Some(group) = next_group.as_ref() {
+                            let next_group_id = group["id"].as_str();
+                            let prev_group_id = existing_row["group"]["id"].as_str();
+                            let eligible_joiner = next_group_id.is_some()
+                                && next_group_id != prev_group_id
+                                && existing_row["archivedAt"].is_null()
+                                && existing_row["pinnedAt"].is_null()
+                                && existing_row["settledOverride"].as_str() != Some("settled")
+                                && existing_row["settledAt"].is_null()
+                                && existing_row["snoozedUntil"]
+                                    .as_str()
+                                    .and_then(parse_iso_ms)
+                                    .is_none_or(|until| until <= now_ms);
+                            if eligible_joiner {
+                                let store = state.store.read().await;
+                                let mut member_snoozes: Vec<(i64, String)> = Vec::new();
+                                let mut all_asleep = true;
+                                for (other_id, other) in &store.threads {
+                                    if other_id == thread_id {
+                                        continue;
+                                    }
+                                    let m_row = other.stored_row();
+                                    if !m_row["deletedAt"].is_null()
+                                        || !m_row["archivedAt"].is_null()
+                                        || m_row["settledOverride"].as_str() == Some("settled")
+                                        || !m_row["settledAt"].is_null()
+                                        || m_row["lineage"]["relationshipToParent"].as_str()
+                                            == Some("subagent")
+                                        || m_row["group"]["id"].as_str() != next_group_id
+                                    {
+                                        continue;
+                                    }
+                                    let snoozed_until_str =
+                                        m_row["snoozedUntil"].as_str().map(str::to_owned);
+                                    let snoozed_until_ms =
+                                        snoozed_until_str.as_deref().and_then(parse_iso_ms);
+                                    let snoozed_at_ms =
+                                        m_row["snoozedAt"].as_str().and_then(parse_iso_ms);
+                                    let m_proj = other.projection();
+                                    let woken_by_bg = m_proj["providerThreads"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .flat_map(|pt| {
+                                            pt["pendingBackgroundTasks"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                        })
+                                        .any(|task| {
+                                            task["needsUserAction"] == true
+                                                && match (
+                                                    snoozed_at_ms,
+                                                    task["needsUserActionAt"]
+                                                        .as_str()
+                                                        .and_then(parse_iso_ms),
+                                                ) {
+                                                    (Some(s_at), Some(n_at)) => s_at < n_at,
+                                                    _ => true,
+                                                }
+                                        });
+                                    match (snoozed_until_str, snoozed_until_ms) {
+                                        (Some(until_str), Some(until_ms))
+                                            if until_ms > now_ms && !woken_by_bg =>
+                                        {
+                                            member_snoozes.push((until_ms, until_str));
+                                        }
+                                        _ => {
+                                            all_asleep = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_asleep && !member_snoozes.is_empty() {
+                                    let joiner_ok =
+                                        store.threads.get(thread_id).is_some_and(|joiner| {
+                                            let proj = joiner.projection();
+                                            let pending_req = proj["runtimeRequests"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                                .any(|r| r["status"].as_str() == Some("pending"));
+                                            let pending_guest = proj["thread"]
+                                                ["pendingGuestMessageCount"]
+                                                .as_u64()
+                                                .unwrap_or(0)
+                                                > 0;
+                                            let bg_needs_user = proj["providerThreads"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                                .flat_map(|pt| {
+                                                    pt["pendingBackgroundTasks"]
+                                                        .as_array()
+                                                        .into_iter()
+                                                        .flatten()
+                                                })
+                                                .any(|task| task["needsUserAction"] == true);
+                                            let failed =
+                                                proj["thread"]["status"].as_str() == Some("failed");
+                                            let active_run =
+                                                proj["runs"].as_array().into_iter().flatten().any(
+                                                    |r| {
+                                                        r["status"]
+                                                            .as_str()
+                                                            .is_some_and(is_active_run_status)
+                                                    },
+                                                );
+                                            !pending_req
+                                                && !pending_guest
+                                                && !bg_needs_user
+                                                && !failed
+                                                && !active_run
+                                        });
+                                    if joiner_ok {
+                                        inherited_snooze = member_snoozes
+                                            .into_iter()
+                                            .max_by_key(|(ms, _)| *ms)
+                                            .map(|(_, s)| s);
+                                    }
+                                }
+                            }
                         }
                         if let Some(obj) = row.as_object_mut() {
-                            obj.shift_remove("updatedAt");
+                            if let Some(snooze_until) = inherited_snooze {
+                                obj.insert("snoozedUntil".into(), json!(snooze_until));
+                                obj.insert("snoozedAt".into(), at.clone());
+                                obj.insert("updatedAt".into(), at.clone());
+                                if let Some(mut lr) = existing_row
+                                    .get("limitRecovery")
+                                    .filter(|v| v.is_object())
+                                    .cloned()
+                                {
+                                    lr["snooze"] = json!(false);
+                                    obj.insert("limitRecovery".into(), lr);
+                                }
+                            } else {
+                                obj.shift_remove("updatedAt");
+                            }
                             match next_group {
                                 Some(group) => {
                                     obj.insert("group".into(), group);

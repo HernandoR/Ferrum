@@ -3364,13 +3364,32 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }}));
         }
         "orchestration.forceStopThread" => {
-            let thread_id = params["threadId"].as_str().unwrap_or_default();
-            if !store.threads.contains_key(thread_id) {
-                return Reply::Failure(json!({"_tag":"Fail","error":{
-                    "_tag":"OrchestrationV2ForceStopThreadError","threadId":thread_id
-                }}));
+            let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
+            let expected_run_id = params["runId"].as_str().map(str::to_owned);
+            drop(store);
+            match crate::orchestration::force_stop_thread(
+                state,
+                &thread_id,
+                expected_run_id.as_deref(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(crate::orchestration::ForceStopError::Superseded) => {
+                    return Reply::Failure(json!({"_tag":"Fail","error":{
+                        "_tag":"OrchestrationV2ForceStopThreadError",
+                        "threadId":thread_id,
+                        "reason":"superseded"
+                    }}));
+                }
+                Err(crate::orchestration::ForceStopError::NotFound)
+                | Err(crate::orchestration::ForceStopError::Failed(_)) => {
+                    return Reply::Failure(json!({"_tag":"Fail","error":{
+                        "_tag":"OrchestrationV2ForceStopThreadError",
+                        "threadId":thread_id
+                    }}));
+                }
             }
-            json!({"outcome":"released","sharedWithThreadIds":[]})
         }
         "orchestration.subscribeCommandOutput" => {
             let thread_id = params["threadId"].as_str().unwrap_or_default();
@@ -3789,7 +3808,10 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            if trimmed.is_empty() {
+                return scheduled_task_error("Invalid gateScript.", Some(&id));
+            }
+            Some(trimmed.to_owned())
         }
         Some(_) => return scheduled_task_error("Invalid gateScript.", Some(&id)),
     };

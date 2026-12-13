@@ -249,6 +249,7 @@ def run_server(command, root):
                 cookie,
                 "attachments.createUploadUrl",
                 {
+                    "type": "file",
                     "name": "large.bin",
                     "mimeType": "application/octet-stream",
                     "sizeBytes": size_bytes,
@@ -256,18 +257,41 @@ def run_server(command, root):
             )
             if res.get("_tag") == "Success":
                 val = res["value"]
-                return {
-                    "_tag": "Success",
-                    "hasAttachmentId": bool(val.get("attachmentId")),
-                    "hasRelativeUrl": str(val.get("relativeUrl", "")).startswith(
-                        "/api/attachments/upload/"
-                    ),
-                    "hasExpiresAt": bool(val.get("expiresAt")),
-                }
-            return res
+                return (
+                    val.get("relativeUrl"),
+                    {
+                        "_tag": "Success",
+                        "hasAttachmentId": bool(val.get("attachmentId")),
+                        "hasRelativeUrl": str(val.get("relativeUrl", "")).startswith(
+                            "/api/attachments/upload/"
+                        ),
+                        "hasExpiresAt": bool(val.get("expiresAt")),
+                    },
+                )
+            return None, res
 
-        obs["upload_url_100mib"] = req_upload(100 * 1024 * 1024)
-        obs["upload_url_over_2gib"] = req_upload(2 * 1024 * 1024 * 1024 + 1)
+        rel_100mib, obs["upload_url_100mib"] = req_upload(100 * 1024 * 1024)
+        _, obs["upload_url_over_2gib"] = req_upload(2 * 1024 * 1024 * 1024 + 1)
+        assert rel_100mib, obs["upload_url_100mib"]
+        # Large upload over indirect route (CF-Ray or public XFF) is refused with 413
+        s_cf, _, b_cf = http(
+            url,
+            "POST",
+            rel_100mib,
+            b"",
+            {"CF-Ray": "8a1b2c3d4e5f-SJC"},
+        )
+        s_xff, _, b_xff = http(
+            url,
+            "POST",
+            rel_100mib,
+            b"",
+            {"X-Forwarded-For": "127.0.0.1, 203.0.113.9"},
+        )
+        obs["large_upload_indirect_413"] = (
+            (s_cf, b_cf.decode("utf-8", "replace")),
+            (s_xff, b_xff.decode("utf-8", "replace")),
+        )
 
         # 4. Settings textGenerators.update (updates existing, skips missing)
         rpc(
@@ -442,18 +466,44 @@ def run_server(command, root):
         assert s_rev == 200, (s_rev, b_rev)
         s_after, _, b_after = http(
             url,
-            "GET",
-            "/api/auth/session",
+            "POST",
+            "/api/auth/websocket-ticket/rpc",
             headers={
                 "authorization": f"DPoP {tok_a}",
-                "dpop": proof_a(url, "GET", "/api/auth/session", tok_a),
+                "dpop": proof_a(url, "POST", "/api/auth/websocket-ticket/rpc", tok_a),
+                "traceparent": TRACE,
             },
         )
         after_json = json.loads(b_after)
         obs["revoked_session_reason"] = (
             s_after,
-            after_json.get("authenticated"),
+            after_json.get("reason"),
             after_json.get("credentialFailureReason"),
+        )
+        # Renewal of a revoked renewable DPoP session also reports session_revoked
+        s_ren, _, b_ren = http(
+            url,
+            "POST",
+            "/oauth/token",
+            urlencode(
+                {
+                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "subject_token": tok_a,
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                }
+            ).encode(),
+            {
+                "content-type": "application/x-www-form-urlencoded",
+                "dpop": proof_a(url, "POST", "/oauth/token"),
+                "traceparent": TRACE,
+            },
+        )
+        ren_json = json.loads(b_ren)
+        obs["revoked_renew_reason"] = (
+            s_ren,
+            ren_json.get("reason"),
+            ren_json.get("credentialFailureReason"),
         )
 
         # 6. Project + threads for thread groups, force stop, scheduled gateScript, and MCP trims
@@ -600,12 +650,49 @@ def run_server(command, root):
         )
         obs["mcp_group_after_ungroup"] = call_tool("t3_thread_read", {"threadId": "thread:t2"})
 
-        # 6c. t3_thread_force_stop refusals (missing thread, non-running runId)
+        # 6b-ii. Sleeping group snooze inheritance: unsnoozed thread:t2 joins all-snoozed group-launch
+        snooze_until = "2099-01-01T00:00:00.000Z"
+        rpc(
+            url,
+            cookie,
+            "orchestration.dispatchCommand",
+            {
+                "type": "thread.snooze",
+                "commandId": "cmd:snooze:t1",
+                "threadId": "thread:t1",
+                "snoozedUntil": snooze_until,
+                "createdBy": "user",
+                "creationSource": "web",
+            },
+        )
+        rpc(
+            url,
+            cookie,
+            "orchestration.dispatchCommand",
+            {
+                "type": "thread.group.set",
+                "commandId": "cmd:join-sleeping:t2",
+                "threadId": "thread:t2",
+                "group": {"id": "group-launch", "name": "Launch"},
+                "createdBy": "user",
+                "creationSource": "web",
+            },
+        )
+        snap_t2 = rpc(url, cookie, "orchestration.getThreadProjection", {"threadId": "thread:t2"})
+        obs["sleeping_group_inherited_snooze"] = snap_t2["thread"].get("snoozedUntil")
+
+        # 6c. t3_thread_force_stop & RPC forceStopThread refusals (missing thread, superseded runId)
         obs["force_stop_missing"] = call_tool(
             "t3_thread_force_stop", {"threadId": "thread:none", "runId": "run:none"}
         )
         obs["force_stop_idle"] = call_tool(
             "t3_thread_force_stop", {"threadId": "thread:t1", "runId": "run:none"}
+        )
+        obs["rpc_force_stop_superseded"] = rpc_exit(
+            url,
+            cookie,
+            "orchestration.forceStopThread",
+            {"threadId": "thread:t1", "runId": "run:none"},
         )
 
         # 6d. t3_thread_wait bounds validation (1..=45_000)
@@ -616,12 +703,15 @@ def run_server(command, root):
             "t3_thread_wait", {"threadId": "thread:t1", "timeoutMs": 45001}
         )
 
-        # 6e. t3_workflow list pagination
+        # 6e. t3_workflow list pagination & unknown cursor validation
         obs["workflow_list_paginated"] = call_tool(
             "t3_workflow", {"action": "list", "limit": 2}
         )
+        obs["workflow_list_bad_before"] = call_tool(
+            "t3_workflow", {"action": "list", "before": "run:does-not-exist"}
+        )
 
-        # 6f. Scheduled task gateScript upsert/update/clear + list_scheduled_tasks prompt trimming
+        # 6f. Scheduled task gateScript upsert/update/clear/blank + list_scheduled_tasks prompt trimming
         base_task = {
             "id": "task:gated",
             "projectId": "project:p1",
@@ -637,6 +727,9 @@ def run_server(command, root):
             "gateScript": "test -f ready.flag",
         }
         obs["scheduled_upsert_gate"] = rpc(url, cookie, "scheduledTasks.upsert", base_task)
+        obs["scheduled_blank_gate"] = rpc_exit(
+            url, cookie, "scheduledTasks.upsert", {**base_task, "gateScript": "   "}
+        )["_tag"]
         obs["scheduled_list_all_mcp"] = call_tool("list_scheduled_tasks", {})
         obs["scheduled_list_by_id_mcp"] = call_tool(
             "list_scheduled_tasks", {"scheduledTaskId": "task:gated"}

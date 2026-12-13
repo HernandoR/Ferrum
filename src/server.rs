@@ -1570,6 +1570,21 @@ fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn parse_forwarded_for_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let bracketed = rest.split(']').next()?;
+        return bracketed.parse::<std::net::IpAddr>().ok();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|sa| sa.ip())
+}
+
 fn resolve_client_ip(
     peer: Option<std::net::IpAddr>,
     headers: &HeaderMap,
@@ -1578,30 +1593,22 @@ fn resolve_client_ip(
     if !peer.is_loopback() && !peer.is_unspecified() {
         return Some(peer);
     }
+    // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended.
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim) {
-            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+        if let Some(last) = xff.split(',').next_back().map(str::trim) {
+            if let Some(ip) = parse_forwarded_for_ip(last) {
                 return Some(ip.to_canonical());
             }
         }
     }
     if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-        for part in fwd.split([',', ';']) {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed
-                .strip_prefix("for=")
-                .or_else(|| trimmed.strip_prefix("FOR="))
-            {
-                let unquoted = val.trim_matches('"').trim_start_matches('[');
-                let host = unquoted
-                    .split(']')
-                    .next()
-                    .unwrap_or(unquoted)
-                    .split(':')
-                    .next()
-                    .unwrap_or(unquoted);
-                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                    return Some(ip.to_canonical());
+        for element in fwd.rsplit(',') {
+            for param in element.split(';') {
+                let trimmed = param.trim();
+                if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("for=") {
+                    if let Some(ip) = parse_forwarded_for_ip(&trimmed[4..]) {
+                        return Some(ip.to_canonical());
+                    }
                 }
             }
         }
@@ -1609,15 +1616,21 @@ fn resolve_client_ip(
     Some(peer)
 }
 
+pub(crate) fn is_direct_route_request(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
+    if headers.contains_key("cf-ray") {
+        return false;
+    }
+    let Some(resolved) = resolve_client_ip(peer, headers) else {
+        return false;
+    };
+    resolved.is_loopback() || is_tailscale_ip(resolved)
+}
+
 fn direct_file_attachments_capability(
     peer: Option<std::net::IpAddr>,
     headers: &HeaderMap,
 ) -> Option<serde_json::Value> {
-    if headers.contains_key("cf-ray") {
-        return None;
-    }
-    let resolved = resolve_client_ip(peer, headers)?;
-    if !(resolved.is_loopback() || is_tailscale_ip(resolved)) {
+    if !is_direct_route_request(peer, headers) {
         return None;
     }
     let tailscale_peer = peer.is_some_and(is_tailscale_ip)
@@ -2247,6 +2260,17 @@ impl mcp_oauth::McpHost for AppState {
     ) -> mcp_oauth::HostFuture<Result<u64, serde_json::Value>> {
         Box::pin(crate::dispatch_orchestration_command(self.clone(), command))
     }
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, crate::orchestration::ForceStopError>>
+    {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::orchestration::force_stop_thread(&state, &thread_id, run_id.as_deref()).await
+        })
+    }
     fn run_scheduled_task_now(
         self: &Arc<Self>,
         task_id: String,
@@ -2587,5 +2611,55 @@ impl access_http::AuthHost for AppState {
     }
     fn pairing_refusal(&self) -> Option<String> {
         self.settings.policy.pairing_refusal()
+    }
+}
+
+#[cfg(test)]
+mod direct_route_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn xff_trusts_last_entry_and_forwarded_parses_ipv6_case_insensitively() {
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Spoofed leading loopback + public proxy-appended IP is NOT direct.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "127.0.0.1, 203.0.113.9")])
+        ));
+        // Public leading entry + Tailscale CGNAT proxy-appended IP IS direct.
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "203.0.113.9, 100.64.0.1")])
+        ));
+        // Mixed-case RFC 7239 Forwarded with bracketed IPv6 + port.
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[::1]:443\"")])
+        ));
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[fd7a:115c:a1e0::1]\"")])
+        ));
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[2001:db8::1]:443\"")])
+        ));
+        // CF-Ray always fails direct-route check.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("cf-ray", "12345-SJC")])
+        ));
     }
 }

@@ -154,6 +154,141 @@ pub trait McpHost: AuthHost {
     /// Runs one orchestration command as `orchestration.dispatchCommand`
     /// does, returning the sequence it committed at or the failure.
     fn dispatch(self: &Arc<Self>, command: Value) -> HostFuture<Result<u64, Value>>;
+    /// Force-stops `thread_id` (optionally scoped to `run_id`), matching
+    /// `ThreadManagementService.forceStopThread`. Native hosts override this to
+    /// also tear down live provider sessions.
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> HostFuture<Result<Value, crate::orchestration::ForceStopError>>
+    where
+        Self: Sized,
+    {
+        let host = self.clone();
+        Box::pin(async move {
+            let (target, running_provider_turn) = {
+                let store = host.control_state().store.read().await;
+                let Some(thread) = store
+                    .threads
+                    .get(&thread_id)
+                    .filter(|t| t.stored_row()["deletedAt"].is_null())
+                else {
+                    return Err(crate::orchestration::ForceStopError::NotFound);
+                };
+                let proj = thread.projection();
+                let runs = proj["runs"].as_array().cloned().unwrap_or_default();
+                let active = runs
+                    .iter()
+                    .filter(|r| {
+                        !matches!(
+                            r["status"].as_str(),
+                            Some(
+                                "completed"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "interrupted"
+                                    | "rolled_back"
+                                    | "queued"
+                            )
+                        )
+                    })
+                    .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+                    .cloned();
+                let latest = runs
+                    .iter()
+                    .filter(|r| r["status"].as_str() != Some("queued"))
+                    .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+                    .cloned();
+                let target = active.or(latest);
+                if let Some(expected) = run_id.as_deref() {
+                    if target.as_ref().and_then(|r| r["id"].as_str()) != Some(expected) {
+                        return Err(crate::orchestration::ForceStopError::Superseded);
+                    }
+                }
+                let turn = target.as_ref().and_then(|run| {
+                    let attempt_id = run["activeAttemptId"].as_str()?;
+                    let is_active = !matches!(
+                        run["status"].as_str(),
+                        Some(
+                            "completed"
+                                | "failed"
+                                | "cancelled"
+                                | "interrupted"
+                                | "rolled_back"
+                                | "queued"
+                        )
+                    );
+                    proj["providerTurns"]
+                        .as_array()?
+                        .iter()
+                        .rfind(|turn| {
+                            turn["runAttemptId"].as_str() == Some(attempt_id)
+                                && (!is_active || turn["status"].as_str() == Some("running"))
+                        })
+                        .cloned()
+                });
+                (target, turn)
+            };
+            if let Some(run) = target.as_ref() {
+                let target_id = run["id"].as_str().unwrap_or_default();
+                let is_active = !matches!(
+                    run["status"].as_str(),
+                    Some(
+                        "completed"
+                            | "failed"
+                            | "cancelled"
+                            | "interrupted"
+                            | "rolled_back"
+                            | "queued"
+                    )
+                );
+                let command_id = format!(
+                    "server:force-stop:{target_id}:{}",
+                    crate::platform::now_ms()
+                );
+                if is_active {
+                    host.dispatch(json!({
+                        "type": "run.interrupt",
+                        "commandId": command_id,
+                        "threadId": thread_id,
+                        "runId": target_id,
+                        "reason": crate::orchestration::FORCE_STOP_REASON,
+                        "allowAlreadySettled": true,
+                    }))
+                    .await
+                    .map_err(|e| {
+                        crate::orchestration::ForceStopError::Failed(
+                            e["message"]
+                                .as_str()
+                                .unwrap_or("Unable to force stop thread.")
+                                .to_owned(),
+                        )
+                    })?;
+                }
+                if let Some(turn) = running_provider_turn.as_ref() {
+                    host.dispatch(json!({
+                        "type": "thread.background-work.settle",
+                        "commandId": format!("{command_id}:bg"),
+                        "threadId": thread_id,
+                        "providerThreadId": turn["providerThreadId"],
+                        "providerTurnId": turn["id"],
+                        "reason": crate::orchestration::FORCE_STOP_REASON,
+                    }))
+                    .await
+                    .map_err(|e| {
+                        crate::orchestration::ForceStopError::Failed(
+                            e["message"]
+                                .as_str()
+                                .unwrap_or("Unable to settle background work.")
+                                .to_owned(),
+                        )
+                    })?;
+                }
+            }
+            Ok(json!({"outcome": "released", "sharedWithThreadIds": []}))
+        })
+    }
     /// Runs a scheduled task immediately. Native hosts dispatch it through
     /// the scheduler; control-plane-only hosts leave it unavailable.
     fn run_scheduled_task_now(

@@ -404,6 +404,17 @@ impl ControlState {
         self.commit_with(event, receipt, &[]).await
     }
 
+    /// Records an idempotency receipt for a no-op command without appending an
+    /// event or advancing `snapshotSequence`.
+    pub(crate) async fn record_noop_receipt(&self, receipt: CommandReceipt) -> u64 {
+        let mut store = self.store.write().await;
+        let sequence = *self.next_event_id.lock().await;
+        store
+            .command_receipts
+            .insert(receipt.command_id, (receipt.thread_id, sequence));
+        sequence
+    }
+
     /// Reads whole, on a blocking thread and without holding the store, each
     /// of `thread_ids` whose slim records alone are loaded
     /// (`stored_projection`), so no lock is held for the seconds a long

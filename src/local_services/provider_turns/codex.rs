@@ -1363,6 +1363,17 @@ impl Session {
                     .filter(|model| !model.is_empty())
                 {
                     self.reported_model = Some(reported.to_owned());
+                    if let Some(id) = self.turn_id.clone() {
+                        self.sink.send(ProviderEvent::ProviderTurn {
+                            native_turn_id: Some(id),
+                            native_turn_ref: None,
+                            conversation_head: None,
+                            status: TurnStatus::Running,
+                            model: self.reported_model.clone(),
+                            session: None,
+                            history_injected: self.history_injected,
+                        });
+                    }
                 }
             }
             "turn/started" => {

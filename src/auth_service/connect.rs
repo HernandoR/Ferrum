@@ -25,7 +25,10 @@ impl AuthService {
         records.sessions.insert(key(&token), s);
         (response, token)
     }
-    fn consume(records: &mut Credentials, proof: &CheckedProof) -> Result<(), &'static str> {
+    pub(super) fn consume(
+        records: &mut Credentials,
+        proof: &CheckedProof,
+    ) -> Result<(), &'static str> {
         let at = now() / 1000;
         records.used_proofs.retain(|_, expires| *expires > at);
         if records
@@ -52,13 +55,7 @@ impl AuthService {
     ) -> Result<Value, &'static str> {
         if !renew {
             return self
-                .issue(
-                    code,
-                    "dpop-access-token",
-                    scopes,
-                    None,
-                    Some(&proof.thumbprint),
-                )
+                .issue(code, "dpop-access-token", scopes, None, Some(proof))
                 .map(|pair| pair.0);
         }
         if scopes.is_some() {
@@ -66,15 +63,24 @@ impl AuthService {
         }
         self.update(|r| {
             let at = now();
+            let token_key = key(code);
+            if let Some(rev) = r.revoked_sessions.get(&token_key) {
+                if rev.renewable && rev.proof_key.as_deref() == Some(proof.thumbprint.as_str()) {
+                    return Err("session_revoked");
+                }
+                return Err("invalid_credential");
+            }
             let mut s = r
                 .sessions
-                .get(&key(code))
+                .get(&token_key)
                 .filter(|s| {
-                    s.proof_key.as_ref() == Some(&proof.thumbprint)
-                        && s.renewable_until.is_some_and(|t| t > at)
+                    s.proof_key.as_ref() == Some(&proof.thumbprint) && s.renewable_until.is_some()
                 })
                 .cloned()
                 .ok_or("invalid_credential")?;
+            if s.renewable_until.is_some_and(|t| t <= at) {
+                return Err("session_expired");
+            }
             Self::consume(r, proof)?;
             let renewed = Some(at + 30 * DAY);
             for old in r.sessions.values_mut().filter(|old| old.id == s.id) {
@@ -153,13 +159,8 @@ impl AuthService {
         })
     }
     pub(super) fn remove_device(r: &mut Credentials, binding: &str) -> bool {
-        r.sessions.retain(|k, s| {
-            let keep = s.proof_key.as_deref() != Some(binding);
-            if !keep {
-                r.revoked_tokens.insert(k.clone());
-            }
-            keep
-        });
+        let at = now();
+        r.retain_sessions(at, |s| s.proof_key.as_deref() != Some(binding));
         r.links.retain(|_, g| g.binding.as_deref() != Some(binding));
         r.device_rows.remove(binding);
         r.devices.remove(binding)
@@ -218,6 +219,74 @@ mod tests {
         assert_eq!(
             auth.exchange_bound(&new, None, &proof, false),
             Err("connect_approval_pending")
+        );
+    }
+
+    #[test]
+    fn renewable_pairing_consumes_dpop_proof_and_renewal_reports_revoked_and_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthService::with_bootstrap("owner-secret")
+            .open(dir.path())
+            .unwrap();
+        let (_, owner_tok) = auth.browser_session("owner-secret", None).unwrap();
+        let owner = auth.principal(&owner_tok).unwrap();
+
+        let code1 = auth.pair(&owner, &json!({})).unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let code2 = auth.pair(&owner, &json!({})).unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let proof_one = CheckedProof {
+            thumbprint: "client-key".into(),
+            jti: "jti-1".into(),
+            expires: now() / 1000 + 60,
+        };
+        let issued = auth
+            .exchange_bound(&code1, None, &proof_one, false)
+            .unwrap();
+        let access_token = issued["access_token"].as_str().unwrap().to_owned();
+        // Replaying the exact same DPoP proof jti on another pairing exchange fails with replay.
+        assert_eq!(
+            auth.exchange_bound(&code2, None, &proof_one, false),
+            Err("replay")
+        );
+
+        // Revoking the session causes DPoP renewal to report session_revoked.
+        let sid = auth.principal(&access_token).unwrap().id;
+        assert!(auth.revoke_client(&owner, &sid).unwrap());
+        let proof_two = CheckedProof {
+            thumbprint: "client-key".into(),
+            jti: "jti-2".into(),
+            expires: now() / 1000 + 60,
+        };
+        assert_eq!(
+            auth.exchange_bound(&access_token, None, &proof_two, true),
+            Err("session_revoked")
+        );
+
+        // Expired renewal window reports session_expired.
+        let issued2 = auth
+            .exchange_bound(&code2, None, &proof_two, false)
+            .unwrap();
+        let tok2 = issued2["access_token"].as_str().unwrap().to_owned();
+        auth.update(|r| {
+            let entry = r.sessions.get_mut(&key(&tok2)).unwrap();
+            entry.renewable_until = Some(now() - 1_000);
+            Ok(())
+        })
+        .unwrap();
+        let proof_three = CheckedProof {
+            thumbprint: "client-key".into(),
+            jti: "jti-3".into(),
+            expires: now() / 1000 + 60,
+        };
+        assert_eq!(
+            auth.exchange_bound(&tok2, None, &proof_three, true),
+            Err("session_expired")
         );
     }
 }

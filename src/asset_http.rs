@@ -62,6 +62,7 @@ pub(crate) fn create_url(state: &AppState, params: &Value) -> Reply {
 async fn upload(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -88,6 +89,17 @@ async fn upload(
             StatusCode::BAD_REQUEST,
             "Content-Length must match the upload size.",
         );
+    }
+    if expected > grants::MAX_FILE_BYTES {
+        let peer_ip = extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        if !crate::server::is_direct_route_request(peer_ip, &headers) {
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "This connection accepts files up to 50 MB.",
+            );
+        }
     }
     let extension = if claims["type"] == "file" {
         file_extension(claims["name"].as_str().unwrap_or(""))
@@ -145,7 +157,12 @@ fn free_disk_bytes(directory: &FsPath) -> Option<u64> {
         if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
             return None;
         }
-        Some((stat.f_bavail as u64).saturating_mul(stat.f_bsize as u64))
+        let unit = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        Some((stat.f_bavail as u64).saturating_mul(unit as u64))
     }
     #[cfg(not(unix))]
     {
