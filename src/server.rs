@@ -1690,6 +1690,11 @@ where
             );
         }
     }
+    let stop_maintenance = tokio_util::sync::CancellationToken::new();
+    let maintenance = tokio::spawn(crate::statev2::maintenance::run(
+        state.paths.state_dir.clone(),
+        stop_maintenance.clone(),
+    ));
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
     let eviction = tokio::spawn(crate::projection_eviction::run(state.clone()));
     let pull_request_links = tokio::spawn(crate::pull_request_links::run(state.clone()));
@@ -1820,11 +1825,13 @@ where
             Ok(())
         }
     };
+    stop_maintenance.cancel();
     cleanup.abort();
     eviction.abort();
     pull_request_links.abort();
     scheduled_tasks.abort();
     state.storage_cleanup.shutdown().await;
+    let _ = maintenance.await;
     // Stop what this server started on SSH device hosts, as the reference's host scopes do.
     state
         .local

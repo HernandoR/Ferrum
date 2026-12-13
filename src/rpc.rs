@@ -2385,22 +2385,49 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             Err(reply) => reply,
         };
     }
-    if method == "server.getDatabaseStorage" {
-        let database_bytes = [
-            state.paths.state_dir.join("statev2.sqlite"),
-            state.paths.state_dir.join("state.sqlite"),
-        ]
-        .into_iter()
-        .find_map(|path| std::fs::metadata(path).ok().map(|m| m.len()))
-        .unwrap_or(0);
-        return Reply::Chunk(
-            json!([{"databaseBytes":database_bytes,"reclaimableBytes":0,"incrementalVacuumEnabled":true,"compactCommand":format!("t3 doctor --base-dir {}",state.paths.base_dir.display()),"canReclaim":true}]),
+    if matches!(
+        method,
+        "server.getDatabaseStorage" | "server.reclaimDatabaseSpace"
+    ) {
+        // Like a manually launched reference server, Ferrum has no restart supervisor.
+        // Never suggest running doctor against a different home (e.g. a development DB).
+        let base = &state.paths.base_dir;
+        let targets_database = state.paths.state_dir == base.join("userdata");
+        let command = format!(
+            "t3 doctor --base-dir '{}'",
+            base.to_string_lossy().replace('\'', "'\\''")
         );
-    }
-    if method == "server.reclaimDatabaseSpace" {
-        return Reply::Failure(
-            json!({"_tag":"Fail","error":{"_tag":"DatabaseReclaimError","reason":"This database already shrinks on its own. Nothing to reclaim."}}),
-        );
+        if method == "server.reclaimDatabaseSpace" {
+            let reason = if targets_database {
+                format!("Stop T3 Code on this machine, then run: {command}")
+            } else {
+                "This database cannot be repaired from Settings.".to_owned()
+            };
+            return Reply::Failure(
+                json!({"_tag":"Fail","error":{"_tag":"DatabaseReclaimError","reason":reason}}),
+            );
+        }
+        if !targets_database {
+            return Reply::Chunk(json!([null]));
+        }
+        let dir = state.paths.state_dir.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            use crate::statev2::maintenance;
+            let conn = maintenance::open(&dir).ok()??;
+            let storage = maintenance::storage(&conn).ok()?;
+            let mut status = json!({"databaseBytes":storage.database_bytes,
+                "reclaimableBytes":storage.reclaimable_bytes,
+                "incrementalVacuumEnabled":storage.incremental(),
+                "compactCommand":command,"canReclaim":false});
+            if let Ok(reason) = std::fs::read_to_string(dir.join("reclaim-failed")) {
+                status["reclaimFailure"] = json!(reason);
+            }
+            Some(status)
+        })
+        .await
+        .ok()
+        .flatten();
+        return Reply::Chunk(json!([status]));
     }
     if method == "peerLinks.list" {
         return match state.peer_links.list().await {
