@@ -2704,7 +2704,18 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if method == "cloud.installRelayClient" {
         return Reply::Chunk(json!([{"type":"progress","stage":"checking"}]));
     }
+    if method == "pullRequests.reportState" {
+        // Routed state is a hint. Only a read with this project's credentials may update a link.
+        state.pull_requests.links.report(params);
+        return Reply::Success(Value::Null);
+    }
     if method == "pullRequests.invalidate" {
+        if params["filesViewedOnly"] != true {
+            state
+                .pull_requests
+                .links
+                .request(&params["reference"], None);
+        }
         if params.get("reference").is_none() && params["filesViewedOnly"] != true {
             crate::pull_requests::bitbucket::forget_viewers();
         }
@@ -2826,8 +2837,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         Some(result) => Some(result),
         None => provider_rpc::dispatch(state, method, params).await,
     };
-    if method == "pullRequests.detail" && matches!(result, Some(Ok(_))) {
-        crate::pull_request_links::refresh_after_detail(state, params);
+    if let Some(Ok(value)) = &result {
+        match method {
+            "pullRequests.runAction" => state.pull_requests.links.request(params, None),
+            "pullRequests.detail" => state.pull_requests.links.request(params, Some(value)),
+            _ => {}
+        }
     }
     if let Some(result) = result {
         return match result {
