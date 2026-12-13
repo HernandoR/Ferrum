@@ -528,3 +528,26 @@ fn a_store_staged_by_a_process_that_died_is_removed() {
     assert!(!dead.exists());
     assert!(alive.exists());
 }
+
+#[test]
+fn a_retired_journal_is_removed_a_week_after_its_last_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = |name: &str| {
+        std::fs::write(dir.path().join(name), "{}\n").unwrap();
+        dir.path().join(name)
+    };
+    let retired = [journal(MIGRATED_LOG), journal(&format!("{MIGRATED_LOG}.2"))];
+    let other = journal(&format!("{MIGRATED_LOG}.bak"));
+    let now = std::time::SystemTime::now();
+    let week_later = now + RETIRED_JOURNAL_GRACE;
+    // Without a private store the journals are all the home has.
+    assert!(remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, week_later).is_empty());
+    PrivateStore::open(dir.path()).unwrap();
+    let day_later = now + std::time::Duration::from_secs(86_400);
+    assert!(remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, day_later).is_empty());
+    let mut removed = remove_retired_journals(dir.path(), RETIRED_JOURNAL_GRACE, week_later);
+    removed.sort();
+    assert_eq!(removed, retired.map(|path| (path, 3)));
+    assert!(other.exists());
+    assert!(dir.path().join(FILE_NAME).exists());
+}

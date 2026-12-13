@@ -130,6 +130,13 @@ pub(crate) async fn run(
         if let Err(error) = checkpoints::prune(&state.paths.state_dir) {
             tracing::warn!(%error, "checkpoint ref cleanup failed");
         }
+        for (path, bytes) in crate::private_store::remove_retired_journals(
+            &state.paths.state_dir,
+            crate::private_store::RETIRED_JOURNAL_GRACE,
+            std::time::SystemTime::now(),
+        ) {
+            tracing::info!(path = %path.display(), bytes, "removed a retired journal");
+        }
         let mut entries: Vec<Value> = [
             (
                 files::Category::BrowserArtifacts,

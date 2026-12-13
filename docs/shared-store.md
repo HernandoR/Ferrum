@@ -415,8 +415,11 @@ builds did, and appends to it until the private store is published:
    `.ferrum-private-create-<pid>-XXXXXX/` beside its place and hard-linked into place, as
    `statev2.sqlite` is created (2.1). From here on, commits go to the private store.
 4. **Retire the journal.** `events.jsonl` is renamed to `events.jsonl.migrated`, never
-   deleted or rewritten. If that name is taken, it gets the first free
-   `events.jsonl.migrated.<n>`.
+   rewritten. If that name is taken, it gets the first free
+   `events.jsonl.migrated.<n>`. Nothing reads a renamed journal once the private store
+   exists, so storage cleanup removes it a week after its last write
+   (`private_store::remove_retired_journals`): the week is the time to go back to a build
+   from before the private store.
 
 A crash at any step is safe. Before step 3, the home still has only its journal, and the
 next start-up runs the migration again: the replay finds the import's line, so nothing
@@ -704,7 +707,7 @@ legacy (version 1) history.
      per thread instead of replaying its journal. On the author's home the journal had
      grown to 104 MB, 91% of it native subagents' patches, each carrying the child's whole
      turn items.
-   - A home's journal is migrated once and kept as `events.jsonl.migrated` (2.3).
+   - A home's journal is migrated once and kept as `events.jsonl.migrated` for a week (2.3).
    - Each commit's private write happens on a writer thread, after the store applies the
      commit, so no disk I/O is done while the store is locked.
    - `tests/private_store.rs` checks a fresh home, a restart that keeps cut-offs and owed

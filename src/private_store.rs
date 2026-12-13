@@ -22,7 +22,8 @@
 //!
 //! A home with only the old journal (`events.jsonl`) replays it once, then
 //! publishes a private store from the result and renames the journal to
-//! `events.jsonl.migrated` ([`PrivateStore::publish`]).
+//! `events.jsonl.migrated` ([`PrivateStore::publish`]). Storage cleanup removes
+//! the renamed journal a week later ([`remove_retired_journals`]).
 use crate::event_log::EventLog;
 use crate::provider_state::ThreadRecord;
 use crate::{
@@ -42,6 +43,10 @@ pub const FILE_NAME: &str = "ferrum-private.sqlite";
 /// The journal a home kept before the private store.
 pub const LEGACY_LOG: &str = "events.jsonl";
 const MIGRATED_LOG: &str = "events.jsonl.migrated";
+/// How long a renamed journal is kept after its last write: the time to go back to a build
+/// from before the private store. Nothing reads it once the private store exists.
+pub const RETIRED_JOURNAL_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 /// Parity fixtures only: a fresh home started with this set keeps the
 /// journal as builds before the private store did and never publishes one,
 /// so a test can make a home from before it.
@@ -1129,8 +1134,8 @@ impl PrivateStore {
     }
 
     /// Renames the journal out of the way, once the private store holds what
-    /// it did. It is never deleted: an earlier name taken keeps it, and the
-    /// journal takes the next free one.
+    /// it did. An earlier name taken keeps it, and the journal takes the next
+    /// free one; [`remove_retired_journals`] removes them later.
     pub fn retire_legacy(&self) -> anyhow::Result<()> {
         let legacy = self.legacy();
         if !legacy.exists() {
@@ -1150,6 +1155,49 @@ impl PrivateStore {
         );
         Ok(())
     }
+}
+
+/// Removes the journals [`PrivateStore::retire_legacy`] renamed, once they were last written
+/// `grace` before `now` and the private store exists. Gives each removed file and its size.
+pub fn remove_retired_journals(
+    dir: &Path,
+    grace: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Vec<(PathBuf, u64)> {
+    let mut removed = Vec::new();
+    if !dir.join(FILE_NAME).is_file() {
+        return removed;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let retired = name == MIGRATED_LOG
+            || name
+                .strip_prefix(MIGRATED_LOG)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age >= grace);
+        if !retired || !metadata.is_file() || !old {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed.push((entry.path(), metadata.len())),
+            Err(error) => {
+                tracing::warn!(%error, path = %entry.path().display(), "could not remove a retired journal")
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
