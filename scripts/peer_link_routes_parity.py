@@ -39,11 +39,18 @@ CLIENT_PAIRING = "/api/peer-link/client-pairing"
 
 
 def set_linked_environments(home, enabled):
-    path = home / "userdata" / "settings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    settings = json.loads(path.read_text()) if path.exists() else {}
-    settings["linkedEnvironmentsEnabled"] = enabled
-    path.write_text(json.dumps(settings))
+    """Kept for callers that import it; linked environments is on by default in v0.1.16."""
+    assert enabled, "use links_disabled_env() to turn linked environments off via managed policy"
+
+
+def links_disabled_env(home):
+    path = home.parent / "links-disabled-policy.json"
+    path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "organization": "Fixture Org",
+        "limits": {"linkedEnvironments": False},
+    }))
+    return {"T3CODE_DEV_MANAGED_POLICY_PATH": str(path)}
 
 
 def post(url, cookie, path, data):
@@ -199,7 +206,6 @@ def run(command, home):
     """The same steps on one server; every answer, by name."""
     record = {}
     secret, key = secrets.token_urlsafe(32), secrets.token_bytes(32)
-    set_linked_environments(home, True)
     with ExitStack() as stack:
         url, cookie = managed_server(stack, shlex.split(command), home, secret, key)
         workspace = home.parent / "workspace"
@@ -247,9 +253,9 @@ def run(command, home):
 
         assert post(url, cookie, "/api/auth/clients/revoke", dict(sessionId=session_id(auto))) == {"revoked": True}
         record["stream: a revoked link"] = get(url, stream, auto)
-    set_linked_environments(home, False)
+    off_env = links_disabled_env(home)
     with ExitStack() as stack:
-        url, cookie = managed_server(stack, shlex.split(command), home, secret, key)
+        url, cookie = managed_server(stack, shlex.split(command), home, secret, key, env=off_env)
         record["stream: Linked environments off"] = get(url, stream, full)
         record["item: Linked environments off"] = get(url, f"/api/links/thread/item?thread={THREAD}&item=i", full)
         record["pairing: Linked environments off"] = pairing(url, full, client)

@@ -151,11 +151,26 @@ struct Grant {
     #[serde(default)]
     binding: Option<String>,
     #[serde(default)]
+    session_key_bound: bool,
+    #[serde(default)]
     pending_code: Option<String>,
 }
+const MAX_REVOKED_SESSIONS: usize = 4096;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RevokedSession {
+    expires_at: i64,
+    #[serde(default)]
+    proof_key: Option<String>,
+    #[serde(default)]
+    renewable: bool,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Credentials {
     sessions: HashMap<String, Session>,
+    #[serde(default)]
+    revoked_sessions: HashMap<String, RevokedSession>,
     #[serde(default)]
     devices: std::collections::HashSet<String>,
     #[serde(default)]
@@ -176,6 +191,50 @@ struct Ticket {
     audience: String,
     expires: i64,
 }
+impl Credentials {
+    fn record_revoked(&mut self, token_key: String, session: &Session, at: i64) {
+        self.revoked_sessions.retain(|_, v| v.expires_at > at);
+        let retention_until = session
+            .renewable_until
+            .unwrap_or(session.expires)
+            .max(session.expires)
+            .max(at + DAY);
+        self.revoked_sessions.insert(
+            token_key,
+            RevokedSession {
+                expires_at: retention_until,
+                proof_key: session.proof_key.clone(),
+                renewable: session.renewable_until.is_some(),
+            },
+        );
+        if self.revoked_sessions.len() > MAX_REVOKED_SESSIONS {
+            if let Some(oldest) = self
+                .revoked_sessions
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.revoked_sessions.remove(&oldest);
+            }
+        }
+    }
+
+    pub(super) fn retain_sessions(&mut self, at: i64, mut keep: impl FnMut(&Session) -> bool) {
+        let mut removed = Vec::new();
+        self.sessions.retain(|k, s| {
+            if keep(s) {
+                true
+            } else {
+                removed.push((k.clone(), s.clone()));
+                false
+            }
+        });
+        for (k, s) in removed {
+            self.record_revoked(k, &s, at);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     records: Arc<Storage<Credentials>>,
@@ -258,10 +317,15 @@ impl AuthService {
     pub(crate) fn revoke_disallowed(&self, remote: bool, connect: bool) -> anyhow::Result<()> {
         if !remote || !connect {
             self.update(|r| {
-                r.sessions
-                    .retain(|_, s| s.owner || if s.connect { connect } else { remote });
-                r.links
-                    .retain(|_, g| if g.binding.is_some() { connect } else { remote });
+                let at = now();
+                r.retain_sessions(at, |s| s.owner || if s.connect { connect } else { remote });
+                r.links.retain(|_, g| {
+                    if g.binding.is_some() && !g.session_key_bound {
+                        connect
+                    } else {
+                        remote
+                    }
+                });
                 Ok(())
             })
             .map_err(anyhow::Error::msg)?;
@@ -296,11 +360,19 @@ impl AuthService {
         }
     }
     pub fn principal(&self, token: &str) -> Option<Session> {
+        self.verify_principal(token).ok()
+    }
+    pub fn verify_principal(&self, token: &str) -> Result<Session, &'static str> {
+        let k = key(token);
         self.records.read(|r| {
-            r.sessions
-                .get(&key(token))
-                .filter(|s| s.expires > now())
-                .cloned()
+            if r.revoked_sessions.contains_key(&k) {
+                return Err("session_revoked");
+            }
+            match r.sessions.get(&k) {
+                Some(s) if s.expires > now() => Ok(s.clone()),
+                Some(_) => Err("session_expired"),
+                None => Err("invalid_credential"),
+            }
         })
     }
     pub async fn session_state(&self, token: Option<&str>) -> Value {
@@ -337,9 +409,10 @@ impl AuthService {
         method: &str,
         requested: Option<Vec<String>>,
         replace: Option<&str>,
-        proof: Option<&str>,
+        proof: Option<&crate::dpop_proof::CheckedProof>,
     ) -> Result<(Value, String), &'static str> {
         let at = now();
+        let proof_thumbprint = proof.map(|p| p.thumbprint.as_str());
         let owner = !credential.is_empty()
             && self.bootstrap_expires > at
             && key(&self.bootstrap) == key(credential);
@@ -350,11 +423,39 @@ impl AuthService {
             let mut permissions = if owner {
                 ADMINISTRATIVE.iter().map(|s| s.to_string()).collect()
             } else {
-                let grant = match records.links.remove(&key(&credential.to_ascii_uppercase())) {
-                    Some(grant) => Some(grant)
-                        .filter(|g| g.expires > at && g.purpose.is_none() && g.access.is_none())
-                        .ok_or("invalid_credential")?,
+                let link_key = key(&credential.to_ascii_uppercase());
+                let grant = match records.links.get(&link_key) {
+                    Some(grant) => {
+                        if grant.expires <= at || grant.purpose.is_some() || grant.access.is_some()
+                        {
+                            return Err("invalid_credential");
+                        }
+                        if let Some(binding) = &grant.binding {
+                            if Some(binding.as_str()) != proof_thumbprint {
+                                return Err("invalid_credential");
+                            }
+                            if !grant.session_key_bound
+                                && grant.pending_code.is_some()
+                                && !records.devices.contains(binding)
+                            {
+                                return Err("connect_approval_pending");
+                            }
+                        }
+                        records.links.remove(&link_key).unwrap()
+                    }
                     None => {
+                        // Reject a replayed DPoP proof before spending an external SQLite pairing
+                        // code, whose UPDATE commits outside `Storage::update`.
+                        if let Some(checked) = proof {
+                            let proof_key = key(&format!("{}:{}", checked.thumbprint, checked.jti));
+                            if records
+                                .used_proofs
+                                .get(&proof_key)
+                                .is_some_and(|expires| *expires > at / 1000)
+                            {
+                                return Err("replay");
+                            }
+                        }
                         let grant =
                             self.consume_external_pairing(credential, requested.as_deref(), at)?;
                         // The TypeScript exchange grants the overlap of the requested scopes.
@@ -375,18 +476,14 @@ impl AuthService {
                     client = labeled;
                 }
                 if let Some(binding) = &grant.binding {
-                    if Some(binding.as_str()) != proof {
-                        return Err("invalid_credential");
+                    if !grant.session_key_bound {
+                        records.devices.insert(binding.clone());
+                        records.device_rows.insert(
+                            binding.clone(),
+                            (at, Some(crate::access_http::client_metadata())),
+                        );
+                        connect = true;
                     }
-                    if grant.pending_code.is_some() && !records.devices.contains(binding) {
-                        return Err("connect_approval_pending");
-                    }
-                    records.devices.insert(binding.clone());
-                    records.device_rows.insert(
-                        binding.clone(),
-                        (at, Some(crate::access_http::client_metadata())),
-                    );
-                    connect = true;
                 }
                 grant.scopes
             };
@@ -395,6 +492,10 @@ impl AuthService {
                     return Err("invalid_scope");
                 }
                 permissions = requested;
+            }
+            let renewable = proof.is_some() && !connect && !owner;
+            if renewable {
+                Self::consume(records, proof.expect("renewable implies DPoP proof"))?;
             }
             let ttl = if proof.is_some() { 3_600_000 } else { 30 * DAY };
             let session = Session {
@@ -405,8 +506,8 @@ impl AuthService {
                 method: method.into(),
                 expires: at + ttl,
                 permissions,
-                proof_key: proof.map(str::to_owned),
-                renewable_until: (proof.is_some() && !connect && !owner).then_some(at + 30 * DAY),
+                proof_key: proof_thumbprint.map(str::to_owned),
+                renewable_until: renewable.then_some(at + 30 * DAY),
                 connect,
             };
             if let Some(previous) = replace {
@@ -426,7 +527,9 @@ impl AuthService {
                 if let Some(g) = r
                     .links
                     .get_mut(&key(&credential.to_ascii_uppercase()))
-                    .filter(|g| g.binding.as_deref() == proof && g.requested_client.is_none())
+                    .filter(|g| {
+                        g.binding.as_deref() == proof_thumbprint && g.requested_client.is_none()
+                    })
                 {
                     g.requested_client = Some(crate::access_http::client_metadata());
                 }
@@ -469,6 +572,7 @@ impl AuthService {
                 purpose: None,
                 access: None,
                 binding: None,
+                session_key_bound: false,
                 pending_code: None,
             }),
             Ok(external_pairing::Outcome::NotFound) => Err("invalid_credential"),
@@ -594,6 +698,11 @@ impl AuthService {
                     .ok_or("invalid_scope")
             })
             .transpose()?;
+        let bind_to_session_key =
+            purpose != Some("peer-link") && input.get("bindToSessionKey") == Some(&json!(true));
+        if bind_to_session_key && session.proof_key.is_none() {
+            return Err("session_key_required");
+        }
         let id = crate::platform::uuid_v4().to_string();
         let expires = now() + ttl_ms;
         let alphabet = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -627,7 +736,12 @@ impl AuthService {
                     scopes: permissions,
                     purpose: purpose.map(String::from),
                     access: access.map(String::from),
-                    binding: None,
+                    binding: if bind_to_session_key {
+                        session.proof_key.clone()
+                    } else {
+                        None
+                    },
+                    session_key_bound: bind_to_session_key,
                     pending_code: None,
                 },
             );
@@ -655,7 +769,8 @@ impl AuthService {
             if let Some(bound) = bound.filter(|b| Some(b) != current.proof_key.as_ref()) {
                 Self::remove_device(r, &bound);
             }
-            r.sessions.retain(|_, s| s.id != id);
+            let at = now();
+            r.retain_sessions(at, |s| s.id != id);
             Ok(n != r.sessions.len())
         });
         self.invalidations.send_replace(());
@@ -700,11 +815,12 @@ impl AuthService {
                 .retain(|key, _| Some(key) == current.proof_key.as_ref());
             r.links
                 .retain(|_, g| g.binding.is_none() || g.binding == current.proof_key);
-            r.sessions.retain(|_, s| {
+            let at = now();
+            r.retain_sessions(at, |s| {
                 if s.id == current.id {
                     return true;
                 }
-                if s.expires > now() {
+                if s.expires > at {
                     n.insert(s.id.clone());
                 }
                 false
@@ -722,8 +838,17 @@ impl AuthService {
         self.principal(token).is_some_and(|s| s.proof_key.is_none())
     }
     pub async fn revoke_session(&self, token: &str) -> bool {
+        let k = key(token);
         let result = self
-            .update(|r| Ok(r.sessions.remove(&key(token)).is_some()))
+            .update(|r| {
+                let removed = if let Some(s) = r.sessions.remove(&k) {
+                    r.record_revoked(k.clone(), &s, now());
+                    true
+                } else {
+                    false
+                };
+                Ok(removed)
+            })
             .unwrap_or(false);
         self.invalidations.send_replace(());
         result
@@ -775,15 +900,22 @@ impl AuthService {
         let mut tickets = self.tickets.lock().unwrap();
         let t = tickets
             .get(&k)
-            .filter(|t| t.expires > now() && (t.audience == "any" || t.audience == kind))
+            .filter(|t| t.audience == "any" || t.audience == kind)
             .ok_or("invalid_credential")?;
-        let s = self.records.read(|r| {
-            r.sessions
-                .get(&t.session)
-                .filter(|s| s.expires > now())
-                .cloned()
-        });
-        let session = s.ok_or("invalid_credential")?;
+        let at = now();
+        if t.expires <= at {
+            return Err("invalid_credential");
+        }
+        let session = self.records.read(|r| {
+            if r.revoked_sessions.contains_key(&t.session) {
+                return Err("session_revoked");
+            }
+            match r.sessions.get(&t.session) {
+                Some(s) if s.expires <= at => Err("session_expired"),
+                Some(s) => Ok(s.clone()),
+                None => Err("invalid_credential"),
+            }
+        })?;
         if t.audience == "rpc" {
             if let Some(binding) = session.proof_key.as_deref() {
                 validate(binding)?;

@@ -1,9 +1,11 @@
 query PullRequestActionState($owner: String!, $name: String!, $number: Int!, $headRef: String!) {
   repository(owner: $owner, name: $name) {
+    autoMergeAllowed
     pullRequest(number: $number) {
       id
       headRefOid
       isMergeQueueEnabled
+      isInMergeQueue
       mergeStateStatus
       baseRef {
         compare(headRef: $headRef) {

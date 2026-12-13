@@ -967,10 +967,8 @@ impl Store {
                             .iter_mut()
                             .find(|message| &message.id == message_id)
                         {
-                            let is_notification =
-                                message.role == crate::thread_projection::NOTIFICATION_ROLE;
                             if let Some(steer) = message.steer.as_mut() {
-                                if !is_notification {
+                                if steer["status"].as_str() != Some(status.as_str()) {
                                     steer["status"] = serde_json::json!(status);
                                     steer["statusAt"] = serde_json::json!(at);
                                 }
@@ -1155,6 +1153,17 @@ impl Store {
                                 .entry(run)
                                 .or_insert_with(|| reason.to_owned());
                         }
+                    }
+                    if patch["settleBackgroundTasks"] == true {
+                        let through: Option<std::collections::HashSet<Uuid>> = patch
+                            .get("throughRunIds")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(|v| v.as_str()?.parse::<Uuid>().ok())
+                                    .collect()
+                            });
+                        thread.provider.settle_background_work(at, through.as_ref());
                     }
                     if let Some(value) = patch.get("snoozed_until") {
                         thread.snoozed_until = value.as_str().map(str::to_owned);

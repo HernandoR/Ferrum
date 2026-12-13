@@ -81,7 +81,10 @@ fn issue(
     }
     if !fits(schema, value) {
         let name = type_name(schema)?;
-        return expected(if optional {
+        // `OrchestratorMcpModelSelection` decodes via `ModelSelectionSource` (a non-nullable
+        // struct), so Effect reports `Expected object` rather than `Expected object | null`.
+        let non_nullable = tool == "t3_thread_configure" && path == ["modelSelection"];
+        return expected(if optional && !non_nullable {
             format!("{name} | null")
         } else {
             name.to_owned()
@@ -114,8 +117,8 @@ fn issue(
     }
     if let Some(text) = value.as_str() {
         let trimmed = crate::settings::schema::trim(text);
-        if tool == "preview_evaluate" && path == ["expression"] && trimmed != text {
-            return expected("a string with no leading or trailing whitespace".into());
+        if tool == "preview_evaluate" && path == ["expression"] && trimmed.is_empty() {
+            return expected("a non-blank string".into());
         }
         if matches!(
             tool,
@@ -147,6 +150,31 @@ fn issue(
                 return expected(format!("a value with a length of at most {max}"));
             }
         }
+        if tool == "t3_thread_group" && path == ["group", "id"] {
+            if trimmed.is_empty() {
+                return expected("a non-blank string".into());
+            }
+            if trimmed.encode_utf16().count() > 64 {
+                return expected("a value with a length of at most 64".into());
+            }
+            if !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return expected("a string matching the RegExp ^[a-zA-Z0-9_-]+$".into());
+            }
+        }
+        if tool == "t3_thread_group" && path == ["group", "name"] {
+            if trimmed.is_empty() {
+                return expected("a non-blank string".into());
+            }
+            if trimmed.encode_utf16().count() > 80 {
+                return expected("a value with a length of at most 80".into());
+            }
+            if trimmed.chars().any(char::is_control) {
+                return expected("a string matching the RegExp ^[^\\p{Cc}]+$".into());
+            }
+        }
         let length = text.encode_utf16().count() as f64;
         if let Some(max) = schema["maxLength"].as_f64().filter(|max| length > *max) {
             return expected(format!("a value with a length of at most {max}"));
@@ -176,6 +204,15 @@ fn issue(
     }
     if let (Some(object), Some(properties)) = (value.as_object(), schema["properties"].as_object())
     {
+        // `ModelSelectionSource` checks `model` before `instanceId` (which falls back to `provider`).
+        if tool == "t3_thread_configure"
+            && path == ["modelSelection"]
+            && !object.contains_key("model")
+        {
+            let mut inner = path.to_vec();
+            inner.push("model");
+            return Some(format!("Missing key\n  at {}", at(&inner)));
+        }
         let required: Vec<&str> = schema["required"]
             .as_array()
             .into_iter()

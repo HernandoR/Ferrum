@@ -895,11 +895,8 @@ async fn identity(gh: &Github<'_>) -> Reply {
 
 async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: u64) -> Reply {
     let (owner, name) = repo.split_once('/').unwrap();
-    let mut args = json!({"owner":owner,"name":name,"number":number});
+    let args = json!({"owner":owner,"name":name,"number":number});
     let summary = op == "summary";
-    if summary {
-        args["stacks"] = json!(true)
-    }
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

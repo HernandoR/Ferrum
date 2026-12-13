@@ -59,6 +59,7 @@ case "$shard" in
     run python3 scripts/swap_back_kill_parity.py "${both[@]}"
     run python3 scripts/peer_forwarding_parity.py "${both[@]}" --reference-root "$checkout"
     run python3 scripts/login_shell_refresh_parity.py "${both[@]}"
+    run python3 scripts/v0116_features_parity.py "${both[@]}"
     ;;
   integrations)
     # The shard with a browser (Playwright, whose install can take minutes when its apt mirror is

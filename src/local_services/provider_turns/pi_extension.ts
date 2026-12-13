@@ -10,9 +10,19 @@ const URL_ENV = "T3_MCP_URL";
 const TOKEN_ENV = "T3_MCP_BEARER_TOKEN";
 const RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 const EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
-const ORCHESTRATION_INSTRUCTIONS = "## T3 Code orchestration\n\nOrdinary coding tasks need no T3 tools.\n\n- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.\n- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.\n- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.\n- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.\n- As a subagent or child, do the work yourself. Start no subagents unless your task says to.\n\n- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. \"Subagent\", \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.\n- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.\n- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.\n- Unlinked (\"delegate this to my vps\"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.\n- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.\n- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: \"file\"` and run `sudo -S -p '' <cmd> < \"$file\"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.\n- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.\n- T3 tools may load late. Try the name once before you call it absent.\n\n### Visuals and preview\n\n- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.\n- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.";
-const PULL_REQUEST_LINKING_INSTRUCTIONS = "<pull_request_linking>\nLink each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. For PRs and their checks, prefer pull_request_* tools, ci_logs and ci_rerun over forge CLIs; if the user asks for a CLI, use it. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n</pull_request_linking>";
+const BROWSER_TOOLS_ENV = "T3_MCP_BROWSER_TOOLS";
+const BROWSER_INSTRUCTIONS = "## T3 Code browser\n\nWhen browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.";
+const ORCHESTRATION_INSTRUCTIONS = "## T3 Code orchestration\n\nOrdinary coding tasks need no T3 tools.\n\n- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.\n- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.\n- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.\n- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.\n- As a subagent or child, do the work yourself. Start no subagents unless your task says to.\n\n- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. \"Subagent\", \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.\n- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.\n- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.\n- Unlinked (\"delegate this to my vps\"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat.\n- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.\n- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: \"file\"` and run `sudo -S -p '' <cmd> < \"$file\"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.\n- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.\n- T3 tools may load late. Try the name once before you call it absent.\n\n### Visuals and preview\n\n- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.\n- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.";
+const PULL_REQUEST_LINKING_INSTRUCTIONS = "<pull_request_linking>\nLink each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, ci_logs and ci_rerun for PRs and checks, not forge CLIs, unless the user asks. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n</pull_request_linking>";
 const SERVICE_TIER_COMMAND = "t3-service-tier";
+const PREPARED_COMPACTION_COMMAND = "t3-prepared-compaction";
+const COMPACTION_POINT_STATUS = "t3-compaction-point";
+const COMPACTION_POINT_COMMAND = "t3-compaction-point";
+const DEFAULT_COMPACTION_RESERVE_TOKENS = 16384;
+const ANTHROPIC_FAST_MODE_MODELS = new Set(["claude-fable-5-2","claude-mythos-5-2","claude-opus-5-5"]);
+const PI_SKILL_MENTION_PATTERN = new RegExp("(?<=(?:^|\\s|(?=[　-〿＀-￯،؛؟۔])[\\p{P}\\p{S}])[*~]*)\\p{Sc}((?:(?!(?=[　-〿＀-￯،؛؟۔])[\\p{P}\\p{S}])\\S)+)", "gu");
+const PI_SKILL_TRAILING_PUNCTUATION = new Set(["*","~",".",",",";",":","!","?","…",")","]","}","\"","'","’","”","»"]);
+const PI_CURRENCY_NAME_PATTERN = /^[0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?$/;
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(["edit","write"]);
@@ -319,14 +329,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {
-    if (!event.text.includes("$")) return;
+    if (!/\p{Sc}/u.test(event.text)) return;
     const commands = pi.getCommands().filter((command) => command.source === "skill");
     const nativeSkill = /^\/skill:([^ ]+)(?: |$)/.exec(event.text)?.[1];
     const seen = new Set<string>(nativeSkill === undefined ? [] : [nativeSkill]);
     const blocks: string[] = [];
-    for (const match of event.text.matchAll(/(^|\s)\$([^\s]+)(?=\s|$)/g)) {
-      const name = match[2];
-      if (name === undefined || seen.has(name)) continue;
+    for (const match of event.text.matchAll(PI_SKILL_MENTION_PATTERN)) {
+      // Trim prose punctuation in one pass; a regex boundary here rescans long punctuation runs.
+      const token = match[1] ?? "";
+      let end = token.length;
+      while (end > 0 && PI_SKILL_TRAILING_PUNCTUATION.has(token.charAt(end - 1))) end--;
+      const name = token.slice(0, end);
+      if (name === "" || seen.has(name) || PI_CURRENCY_NAME_PATTERN.test(name)) continue;
       const command = commands.find((candidate) => candidate.name === "skill:" + name);
       if (command === undefined) continue;
       seen.add(name);
@@ -349,13 +363,109 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   // Pi has no service tier setting, so T3 sets one through this command before each turn.
-  // Only a tier the active model advertises is sent; Standard sends none.
+  // Only a tier the active model offers is sent; Standard sends none.
   let serviceTier: string | undefined;
   pi.registerCommand(SERVICE_TIER_COMMAND, {
     description: "Set the service tier T3 Code sends with provider requests",
     handler: async (args) => {
       serviceTier = args.trim() || undefined;
     },
+  });
+
+  // Off until T3 asks, so the status exists only while background compaction is on.
+  let reportsCompactionPoint = false;
+  const reportCompactionPoint = (model, ctx, cleared = false) => {
+    if (!reportsCompactionPoint) return;
+    const settings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+    const compaction = settings?.compaction ?? {};
+    const key = model === undefined ? undefined : model.provider + "/" + model.id;
+    const reserve = settings === undefined || key === undefined || compaction.enabled === false
+      ? undefined
+      : compaction.modelOverrides?.[key]?.reserveTokens ??
+        compaction.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+    const tokens = reserve === undefined ? 0 : (model.contextWindow ?? 0) - reserve;
+    ctx.ui.setStatus(
+      COMPACTION_POINT_STATUS,
+      tokens > 0 || cleared ? JSON.stringify({ model: key, tokens, cleared: cleared || undefined }) : undefined,
+    );
+  };
+  pi.on("agent_start", (_event, ctx) => reportCompactionPoint(ctx.model, ctx));
+  const invalidateCompaction = (model, ctx) => {
+    const cleared = preparedCompaction !== undefined;
+    preparedCompaction = undefined;
+    reportCompactionPoint(model, ctx, cleared);
+  };
+  pi.on("model_select", (event, ctx) => invalidateCompaction(event.model, ctx));
+  pi.on("session_shutdown", (event, ctx) => {
+    // A reload replaces the extension but keeps the same session and model.
+    if (event.reason === "reload") invalidateCompaction(undefined, ctx);
+  });
+  pi.registerCommand(COMPACTION_POINT_COMMAND, {
+    description: "Report where Pi compacts, for T3 Code's background compaction",
+    handler: async (args, ctx) => {
+      reportsCompactionPoint = args.trim() !== "off";
+      if (reportsCompactionPoint) reportCompactionPoint(ctx.model, ctx);
+      else ctx.ui.setStatus(COMPACTION_POINT_STATUS, undefined);
+    },
+  });
+
+  // A compaction T3 ran on a copy of this session while it worked. Pi keeps every entry from
+  // firstKeptEntryId on, so it is used only while the copy's cut and last entry are still on the
+  // branch. A later context edit can replace or remove a message the summary already covers.
+  type PreparedCompaction = {
+    sessionFile: string;
+    model: string;
+    leafId: string;
+    summary: string;
+    firstKeptEntryId: string;
+    tokensBefore: number;
+    estimatedTokensAfter: number;
+    usage?: unknown;
+    details?: unknown;
+  };
+  let preparedCompaction: PreparedCompaction | undefined;
+  pi.registerCommand(PREPARED_COMPACTION_COMMAND, {
+    description: "Hand Pi a compaction T3 Code prepared on a copy of this session",
+    handler: async (args) => {
+      const encoded = args.trim();
+      preparedCompaction = encoded
+        ? JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))
+        : undefined;
+    },
+  });
+  pi.on("session_compact", () => {
+    preparedCompaction = undefined;
+  });
+  pi.on("session_before_compact", (event, ctx) => {
+    const prepared = preparedCompaction;
+    if (prepared === undefined || event.customInstructions) return;
+    if (ctx.model?.provider + "/" + ctx.model?.id !== prepared.model) return;
+    if (ctx.sessionManager.getSessionFile() !== prepared.sessionFile) return;
+    const entries = event.branchEntries;
+    const leaf = entries.findIndex((entry) => entry.id === prepared.leafId);
+    const kept = entries.findIndex((entry) => entry.id === prepared.firstKeptEntryId);
+    if (leaf === -1 || kept === -1 || kept > leaf) return;
+    if (entries.slice(leaf + 1).some((entry) =>
+      entry.type === "compaction" || entry.type === "context_edit"
+    )) return;
+    // Everything since the cut stays, so skip a copy that would leave Pi over its compaction point.
+    const after =
+      prepared.estimatedTokensAfter +
+      Math.max(0, event.preparation.tokensBefore - prepared.tokensBefore);
+    const contextWindow = ctx.model?.contextWindow;
+    const reserve = event.preparation.settings?.reserveTokens;
+    if (!Number.isFinite(reserve) || reserve < 0) return;
+    // Written so a missing or non-numeric value never counts as fitting.
+    if (!(after < (contextWindow ?? Number.NaN) - reserve)) return;
+    return {
+      compaction: {
+        summary: prepared.summary,
+        firstKeptEntryId: prepared.firstKeptEntryId,
+        tokensBefore: event.preparation.tokensBefore,
+        usage: prepared.usage,
+        details: prepared.details,
+      },
+    };
   });
 
   // An image whose declared type disagrees with its bytes makes Anthropic reject the request, and it
@@ -411,11 +521,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       }
     }
     const tiers = (ctx.model as { serviceTiers?: unknown } | undefined)?.serviceTiers;
-    if (
+    const advertised =
       serviceTier !== undefined &&
       Array.isArray(tiers) &&
-      tiers.some((tier) => tier?.id === serviceTier)
-    ) {
+      tiers.some((tier) => tier?.id === serviceTier);
+    // Anthropic's fast mode is the `speed` field; its `service_tier` means Priority Tier.
+    if (serviceTier === "fast" && ctx.model?.api === "anthropic-messages") {
+      if (advertised || (tiers == null && ANTHROPIC_FAST_MODE_MODELS.has(ctx.model.id))) {
+        replacement.speed = "fast";
+        changed = true;
+      }
+    } else if (advertised) {
       replacement.service_tier = serviceTier;
       changed = true;
     }
@@ -643,7 +759,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const instructions = ORCHESTRATION_INSTRUCTIONS + "\n\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
+    const instructions = ORCHESTRATION_INSTRUCTIONS + "\n\n" + PULL_REQUEST_LINKING_INSTRUCTIONS + (env(BROWSER_TOOLS_ENV) === "1" ? "\n\n" + BROWSER_INSTRUCTIONS : "");
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

@@ -455,6 +455,12 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
             for (id, v) in fields(entries) {
                 if v.is_null() {
                     map.shift_remove(id);
+                } else if key == "textGenerators"
+                    && v.as_object().is_some_and(|o| o.contains_key("update"))
+                {
+                    if map.contains_key(id) {
+                        map.insert(id.clone(), v["update"].clone());
+                    }
                 } else {
                     map.insert(id.clone(), v.clone());
                 }

@@ -637,11 +637,44 @@ fn result_for_run(child: &Value, run: &Value) -> (String, Value) {
             None => report,
         }
     };
+    let executed_model = (!run["activeAttemptId"].is_null())
+        .then(|| {
+            records(child, "providerTurns")
+                .into_iter()
+                .filter(|t| t["runAttemptId"] == run["activeAttemptId"])
+                .max_by_key(|t| t["ordinal"].as_u64().unwrap_or(0))
+        })
+        .flatten()
+        .and_then(|t| t["model"].as_str().map(str::to_owned));
+    let requested_model = run["modelSelection"]["model"].as_str().unwrap_or_default();
+    let text = with_executed_model_note(text, requested_model, executed_model.as_deref());
     let turn_item = failure
         .map(|f| f["id"].clone())
         .or_else(|| item.map(|i| i["id"].clone()))
         .unwrap_or(Value::Null);
     (text, turn_item)
+}
+
+/// Some agents (e.g. Antigravity) report the model ID with its thinking level appended.
+pub(crate) fn with_executed_model_note(
+    result: String,
+    requested_model: &str,
+    executed_model: Option<&str>,
+) -> String {
+    const THINKING_LEVEL_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+    let Some(executed) = executed_model else {
+        return result;
+    };
+    let matches_requested = executed == requested_model
+        || executed
+            .strip_prefix(requested_model)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| THINKING_LEVEL_SUFFIXES.contains(&suffix));
+    if matches_requested {
+        result
+    } else {
+        format!("Requested model {requested_model}; the provider reported running {executed}.\n\n{result}")
+    }
 }
 
 /// `delegatedCompletionWakeDetail`: each finished task and its result,
@@ -1270,6 +1303,48 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 "could not requeue an unread steer"
             );
         }
+    }
+    // `reopenUnreadDelegatedSteers`: a steered delegated completion that the
+    // provider accepted but never echoed as read before the turn ended is
+    // marked interrupted so it is not left pending.
+    let unread_notifications: Vec<(Uuid, String)> = {
+        let store = state.store.read().await;
+        let Some(thread) = store.threads.get(thread_id) else {
+            return;
+        };
+        thread
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::thread_projection::NOTIFICATION_ROLE)
+            .filter_map(|m| {
+                let steer = m.steer.as_ref()?;
+                if steer["status"] != "pending" || steer["untaken"] == true {
+                    return None;
+                }
+                let run_wire = steer["runId"].as_str()?;
+                let source = thread.runs.iter().find(|r| r.wire_id() == run_wire)?;
+                if !matches!(source.status.as_str(), "completed" | "failed") {
+                    return None;
+                }
+                Some((source.id, m.id.clone()))
+            })
+            .collect()
+    };
+    for (run_id, message_id) in unread_notifications {
+        let _ = state
+            .commit(crate::Event::RunProvider {
+                visible_text: None,
+                run_id,
+                thread_id: thread_id.to_owned(),
+                event: crate::workspace::ProviderEvent::SteerUpdated {
+                    message_id,
+                    status: "interrupted".into(),
+                    untaken: false,
+                    unread_notice_after: None,
+                },
+                position: None,
+            })
+            .await;
     }
 }
 

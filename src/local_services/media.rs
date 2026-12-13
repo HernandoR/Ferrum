@@ -174,7 +174,14 @@ async fn hub(State(state): State<Arc<AppState>>, req: Request) -> Response {
         .devices
         .hub_upstream(host.as_deref(), path, &query)
     {
-        Some(None) => return text(StatusCode::NOT_FOUND, "Not Found"),
+        Some(None) => {
+            state
+                .local
+                .devices
+                .refresh_missing_upstream(host.as_deref(), &state.data_dir)
+                .await;
+            return text(StatusCode::NOT_FOUND, "Not Found");
+        }
         Some(Some(route)) => route,
         None => {
             let mut url = format!("{origin}{path}");

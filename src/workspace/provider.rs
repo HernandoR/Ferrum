@@ -100,6 +100,10 @@ pub struct ProviderTurn {
     /// Older control planes omit this, so their agents emit only the original events.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_startup_phase: bool,
+    /// True when this run is a server-restart continuation (`restartContinuationOfRunId`).
+    /// Codex passes `codexLoadPermissions` on `thread/resume` only for continuations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_continuation: bool,
     /// The native thread (Codex) or session (Claude) to continue, from the
     /// last [`ProviderEvent::ProviderThread`] of the thread's previous turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +355,10 @@ pub struct McpServer {
     /// agentd or control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_tools: bool,
+    /// Whether the credential carries the `"preview"` capability, so Claude
+    /// is told about the preview browser tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_tools: bool,
 }
 
 impl ProviderTurn {

@@ -112,6 +112,12 @@ impl Flavor {
             _ => Self::Grok,
         }
     }
+    fn deferred_proxy(self) -> bool {
+        matches!(
+            self,
+            Self::Registry | Self::Antigravity | Self::Kiro | Self::Fx
+        )
+    }
     fn driver(self) -> &'static str {
         match self {
             Self::Grok => GROK,
@@ -1590,7 +1596,7 @@ fn mcp_servers(provider: &ProviderTurn) -> Value {
         json!({"name": "T3_ACP_MCP_ENDPOINT", "value": mcp.url}),
         json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": mcp.authorization}),
     ];
-    if Flavor::of(provider) == Flavor::Antigravity {
+    if Flavor::of(provider).deferred_proxy() {
         env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
     }
     json!([{
@@ -2601,6 +2607,11 @@ impl<'a> Turn<'a> {
                 _ = tokio::time::sleep_until(deadline) => None,
             };
             let Some(line) = line else {
+                if self.flavor == Flavor::Antigravity {
+                    self.sink.send(ProviderEvent::SessionStartup {
+                        phase: Some("launch".into()),
+                    });
+                }
                 self.finalize(TurnStatus::Interrupted);
                 return Ended::Stopped;
             };
@@ -2608,6 +2619,11 @@ impl<'a> Turn<'a> {
                 continue;
             };
             if message.get("method").is_none() && message["id"].as_u64() == Some(self.prompt_rpc) {
+                if self.flavor == Flavor::Antigravity {
+                    self.sink.send(ProviderEvent::SessionStartup {
+                        phase: Some("launch".into()),
+                    });
+                }
                 self.finalize(TurnStatus::Interrupted);
                 return Ended::Settled(TurnEnd::interrupted(true));
             }
@@ -2644,7 +2660,7 @@ impl<'a> Turn<'a> {
                 &state.interaction_mode,
                 self.has_mcp,
                 self.has_device_tools,
-                self.flavor == Flavor::Antigravity,
+                self.flavor.deferred_proxy(),
             )
         };
         // Antigravity's prompt (`buildAttachmentPrompt`): its text trimmed,

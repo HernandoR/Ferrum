@@ -236,7 +236,7 @@ if (args[0] === "__daemon") {
   server.listen(0, "127.0.0.1", () => {
     fs.writeFileSync(
       path.join(dir, "daemon.json"),
-      JSON.stringify({ httpPort: server.address().port, token, pid: process.pid, version: "0.21.41" }),
+      JSON.stringify({ httpPort: server.address().port, token, pid: process.pid, version: "0.22.0" }),
     );
   });
   // A backstop; the harness kills the daemon when each phase ends.

@@ -595,6 +595,7 @@ impl crate::orchestration::CommandHost for AppState {
                 // its install reused) and launched as its distribution says.
                 let mut provider = provider;
                 if let Ok(Some((turn, env))) = provider.as_mut() {
+                    turn.restart_continuation = run.restart_continuation_of.is_some();
                     if turn.driver == crate::workspace::provider::ACP_REGISTRY {
                         let roots = crate::acp_install::Roots {
                             caches: self.paths.caches.clone(),
@@ -1528,6 +1529,11 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
             .body(body.to_string().into())
             .expect("valid response");
     }
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let direct_file_attachments = direct_file_attachments_capability(peer_ip, request.headers());
     let auth = authorize_upgrade(&state, request.headers(), request.uri(), "rpc").await;
     let principal = match auth {
         Ok(s) => s,
@@ -1543,10 +1549,107 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
                     references,
                     frame_parts,
                     ack_window,
+                    direct_file_attachments,
                 )
             })
             .into_response(),
         Err(rejection) => rejection.into_response(),
+    }
+}
+
+fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0xc0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            a == 0xfd7a && b == 0x115c && c == 0xa1e0
+        }
+    }
+}
+
+fn parse_forwarded_for_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let bracketed = rest.split(']').next()?;
+        return bracketed.parse::<std::net::IpAddr>().ok();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|sa| sa.ip())
+}
+
+fn resolve_client_ip(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer = peer?.to_canonical();
+    if !peer.is_loopback() && !peer.is_unspecified() {
+        return Some(peer);
+    }
+    // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended,
+    // including across duplicate header lines (RFC 9110 §5.3).
+    if let Some(header) = headers.get_all("x-forwarded-for").iter().next_back() {
+        if let Ok(xff) = header.to_str() {
+            if let Some(last) = xff.split(',').next_back().map(str::trim) {
+                if let Some(ip) = parse_forwarded_for_ip(last) {
+                    return Some(ip.to_canonical());
+                }
+            }
+        }
+    }
+    for header in headers.get_all("forwarded").iter().rev() {
+        if let Ok(fwd) = header.to_str() {
+            for element in fwd.rsplit(',') {
+                for param in element.split(';') {
+                    let trimmed = param.trim();
+                    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("for=") {
+                        if let Some(ip) = parse_forwarded_for_ip(&trimmed[4..]) {
+                            return Some(ip.to_canonical());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(peer)
+}
+
+pub(crate) fn is_direct_route_request(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
+    if headers.contains_key("cf-ray") {
+        return false;
+    }
+    let Some(resolved) = resolve_client_ip(peer, headers) else {
+        return false;
+    };
+    resolved.is_loopback() || is_tailscale_ip(resolved)
+}
+
+fn direct_file_attachments_capability(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<serde_json::Value> {
+    if !is_direct_route_request(peer, headers) {
+        return None;
+    }
+    let tailscale_peer = peer.is_some_and(is_tailscale_ip)
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded");
+    if tailscale_peer {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES,
+            "tailscalePeer": true
+        }))
+    } else {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES
+        }))
     }
 }
 pub async fn run_server(state: Arc<AppState>, listen: std::net::SocketAddr) -> anyhow::Result<()> {
@@ -1827,9 +1930,15 @@ impl mcp_oauth::McpHost for AppState {
         &self.environment_id
     }
     fn linked_environments_enabled(&self) -> bool {
+        self.settings.policy.allows_linked_environments()
+    }
+    fn linked_environments_denial(&self) -> Option<String> {
+        self.settings.policy.linked_environments_denial()
+    }
+    fn thread_groups_enabled(&self) -> bool {
         self.settings
             .internal()
-            .is_ok_and(|settings| settings["linkedEnvironmentsEnabled"] == true)
+            .is_ok_and(|settings| settings["threadGroupsEnabled"] == true)
     }
     fn control_state(&self) -> &crate::control_state::ControlState {
         &self.control
@@ -1851,7 +1960,7 @@ impl mcp_oauth::McpHost for AppState {
                 )
             };
             match operation {
-                "prepare" => match crate::asset_http::upload_url(&state, &input) {
+                "prepare" => match crate::asset_http::upload_url_agent(&state, &input) {
                     crate::rpc_protocol::Reply::Success(result) => Ok(result),
                     // The input the upload's schema refuses, as its decoder words it.
                     crate::rpc_protocol::Reply::Failure(failure)
@@ -2155,6 +2264,17 @@ impl mcp_oauth::McpHost for AppState {
         command: serde_json::Value,
     ) -> mcp_oauth::HostFuture<Result<u64, serde_json::Value>> {
         Box::pin(crate::dispatch_orchestration_command(self.clone(), command))
+    }
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, crate::orchestration::ForceStopError>>
+    {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::orchestration::force_stop_thread(&state, &thread_id, run_id.as_deref()).await
+        })
     }
     fn run_scheduled_task_now(
         self: &Arc<Self>,
@@ -2496,5 +2616,60 @@ impl access_http::AuthHost for AppState {
     }
     fn pairing_refusal(&self) -> Option<String> {
         self.settings.policy.pairing_refusal()
+    }
+}
+
+#[cfg(test)]
+mod direct_route_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn xff_trusts_last_entry_and_forwarded_parses_ipv6_case_insensitively() {
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Spoofed leading loopback + public proxy-appended IP is NOT direct.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "127.0.0.1, 203.0.113.9")])
+        ));
+        // Public leading entry + Tailscale CGNAT proxy-appended IP IS direct.
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "203.0.113.9, 100.64.0.1")])
+        ));
+        // Mixed-case RFC 7239 Forwarded with bracketed IPv6 + port.
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[::1]:443\"")])
+        ));
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[fd7a:115c:a1e0::1]\"")])
+        ));
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[2001:db8::1]:443\"")])
+        ));
+        // CF-Ray always fails direct-route check.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("cf-ray", "12345-SJC")])
+        ));
+        // Duplicate X-Forwarded-For header lines must trust the last appended header.
+        let mut dup = HeaderMap::new();
+        dup.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        dup.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert!(!is_direct_route_request(loopback, &dup));
     }
 }

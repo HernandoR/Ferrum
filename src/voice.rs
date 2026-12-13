@@ -131,9 +131,13 @@ fn speech_recognition_words<'a>(
         .chain(words.iter().map(|w| w.term.as_str()))
         .take(100)
 }
-fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
+const PCM16_FLAG: u32 = 0x8000_0000;
+
+fn parse_recording(data: &[u8]) -> Result<(Options, &[u8], bool), SpeechError> {
     let invalid = || SpeechError::Invalid("invalid_audio");
-    let len = u32::from_le_bytes(data.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+    let header = u32::from_le_bytes(data.get(..4).ok_or_else(invalid)?.try_into().unwrap());
+    let pcm16 = (header & PCM16_FLAG) != 0;
+    let len = (header & !PCM16_FLAG) as usize;
     if len > MAX_OPTIONS || data.len() <= 4 + len || data.len() > MAX_PCM + MAX_OPTIONS + 4 {
         return Err(invalid());
     }
@@ -151,13 +155,24 @@ fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
     {
         return Err(invalid());
     }
-    Ok((options, &data[4 + len..]))
-}
-fn wave(pcm: &[u8]) -> Result<Vec<u8>, SpeechError> {
-    if pcm.is_empty() || pcm.len() > MAX_PCM || !pcm.len().is_multiple_of(4) {
-        return Err(SpeechError::Invalid("invalid_audio"));
+    let pcm = &data[4 + len..];
+    if pcm16 && (pcm.is_empty() || pcm.len() > MAX_PCM / 2 || !pcm.len().is_multiple_of(2)) {
+        return Err(invalid());
     }
-    let size = pcm.len() / 2;
+    Ok((options, pcm, pcm16))
+}
+fn wave(pcm: &[u8], pcm16: bool) -> Result<Vec<u8>, SpeechError> {
+    let size = if pcm16 {
+        if pcm.is_empty() || pcm.len() > MAX_PCM / 2 || !pcm.len().is_multiple_of(2) {
+            return Err(SpeechError::Invalid("invalid_audio"));
+        }
+        pcm.len()
+    } else {
+        if pcm.is_empty() || pcm.len() > MAX_PCM || !pcm.len().is_multiple_of(4) {
+            return Err(SpeechError::Invalid("invalid_audio"));
+        }
+        pcm.len() / 2
+    };
     let mut bytes = Vec::with_capacity(44 + size);
     bytes.extend(b"RIFF");
     bytes.extend((36 + size as u32).to_le_bytes());
@@ -171,14 +186,18 @@ fn wave(pcm: &[u8]) -> Result<Vec<u8>, SpeechError> {
     bytes.extend(16u16.to_le_bytes());
     bytes.extend(b"data");
     bytes.extend((size as u32).to_le_bytes());
-    for chunk in pcm.chunks_exact(4) {
-        let sample = f32::from_le_bytes(chunk.try_into().unwrap());
-        if !(-1.0..=1.0).contains(&sample) {
-            return Err(SpeechError::Invalid("invalid_audio"));
+    if pcm16 {
+        bytes.extend_from_slice(pcm);
+    } else {
+        for chunk in pcm.chunks_exact(4) {
+            let sample = f32::from_le_bytes(chunk.try_into().unwrap());
+            if !(-1.0..=1.0).contains(&sample) {
+                return Err(SpeechError::Invalid("invalid_audio"));
+            }
+            let quantized = (f64::from(sample) * if sample < 0.0 { 32768.0 } else { 32767.0 } + 0.5)
+                .floor() as i16;
+            bytes.extend(quantized.to_le_bytes());
         }
-        let quantized =
-            (f64::from(sample) * if sample < 0.0 { 32768.0 } else { 32767.0 } + 0.5).floor() as i16;
-        bytes.extend(quantized.to_le_bytes());
     }
     Ok(bytes)
 }
@@ -277,7 +296,8 @@ impl VoiceService {
             "supported": true, "state": if installed { "ready" } else { "missing-model" }, "modelId": selected,
             "model": model["name"], "size": model["size"],
             "supportsStreaming": model["supportsStreaming"], "supportsBufferedStreaming": true,
-            "supportsModelLinking": true, "supportsTranslation": model["supportsTranslation"],
+            "supportsModelLinking": true, "supportsStreamPcm16": true, "supportsConcurrentPreparation": true,
+            "supportsTranslation": model["supportsTranslation"],
             "languages": model["languages"], "supportsLanguageDetection": model["supportsLanguageDetection"],
             "acceleration": settings["speechAcceleration"], "benchmarkTier": if settings["speechAcceleration"] == "cpu" {"cpu"} else {"accelerated"},
             "modelUnloadTimeout": settings["speechModelUnloadTimeout"], "gpuDevices": gpu_devices
@@ -671,7 +691,7 @@ impl VoiceService {
         model: Option<&str>,
         body: &[u8],
     ) -> Result<Value, SpeechError> {
-        let (options, pcm) = parse_recording(body)?;
+        let (options, pcm, pcm16) = parse_recording(body)?;
         let source = self
             .settings
             .get_speech_key(kind)
@@ -682,7 +702,7 @@ impl VoiceService {
         if kind == "openrouter" && !model.is_some_and(valid_model) {
             return Err(SpeechError::Cloud(kind, "model-unavailable"));
         }
-        let audio = wave(pcm)?;
+        let audio = wave(pcm, pcm16)?;
         let language = options.speech_language.as_str();
         let known="ar bg ca cs da de el en es fa fi fr hi hr hu id it ja ko mk ms nl pl pt ro ru sk sv th tr uk ur vi zh".split(' ').any(|l|l==language);
         let lang = if known { language } else { "auto" };

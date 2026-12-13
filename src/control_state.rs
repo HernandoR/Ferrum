@@ -404,6 +404,34 @@ impl ControlState {
         self.commit_with(event, receipt, &[]).await
     }
 
+    /// Records an idempotency receipt for a no-op command without appending an
+    /// event or advancing `snapshotSequence`, persisting it when a shared store
+    /// is attached.
+    pub(crate) async fn record_noop_receipt(&self, receipt: CommandReceipt) -> anyhow::Result<u64> {
+        let mut store = self.store.write().await;
+        let next_event_id = self.next_event_id.lock().await;
+        let mut shared = self.shared.lock().await;
+        let sequence = *next_event_id;
+        if let Some(db) = shared.as_mut() {
+            let commit = crate::shared_store::SharedCommit {
+                receipt: Some(crate::shared_store::ReceiptWrite {
+                    command_id: receipt.command_id.clone(),
+                    aggregate: "thread",
+                    aggregate_id: receipt.thread_id.clone(),
+                    command_type: receipt.command_type.clone(),
+                }),
+                sequence,
+                occurred_at: crate::auth_service::iso(crate::now() as i64),
+                ..Default::default()
+            };
+            db.write(&commit)?;
+        }
+        store
+            .command_receipts
+            .insert(receipt.command_id, (receipt.thread_id, sequence));
+        Ok(sequence)
+    }
+
     /// Reads whole, on a blocking thread and without holding the store, each
     /// of `thread_ids` whose slim records alone are loaded
     /// (`stored_projection`), so no lock is held for the seconds a long

@@ -180,6 +180,11 @@
       "when": "!terminalFocus"
     },
     {
+      "key": "escape",
+      "command": "thread.stop",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || (composerFocus && composerEmpty))"
+    },
+    {
       "key": "mod+shift+enter",
       "command": "thread.steerQueuedMessage",
       "when": "!terminalFocus"
@@ -516,6 +521,7 @@
     "chat.newLocal",
     "chat.newWithoutProject",
     "chat.find",
+    "chat.citeSelection",
     "editor.openFavorite",
     "usage.cost",
     "usage.tokens",
@@ -544,6 +550,7 @@
     "thread.copyReference",
     "thread.settle",
     "thread.pin",
+    "thread.popout",
     "thread.regenerateTitle",
     "thread.undo",
     "thread.jump.1",

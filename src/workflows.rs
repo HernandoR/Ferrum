@@ -964,9 +964,101 @@ pub(crate) async fn tool(
             },
             "list" => match mode {
                 Mode::Off => Err(off()),
-                Mode::Disabled => Ok(json!({"runs": []})),
-                Mode::History if input["tag"].is_string() || input["subject"].is_string() => {
-                    let rows = select(&conn,
+                Mode::Disabled => {
+                    let paged = input.get("limit").is_some_and(|v| !v.is_null())
+                        || input.get("before").is_some_and(|v| !v.is_null());
+                    if paged {
+                        Ok(json!({"runs": [], "more": false}))
+                    } else {
+                        Ok(json!({"runs": []}))
+                    }
+                }
+                Mode::History => {
+                    let limit_arg = input.get("limit").and_then(Value::as_i64);
+                    let before_arg = input.get("before").and_then(Value::as_str);
+                    let paged = limit_arg.is_some() || before_arg.is_some();
+                    if let Some(before) = before_arg {
+                        let exists: Option<i64> = conn
+                            .query_row(
+                                "SELECT 1 FROM workflow_runs WHERE run_id = ?1",
+                                [before],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(unavailable)?;
+                        if exists.is_none() {
+                            return Err(invalid(format!("No run {before} to list after.")));
+                        }
+                    }
+                    let tag_arg = input["tag"].as_str();
+                    let subject_arg = input["subject"].as_str();
+                    if !paged && tag_arg.is_none() && subject_arg.is_none() {
+                        let all = runs(&conn, status, true).map_err(unavailable)?;
+                        return Ok(json!({"runs": all}));
+                    }
+                    if !paged && status.is_none() {
+                        // Skipped top-level runs keep their own 500-row budget even when filtering
+                        // by tag or subject, matching `WorkflowEngine.ts:1601-1611`.
+                        let base_query = |skipped_clause: &str| {
+                            format!(
+                                "SELECT r.*,
+                                   COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = r.run_id), r.result_json) AS result_json
+                                 FROM workflow_runs AS r
+                                 WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.tags_json) WHERE value = ?1))
+                                   AND (?2 IS NULL OR subject_key = ?2 OR subject_url = ?2 OR run_id IN (
+                                       SELECT run_id FROM workflow_run_references
+                                       WHERE kind IN ('issue', 'pullRequest') AND (url = ?2 OR key = ?2)
+                                   ))
+                                   {skipped_clause}
+                                 ORDER BY started_at DESC, rowid DESC LIMIT 500"
+                            )
+                        };
+                        let normal = select(
+                            &conn,
+                            &base_query(
+                                "AND NOT (r.status = 'skipped' AND r.parent_run_id IS NULL)",
+                            ),
+                            params![tag_arg, subject_arg],
+                        )
+                        .map_err(unavailable)?;
+                        let skipped = select(
+                            &conn,
+                            &base_query("AND (r.status = 'skipped' AND r.parent_run_id IS NULL)"),
+                            params![tag_arg, subject_arg],
+                        )
+                        .map_err(unavailable)?;
+                        let mut seen = std::collections::HashSet::new();
+                        let mut combined: Vec<Value> = normal
+                            .iter()
+                            .chain(skipped.iter())
+                            .filter(|row| {
+                                row["run_id"]
+                                    .as_str()
+                                    .is_some_and(|id| seen.insert(id.to_owned()))
+                            })
+                            .map(to_run)
+                            .collect();
+                        combined.sort_by(|a, b| {
+                            b["startedAt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .cmp(a["startedAt"].as_str().unwrap_or(""))
+                        });
+                        return Ok(json!({"runs": combined}));
+                    }
+                    let limit = limit_arg.unwrap_or(500).clamp(1, 500);
+                    let fetch_limit = if paged { limit + 1 } else { limit };
+                    let skipped_clause = if status.is_none() && paged {
+                        "AND NOT (r.status = 'skipped' AND r.parent_run_id IS NULL)"
+                    } else {
+                        ""
+                    };
+                    let before_clause = if before_arg.is_some() {
+                        "AND (r.started_at, r.rowid) < (SELECT b.started_at, b.rowid FROM workflow_runs b WHERE b.run_id = ?4)"
+                    } else {
+                        ""
+                    };
+                    let query = format!(
                         "SELECT r.*,
                            COALESCE((SELECT preview_json FROM workflow_run_result_previews WHERE run_id = r.run_id), r.result_json) AS result_json
                          FROM workflow_runs AS r
@@ -976,13 +1068,24 @@ pub(crate) async fn tool(
                                SELECT run_id FROM workflow_run_references
                                WHERE kind IN ('issue', 'pullRequest') AND (url = ?3 OR key = ?3)
                            ))
-                         ORDER BY started_at DESC, rowid DESC LIMIT 500",
-                        params![status, input["tag"].as_str(), input["subject"].as_str()],
-                    ).map_err(unavailable)?;
-                    Ok(json!({"runs": rows.iter().map(to_run).collect::<Vec<_>>()}))
-                }
-                Mode::History => {
-                    Ok(json!({"runs": runs(&conn, status, true).map_err(unavailable)?}))
+                           {skipped_clause}
+                           {before_clause}
+                         ORDER BY started_at DESC, rowid DESC LIMIT ?5"
+                    );
+                    let rows = select(
+                        &conn,
+                        &query,
+                        params![status, tag_arg, subject_arg, before_arg, fetch_limit],
+                    )
+                    .map_err(unavailable)?;
+                    let all: Vec<Value> = rows.iter().map(to_run).collect();
+                    if paged {
+                        let more = all.len() > limit as usize;
+                        let page: Vec<Value> = all.into_iter().take(limit as usize).collect();
+                        Ok(json!({"runs": page, "more": more}))
+                    } else {
+                        Ok(json!({"runs": all}))
+                    }
                 }
             },
             _ => {

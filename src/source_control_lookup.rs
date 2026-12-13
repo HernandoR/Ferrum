@@ -212,6 +212,24 @@ fn github_selector(selector: &str, default_host: &str) -> Option<(String, String
     .then(|| (host, parts[1].to_owned(), parts[2].to_owned()))
 }
 
+fn github_not_found_message(host: &str) -> String {
+    let base = "GitHub could not find the requested resource, or the credential cannot see it.";
+    let uses_env_token = if host.eq_ignore_ascii_case("github.com") {
+        std::env::var("GH_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("GITHUB_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+    } else {
+        std::env::var("GH_ENTERPRISE_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("GITHUB_ENTERPRISE_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+    };
+    if uses_env_token {
+        format!(
+            "{base} T3 Code used the server's environment token for {host}, which outranks the account picked in Settings → Source control & issues. If another account can see it, change or unset that token. Until then T3 Code's own features stay broken for this repository, even if gh in a shell works, so the user needs to know."
+        )
+    } else {
+        base.to_owned()
+    }
+}
+
 fn github_failure(
     failure: crate::provider_rpc::Failure,
     host: &str,
@@ -231,7 +249,7 @@ fn github_failure(
         Failure::RateLimit => LookupFailure::provider("GitHub API rate limit exceeded. Requests resume when the limit resets.", None),
         Failure::NotFound => LookupFailure::provider(
             not_found,
-            named("GitHubApiNotFoundError", "GitHub could not find the requested resource, or the credential cannot see it.".into()),
+            named("GitHubApiNotFoundError", github_not_found_message(host)),
         ),
         Failure::Refused | Failure::Invalid => LookupFailure::provider("GitHub request failed.", None),
     }
@@ -300,7 +318,7 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
                     detail.clone(),
                     Some(json!({"name": "GitHubRepositoryLookupError", "message": "",
                         "cause": {"name": "GitHubApiNotFoundError",
-                            "message": "GitHub could not find the requested resource, or the credential cannot see it."}})),
+                            "message": github_not_found_message(&host)}})),
                 )
                 .user_facing(detail)
             }

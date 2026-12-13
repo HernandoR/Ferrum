@@ -570,11 +570,11 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_ledger_ends_at_133() {
+    fn the_pinned_ledger_ends_at_135() {
         let migrations = supported_migrations();
-        assert_eq!(migrations.len(), 133);
+        assert_eq!(migrations.len(), 135);
         assert_eq!(migrations[0], (1, "OrchestrationEvents".to_string()));
-        assert_eq!(supported_head(), 133);
+        assert_eq!(supported_head(), 135);
     }
 
     #[test]
@@ -628,11 +628,11 @@ mod tests {
     fn refuses_other_migration_heads_without_writing() {
         for (statement, expected) in [
             (
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 133",
+                "DELETE FROM effect_sql_migrations WHERE migration_id = 135",
                 "older",
             ),
             (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (134, 'Future')",
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (136, 'Future')",
                 "newer",
             ),
             (

@@ -91,6 +91,9 @@ impl Database {
             "lastRunAt":text("last_run_at")?, "lastRunStatus":text("last_run_status")?, "lastRunError":text("last_run_error")?,
             "runCount":row.get::<_,i64>("run_count")?
         });
+        if let Some(gate_script) = text("gate_script")? {
+            task["gateScript"] = json!(gate_script);
+        }
         if task["schedule"]["type"] == "webhook" {
             if let Some(token) = text("webhook_token")? {
                 let secret = text("webhook_secret")?;
@@ -113,6 +116,7 @@ impl Database {
     /// Claims one scheduled occurrence. The conditional update is important
     /// because both the control-plane and a restarted server can observe the
     /// same due row before either has dispatched it.
+    #[cfg(test)]
     pub fn claim_due(&mut self, id: &str, now: &str) -> anyhow::Result<Option<Value>> {
         let tx = self
             .conn
@@ -131,6 +135,89 @@ impl Database {
         }
         tx.commit()?;
         self.get(id)
+    }
+
+    /// Claims one scheduled occurrence only if its `updated_at` has not changed
+    /// since the gate script started, preventing dispatch after a concurrent edit
+    /// or disable while the gate ran.
+    pub fn claim_due_unchanged(
+        &mut self,
+        id: &str,
+        now: &str,
+        expected_updated_at: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+                 pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?3 AND next_run_at IS NOT NULL
+               AND next_run_at <= ?2 AND last_run_status <> 'running'",
+            params![id, now, expected_updated_at],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.commit()?;
+        self.get(id)
+    }
+
+    /// Advances `next_run_at` after a gate script exited non-zero without
+    /// altering `last_run_at`, `last_run_status`, `last_run_error`, or pending
+    /// outcome fields.
+    pub fn skip_gate(
+        &mut self,
+        id: &str,
+        expected_updated_at: &str,
+        expected_next_run_at: &str,
+        updated_at: &str,
+        next_run_at: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET updated_at=?4,next_run_at=?5
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?2
+               AND next_run_at=?3 AND last_run_status <> 'running'",
+            params![
+                id,
+                expected_updated_at,
+                expected_next_run_at,
+                updated_at,
+                next_run_at
+            ],
+        )?;
+        Ok(changed != 0)
+    }
+
+    /// Records a gate script failure (`failed` + error message) and advances
+    /// `next_run_at`, guarded by `expected_updated_at`.
+    pub fn fail_gate(
+        &mut self,
+        id: &str,
+        expected_updated_at: &str,
+        expected_next_run_at: &str,
+        updated_at: &str,
+        next_run_at: Option<&str>,
+        error: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET updated_at=?4,next_run_at=?5,last_run_status='failed',last_run_error=?6
+             WHERE task_id=?1 AND enabled=1 AND updated_at=?2
+               AND next_run_at=?3 AND last_run_status <> 'running'",
+            params![
+                id,
+                expected_updated_at,
+                expected_next_run_at,
+                updated_at,
+                next_run_at,
+                error
+            ],
+        )?;
+        Ok(changed != 0)
     }
 
     /// Claims an explicit manual run, even when the task is disabled. Webhook
@@ -214,59 +301,36 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn clear_held_warning(
+        &mut self,
+        id: &str,
+        started_at: &str,
+        held_error: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_status='succeeded',last_run_error=NULL
+             WHERE task_id=?1 AND last_run_at=?2
+               AND last_run_status='failed' AND last_run_error=?3",
+            params![id, started_at, held_error],
+        )?;
+        Ok(changed != 0)
+    }
+
     pub fn record_failure(
         &mut self,
         id: &str,
         started_at: &str,
         error: &str,
+        held_error: &str,
     ) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET last_run_status='failed',last_run_error=?3
-             WHERE task_id=?1 AND last_run_status='succeeded' AND last_run_at=?2",
-            params![id, started_at, error],
-        )?;
-        Ok(changed != 0)
-    }
-
-    pub fn reschedule_missed(
-        &mut self,
-        id: &str,
-        started_at: &str,
-        updated_at: &str,
-        error: &str,
-        next_run_at: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE scheduled_tasks
-             SET updated_at=?3,next_run_at=?4,last_run_status='failed',last_run_error=?5
-             WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
-            params![id, started_at, updated_at, next_run_at, error],
-        )?;
-        Ok(changed != 0)
-    }
-
-    pub fn release_claim(
-        &mut self,
-        id: &str,
-        started_at: &str,
-        previous_status: &str,
-        updated_at: &str,
-        next_run_at: Option<&str>,
-        error: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE scheduled_tasks
-             SET updated_at=?4,next_run_at=?5,last_run_status=?3,last_run_error=?6
-             WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
-            params![
-                id,
-                started_at,
-                previous_status,
-                updated_at,
-                next_run_at,
-                error
-            ],
+             WHERE task_id=?1 AND last_run_at=?2
+               AND (last_run_status='succeeded'
+                 OR (last_run_status='failed' AND last_run_error=?4))",
+            params![id, started_at, error, held_error],
         )?;
         Ok(changed != 0)
     }
@@ -328,8 +392,8 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO scheduled_tasks (
         task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
         workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,
-        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,webhook_token,webhook_secret)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,gate_script,webhook_token,webhook_secret)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
         ON CONFLICT(task_id) DO UPDATE SET
         title=excluded.title, prompt=excluded.prompt, enabled=excluded.enabled, schedule_json=excluded.schedule_json,
         project_id=excluded.project_id, thread_id=excluded.thread_id, thread_mode=excluded.thread_mode,
@@ -337,12 +401,12 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
         runtime_mode=excluded.runtime_mode, interaction_mode=excluded.interaction_mode, creation_source=excluded.creation_source,
         updated_at=excluded.updated_at, next_run_at=excluded.next_run_at, last_run_at=excluded.last_run_at,
         last_run_status=excluded.last_run_status,last_run_error=excluded.last_run_error,run_count=excluded.run_count,
-        webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
+        gate_script=excluded.gate_script,webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
         params![text("id"),text("title"),text("prompt"),task["enabled"].as_bool(),task["schedule"].to_string(),
             text("projectId"),text("threadId"),mode,task["workspaceStrategy"].to_string(),task["modelSelection"].to_string(),
             text("runtimeMode"),text("interactionMode"),text("createdBy"),text("creationSource"),text("createdAt"),text("updatedAt"),
             text("nextRunAt"),text("lastRunAt"),text("lastRunStatus"),text("lastRunError"),task["runCount"].as_i64(),
-            text("_webhookToken"),text("_webhookSecret")])?;
+            text("gateScript"),text("_webhookToken"),text("_webhookSecret")])?;
     Ok(())
 }
 
@@ -429,5 +493,136 @@ mod tests {
         assert_eq!(stored["lastRunStatus"], "succeeded");
         assert_eq!(stored["runCount"], 1);
         assert_eq!(stored["nextRunAt"], "2026-01-01T00:03:01.000Z");
+    }
+
+    #[test]
+    fn gate_skip_preserves_prior_status_and_post_gate_edit_blocks_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::open(dir.path()).unwrap();
+        let mut db = Database::open(dir.path(), None).unwrap();
+        let mut gated = task("gated", "2026-01-01T00:00:00.000Z");
+        gated["enabled"] = json!(true);
+        gated["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
+        gated["lastRunAt"] = json!("2026-01-01T00:00:30.000Z");
+        gated["lastRunStatus"] = json!("failed");
+        gated["lastRunError"] = json!("prior failure");
+        db.save(&gated).unwrap();
+
+        assert!(db
+            .skip_gate(
+                "gated",
+                "2026-01-01T00:00:00.000Z",
+                "2026-01-01T00:01:00.000Z",
+                "2026-01-01T00:01:05.000Z",
+                Some("2026-01-01T00:02:05.000Z"),
+            )
+            .unwrap());
+        let after_skip = db.get("gated").unwrap().unwrap();
+        assert_eq!(after_skip["lastRunAt"], "2026-01-01T00:00:30.000Z");
+        assert_eq!(after_skip["lastRunStatus"], "failed");
+        assert_eq!(after_skip["lastRunError"], "prior failure");
+        assert_eq!(after_skip["nextRunAt"], "2026-01-01T00:02:05.000Z");
+
+        // Concurrent edit changes updatedAt -> claim_due_unchanged aborts cleanly.
+        assert!(db
+            .claim_due_unchanged(
+                "gated",
+                "2026-01-01T00:03:00.000Z",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap()
+            .is_none());
+        // Gate error records failed status and error message.
+        assert!(db
+            .fail_gate(
+                "gated",
+                "2026-01-01T00:01:05.000Z",
+                "2026-01-01T00:02:05.000Z",
+                "2026-01-01T00:02:10.000Z",
+                Some("2026-01-01T00:03:10.000Z"),
+                "Gate script timed out after 60 seconds.",
+            )
+            .unwrap());
+        let after_fail = db.get("gated").unwrap().unwrap();
+        assert_eq!(after_fail["lastRunStatus"], "failed");
+        assert_eq!(
+            after_fail["lastRunError"],
+            "Gate script timed out after 60 seconds."
+        );
+
+        // Pending outcome identifiers and lastRunAt survive skip_gate and held fail_gate,
+        // and held warnings clear on completion or yield to actual run failures.
+        let mut tracked = task("tracked", "2026-01-01T00:00:00.000Z");
+        tracked["enabled"] = json!(true);
+        tracked["nextRunAt"] = json!("2026-01-01T00:01:00.000Z");
+        db.save(&tracked).unwrap();
+        let _ = db
+            .claim_due("tracked", "2026-01-01T00:01:00.000Z")
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .complete(
+                "tracked",
+                "2026-01-01T00:01:00.000Z",
+                "2026-01-01T00:01:01.000Z",
+                "succeeded",
+                None,
+                Some("2026-01-01T00:02:01.000Z"),
+                Some(("thread:t1", "message:m1")),
+            )
+            .unwrap());
+        let held_msg = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+        assert!(db
+            .fail_gate(
+                "tracked",
+                "2026-01-01T00:01:01.000Z",
+                "2026-01-01T00:02:01.000Z",
+                "2026-01-01T00:02:05.000Z",
+                Some("2026-01-01T00:03:05.000Z"),
+                held_msg,
+            )
+            .unwrap());
+        assert_eq!(
+            db.pending_outcomes().unwrap(),
+            vec![(
+                "tracked".into(),
+                "2026-01-01T00:01:00.000Z".into(),
+                "thread:t1".into(),
+                "message:m1".into()
+            )]
+        );
+        assert_eq!(
+            db.get("tracked").unwrap().unwrap()["lastRunAt"],
+            "2026-01-01T00:01:00.000Z"
+        );
+        assert!(db
+            .clear_held_warning("tracked", "2026-01-01T00:01:00.000Z", held_msg)
+            .unwrap());
+        let cleared = db.get("tracked").unwrap().unwrap();
+        assert_eq!(cleared["lastRunStatus"], "succeeded");
+        assert!(cleared["lastRunError"].is_null());
+
+        // Held warning is also replaceable by a real run failure.
+        assert!(db
+            .fail_gate(
+                "tracked",
+                "2026-01-01T00:02:05.000Z",
+                "2026-01-01T00:03:05.000Z",
+                "2026-01-01T00:03:10.000Z",
+                Some("2026-01-01T00:04:10.000Z"),
+                held_msg,
+            )
+            .unwrap());
+        assert!(db
+            .record_failure(
+                "tracked",
+                "2026-01-01T00:01:00.000Z",
+                "The run failed.",
+                held_msg,
+            )
+            .unwrap());
+        let failed = db.get("tracked").unwrap().unwrap();
+        assert_eq!(failed["lastRunStatus"], "failed");
+        assert_eq!(failed["lastRunError"], "The run failed.");
     }
 }

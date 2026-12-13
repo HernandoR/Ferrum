@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The server version the reference reports to Codex.
-const SERVER_VERSION: &str = "0.1.15";
+const SERVER_VERSION: &str = "0.1.16";
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -88,6 +88,7 @@ pub(super) async fn run(
         usage_baseline: None,
         rate_limits: None,
         turn_usage: TurnUsage::default(),
+        reported_model: None,
         thread_id: None,
         history_injected: false,
         turn_id: None,
@@ -244,6 +245,9 @@ struct Session {
     usage_baseline: Option<Breakdown>,
     /// What this turn used so far.
     turn_usage: TurnUsage,
+    /// Model reported by Codex on `thread/resume`, `thread/settings/updated`,
+    /// or `model/rerouted` (`reportedTurnModel`).
+    reported_model: Option<String>,
     thread_id: Option<String>,
     /// The turn's context handoff went to the thread with
     /// `thread/inject_items` (reported on its provider turn).
@@ -392,10 +396,14 @@ impl TurnUsage {
     }
 
     /// The reference's completeCodexTurnTokenUsage.
-    fn complete(&self, completed: bool) -> Value {
+    fn complete(&self, completed: bool, model: Option<&str>) -> Value {
         if !self.observed {
-            return json!({"usageStatus": "unavailable", "usageScope": "main_agent",
+            let mut usage = json!({"usageStatus": "unavailable", "usageScope": "main_agent",
                 "hasSubagents": self.has_subagents});
+            if let Some(model) = model {
+                usage["models"] = json!([model]);
+            }
+            return usage;
         }
         let mut usage = json!({
             "usageStatus": if completed { "complete" } else { "partial" },
@@ -408,6 +416,9 @@ impl TurnUsage {
         });
         if let Some(creation) = self.cache_creation {
             usage["cacheCreationTokens"] = json!(self.input.min(creation));
+        }
+        if let Some(model) = model {
+            usage["models"] = json!([model]);
         }
         usage
     }
@@ -506,7 +517,9 @@ impl Session {
         if self.turn_id.is_some() && !crashed {
             let completed = end.status == TurnStatus::Completed;
             self.sink.send(ProviderEvent::TurnUsage {
-                usage: self.turn_usage.complete(completed),
+                usage: self
+                    .turn_usage
+                    .complete(completed, self.reported_model.as_deref()),
             });
         }
         end
@@ -593,11 +606,33 @@ impl Session {
         } else if let Some(resume) = provider.resume.as_deref().filter(|id| !id.is_empty()) {
             let mut params = thread_params.clone();
             params["threadId"] = json!(resume);
-            // The reference resumes without replaying the thread's turns.
+            // The reference resumes without replaying the thread's turns, carrying
+            // `codexLoadPermissions` only on restart continuations so an active goal
+            // cannot exceed the run's permissions before the turn starts.
             params["excludeTurns"] = json!(true);
+            if provider.restart_continuation {
+                let (approval_policy, reviewer, sandbox_policy) =
+                    runtime_mode_policy(&self.runtime_mode);
+                params["approvalsReviewer"] = json!(reviewer);
+                params["approvalPolicy"] = approval_policy;
+                params["sandbox"] = json!(if sandbox_policy["type"] == "dangerFullAccess" {
+                    "danger-full-access"
+                } else {
+                    "read-only"
+                });
+            }
             match self.request("thread/resume", params).await {
                 Ok(reply) => {
                     resumed = true;
+                    if reply["thread"]["id"].as_str() == Some(resume) {
+                        if let Some(reported) = reply["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        {
+                            self.reported_model = Some(reported.to_owned());
+                        }
+                    }
                     thread = Some(reply);
                 }
                 // A thread Codex no longer has starts over, as the reference does.
@@ -1018,7 +1053,7 @@ impl Session {
                 native_turn_ref: None,
                 conversation_head: None,
                 status: TurnStatus::Running,
-                model: None,
+                model: self.reported_model.clone(),
                 session: None,
                 history_injected: self.history_injected,
             });
@@ -1312,6 +1347,35 @@ impl Session {
             }
         }
         match method {
+            "thread/settings/updated" => {
+                if let Some(reported) = params["threadSettings"]["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    self.reported_model = Some(reported.to_owned());
+                }
+            }
+            "model/rerouted" => {
+                if let Some(reported) = params["toModel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    self.reported_model = Some(reported.to_owned());
+                    if let Some(id) = self.turn_id.clone() {
+                        self.sink.send(ProviderEvent::ProviderTurn {
+                            native_turn_id: Some(id),
+                            native_turn_ref: None,
+                            conversation_head: None,
+                            status: TurnStatus::Running,
+                            model: self.reported_model.clone(),
+                            session: None,
+                            history_injected: self.history_injected,
+                        });
+                    }
+                }
+            }
             "turn/started" => {
                 if let Some(id) = params["turn"]["id"].as_str() {
                     self.turn_started(id);

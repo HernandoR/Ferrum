@@ -120,8 +120,16 @@ pub trait McpHost: AuthHost {
     fn oauth(&self) -> &OAuth;
     fn environment_id(&self) -> &str;
     /// Whether another T3 Code server may link to this one
-    /// (`linkedEnvironmentsEnabled`).
+    /// (allowed unless `managedPolicy.limits.linkedEnvironments === false`).
     fn linked_environments_enabled(&self) -> bool;
+    /// Policy denial reason when linked environments are disabled.
+    fn linked_environments_denial(&self) -> Option<String> {
+        None
+    }
+    /// Whether the Thread groups beta (`threadGroupsEnabled`) is on.
+    fn thread_groups_enabled(&self) -> bool {
+        self.settings()["threadGroupsEnabled"] == true
+    }
     fn control_state(&self) -> &ControlState;
     /// A project row as MCP tools return it.
     fn project_row(&self, row: &Value) -> Value {
@@ -146,6 +154,163 @@ pub trait McpHost: AuthHost {
     /// Runs one orchestration command as `orchestration.dispatchCommand`
     /// does, returning the sequence it committed at or the failure.
     fn dispatch(self: &Arc<Self>, command: Value) -> HostFuture<Result<u64, Value>>;
+    /// Force-stops `thread_id` (optionally scoped to `run_id`), matching
+    /// `ThreadManagementService.forceStopThread`. Native hosts override this to
+    /// also tear down live provider sessions.
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> HostFuture<Result<Value, crate::orchestration::ForceStopError>>
+    where
+        Self: Sized,
+    {
+        let host = self.clone();
+        Box::pin(async move {
+            let (target, running_provider_turn, through_run_ids) = {
+                let store = host.control_state().store.read().await;
+                let Some(thread) = store
+                    .threads
+                    .get(&thread_id)
+                    .filter(|t| t.stored_row()["deletedAt"].is_null())
+                else {
+                    return Err(crate::orchestration::ForceStopError::NotFound);
+                };
+                let proj = thread.projection();
+                let runs = proj["runs"].as_array().cloned().unwrap_or_default();
+                let active = runs
+                    .iter()
+                    .filter(|r| {
+                        !matches!(
+                            r["status"].as_str(),
+                            Some(
+                                "completed"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "interrupted"
+                                    | "rolled_back"
+                                    | "queued"
+                            )
+                        )
+                    })
+                    .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+                    .cloned();
+                let latest = runs
+                    .iter()
+                    .filter(|r| r["status"].as_str() != Some("queued"))
+                    .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+                    .cloned();
+                let target = active.or(latest);
+                if let Some(expected) = run_id.as_deref() {
+                    if target.as_ref().and_then(|r| r["id"].as_str()) != Some(expected) {
+                        return Err(crate::orchestration::ForceStopError::Superseded);
+                    }
+                }
+                let target_ordinal = target
+                    .as_ref()
+                    .and_then(|r| r["ordinal"].as_u64())
+                    .unwrap_or(0);
+                let mut through_run_ids = Vec::new();
+                if target_ordinal > 0 {
+                    let wire_in_scope: std::collections::HashSet<&str> = runs
+                        .iter()
+                        .filter(|r| {
+                            r["status"].as_str() != Some("queued")
+                                && r["ordinal"].as_u64().unwrap_or(u64::MAX) <= target_ordinal
+                        })
+                        .filter_map(|r| r["id"].as_str())
+                        .collect();
+                    for run in &thread.runs {
+                        if wire_in_scope.contains(run.wire_id().as_str()) {
+                            through_run_ids.push(run.id.to_string());
+                        }
+                    }
+                }
+                let turn = target.as_ref().and_then(|run| {
+                    let attempt_id = run["activeAttemptId"].as_str()?;
+                    let is_active = !matches!(
+                        run["status"].as_str(),
+                        Some(
+                            "completed"
+                                | "failed"
+                                | "cancelled"
+                                | "interrupted"
+                                | "rolled_back"
+                                | "queued"
+                        )
+                    );
+                    proj["providerTurns"]
+                        .as_array()?
+                        .iter()
+                        .rfind(|turn| {
+                            turn["runAttemptId"].as_str() == Some(attempt_id)
+                                && (!is_active || turn["status"].as_str() == Some("running"))
+                        })
+                        .cloned()
+                });
+                (target, turn, through_run_ids)
+            };
+            if let Some(run) = target.as_ref() {
+                let target_id = run["id"].as_str().unwrap_or_default();
+                let is_active = !matches!(
+                    run["status"].as_str(),
+                    Some(
+                        "completed"
+                            | "failed"
+                            | "cancelled"
+                            | "interrupted"
+                            | "rolled_back"
+                            | "queued"
+                    )
+                );
+                let command_id = format!(
+                    "server:force-stop:{target_id}:{}",
+                    crate::platform::now_ms()
+                );
+                if is_active {
+                    host.dispatch(json!({
+                        "type": "run.interrupt",
+                        "commandId": command_id,
+                        "threadId": thread_id,
+                        "runId": target_id,
+                        "reason": crate::orchestration::FORCE_STOP_REASON,
+                        "allowAlreadySettled": true,
+                    }))
+                    .await
+                    .map_err(|e| {
+                        crate::orchestration::ForceStopError::Failed(
+                            e["message"]
+                                .as_str()
+                                .unwrap_or("Unable to force stop thread.")
+                                .to_owned(),
+                        )
+                    })?;
+                }
+                if let Some(turn) = running_provider_turn.as_ref() {
+                    let mut settle_cmd = json!({
+                        "type": "thread.background-work.settle",
+                        "commandId": format!("{command_id}:bg"),
+                        "threadId": thread_id,
+                        "providerThreadId": turn["providerThreadId"],
+                        "providerTurnId": turn["id"],
+                        "reason": crate::orchestration::FORCE_STOP_REASON,
+                    });
+                    if !through_run_ids.is_empty() {
+                        settle_cmd["throughRunIds"] = json!(through_run_ids);
+                    }
+                    host.dispatch(settle_cmd).await.map_err(|e| {
+                        crate::orchestration::ForceStopError::Failed(
+                            e["message"]
+                                .as_str()
+                                .unwrap_or("Unable to settle background work.")
+                                .to_owned(),
+                        )
+                    })?;
+                }
+            }
+            Ok(json!({"outcome": "released", "sharedWithThreadIds": []}))
+        })
+    }
     /// Runs a scheduled task immediately. Native hosts dispatch it through
     /// the scheduler; control-plane-only hosts leave it unavailable.
     fn run_scheduled_task_now(
@@ -1113,10 +1278,10 @@ async fn register<S: McpHost>(State(s): State<Arc<S>>, Json(input): Json<Value>)
     }
     let peer_link = input["software_id"] == PEER_LINK_SOFTWARE_ID;
     if peer_link && !s.linked_environments_enabled() {
-        return error(
-            "invalid_client_metadata",
-            "Linked environments is off on that machine. Turn it on in its Settings → Labs.",
-        );
+        let message = s.linked_environments_denial().unwrap_or_else(|| {
+            "Your organization's policy does not allow linked environments.".to_owned()
+        });
+        return error("invalid_client_metadata", &message);
     }
     let name = input["client_name"]
         .as_str()

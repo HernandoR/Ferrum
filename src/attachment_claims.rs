@@ -251,11 +251,22 @@ fn claim_one(
     let size = std::fs::metadata(&current)
         .map_err(|_| cannot("attachment not found"))?
         .len();
-    if Some(size) != attachment["sizeBytes"].as_u64() {
+    let expected_size = if attachment["type"] == "file" {
+        attachment["fullSizeBytes"]
+            .as_u64()
+            .or_else(|| attachment["sizeBytes"].as_u64())
+    } else {
+        attachment["sizeBytes"].as_u64()
+    };
+    if Some(size) != expected_size {
         return Err(cannot("stored size does not match"));
     }
     let mut normalized = attachment.clone();
     normalized["id"] = json!(final_id);
+    if attachment["type"] == "file" && size > 50 * 1024 * 1024 {
+        normalized["sizeBytes"] = json!(50 * 1024 * 1024);
+        normalized["fullSizeBytes"] = json!(size);
+    }
     let svg = attachment["mimeType"]
         .as_str()
         .unwrap_or_default()

@@ -69,9 +69,10 @@ class Provider(BaseHTTPRequestHandler):
         elif name=="T3IssueCreate":
             self.server.writes.append((name,v))
             fields=v["input"]
+            labels_page=page([LABEL] if "L1" in fields["labelIds"] else [])
             issue.update({"id":"I1","identifier":"ENG-1","number":1,"url":"https://linear.app/workspace/issue/ENG-1",
                 "title":fields["title"],"description":fields["description"],"state":OPEN,"team":team,"creator":USER,
-                "botActor":None,"assignee":USER if fields.get("assigneeId")=="U1" else None,"labels":page([LABEL] if "L1" in fields["labelIds"] else []),
+                "botActor":None,"assignee":USER if fields.get("assigneeId")=="U1" else None,"labels":labels_page,"allLabels":labels_page,
                 "createdAt":STAMP,"updatedAt":STAMP,"completedAt":None,"canceledAt":None,"comments":page([]),"reactions":[],
                 "attachments":page([]),"history":page([])})
             data={"issueCreate":{"success":True,"issue":issue}}
@@ -114,6 +115,7 @@ class Provider(BaseHTTPRequestHandler):
                 issue["completedAt"]=STAMP if issue["state"]==DONE else None
             if "labelIds" in fields:
                 issue["labels"]=page([LABEL] if "L1" in fields["labelIds"] else [])
+                issue["allLabels"]=issue["labels"]
             if "assigneeId" in fields:
                 issue["assignee"]=USER if fields["assigneeId"]=="U1" else None
             data={"issueUpdate":{"success":True}}

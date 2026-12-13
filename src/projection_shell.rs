@@ -588,6 +588,9 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     {
         row.insert("tags".into(), thread["tags"].clone());
     }
+    if let Some(group) = thread.get("group").filter(|v| v.is_object()) {
+        row.insert("group".into(), group.clone());
+    }
     if let Some(overrides) = thread.get("toolOverrides").filter(|v| v.is_object()) {
         row.insert("toolOverrides".into(), overrides.clone());
     }
@@ -606,11 +609,6 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     for key in fields {
         if let Some(value) = row.remove(*key) {
             ordered.insert((*key).to_owned(), value);
-        }
-        if *key == "tags" {
-            if let Some(value) = row.remove("toolOverrides") {
-                ordered.insert("toolOverrides".to_owned(), value);
-            }
         }
     }
     ordered.extend(row);

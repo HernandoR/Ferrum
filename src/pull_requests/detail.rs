@@ -287,9 +287,24 @@ pub(super) async fn read(
         result["behindBy"] = json!(n)
     }
     if let Some(req) = pr.get("autoMergeRequest") {
-        result["autoMergeEnabled"] = json!(!req.is_null());
+        let in_queue = pr["isInMergeQueue"] == true;
+        result["autoMergeEnabled"] = json!(!req.is_null() || in_queue);
         if let Some(method) = req["mergeMethod"].as_str() {
             result["autoMergeMethod"] = json!(method.to_lowercase())
+        }
+        if in_queue && pr["mergeQueueEntry"].is_object() {
+            let entry = &pr["mergeQueueEntry"];
+            let state_str = match entry["state"].as_str() {
+                Some("QUEUED") => Some("queued"),
+                Some("AWAITING_CHECKS") => Some("awaiting-checks"),
+                Some("MERGEABLE") => Some("mergeable"),
+                Some("UNMERGEABLE") => Some("unmergeable"),
+                Some("LOCKED") => Some("locked"),
+                _ => None,
+            };
+            if let Some(s) = state_str {
+                result["mergeQueue"] = json!({"state": s, "position": entry["position"]});
+            }
         }
     }
     if let Some(count) = approvals {

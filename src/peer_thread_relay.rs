@@ -109,7 +109,12 @@ async fn open(
     params: &[(&str, &str)],
 ) -> Result<(String, reqwest::Response, Duration), ReadError> {
     if !crate::mcp_oauth::McpHost::linked_environments_enabled(state) {
-        return Err(ReadError::new("disabled", None, LINKED_ENVIRONMENTS_OFF));
+        let message = state
+            .settings
+            .policy
+            .linked_environments_denial()
+            .unwrap_or_else(|| LINKED_ENVIRONMENTS_OFF.to_owned());
+        return Err(ReadError::new("disabled", None, message));
     }
     let environment_id = input["environmentId"].as_str().unwrap_or_default();
     let thread_id = input["threadId"].as_str().unwrap_or_default();
@@ -304,7 +309,12 @@ async fn ask(
     payload: Value,
 ) -> Result<Value, PeerLinkError> {
     if !crate::mcp_oauth::McpHost::linked_environments_enabled(state) {
-        return Err(PeerLinkError::new("disabled", LINKED_ENVIRONMENTS_OFF));
+        let message = state
+            .settings
+            .policy
+            .linked_environments_denial()
+            .unwrap_or_else(|| LINKED_ENVIRONMENTS_OFF.to_owned());
+        return Err(PeerLinkError::new("disabled", message));
     }
     let Some(stored) = state.peer_links.get(environment_id)? else {
         return Err(PeerLinkError::new(

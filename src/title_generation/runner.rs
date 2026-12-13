@@ -658,6 +658,8 @@ async fn run_codex(
             "features.codex_hooks=false".to_owned(),
             "--config".to_owned(),
             "features.hooks=false".to_owned(),
+            "--config".to_owned(),
+            "daybreak=false".to_owned(),
         ]);
         if let Some(tier) = &service_tier {
             args.extend(["--config".to_owned(), format!("service_tier=\"{tier}\"")]);

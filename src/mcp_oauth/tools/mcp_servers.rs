@@ -999,6 +999,12 @@ mod tests {
         fn linked_environments_enabled(&self) -> bool {
             self.inner.linked_environments_enabled()
         }
+        fn linked_environments_denial(&self) -> Option<String> {
+            self.inner.linked_environments_denial()
+        }
+        fn thread_groups_enabled(&self) -> bool {
+            self.inner.thread_groups_enabled()
+        }
         fn control_state(&self) -> &crate::control_state::ControlState {
             self.inner.control_state()
         }

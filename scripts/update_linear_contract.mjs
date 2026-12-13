@@ -22,9 +22,9 @@ function fields(type, selection, used) {
         used.add(fragment);
         add(fragment.selectionSet);
       } else {
-        const key = field.name.value;
-        const list = all[key] ??= [];
-        if (field.selectionSet) list.push(...field.selectionSet.selections);
+        const key = field.alias?.value ?? field.name.value;
+        const entry = all[key] ??= { fieldName: field.name.value, children: [] };
+        if (field.selectionSet) entry.children.push(...field.selectionSet.selections);
       }
     }
   }
@@ -39,7 +39,7 @@ function fields(type, selection, used) {
     if (gql.isEnumType(type)) return {enum:type.getValues().map(v=>v.name)};
     return type.name;
   }
-  return Object.fromEntries(Object.entries(all).map(([key,children]) => [key,shape(type.getFields()[key].type,children)]));
+  return Object.fromEntries(Object.entries(all).map(([key,{fieldName,children}]) => [key,shape(type.getFields()[fieldName].type,children)]));
 }
 const contracts = {};
 for (const op of document.definitions.filter(d => d.kind === "OperationDefinition")) {
