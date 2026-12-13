@@ -415,8 +415,11 @@ builds did, and appends to it until the private store is published:
    `.ferrum-private-create-<pid>-XXXXXX/` beside its place and hard-linked into place, as
    `statev2.sqlite` is created (2.1). From here on, commits go to the private store.
 4. **Retire the journal.** `events.jsonl` is renamed to `events.jsonl.migrated`, never
-   deleted or rewritten. If that name is taken, it gets the first free
-   `events.jsonl.migrated.<n>`.
+   rewritten. If that name is taken, it gets the first free
+   `events.jsonl.migrated.<n>`. Nothing reads a renamed journal once the private store
+   exists, so storage cleanup removes it a week after its last write
+   (`private_store::remove_retired_journals`): the week is the time to go back to a build
+   from before the private store.
 
 A crash at any step is safe. Before step 3, the home still has only its journal, and the
 next start-up runs the migration again: the replay finds the import's line, so nothing
@@ -551,6 +554,42 @@ typed state. Rust already rebuilds a thread from the database's records (`from_s
 for the reference's threads and for threads the database moved on), so the private store
 holds only what that rebuild cannot recover.
 
+### 2.6 Keeping the database small
+
+Rust prunes and shrinks `statev2.sqlite` as the reference does, with the same metadata
+rows, so either server can maintain a database the other wrote
+(`src/statev2/maintenance.rs`).
+
+- **Events.** The hourly storage-cleanup pass runs `ProjectionMaintenance.ts`'s event
+  prune. A pass leaves `event-log-prune-mark` at the event head. The first pass a day
+  later publishes `event-log-pruned-through` (the mark, capped by `thread-projections`),
+  then deletes the events at or below it, except: application version 1 events,
+  `thread.created`, `run.updated` with status `running`, the newest event of each stream,
+  and every event a kept or later `turn-item.updated` or `subagent.updated` borrows its
+  prompt from (`promptSequence`). Command receipts stay. Nothing Rust reads needs the
+  deleted events: stream heads give `stream_version` and each stream's high water, the
+  shell replay answers a resume from before `event-log-pruned-through` with a snapshot,
+  and the archived shell snapshot is read from the store.
+- **Pace.** The pass runs on a connection of its own, on a blocking thread. It reads and
+  deletes 50 events per transaction and rests nine times as long as it works, so the
+  server's writer waits for one short step at most. Shutdown stops it at its next step.
+- **Space.** After a prune, free pages go back to the file system with
+  `PRAGMA incremental_vacuum`, 64 pages a step, when `auto_vacuum` is incremental, as it is
+  for every database Rust or a reference from 0.1.0 on created. Settings' Reclaim
+  (`server.reclaimDatabaseSpace`) runs a pass at once, unpaced. On a database without
+  incremental `auto_vacuum`, it writes `reclaim-requested` beside the database, as the
+  reference does, and asks for a restart. At its next start, before serving, Rust prunes,
+  sets `auto_vacuum = INCREMENTAL` and runs one `VACUUM`. One attempt per request; a
+  failure goes to `reclaim-failed`, which `server.getDatabaseStorage` reports.
+- **Empty commits.** A commit with no event, project, effect or receipt, whose thread
+  writes leave every projection row exactly as it was, is not written: it would take the
+  write lock to change nothing. A write that moves only the thread's `updatedAt` (a
+  command's output delta) is still written, so another server reading the database shows
+  the thread as this one serves it.
+
+Not ported: the reference's purge of deleted threads' content, and its prune of imported
+legacy (version 1) history.
+
 ## 3. Pull requests
 
 1. **Schema and read path** (merged):
@@ -669,7 +708,7 @@ holds only what that rebuild cannot recover.
      per thread instead of replaying its journal. On the author's home the journal had
      grown to 104 MB, 91% of it native subagents' patches, each carrying the child's whole
      turn items.
-   - A home's journal is migrated once and kept as `events.jsonl.migrated` (2.3).
+   - A home's journal is migrated once and kept as `events.jsonl.migrated` for a week (2.3).
    - Each commit's private write happens on a writer thread, after the store applies the
      commit, so no disk I/O is done while the store is locked.
    - `tests/private_store.rs` checks a fresh home, a restart that keeps cut-offs and owed

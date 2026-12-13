@@ -19,6 +19,7 @@
 //! - A home that still has only the reference's V1 `state.sqlite` is refused:
 //!   the reference imports that file only when `statev2.sqlite` is absent, so
 //!   creating one here would hide its threads from the reference.
+pub mod maintenance;
 pub mod migrate;
 pub mod outbox;
 pub mod read;
@@ -342,7 +343,12 @@ fn create(path: &Path) -> Result<(), OpenError> {
 }
 
 fn iso_now() -> String {
-    time::OffsetDateTime::now_utc()
+    iso(time::OffsetDateTime::now_utc())
+}
+
+/// `at` as `DateTime.formatIso` writes it: millisecond precision with a `Z`.
+pub(crate) fn iso(at: time::OffsetDateTime) -> String {
+    at.to_offset(time::UtcOffset::UTC)
         .format(&time::format_description::well_known::Rfc3339)
         .map(|text| {
             // Millisecond precision with a `Z`, as `DateTime.formatIso` writes.
