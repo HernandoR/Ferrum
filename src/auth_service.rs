@@ -238,7 +238,7 @@ impl AuthService {
             documents,
             &dir.join("environment-auth.json"),
         )?);
-        self.external_pairing = Some(dir.join(crate::statev2::FILE_NAME));
+        self.external_pairing = Some(dir.join("statev2.sqlite"));
         Ok(self)
     }
     /// Read `t3 auth pairing create`'s links from `database` rather than from the
