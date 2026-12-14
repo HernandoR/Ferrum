@@ -117,7 +117,7 @@ Parity is tested by running the original TypeScript server and the Rust server s
 
 A suite fails on any unlisted difference, and on any listed expected failure that starts to match.
 
-**Intentional differences:** In `auto-accept-edits`, Antigravity runs a plainly read-only command line without asking, whereas the reference asks about every command. The line must be a single invocation of an allowlisted program (`ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `grep`, `rg`, `find` without `-exec`/`-delete`/`-fprint`, `git status`/`log`/`diff`/`show` and similar), or a pipe of them, with no redirection, chaining, substitution, variables, environment assignments, or write-capable flags; anything else asks, as does every other mode and provider. The `antigravity auto-accept-edits read-only command` scenario records this in `scripts/client_thread_parity_xfail.json`.
+**Intentional differences:** In `auto-accept-edits`, Antigravity runs a plainly read-only command line without asking, whereas the reference asks about every command. The line must be a single invocation of an allowlisted program (`ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `grep`, `rg`, `find` without `-exec`/`-delete`/`-fprint`, `git status`/`log`/`diff`/`show` and similar), or a pipe of them, with no redirection, chaining, substitution, variables, environment assignments, or write-capable flags; anything else asks, as does every other mode and provider. The `antigravity auto-accept-edits read-only command` scenario records this in `scripts/client_thread_parity_xfail.json`. With idle compaction set to compact before the cache expires (beta), the reference keeps its waiting compactions in memory, so a restart drops them; Ferrum looks again at start-up at the idle Claude threads whose last run completed within the hour and compacts those still due.
 
 ### Performance
 
@@ -140,7 +140,7 @@ Based on `main` and the parity test suites:
 
 #### Orchestration, tools, and platform
 - **Delegated & scheduled tasks:** Child tasks (wait or async delivery, progress checks, cancel, follow-ups, worktree isolation, linked machines, new threads), restart recovery, delivery into a parent's running turn, and scheduled task management and execution.
-- **Checkpoints, interrupts, usage & recovery:** Reference-compatible checkpoint naming, turn interrupts (stopping spawned child processes), token usage and model reporting, usage-limit reset times, and restart recovery for interrupted turns, retries, rewinds, and background work.
+- **Checkpoints, interrupts, usage & recovery:** Reference-compatible checkpoint naming, turn interrupts (stopping spawned child processes), token usage and model reporting, idle Claude threads compacted before their prompt cache expires (beta), usage-limit reset times, and restart recovery for interrupted turns, retries, rewinds, and background work.
 - **Thread titles:** Text generation titling via Codex, Claude, Pi, Grok, OpenCode (1.x and 2), and Antigravity.
 - **MCP server & agent tools:** Serving MCP sign-in and all 94 agent tools over `/mcp` with the original's instructions and capabilities ([checklist](docs/agent-tools.md#checklist)).
 - **T3 Connect relay & environment links:** Provisioning, running, releasing, and handing off the T3 Connect managed tunnel; incoming and outgoing environment links shared with the TypeScript server on the same home, MCP forwarding to linked machines, and in-conversation link requests (`t3_environment_link`).
