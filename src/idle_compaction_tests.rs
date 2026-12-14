@@ -1,6 +1,8 @@
 use super::*;
 use crate::orchestration::dispatch_orchestration_command;
 use crate::workspace::provider::{ProviderEvent, TokenUsage, TurnStatus};
+use crate::Event;
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
@@ -284,9 +286,8 @@ async fn dispatch(host: &Arc<Host>, command: Value) {
 }
 
 /// Sends `text` and completes its run, whose request used 250K tokens and
-/// wrote a cache expiring `cache_expires_in_ms` from now. Returns the run's
-/// end, as committed.
-async fn complete_turn(host: &Arc<Host>, text: &str, cache_expires_in_ms: i64) -> Event {
+/// wrote a cache expiring `cache_expires_in_ms` from now.
+async fn complete_turn(host: &Arc<Host>, text: &str, cache_expires_in_ms: i64) {
     let id = format!("message:{}", host.store_now().threads[THREAD].runs.len());
     dispatch(
         host,
@@ -339,14 +340,21 @@ async fn complete_turn(host: &Arc<Host>, text: &str, cache_expires_in_ms: i64) -
     ] {
         host.commit(provider(event)).await.unwrap();
     }
-    let end = Event::RunFinished {
+    host.commit(Event::RunFinished {
         run_id: run,
         thread_id: THREAD.into(),
         status: "completed".into(),
         error: None,
-    };
-    host.commit(end.clone()).await.unwrap();
-    end
+    })
+    .await
+    .unwrap();
+}
+
+/// Hands the scheduler the run signals committed since `signals` subscribed.
+fn observe_signals(scheduler: &mut Scheduler<Host>, signals: &mut Receiver<RunSignal>) {
+    while let Ok(signal) = signals.try_recv() {
+        scheduler.observe(&signal);
+    }
 }
 
 /// Lets the scheduled waits that are due run to their end.
@@ -368,14 +376,15 @@ fn messages(host: &Host) -> Vec<Value> {
 async fn a_run_completing_near_cache_expiry_sends_one_idle_compaction() {
     let host = host("beforeCacheExpires").await;
     let mut scheduler = Scheduler::new(host.clone());
+    let mut signals = host.run_signals.subscribe();
     // The cache expires within the lead, so the compaction is due now.
-    let end = complete_turn(&host, "Explain this code", 60_000).await;
+    complete_turn(&host, "Explain this code", 60_000).await;
     let projection = host.store_now().threads[THREAD].full_projection();
     let run_id = projection["runs"][0]["id"].as_str().unwrap().to_owned();
     assert!(window(&projection, i128::from(crate::platform::now_ms())).is_some());
-    scheduler.observe(&end);
+    observe_signals(&mut scheduler, &mut signals);
     // The same completion reported twice still compacts once.
-    scheduler.observe(&end);
+    scheduler.observe(&RunSignal::Completed(THREAD.into()));
     settle(&mut scheduler).await;
     let sent = messages(&host);
     let compaction = sent.last().unwrap();
@@ -401,14 +410,15 @@ async fn a_run_completing_near_cache_expiry_sends_one_idle_compaction() {
 
     // The compaction's own completion never compacts again.
     let compaction_run = host.store_now().threads[THREAD].runs.last().unwrap().id;
-    let end = Event::RunFinished {
+    host.commit(Event::RunFinished {
         run_id: compaction_run,
         thread_id: THREAD.into(),
         status: "completed".into(),
         error: None,
-    };
-    host.commit(end.clone()).await.unwrap();
-    scheduler.observe(&end);
+    })
+    .await
+    .unwrap();
+    observe_signals(&mut scheduler, &mut signals);
     settle(&mut scheduler).await;
     assert_eq!(messages(&host).len(), 2);
 }
@@ -418,8 +428,9 @@ async fn other_modes_leave_the_thread_for_the_user_to_return_to() {
     for mode in ["onReturn", "off"] {
         let host = host(mode).await;
         let mut scheduler = Scheduler::new(host.clone());
-        let end = complete_turn(&host, "Explain this code", 60_000).await;
-        scheduler.observe(&end);
+        let mut signals = host.run_signals.subscribe();
+        complete_turn(&host, "Explain this code", 60_000).await;
+        observe_signals(&mut scheduler, &mut signals);
         settle(&mut scheduler).await;
         assert_eq!(messages(&host).len(), 1, "{mode}");
     }
@@ -429,11 +440,12 @@ async fn other_modes_leave_the_thread_for_the_user_to_return_to() {
 async fn a_new_message_cancels_the_waiting_compaction() {
     let host = host("beforeCacheExpires").await;
     let mut scheduler = Scheduler::new(host.clone());
-    let end = complete_turn(&host, "Explain this code", 30 * 60_000).await;
+    let mut signals = host.run_signals.subscribe();
+    complete_turn(&host, "Explain this code", 30 * 60_000).await;
     let now_ms = i128::from(crate::platform::now_ms());
     let due = due_window(&*host, THREAD, now_ms).await.unwrap();
     assert!(due.start_ms > now_ms, "opens in about 28 minutes");
-    scheduler.observe(&end);
+    observe_signals(&mut scheduler, &mut signals);
     tokio::task::yield_now().await;
     let wait = scheduler.waiting[THREAD].clone();
     assert!(!wait.is_finished(), "waits for the window to open");
@@ -445,12 +457,7 @@ async fn a_new_message_cancels_the_waiting_compaction() {
             "dispatchMode": {"type": "start_immediately"}}),
     )
     .await;
-    let started = host.store_now().threads[THREAD]
-        .runs
-        .last()
-        .unwrap()
-        .clone();
-    scheduler.observe(&Event::RunStarted(started));
+    observe_signals(&mut scheduler, &mut signals);
     settle(&mut scheduler).await;
     assert!(wait.is_finished());
     assert!(!scheduler.waiting.contains_key(THREAD));
@@ -468,4 +475,18 @@ async fn a_restart_schedules_the_threads_still_due() {
     scheduler.rescan().await;
     settle(&mut scheduler).await;
     assert_eq!(messages(&host).last().unwrap()["text"], "/compact");
+}
+
+/// A subscriber to the committed events makes every commit work out its live
+/// thread events (`ControlState::commit_locked`), and changed what live
+/// clients receive and in which order. The scheduler listens to the run
+/// signals instead.
+#[tokio::test]
+async fn the_scheduler_leaves_the_committed_events_unwatched() {
+    let host = host("beforeCacheExpires").await;
+    let scheduler = tokio::spawn(run(host.clone()));
+    tokio::task::yield_now().await;
+    assert_eq!(host.run_signals.receiver_count(), 1);
+    assert_eq!(host.events.receiver_count(), 0);
+    scheduler.abort();
 }

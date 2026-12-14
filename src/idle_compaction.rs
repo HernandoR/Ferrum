@@ -9,9 +9,9 @@
 //! The reference keeps its timers in memory only, so a restart skips the
 //! compactions still waiting. Here a start-up looks again at the threads whose
 //! last run completed within the longest cache lifetime.
+use crate::control_state::RunSignal;
 use crate::orchestration::CommandHost;
 use crate::projection_shell::millis;
-use crate::Event;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -328,15 +328,12 @@ impl<H: CommandHost + 'static> Scheduler<H> {
         }
     }
 
-    fn observe(&mut self, event: &Event) {
-        match event {
-            Event::RunFinished {
-                thread_id, status, ..
-            } if status == "completed" => self.schedule(thread_id),
-            Event::RunUpdated(run) if run.status == "completed" => self.schedule(&run.thread_id),
-            Event::RunStarted(run) | Event::RunQueued { run, .. } => self.cancel(&run.thread_id),
-            Event::ThreadDeleted { thread_id } => self.cancel(thread_id),
-            _ => {}
+    fn observe(&mut self, signal: &RunSignal) {
+        match signal {
+            RunSignal::Completed(thread_id) => self.schedule(thread_id),
+            RunSignal::Started(thread_id) | RunSignal::ThreadDeleted(thread_id) => {
+                self.cancel(thread_id)
+            }
         }
     }
 
@@ -372,15 +369,17 @@ impl<H: CommandHost + 'static> Scheduler<H> {
     }
 }
 
-/// Watches the committed events for completed runs and compacts their
-/// threads when due, until the server stops (which aborts it).
+/// Watches for completed runs and compacts their threads when due, until
+/// the server stops (which aborts it). It listens to the run signals, not to
+/// the committed events: a subscriber to those makes every commit work out
+/// its live thread events, which only watching clients need.
 pub(crate) async fn run<H: CommandHost + 'static>(host: Arc<H>) {
-    let mut events = host.events.subscribe();
+    let mut signals = host.run_signals.subscribe();
     let mut scheduler = Scheduler::new(host);
     scheduler.rescan().await;
     loop {
-        match events.recv().await {
-            Ok(record) => scheduler.observe(&record.event),
+        match signals.recv().await {
+            Ok(signal) => scheduler.observe(&signal),
             Err(RecvError::Lagged(_)) => scheduler.rescan().await,
             Err(RecvError::Closed) => return,
         }
