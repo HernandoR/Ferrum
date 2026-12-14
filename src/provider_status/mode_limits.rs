@@ -1,33 +1,30 @@
 //! Provider runtime mode limits for `server.getProviderRuntimeModeLimits`.
+//!
+//! This is a file-based discovery probe, not an emulation of the Claude SDK's
+//! managed-policy merge engine or a guarantee that Claude will enter Auto.
 
 use super::ProcessEnv;
-use crate::AppState;
+use crate::{local_services::vcs::lexical_path, settings::schema::trim, AppState};
 use serde_json::{json, Value};
 use std::{
     ffi::OsStr,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const CLAUDE_DRIVER: &str = "claudeAgent";
 
 /// Compute the disabled runtime modes for `instanceId` at `cwd`.
 pub(crate) async fn runtime_mode_limits(state: &AppState, params: &Value) -> Value {
-    let Some(instance_id) = params["instanceId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(instance_id) = params["instanceId"].as_str() else {
         return json!({ "limits": [] });
     };
-    let Some(raw_cwd) = params["cwd"]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(raw_cwd) = params["cwd"].as_str() else {
         return json!({ "limits": [] });
     };
 
-    let settings = state.settings.internal().unwrap_or_default();
+    let Ok(settings) = state.settings.internal() else {
+        return json!({ "limits": [] });
+    };
     let entry = &settings["providerInstances"][instance_id];
     let driver = entry["driver"].as_str().or_else(|| {
         crate::server_config::DEFAULTS["providers"]
@@ -35,24 +32,48 @@ pub(crate) async fn runtime_mode_limits(state: &AppState, params: &Value) -> Val
             .is_some()
             .then_some(instance_id)
     });
-    if driver != Some(CLAUDE_DRIVER) {
+    if driver != Some(CLAUDE_DRIVER)
+        || state
+            .settings
+            .policy
+            .provider_denial(CLAUDE_DRIVER)
+            .is_some()
+    {
         return json!({ "limits": [] });
     }
 
-    let instance_env = instance_env_pairs(entry);
-    let env = super::base_env(&instance_env);
+    let mut env = super::base_env(&[]);
     let user_home = env_home_dir(&env);
+    let inherited_config_dir = env.get("CLAUDE_CONFIG_DIR").cloned();
+    for variable in entry["environment"].as_array().into_iter().flatten() {
+        let (Some(name), Some(value)) = (variable["name"].as_str(), variable["value"].as_str())
+        else {
+            continue;
+        };
+        let value = if name == "CLAUDE_CONFIG_DIR" {
+            expand_home_with(value, &user_home)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            value.to_owned()
+        };
+        env.insert(name.to_owned(), value);
+    }
     let config = &entry["config"];
-    let config_dir = resolve_claude_home_dir(config["homePath"].as_str(), &env, &user_home);
+    let home_path = config["homePath"].as_str();
+    let custom_home = home_path.is_some_and(|path| !trim(path).is_empty())
+        || env.get("CLAUDE_CONFIG_DIR") != inherited_config_dir.as_ref();
+    let config_dir = resolve_claude_home_dir(home_path, &env, &user_home);
     let scan_cwd = resolve_scan_cwd(state, &settings, raw_cwd, &user_home).await;
     let managed_files = default_managed_files(&env).await;
     let launch_args = config["launchArgs"].as_str().unwrap_or("");
 
-    let reason = evaluate_mode_limits(
+    let reason = evaluate_claude_settings(
         &managed_files,
         &config_dir,
+        custom_home,
         &user_home,
-        scan_cwd.as_deref(),
+        Some(&scan_cwd),
         launch_args,
     )
     .await;
@@ -68,26 +89,34 @@ pub(crate) async fn runtime_mode_limits(state: &AppState, params: &Value) -> Val
 /// 1. `managed-settings` (system managed files + `managed-settings.d/*.json` + `<config_dir>/remote-settings.json`)
 /// 2. `user-settings` (`<config_dir>/settings.json` + `--settings` from `launchArgs`)
 /// 3. `project-settings` (`<cwd>/.claude/settings.json` + `<cwd>/.claude/settings.local.json` + `<repo_root>/.claude/settings.local.json`)
-async fn evaluate_mode_limits(
+async fn evaluate_claude_settings(
     managed_files: &[PathBuf],
     config_dir: &Path,
+    custom_home: bool,
     user_home: &Path,
     scan_cwd: Option<&Path>,
     launch_args: &str,
 ) -> Option<&'static str> {
+    // The reference explicitly decodes these inputs, outside the SDK's settings
+    // resolver. A decode/read failure makes the probe inconclusive even if
+    // another source would otherwise disable Auto.
+    let remote = explicit_settings_file(&config_dir.join("remote-settings.json"), true).await?;
+    let user = if custom_home {
+        explicit_settings_file(&config_dir.join("settings.json"), true).await?
+    } else {
+        file_disables_auto_mode(&config_dir.join("settings.json")).await
+    };
+    let launch = launch_arg_disables_auto_mode(launch_args, user_home, scan_cwd).await?;
     for path in managed_files {
         if file_disables_auto_mode(path).await {
             return Some("managed-settings");
         }
     }
-    if file_disables_auto_mode(&config_dir.join("remote-settings.json")).await {
+    if remote {
         return Some("managed-settings");
     }
 
-    if file_disables_auto_mode(&config_dir.join("settings.json")).await {
-        return Some("user-settings");
-    }
-    if launch_arg_disables_auto_mode(launch_args, user_home, scan_cwd).await {
+    if user || launch {
         return Some("user-settings");
     }
 
@@ -112,34 +141,10 @@ async fn evaluate_mode_limits(
     None
 }
 
-fn instance_env_pairs(entry: &Value) -> Vec<(String, String)> {
-    if let Some(array) = entry["environment"].as_array() {
-        return array
-            .iter()
-            .filter_map(|item| {
-                let name = item["name"].as_str()?.trim();
-                let value = item["value"].as_str()?;
-                (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
-            })
-            .collect();
-    }
-    if let Some(map) = entry["environment"].as_object() {
-        return map
-            .iter()
-            .filter_map(|(name, value)| {
-                let name = name.trim();
-                let value = value.as_str()?;
-                (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
-            })
-            .collect();
-    }
-    Vec::new()
-}
-
 fn env_home_dir(env: &ProcessEnv) -> PathBuf {
-    env.get("HOME")
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env.get(name)
         .map(String::as_str)
-        .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(super::home_dir)
@@ -157,7 +162,7 @@ fn expand_home_with(raw: &str, home: &Path) -> PathBuf {
 
 fn make_absolute(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    lexical_normalize(&abs)
+    lexical_path(&abs)
 }
 
 fn resolve_claude_home_dir(
@@ -165,36 +170,18 @@ fn resolve_claude_home_dir(
     env: &ProcessEnv,
     user_home: &Path,
 ) -> PathBuf {
-    if let Some(raw) = configured_home.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = configured_home.map(trim).filter(|s| !s.is_empty()) {
         return make_absolute(&expand_home_with(raw, user_home));
     }
     if let Some(raw) = env
         .get("CLAUDE_CONFIG_DIR")
         .map(String::as_str)
-        .map(str::trim)
+        .map(trim)
         .filter(|s| !s.is_empty())
     {
         return make_absolute(Path::new(raw));
     }
     make_absolute(&user_home.join(".claude"))
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
 }
 
 async fn same_path(left: &Path, right: &Path) -> bool {
@@ -235,118 +222,76 @@ fn managed_worktrees_directories(
     directories
 }
 
+/// Like Git, resolve symlinks in the nearest existing ancestor of a missing
+/// worktree. The reference requires exactly `managed-root/project/branch`.
+async fn real_location(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = tokio::fs::canonicalize(ancestor).await {
+            return real.join(path.strip_prefix(ancestor).expect("path ancestor"));
+        }
+    }
+    path.to_path_buf()
+}
+
+async fn is_managed_worktree(path: &Path, roots: &[PathBuf]) -> bool {
+    if !path.is_absolute() || lexical_path(path).as_os_str() != path.as_os_str() {
+        return false;
+    }
+    let real = real_location(path).await;
+    for root in roots {
+        let root = real_location(root).await;
+        if root.parent().is_some()
+            && real
+                .strip_prefix(&root)
+                .is_ok_and(|tail| tail.components().count() == 2)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn resolve_scan_cwd(
     state: &AppState,
     settings: &Value,
     raw_cwd: &str,
     user_home: &Path,
-) -> Option<PathBuf> {
-    let candidate = expand_home_with(raw_cwd, user_home);
-    if tokio::fs::metadata(&candidate)
+) -> PathBuf {
+    let candidate = PathBuf::from(raw_cwd);
+    // Only a missing managed worktree with a matching branch can use its
+    // project's root. An unrelated missing path stays the requested cwd.
+    if !matches!(tokio::fs::try_exists(&candidate).await, Ok(false))
+        || !is_managed_worktree(
+            &candidate,
+            &managed_worktrees_directories(state, settings, user_home),
+        )
         .await
-        .is_ok_and(|meta| meta.is_dir())
     {
-        return Some(candidate);
+        return candidate;
     }
-
-    let candidate_abs = candidate.is_absolute().then(|| make_absolute(&candidate));
-    let managed_dirs = managed_worktrees_directories(state, settings, user_home);
-    let is_managed_worktree = candidate_abs
-        .as_ref()
-        .is_some_and(|abs| managed_dirs.iter().any(|root| abs.starts_with(root)));
-
-    let store_workspace_root = {
+    let workspace_root = {
         let store = state.store.read().await;
-        let matches_worktree = |row: &Value| {
-            let Some(wt) = row["worktreePath"].as_str() else {
-                return false;
-            };
-            if wt == raw_cwd {
-                return true;
-            }
-            if let Some(ref abs) = candidate_abs {
-                let wt_path = expand_home_with(wt, user_home);
-                if wt_path.is_absolute() {
-                    return make_absolute(&wt_path) == *abs;
-                }
-            }
-            false
-        };
-
-        let mut fallback: Option<String> = None;
-        let mut matched: Option<String> = None;
-        for (thread_id, thread) in &store.threads {
-            if store.deleted_thread_ids.contains(thread_id) {
-                continue;
-            }
-            let row = thread.stored_row();
-            if !row["deletedAt"].is_null() || !matches_worktree(&row) {
-                continue;
-            }
-            let Some(project_row) = store
-                .project_rows
-                .get(&thread.project_id)
-                .filter(|project| project["deletedAt"].is_null())
-            else {
-                continue;
-            };
-            let root = project_row["workspaceRoot"]
-                .as_str()
-                .or_else(|| {
-                    store
-                        .projects
-                        .get(&thread.project_id)
-                        .map(|project| project.path.as_str())
-                })
-                .map(str::trim)
-                .filter(|path| !path.is_empty());
-            let Some(root) = root else {
-                continue;
-            };
-            if !row["branch"].is_null() {
-                matched = Some(root.to_owned());
-                break;
-            }
-            if fallback.is_none() {
-                fallback = Some(root.to_owned());
-            }
-        }
-        matched.or(fallback)
+        let mut threads: Vec<_> = store.threads.values().collect();
+        threads.sort_by(|a, b| (a.archived, &a.id).cmp(&(b.archived, &b.id)));
+        threads
+            .into_iter()
+            .find(|thread| {
+                let row = thread.stored_row();
+                !store.deleted_thread_ids.contains(&thread.id)
+                    && row["deletedAt"].is_null()
+                    && !row["branch"].is_null()
+                    && row["worktreePath"].as_str() == Some(raw_cwd)
+            })
+            .and_then(|thread| {
+                store
+                    .project_rows
+                    .get(&thread.project_id)
+                    .filter(|project| project["deletedAt"].is_null())
+                    .and_then(|project| project["workspaceRoot"].as_str())
+                    .map(PathBuf::from)
+            })
     };
-
-    if let Some(root) = store_workspace_root {
-        let root_path = expand_home_with(&root, user_home);
-        if tokio::fs::metadata(&root_path)
-            .await
-            .is_ok_and(|meta| meta.is_dir())
-        {
-            return Some(root_path);
-        }
-    }
-
-    if is_managed_worktree {
-        return None;
-    }
-
-    if candidate.is_absolute() {
-        let user_home_norm = make_absolute(user_home);
-        for ancestor in candidate.ancestors().skip(1) {
-            if ancestor.parent().is_none() {
-                continue;
-            }
-            if make_absolute(ancestor) == user_home_norm {
-                continue;
-            }
-            if tokio::fs::metadata(ancestor)
-                .await
-                .is_ok_and(|meta| meta.is_dir())
-            {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-    }
-
-    None
+    workspace_root.unwrap_or(candidate)
 }
 
 async fn default_managed_files(env: &ProcessEnv) -> Vec<PathBuf> {
@@ -389,7 +334,9 @@ async fn collect_managed_files(
         let mut drop_ins = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
-            if path.extension().and_then(OsStr::to_str) != Some("json") {
+            if entry.file_name().to_string_lossy().starts_with('.')
+                || path.extension().and_then(OsStr::to_str) != Some("json")
+            {
                 continue;
             }
             if tokio::fs::metadata(&path)
@@ -424,44 +371,50 @@ fn parse_launch_settings_arg(launch_args: &str) -> Option<String> {
             continue;
         }
         if token == "--settings" {
-            if let Some(value) = tokens.get(index + 1) {
+            if let Some(value) = tokens.get(index + 1).filter(|v| !v.starts_with("--")) {
                 latest = Some(value.clone());
                 index += 2;
                 continue;
             }
+            latest = Some(String::new());
         } else if let Some(value) = token.strip_prefix("--settings=") {
             latest = Some(value.to_owned());
         }
         index += 1;
     }
     latest
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 async fn launch_arg_disables_auto_mode(
     launch_args: &str,
     user_home: &Path,
     scan_cwd: Option<&Path>,
-) -> bool {
+) -> Option<bool> {
     let Some(raw) = parse_launch_settings_arg(launch_args) else {
-        return false;
+        return Some(false);
     };
-    if raw.starts_with('{') {
-        return json_disables_auto_mode(&raw);
+    let raw = trim(&raw);
+    if raw.is_empty() {
+        return None;
     }
-    let expanded = expand_home_with(&raw, user_home);
+    if raw.starts_with('{') {
+        return decode_explicit_settings(raw);
+    }
+    let expanded = expand_home_with(raw, user_home);
     let resolved = if expanded.is_absolute() {
         expanded
     } else if let Some(cwd) = scan_cwd {
         cwd.join(expanded)
     } else {
-        return false;
+        expanded
     };
-    file_disables_auto_mode(&resolved).await
+    explicit_settings_file(&resolved, false).await
 }
 
 async fn find_claude_local_settings_root(cwd: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     for dir in cwd.ancestors() {
         let dot_git = dir.join(".git");
         let Ok(meta) = tokio::fs::metadata(&dot_git).await else {
@@ -493,7 +446,7 @@ async fn find_claude_local_settings_root(cwd: &Path) -> Option<PathBuf> {
                 let common_raw = common_text.trim();
                 if !common_raw.is_empty() {
                     let common_path = Path::new(common_raw);
-                    let resolved_common = lexical_normalize(&if common_path.is_absolute() {
+                    let resolved_common = lexical_path(&if common_path.is_absolute() {
                         common_path.to_path_buf()
                     } else {
                         gitdir.join(common_path)
@@ -518,12 +471,39 @@ async fn file_disables_auto_mode(path: &Path) -> bool {
     json_disables_auto_mode(&text)
 }
 
+async fn explicit_settings_file(path: &Path, allow_missing: bool) -> Option<bool> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => decode_explicit_settings(&text),
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn json_disables_auto_mode(text: &str) -> bool {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(value) = super::lenient_json(stripped) else {
         return false;
     };
     is_auto_disabled(&value)
+}
+
+/// `ClaudeBypassSettings` allows unknown keys, but rejects invalid values of
+/// the known fields (including malformed bypass settings).
+fn decode_explicit_settings(text: &str) -> Option<bool> {
+    fn valid(value: &Value, key: &str) -> bool {
+        value
+            .get(key)
+            .is_none_or(|value| value == "disable" || value == false)
+    }
+    let value = super::lenient_json(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    (value.is_object()
+        && valid(&value, "disableAutoMode")
+        && value.get("permissions").is_none_or(|permissions| {
+            permissions.is_object()
+                && valid(permissions, "disableAutoMode")
+                && valid(permissions, "disableBypassPermissionsMode")
+        }))
+    .then(|| is_auto_disabled(&value))
 }
 
 fn is_auto_disabled(value: &Value) -> bool {
@@ -541,6 +521,24 @@ mod tests {
     use crate::{auth_service::Session, Project, Thread};
     use std::{fs, sync::Arc};
     use tempfile::TempDir;
+
+    async fn evaluate_mode_limits(
+        managed_files: &[PathBuf],
+        config_dir: &Path,
+        user_home: &Path,
+        scan_cwd: Option<&Path>,
+        launch_args: &str,
+    ) -> Option<&'static str> {
+        evaluate_claude_settings(
+            managed_files,
+            config_dir,
+            true,
+            user_home,
+            scan_cwd,
+            launch_args,
+        )
+        .await
+    }
 
     fn write_file(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -791,7 +789,11 @@ mod tests {
         );
         assert_eq!(
             evaluate_mode_limits(&[], &config_dir, &user_home, Some(&worktree), "").await,
-            Some("project-settings")
+            if cfg!(windows) {
+                None
+            } else {
+                Some("project-settings")
+            }
         );
 
         fs::remove_file(main_repo.join(".claude/settings.local.json")).unwrap();
@@ -806,35 +808,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignores_malformed_unreadable_directory_and_false_settings() {
+    async fn malformed_explicit_settings_make_the_probe_inconclusive() {
         let tmp = TempDir::new().unwrap();
         let config_dir = tmp.path().join("claude-home");
         let user_home = tmp.path().join("user-home");
         let project = tmp.path().join("workspace");
-        fs::create_dir_all(config_dir.join("settings.json")).unwrap(); // Directory, not a file
-        fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&project).unwrap();
-
-        write_file(
-            &config_dir.join("remote-settings.json"),
-            "{ invalid json !!!",
-        );
         write_file(
             &project.join(".claude/settings.json"),
-            r#"{"disableAutoMode": false, "permissions": {"disableAutoMode": "enable"}}"#,
+            r#"{"disableAutoMode":"disable"}"#,
         );
 
-        assert_eq!(
-            evaluate_mode_limits(
-                &[tmp.path().join("missing-managed.json")],
-                &config_dir,
-                &user_home,
-                Some(&project),
-                "--settings /nonexistent/settings.json",
-            )
-            .await,
-            None
+        let evaluate =
+            |args| evaluate_mode_limits(&[], &config_dir, &user_home, Some(&project), args);
+        assert_eq!(evaluate("").await, Some("project-settings"));
+        for (file, malformed) in [
+            ("remote-settings.json", "{ invalid json !!!"),
+            (
+                "settings.json",
+                r#"{"disableAutoMode":"disable","permissions":{"disableBypassPermissionsMode":true}}"#,
+            ),
+        ] {
+            let path = config_dir.join(file);
+            write_file(&path, malformed);
+            assert_eq!(evaluate("").await, None, "{file}");
+            fs::remove_file(path).unwrap();
+        }
+        write_file(
+            &config_dir.join("remote-settings.json"),
+            r#"{"disableAutoMode":false,"permissions":{"disableAutoMode":false}}"#,
         );
+        assert_eq!(evaluate("").await, Some("project-settings"));
+        for invalid in [
+            "--settings missing.json",
+            r#"--settings '{"disableAutoMode":true}'"#,
+            r#"--settings '{"disableAutoMode":"disable"}' --settings --verbose"#,
+        ] {
+            assert_eq!(evaluate(invalid).await, None, "{invalid}");
+        }
     }
 
     #[tokio::test]
@@ -919,7 +929,7 @@ mod tests {
             json!({ "limits": [] })
         );
 
-        // Missing subdir resolves via nearest existing ancestor to `project_root`.
+        // A missing path outside the managed worktree directories keeps its cwd.
         assert_eq!(
             runtime_mode_limits(
                 &state,
@@ -929,7 +939,7 @@ mod tests {
                 }),
             )
             .await,
-            json!({ "limits": [{ "mode": "auto", "reason": "project-settings" }] })
+            json!({ "limits": [] })
         );
 
         // Instance CLAUDE_CONFIG_DIR resolves user settings from custom_home.
@@ -1051,6 +1061,40 @@ mod tests {
             .await,
             json!({ "limits": [{ "mode": "auto", "reason": "project-settings" }] })
         );
+
+        state
+            .store
+            .write()
+            .await
+            .threads
+            .get_mut("thread-1")
+            .unwrap()
+            .row["branch"] = Value::Null;
+        assert_eq!(
+            runtime_mode_limits(
+                &state,
+                &json!({
+                    "instanceId": "claude-clean",
+                    "cwd": missing_worktree.to_string_lossy(),
+                }),
+            )
+            .await,
+            json!({ "limits": [] })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_worktree_paths_check_real_root_and_exact_depth() {
+        let tmp = TempDir::new().unwrap();
+        let managed = tmp.path().join("managed");
+        fs::create_dir(&managed).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&managed, &alias).unwrap();
+        let roots = [managed];
+        assert!(is_managed_worktree(&alias.join("repo/branch"), &roots).await);
+        assert!(!is_managed_worktree(&alias.join("repo/branch/subdir"), &roots).await);
+        assert!(!is_managed_worktree(&alias.join("other/../repo/branch"), &roots).await);
     }
 
     #[tokio::test]
@@ -1060,6 +1104,10 @@ mod tests {
         let managed_file = managed_dir.join("managed-settings.json");
         let drop_in_dir = managed_dir.join("managed-settings.d");
         write_file(&drop_in_dir.join("00-readme.txt"), "not json");
+        write_file(
+            &drop_in_dir.join(".ignored.json"),
+            r#"{"disableAutoMode":"disable"}"#,
+        );
         write_file(&drop_in_dir.join("10-empty.json"), "{}");
         write_file(
             &drop_in_dir.join("20-disable.json"),
@@ -1100,14 +1148,20 @@ mod tests {
         }))
         .unwrap();
 
-        assert!(crate::dispatch::check(
-            &session,
-            "server.getProviderRuntimeModeLimits",
-            &json!({"instanceId": "claude-work", "cwd": "/tmp"})
-        )
-        .is_ok());
+        assert_eq!(
+            crate::dispatch::check(
+                &session,
+                "server.getProviderRuntimeModeLimits",
+                &json!({"instanceId": "\u{feff}claude-work ", "cwd": " /tmp\u{feff}"})
+            )
+            .ok()
+            .flatten(),
+            Some(json!({"instanceId": "claude-work", "cwd": "/tmp"}))
+        );
 
         for bad in [
+            json!({"cwd": "/tmp"}),
+            json!({"instanceId": "claudeAgent"}),
             json!({"instanceId": 42, "cwd": "/tmp"}),
             json!({"instanceId": "   ", "cwd": "/tmp"}),
             json!({"instanceId": "1bad", "cwd": "/tmp"}),

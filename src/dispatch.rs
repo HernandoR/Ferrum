@@ -82,8 +82,7 @@ fn trimmed_non_blank_defect(value: &Value, field: &str, max_len: Option<usize>) 
 }
 
 /// Checks a request before dispatch. On success returns the decoded
-/// payload for methods whose payload is decoded here (`server.updateSettings`
-/// and `server.checkSecretSource`), to use in place of `params`.
+/// payload for methods whose payload is decoded here, to use in place of `params`.
 pub(crate) fn check(
     principal: &Session,
     method: &str,
@@ -335,6 +334,10 @@ pub(crate) fn check(
         if let Some(defect) = trimmed_non_blank_defect(&params["cwd"], "cwd", None) {
             return Err(Reply::defect(defect));
         }
+        return Ok(Some(json!({
+            "instanceId": instance_id,
+            "cwd": crate::settings::schema::trim(params["cwd"].as_str().unwrap_or_default()),
+        })));
     }
     if method == "provider.auth.start"
         && params
