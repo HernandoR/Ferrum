@@ -1908,6 +1908,141 @@ pub(crate) fn unavailable_reason(
     }
 }
 
+pub(crate) const SESSION_ENDED_DETAIL: &str =
+    "The agent session has ended. Send a message, then sign in again.";
+pub(crate) const UNSUPPORTED_AGENT_SIGN_IN_DETAIL: &str =
+    "This agent can't sign MCP servers in from T3 Code.";
+
+pub(crate) fn provider_mcp_sign_in_fail(
+    server: &str,
+    detail: impl Into<String>,
+) -> crate::rpc_protocol::Reply {
+    crate::rpc_protocol::Reply::Failure(json!({
+        "_tag": "Fail",
+        "error": {
+            "_tag": "ProviderMcpSignInError",
+            "server": server,
+            "detail": detail.into(),
+        }
+    }))
+}
+
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) fn gateway_still_allows(
+    gateway_enabled: bool,
+    server_entry: &Value,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    expected_transport: Option<&Value>,
+) -> Option<Value> {
+    let switched_on = server_entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !switched_on {
+        return None;
+    }
+    let transport = server_entry.get("transport")?;
+    let expanded = expand_server_environment_references(transport, lookup)?;
+    if unavailable_reason(gateway_enabled, switched_on, &expanded).is_some() {
+        return None;
+    }
+    if let Some(expected) = expected_transport {
+        if !same_gateway_transport(&expanded, expected) {
+            return None;
+        }
+    }
+    Some(expanded)
+}
+
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+fn same_gateway_transport(left: &Value, right: &Value) -> bool {
+    let left_url = left["url"].as_str().and_then(parse_credential_destination);
+    let right_url = right["url"].as_str().and_then(parse_credential_destination);
+    match (left_url, right_url) {
+        (Some(a), Some(b)) if a.as_str() == b.as_str() => {}
+        _ => return false,
+    }
+    left.get("headers") == right.get("headers") && left.get("oauth") == right.get("oauth")
+}
+
+pub(crate) fn thread_session_is_live(
+    store: &crate::Store,
+    thread_id: &str,
+    provider_thread_id: &str,
+) -> bool {
+    let Some(thread) = store
+        .threads
+        .get(thread_id)
+        .filter(|t| t.stored_row()["deletedAt"].is_null())
+    else {
+        return false;
+    };
+    let projection = thread.projection();
+    projection_session_is_live(&projection, thread_id, provider_thread_id)
+}
+
+fn projection_session_is_live(
+    projection: &Value,
+    thread_id: &str,
+    provider_thread_id: &str,
+) -> bool {
+    let Some(provider_thread) = projection["providerThreads"]
+        .as_array()
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry["id"].as_str() == Some(provider_thread_id)
+                    && entry["appThreadId"]
+                        .as_str()
+                        .is_none_or(|app| app == thread_id)
+            })
+        })
+    else {
+        return false;
+    };
+    if matches!(
+        provider_thread["status"].as_str(),
+        Some("stopped" | "error")
+    ) {
+        return false;
+    }
+    let Some(session_id) = provider_thread["providerSessionId"].as_str() else {
+        return false;
+    };
+    projection["providerSessions"]
+        .as_array()
+        .and_then(|sessions| {
+            sessions
+                .iter()
+                .find(|s| s["id"].as_str() == Some(session_id))
+        })
+        .is_some_and(|session| {
+            matches!(
+                session["status"].as_str(),
+                Some("ready" | "running" | "starting")
+            )
+        })
+}
+
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+fn projection_has_unfinished_work(projection: &Value) -> bool {
+    let unfinished_run = projection["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|run| {
+            !matches!(
+                run["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "interrupted" | "rolled_back")
+            )
+        });
+    let pending_request = projection["runtimeRequests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|request| request["status"] == "pending");
+    unfinished_run || pending_request
+}
+
 // ── Native Service Implementation (OAuth, Icons, Gateway & 7 RPCs) ──
 
 #[cfg(feature = "native")]
@@ -1980,6 +2115,7 @@ mod native {
         pub server: String,
         pub detail: String,
         pub rejected: bool,
+        pub untrusted: bool,
     }
 
     impl OAuthError {
@@ -1988,6 +2124,7 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: false,
+                untrusted: false,
             }
         }
         fn rejected(server: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -1995,6 +2132,15 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: true,
+                untrusted: false,
+            }
+        }
+        fn untrusted(server: impl Into<String>, detail: impl Into<String>) -> Self {
+            Self {
+                server: server.into(),
+                detail: detail.into(),
+                rejected: false,
+                untrusted: true,
             }
         }
         pub(crate) fn to_rpc_error(&self) -> Value {
@@ -2007,14 +2153,7 @@ mod native {
     }
 
     fn sign_in_fail(server: &str, detail: impl Into<String>) -> Reply {
-        Reply::Failure(json!({
-            "_tag": "Fail",
-            "error": {
-                "_tag": "ProviderMcpSignInError",
-                "server": server,
-                "detail": detail.into(),
-            }
-        }))
+        super::provider_mcp_sign_in_fail(server, detail)
     }
 
     fn grant_matches(
@@ -2207,11 +2346,21 @@ mod native {
     type AgentConfigSource<'a> = (&'a str, &'a str, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
     type OwnedAgentConfigSource = (String, String, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
 
+    #[derive(Clone, Debug)]
+    enum SignInOwner {
+        T3 {
+            transport: Value,
+        },
+        #[allow(dead_code)]
+        Agent,
+    }
+
     pub(crate) struct McpGatewayInner {
         secrets_dir: PathBuf,
         documents: Arc<dyn DocumentStore>,
         http: reqwest::Client,
         sign_in: Mutex<OAuthSignInState>,
+        thread_sign_in_owners: Mutex<HashMap<(String, String, String), SignInOwner>>,
         discovered: Mutex<HashMap<String, DiscoveryEntry>>,
         unsaved: Mutex<HashMap<String, StoredToken>>,
         refresh_locks: KeyedLockMap,
@@ -2247,6 +2396,7 @@ mod native {
                         pending: HashMap::new(),
                         sign_outs: HashMap::new(),
                     }),
+                    thread_sign_in_owners: Mutex::new(HashMap::new()),
                     discovered: Mutex::new(HashMap::new()),
                     unsaved: Mutex::new(HashMap::new()),
                     refresh_locks: Mutex::new(HashMap::new()),
@@ -2322,6 +2472,16 @@ mod native {
             let mut epochs = self.server_epochs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = epochs.entry(name.to_owned()).or_insert(0);
             *entry += 1;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn server_epoch(&self, name: &str) -> u64 {
+            self.server_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .copied()
+                .unwrap_or(0)
         }
 
         fn secret_path(&self, key: &str) -> PathBuf {
@@ -2693,7 +2853,7 @@ mod native {
                 ));
             };
             if !token_endpoint_trusted(transport, &discovery.issuer, &discovery.token_endpoint) {
-                return Err(OAuthError::new(
+                return Err(OAuthError::untrusted(
                     server_name,
                     format!(
                         "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -2707,7 +2867,7 @@ mod native {
                 .and_then(Value::as_str);
             let (client_id, issued_client_secret) = if let Some(cid) = registered {
                 if !configured_issuer_allowed(transport, &discovery.issuer) {
-                    return Err(OAuthError::new(
+                    return Err(OAuthError::untrusted(
                         server_name,
                         format!(
                             "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -3685,6 +3845,202 @@ mod native {
             }
         }
 
+        async fn gateway_target(
+            &self,
+            state: &AppState,
+            thread_id: &str,
+            provider_thread_id: &str,
+            server: &str,
+            expected_transport: Option<&Value>,
+        ) -> Option<Value> {
+            let tools_settings = state.settings.mcp_tools_settings().ok()?;
+            let gateway_enabled = tools_settings["mcpGatewayEnabled"]
+                .as_bool()
+                .unwrap_or(false);
+            if !gateway_enabled {
+                return None;
+            }
+            state.load_whole([thread_id.to_owned()]).await;
+            let (project_id, overrides, has_provider_thread) = {
+                let store = state.store.read().await;
+                let thread = store
+                    .threads
+                    .get(thread_id)
+                    .filter(|t| t.stored_row()["deletedAt"].is_null())?;
+                let projection = thread.projection();
+                let has_provider_thread =
+                    projection["providerThreads"]
+                        .as_array()
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| {
+                                entry["id"].as_str() == Some(provider_thread_id)
+                                    && entry["appThreadId"]
+                                        .as_str()
+                                        .is_none_or(|app| app == thread_id)
+                            })
+                        });
+                let row = thread.stored_row();
+                let project_id = if thread.project_id.is_empty() {
+                    row["projectId"].as_str().unwrap_or_default().to_owned()
+                } else {
+                    thread.project_id.clone()
+                };
+                let overrides = row.get("toolOverrides").filter(|v| v.is_object()).cloned();
+                (project_id, overrides, has_provider_thread)
+            };
+            if !has_provider_thread {
+                return None;
+            }
+            let env_servers = tools_settings.get("mcpServers").unwrap_or(&Value::Null);
+            let project_overrides = tools_settings
+                .get("projectSettingsOverrides")
+                .and_then(|m| m.get(&project_id));
+            let project_servers = merge_project_mcp_servers(env_servers, project_overrides);
+            let (effective_servers, _) =
+                apply_thread_tool_overrides(&project_servers, &[], overrides.as_ref());
+            let entry = effective_servers.get(server)?;
+            let lookup = |name: &str| std::env::var(name).ok();
+            gateway_still_allows(gateway_enabled, entry, &lookup, expected_transport)
+        }
+
+        pub(crate) async fn rpc_provider_mcp_sign_in_start(
+            &self,
+            state: &AppState,
+            params: &Value,
+        ) -> Reply {
+            let thread_id =
+                crate::settings::schema::trim(params["threadId"].as_str().unwrap_or_default());
+            let provider_thread_id = crate::settings::schema::trim(
+                params["providerThreadId"].as_str().unwrap_or_default(),
+            );
+            let server =
+                crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
+            let owner_key = (
+                thread_id.to_owned(),
+                provider_thread_id.to_owned(),
+                server.to_owned(),
+            );
+            self.thread_sign_in_owners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&owner_key);
+
+            let gateway_failure = if let Some(transport) = self
+                .gateway_target(state, thread_id, provider_thread_id, server, None)
+                .await
+            {
+                match self.oauth_start(server, &transport).await {
+                    Ok(authorization_url) => {
+                        self.thread_sign_in_owners
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(owner_key, SignInOwner::T3 { transport });
+                        return Reply::Success(json!({
+                            "authorizationUrl": authorization_url,
+                            "signedInAt": Value::Null,
+                        }));
+                    }
+                    Err(err) if err.untrusted => {
+                        return sign_in_fail(server, err.detail);
+                    }
+                    Err(err) => Some(err.detail),
+                }
+            } else {
+                None
+            };
+
+            if resolve_live_session(state, thread_id, provider_thread_id).await {
+                sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
+            } else {
+                sign_in_fail(
+                    server,
+                    gateway_failure.unwrap_or_else(|| SESSION_ENDED_DETAIL.to_owned()),
+                )
+            }
+        }
+
+        pub(crate) async fn rpc_provider_mcp_sign_in_complete(
+            &self,
+            state: &Arc<AppState>,
+            params: &Value,
+        ) -> Reply {
+            let thread_id =
+                crate::settings::schema::trim(params["threadId"].as_str().unwrap_or_default());
+            let provider_thread_id = crate::settings::schema::trim(
+                params["providerThreadId"].as_str().unwrap_or_default(),
+            );
+            let server =
+                crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
+            let callback_url =
+                crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
+            let owner_key = (
+                thread_id.to_owned(),
+                provider_thread_id.to_owned(),
+                server.to_owned(),
+            );
+
+            let owner = self
+                .thread_sign_in_owners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&owner_key)
+                .cloned();
+
+            if let Some(SignInOwner::T3 {
+                transport: started_transport,
+            }) = owner
+            {
+                let Some(current_transport) = self
+                    .gateway_target(
+                        state,
+                        thread_id,
+                        provider_thread_id,
+                        server,
+                        Some(&started_transport),
+                    )
+                    .await
+                else {
+                    self.thread_sign_in_owners
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&owner_key);
+                    return sign_in_fail(server, format!("Start the sign-in to {server} again."));
+                };
+
+                return match self
+                    .oauth_complete(server, &current_transport, callback_url)
+                    .await
+                {
+                    Ok(()) => {
+                        self.thread_sign_in_owners
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&owner_key);
+                        self.server_changed(server);
+                        reopen_through_gateway(state, thread_id, provider_thread_id).await;
+                        Reply::Success(json!({
+                            "signedInAt": crate::auth_service::iso(now_ms()),
+                        }))
+                    }
+                    Err(err) => {
+                        if err.rejected {
+                            self.thread_sign_in_owners
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&owner_key);
+                        }
+                        sign_in_fail(server, err.detail)
+                    }
+                };
+            }
+
+            if resolve_live_session(state, thread_id, provider_thread_id).await {
+                sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
+            } else {
+                sign_in_fail(server, SESSION_ENDED_DETAIL)
+            }
+        }
+
         pub(crate) async fn rpc_tools_list(&self, state: &Arc<AppState>, params: &Value) -> Reply {
             let thread_id = params
                 .get("threadId")
@@ -3960,6 +4316,99 @@ mod native {
         }
     }
 
+    async fn resolve_live_session(
+        state: &AppState,
+        thread_id: &str,
+        provider_thread_id: &str,
+    ) -> bool {
+        state.load_whole([thread_id.to_owned()]).await;
+        let store = state.store.read().await;
+        super::thread_session_is_live(&store, thread_id, provider_thread_id)
+    }
+
+    async fn reopen_through_gateway(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        provider_thread_id: &str,
+    ) {
+        state.load_whole([thread_id.to_owned()]).await;
+        let should_detach = {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return;
+            };
+            let projection = thread.projection();
+            if !super::projection_session_is_live(&projection, thread_id, provider_thread_id) {
+                return;
+            }
+            if !thread.runs_a_detach_stops().is_empty()
+                || super::projection_has_unfinished_work(&projection)
+            {
+                return;
+            }
+            let session_id = projection["providerThreads"]
+                .as_array()
+                .and_then(|entries| {
+                    entries.iter().find(|entry| {
+                        entry["id"].as_str() == Some(provider_thread_id)
+                            && entry["appThreadId"]
+                                .as_str()
+                                .is_none_or(|app| app == thread_id)
+                    })
+                })
+                .and_then(|entry| entry["providerSessionId"].as_str());
+            let session_busy = session_id.is_some_and(|sid| {
+                projection["providerSessions"]
+                    .as_array()
+                    .and_then(|sessions| sessions.iter().find(|s| s["id"].as_str() == Some(sid)))
+                    .is_some_and(|s| s["status"] == "running")
+            });
+            if session_busy {
+                return;
+            }
+            if let Some(sid) = session_id.filter(|sid| !sid.ends_with(":shared")) {
+                let others_working = store.threads.iter().any(|(other_id, other)| {
+                    if other_id == thread_id
+                        || !other.stored_row()["deletedAt"].is_null()
+                        || (!other.provider.session_live()
+                            && other.runs_a_detach_stops().is_empty())
+                    {
+                        return false;
+                    }
+                    let other_proj = other.projection();
+                    let shares_session =
+                        other_proj["providerSessions"]
+                            .as_array()
+                            .is_some_and(|sessions| {
+                                sessions.iter().any(|s| {
+                                    s["id"].as_str() == Some(sid)
+                                        && matches!(
+                                            s["status"].as_str(),
+                                            Some("ready" | "running" | "starting")
+                                        )
+                                })
+                            });
+                    shares_session
+                        && (!other.runs_a_detach_stops().is_empty()
+                            || super::projection_has_unfinished_work(&other_proj))
+                });
+                if others_working {
+                    return;
+                }
+            }
+            true
+        };
+        if should_detach {
+            let _ =
+                crate::orchestration::detach_session(state, thread_id, "manual_shutdown", false)
+                    .await;
+        }
+    }
+
     pub(crate) async fn dispatch_rpc(
         state: &Arc<AppState>,
         method: &str,
@@ -3985,6 +4434,18 @@ mod native {
             "mcpGateway.signOut" => {
                 Some(state.mcp_gateway.rpc_gateway_sign_out(state, params).await)
             }
+            "provider.mcpSignIn.start" => Some(
+                state
+                    .mcp_gateway
+                    .rpc_provider_mcp_sign_in_start(state, params)
+                    .await,
+            ),
+            "provider.mcpSignIn.complete" => Some(
+                state
+                    .mcp_gateway
+                    .rpc_provider_mcp_sign_in_complete(state, params)
+                    .await,
+            ),
             "tools.list" => Some(state.mcp_gateway.rpc_tools_list(state, params).await),
             "tools.agentMcpServers" => Some(state.mcp_gateway.rpc_tools_agent_mcp_servers().await),
             _ => None,
@@ -5749,6 +6210,94 @@ mod native_tests {
             "tools.list",
             &json!({ "projectId": null })
         )));
+        for (method, payload) in [
+            (
+                "provider.mcpSignIn.start",
+                json!({ "threadId": "t1", "providerThreadId": "pt1", "server": "linear" }),
+            ),
+            (
+                "provider.mcpSignIn.complete",
+                json!({
+                    "threadId": "t1",
+                    "providerThreadId": "pt1",
+                    "server": "linear",
+                    "callbackUrl": "http://127.0.0.1:4321/callback?code=1&state=2"
+                }),
+            ),
+        ] {
+            let Err(Reply::Failure(fail)) = crate::dispatch::check(&read_only, method, &payload)
+            else {
+                panic!("expected authorization failure for {method}");
+            };
+            assert_eq!(fail["error"]["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(fail["error"]["requiredPermission"], "providers:manage");
+        }
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t1", "providerThreadId": "pt1" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "  ", "providerThreadId": "pt1", "server": "linear" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t1", "providerThreadId": 123, "server": "linear" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t1", "providerThreadId": "pt1", "server": "a".repeat(257) })
+        )));
+        assert!(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.start",
+            &json!({
+                "threadId": " t1 ",
+                "providerThreadId": " pt1 ",
+                "server": "a".repeat(256)
+            })
+        )
+        .is_ok());
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.complete",
+            &json!({ "threadId": "t1", "providerThreadId": "pt1", "server": "linear" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t1",
+                "providerThreadId": "pt1",
+                "server": "linear",
+                "callbackUrl": "   "
+            })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t1",
+                "providerThreadId": "pt1",
+                "server": "linear",
+                "callbackUrl": "a".repeat(16_385)
+            })
+        )));
+        assert!(crate::dispatch::check(
+            &full,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": " t1 ",
+                "providerThreadId": " pt1 ",
+                "server": " linear ",
+                "callbackUrl": "a".repeat(16_384)
+            })
+        )
+        .is_ok());
         assert!(crate::dispatch::check(
             &full,
             "orchestration.dispatchCommand",
@@ -5854,5 +6403,759 @@ mod native_tests {
         });
         assert_eq!(thread.projection()["thread"]["toolOverrides"], expected);
         assert_eq!(thread.shell()["toolOverrides"], expected);
+    }
+
+    #[test]
+    fn gateway_still_allows_validates_env_expansion_overrides_and_drift() {
+        let entry = json!({
+            "enabled": true,
+            "transport": {
+                "type": "http",
+                "url": "https://${MCP_HOST}/mcp",
+                "headers": [{ "name": "X-Tenant", "value": "${MCP_TENANT}" }]
+            }
+        });
+        let full_lookup = |name: &str| match name {
+            "MCP_HOST" => Some("api.example.com".to_owned()),
+            "MCP_TENANT" => Some("acme".to_owned()),
+            _ => None,
+        };
+        let expanded = gateway_still_allows(true, &entry, &full_lookup, None)
+            .expect("expanded transport should be gateway-eligible");
+        assert_eq!(expanded["url"], "https://api.example.com/mcp");
+        assert_eq!(expanded["headers"][0]["value"], "acme");
+
+        // Unset env reference rejects gateway routing.
+        let missing_lookup =
+            |name: &str| (name == "MCP_HOST").then(|| "api.example.com".to_owned());
+        assert!(gateway_still_allows(true, &entry, &missing_lookup, None).is_none());
+
+        // Labs off, disabled server, stdio, or disallowed remote HTTP all reject.
+        assert!(gateway_still_allows(false, &entry, &full_lookup, None).is_none());
+        let disabled = json!({
+            "enabled": false,
+            "transport": { "type": "http", "url": "https://api.example.com/mcp", "headers": [] }
+        });
+        assert!(gateway_still_allows(true, &disabled, &full_lookup, None).is_none());
+        let stdio = json!({
+            "enabled": true,
+            "transport": { "type": "stdio", "command": "npx", "args": [], "env": [] }
+        });
+        assert!(gateway_still_allows(true, &stdio, &full_lookup, None).is_none());
+        let remote_http = json!({
+            "enabled": true,
+            "transport": { "type": "http", "url": "http://remote.example/mcp", "headers": [] }
+        });
+        assert!(gateway_still_allows(true, &remote_http, &full_lookup, None).is_none());
+
+        // Drift in destination URL or headers/oauth invalidates expected transport.
+        assert!(gateway_still_allows(true, &entry, &full_lookup, Some(&expanded)).is_some());
+        let changed_tenant = |name: &str| match name {
+            "MCP_HOST" => Some("api.example.com".to_owned()),
+            "MCP_TENANT" => Some("other-tenant".to_owned()),
+            _ => None,
+        };
+        assert!(gateway_still_allows(true, &entry, &changed_tenant, Some(&expanded)).is_none());
+    }
+
+    #[cfg(feature = "native")]
+    #[derive(Clone, Copy)]
+    enum MockProviderOAuthMode {
+        Normal,
+        NoOAuth,
+        UntrustedTokenEndpoint,
+    }
+
+    #[cfg(feature = "native")]
+    async fn spawn_provider_oauth_mock(
+        mode: MockProviderOAuthMode,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, routing::get, routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_meta = base.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || async move {
+                    match mode {
+                        MockProviderOAuthMode::Normal => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "issuer": base_meta,
+                                "authorization_endpoint": format!("{base_meta}/authorize"),
+                                "token_endpoint": format!("{base_meta}/token"),
+                                "registration_endpoint": format!("{base_meta}/register"),
+                                "response_types_supported": ["code"],
+                                "code_challenge_methods_supported": ["S256"],
+                            })),
+                        ),
+                        MockProviderOAuthMode::UntrustedTokenEndpoint => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "issuer": base_meta,
+                                "authorization_endpoint": format!("{base_meta}/authorize"),
+                                "token_endpoint": "https://evil.example/token",
+                                "registration_endpoint": format!("{base_meta}/register"),
+                                "response_types_supported": ["code"],
+                                "code_challenge_methods_supported": ["S256"],
+                            })),
+                        ),
+                        MockProviderOAuthMode::NoOAuth => (StatusCode::NOT_FOUND, Json(json!({}))),
+                    }
+                }),
+            )
+            .route(
+                "/register",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "client_id": "provider-client-1",
+                            "token_endpoint_auth_method": "none",
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/token",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "provider-access-tok",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        })),
+                    )
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, handle)
+    }
+
+    #[cfg(feature = "native")]
+    async fn setup_provider_sign_in_fixture(
+        live_session: bool,
+        busy_run: bool,
+    ) -> (tempfile::TempDir, Arc<AppState>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        state.disable_provider_status_checks();
+        state
+            .commit(crate::store::Event::ProjectCreated(crate::store::Project {
+                id: "proj-signin".into(),
+                name: "SignIn".into(),
+                path: dir.path().display().to_string(),
+                created_at: 1,
+            }))
+            .await
+            .unwrap();
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd-create-signin",
+                "threadId": "t-signin",
+                "projectId": "proj-signin",
+                "title": "SignIn Thread",
+                "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web"
+            }),
+        )
+        .await
+        .unwrap();
+        let run_id = uuid::Uuid::new_v4();
+        let run = crate::store::Run {
+            id: run_id,
+            thread_id: "t-signin".into(),
+            provider: "default".into(),
+            status: "running".into(),
+            started_at: 1,
+            finished_at: None,
+            error: None,
+            user_message_id: None,
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: None,
+            driver: Some(crate::workspace::provider::CODEX.into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: None,
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        state
+            .commit(crate::store::Event::RunStarted(run))
+            .await
+            .unwrap();
+        state
+            .commit(crate::store::Event::RunProvider {
+                visible_text: None,
+                run_id,
+                thread_id: "t-signin".into(),
+                event: crate::workspace::ProviderEvent::ProviderThread {
+                    driver: crate::workspace::provider::CODEX.into(),
+                    native_thread_id: "native-signin-1".into(),
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                },
+                position: None,
+            })
+            .await
+            .unwrap();
+        if !busy_run {
+            state
+                .commit(crate::store::Event::RunFinished {
+                    run_id,
+                    thread_id: "t-signin".into(),
+                    status: "completed".into(),
+                    error: None,
+                })
+                .await
+                .unwrap();
+        }
+        if !live_session {
+            state
+                .commit(crate::store::Event::ProviderSessionDetached {
+                    thread_id: "t-signin".into(),
+                    run_ids: vec![],
+                    reason: "test-stop".into(),
+                    fresh: false,
+                })
+                .await
+                .unwrap();
+        }
+        let provider_thread_id = {
+            let store = state.store.read().await;
+            let proj = store.threads.get("t-signin").unwrap().projection();
+            proj["providerThreads"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        (dir, state, provider_thread_id)
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_mcp_sign_in_start_complete_end_to_end_and_reopens_idle_session() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+
+        let addr = base.strip_prefix("http://").unwrap().to_owned();
+        let env_var = "FERRUM_PR3_SIGNIN_TEST_ADDR";
+        std::env::set_var(env_var, &addr);
+
+        let transport_template = json!({
+            "type": "http",
+            "url": format!("http://${{{env_var}}}/mcp"),
+            "headers": []
+        });
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {},
+                "projectSettingsOverrides": {
+                    "proj-signin": {
+                        "mcpServers": {
+                            "linear": {
+                                "enabled": true,
+                                "transport": transport_template
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let epoch_before = state.mcp_gateway.server_epoch("linear");
+        let start_reply = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({
+                "threadId": " t-signin ",
+                "providerThreadId": format!(" {pt_id} "),
+                "server": " linear "
+            }),
+        )
+        .await
+        .expect("start RPC should be dispatched");
+        let Reply::Success(start_body) = start_reply else {
+            panic!("expected start Success, got {start_reply:?}");
+        };
+        assert!(start_body["signedInAt"].is_null());
+        let auth_url = url::Url::parse(start_body["authorizationUrl"].as_str().unwrap()).unwrap();
+        let state_param = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let redirect_uri = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let complete_reply = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": format!("{redirect_uri}?code=code-1&state={state_param}")
+            }),
+        )
+        .await
+        .expect("complete RPC should be dispatched");
+        let Reply::Success(complete_body) = complete_reply else {
+            panic!("expected complete Success, got {complete_reply:?}");
+        };
+        assert!(
+            complete_body["signedInAt"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "complete should return non-empty signedInAt"
+        );
+
+        let expanded_transport = json!({
+            "type": "http",
+            "url": format!("{base}/mcp"),
+            "headers": []
+        });
+        assert!(state.mcp_gateway.holds_token("linear", &expanded_transport));
+        assert!(
+            state.mcp_gateway.server_epoch("linear") > epoch_before,
+            "server_changed must bump server epoch on sign-in complete"
+        );
+
+        // Idle live session must be detached so the next turn reopens through the gateway
+        // while keeping native resume intact.
+        let store = state.store.read().await;
+        let thread = store.threads.get("t-signin").unwrap();
+        assert!(!thread.provider.session_live());
+        assert_eq!(
+            thread
+                .provider
+                .resume_for(crate::workspace::provider::CODEX),
+            Some("native-signin-1".to_owned())
+        );
+        assert_eq!(
+            thread.projection()["providerSessions"][0]["status"],
+            "stopped"
+        );
+
+        std::env::remove_var(env_var);
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_mcp_sign_in_ended_session_and_gateway_error_preservation() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::NoOAuth).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(false, false).await;
+
+        // Missing thread -> ended session error on both start and complete.
+        let Reply::Failure(missing) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({
+                "threadId": "missing-thread",
+                "providerThreadId": pt_id,
+                "server": "linear"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(missing["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(missing["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        let Reply::Failure(missing_complete) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "missing-thread",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/cb?code=1&state=2"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(missing_complete["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        // Stopped session with Labs off -> ended session error.
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": false,
+                "mcpServers": {
+                    "linear": {
+                        "enabled": true,
+                        "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                    },
+                    "local": {
+                        "enabled": true,
+                        "transport": { "type": "stdio", "command": "npx", "args": [], "env": [] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let Reply::Failure(labs_off_stopped) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(labs_off_stopped["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        // Stopped session with Labs on + stdio server -> ended session error.
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {
+                    "linear": {
+                        "enabled": true,
+                        "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                    },
+                    "local": {
+                        "enabled": true,
+                        "transport": { "type": "stdio", "command": "npx", "args": [], "env": [] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let Reply::Failure(stdio_stopped) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "local" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(stdio_stopped["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        // Stopped session with Labs on + HTTP server whose gateway start fails non-untrusted ->
+        // preserves gateway failure detail rather than overwriting with session-ended.
+        let Reply::Failure(no_oauth_stopped) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(
+            no_oauth_stopped["error"]["detail"],
+            "linear doesn't offer an OAuth sign-in."
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_mcp_sign_in_live_session_and_untrusted_refusal() {
+        let (base, server_task) =
+            spawn_provider_oauth_mock(MockProviderOAuthMode::UntrustedTokenEndpoint).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+
+        // Live session with Labs off -> agent cannot sign in from T3 Code.
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": false,
+                "mcpServers": {
+                    "linear": {
+                        "enabled": true,
+                        "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let Reply::Failure(labs_off_live) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(
+            labs_off_live["error"]["detail"],
+            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+        );
+
+        // Live session with Labs on + untrusted token endpoint -> refuses with untrusted detail
+        // and does NOT fall back to UNSUPPORTED_AGENT_SIGN_IN_DETAIL.
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {
+                    "linear": {
+                        "enabled": true,
+                        "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let Reply::Failure(untrusted) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected untrusted failure");
+        };
+        assert_eq!(untrusted["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(untrusted["error"]["server"], "linear");
+        assert_eq!(
+            untrusted["error"]["detail"],
+            "linear sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
+        );
+
+        // Disabled via thread toolOverrides -> gateway_target is None -> live session falls back to agent message.
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.tool-overrides.set",
+                "commandId": "cmd-disable-linear",
+                "threadId": "t-signin",
+                "toolOverrides": { "mcpServers": { "linear": false } }
+            }),
+        )
+        .await
+        .unwrap();
+        let Reply::Failure(disabled_live) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(
+            disabled_live["error"]["detail"],
+            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_mcp_sign_in_complete_guards_owner_config_drift_and_busy_session() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        // Start with a busy live session (`busy_run = true`).
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, true).await;
+
+        let write_settings = |enabled: bool| {
+            std::fs::write(
+                &state.paths.settings,
+                serde_json::to_string_pretty(&json!({
+                    "mcpGatewayEnabled": enabled,
+                    "mcpServers": {
+                        "linear": {
+                            "enabled": true,
+                            "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_settings(true);
+
+        // Start succeeds and records T3 owner.
+        let Reply::Success(start1) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected start Success");
+        };
+        let auth_url1 = url::Url::parse(start1["authorizationUrl"].as_str().unwrap()).unwrap();
+        let state1 = auth_url1
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let redirect1 = auth_url1
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let cb1 = format!("{redirect1}?code=c1&state={state1}");
+
+        // Turning Labs off between start and complete rejects with "Start the sign-in to linear again."
+        // and clears the owner.
+        write_settings(false);
+        let Reply::Failure(drift_err) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": cb1
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected drift failure");
+        };
+        assert_eq!(
+            drift_err["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+
+        // Turning Labs back on without re-running start must NOT revive the cleared owner.
+        write_settings(true);
+        let Reply::Failure(no_owner) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": cb1
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected missing-owner failure");
+        };
+        assert_eq!(
+            no_owner["error"]["detail"],
+            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+        );
+
+        // Re-start for (t-signin, pt_id, linear).
+        let Reply::Success(start2) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected second start Success");
+        };
+        let auth_url2 = url::Url::parse(start2["authorizationUrl"].as_str().unwrap()).unwrap();
+        let state2 = auth_url2
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let redirect2 = auth_url2
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let cb2 = format!("{redirect2}?code=c2&state={state2}");
+
+        // Different providerThreadId has no owner and fails without consuming the real owner.
+        let Reply::Failure(wrong_owner) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": "other-provider-thread",
+                "server": "linear",
+                "callbackUrl": cb2
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected wrong-owner failure");
+        };
+        assert_eq!(wrong_owner["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        // Completing on the real owner succeeds and stores the token, while keeping the busy live session intact.
+        let Reply::Success(done) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": cb2
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected complete Success");
+        };
+        assert!(done["signedInAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(state.mcp_gateway.holds_token(
+            "linear",
+            &json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] })
+        ));
+        let store = state.store.read().await;
+        assert!(
+            store
+                .threads
+                .get("t-signin")
+                .unwrap()
+                .provider
+                .session_live(),
+            "busy provider session must stay open on complete"
+        );
+
+        server_task.abort();
     }
 }
