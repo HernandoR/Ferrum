@@ -2571,6 +2571,7 @@
       "auth": "session (providers:manage)",
       "usage": "client",
       "existingCoverage": [
+        "provider_auth_parity.py",
         "rpc_edge_parity.py"
       ],
       "validationOnly": false,
@@ -2592,8 +2593,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "provider_auth_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -2612,8 +2615,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "provider_auth_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -2632,8 +2637,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "provider_auth_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -2652,8 +2659,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "provider_auth_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -2673,6 +2682,7 @@
       "auth": "session (providers:manage)",
       "usage": "client",
       "existingCoverage": [
+        "provider_auth_parity.py",
         "rpc_edge_parity.py"
       ],
       "validationOnly": false,
@@ -2694,8 +2704,10 @@
       "stream": true,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "provider_auth_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -8125,6 +8137,7 @@
         "project_clone_parity.py",
         "project_favicon_parity.py",
         "provider-parity.json",
+        "provider_auth_parity.py",
         "provider_status_parity.py",
         "relay_client_parity.py",
         "rpc_edge_parity.py",
