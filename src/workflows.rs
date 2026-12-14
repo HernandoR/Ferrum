@@ -9,10 +9,14 @@
 //!   over `WorkflowStore`, the same tables in `statev2.sqlite`): nothing starts or resumes,
 //!   since no workflow is registered.
 use crate::AppState;
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::broadcast;
 
 /// `Workflows.OFF`.
@@ -26,6 +30,56 @@ const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const UNAVAILABLE: &str = "The operation could not be completed.";
 /// `WORKFLOW_READ_ACTIONS`: the actions that change nothing.
 pub(crate) const READ_ACTIONS: [&str; 4] = ["list", "read", "questions", "store"];
+/// Matches a valid workflow definition file name (`WorkflowRuntime.DEFINITION_FILE`).
+static DEFINITION_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(ts|mts|js|mjs)$").unwrap());
+/// Matches non-hidden code files in the workflows directory (`WorkflowRuntime` misnamed filter).
+static MISNAMED_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[^.].*\.(ts|mts|js|mjs)$").unwrap());
+/// `WorkflowRuntime.NAMING`.
+const NAMING: &str =
+    "Name the file with letters, digits, dashes, underscores and dots, ending in .ts: for example release.ts.";
+/// Matches `DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT` in `contracts/settings.json`.
+const DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT: usize = 500;
+/// Matches `MAX_WORKFLOW_SKIPPED_RUNS_KEPT` in `contracts/settings.json`.
+const MAX_WORKFLOW_SKIPPED_RUNS_KEPT: i64 = 10_000;
+/// Matches `SKIPPED_PRUNE_BATCH` in `WorkflowEngine.ts` so writer transactions stay short.
+const SKIPPED_PRUNE_BATCH: usize = 500;
+/// Matches `PRUNE_EVERY` in `WorkflowEngine.ts`.
+const SKIPPED_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+#[derive(Default)]
+pub(crate) struct DefinitionsState {
+    io_lock: Mutex<()>,
+    tracker: Mutex<DefinitionTracker>,
+    #[cfg(test)]
+    test_target: Mutex<Option<Option<String>>>,
+}
+
+#[derive(Default)]
+struct DefinitionTracker {
+    target_key: Option<(PathBuf, bool)>,
+    fingerprint: String,
+    revision: u64,
+    problem: Option<String>,
+}
+
+impl DefinitionsState {
+    fn reset(&self) {
+        let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = DefinitionTracker::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_target(&self, override_where: Option<&str>) {
+        let mut guard = self.test_target.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(override_where.map(str::to_owned));
+    }
+}
+
+pub(crate) fn task_error(err: &(impl std::fmt::Display + ?Sized)) -> Value {
+    json!({"_tag": "WorkflowRequestError", "message": format!("Workflow request failed: {err}")})
+}
 
 /// A failure as `t3_workflow` answers it: its code and message.
 pub(crate) type Refused = (&'static str, String);
@@ -1108,10 +1162,11 @@ fn enabled(state: &AppState) -> bool {
     state.settings.internal().unwrap_or_default()["workflowsEnabled"] == true
 }
 
-/// What the definitions loader says of an empty folder: nothing reported
-/// yet, nothing wrong. The snapshot of a server with workflows on carries it.
-fn definition() -> Value {
-    json!({"revision": 0, "problem": null})
+/// What the definitions loader says of the workflows folder now. The snapshot
+/// of a server with workflows on carries `{ revision, problem }`.
+fn definition(state: &AppState) -> Value {
+    let summary = state.workflow_definitions.current(state);
+    json!({"revision": summary.revision, "problem": summary.problem})
 }
 
 /// `Workflows.watch`'s snapshot: the workflows registered (none), the recent
@@ -1119,12 +1174,18 @@ fn definition() -> Value {
 fn snapshot(state: &AppState) -> Value {
     let empty = json!({"workflows": [], "runs": [], "questions": []});
     let Ok(conn) = open(state) else {
+        if !enabled(state) {
+            state.workflow_definitions.reset();
+        }
         return empty;
     };
     match mode(state, &conn) {
-        Mode::Off => empty,
+        Mode::Off => {
+            state.workflow_definitions.reset();
+            empty
+        }
         Mode::Disabled => {
-            json!({"workflows": [], "runs": [], "questions": [], "definition": definition()})
+            json!({"workflows": [], "runs": [], "questions": [], "definition": definition(state)})
         }
         Mode::History => {
             let mut list = runs(&conn, None, true).unwrap_or_default();
@@ -1145,7 +1206,7 @@ fn snapshot(state: &AppState) -> Value {
                 "workflows": [],
                 "runs": list,
                 "questions": questions(&conn).unwrap_or_default(),
-                "definition": definition(),
+                "definition": definition(state),
             })
         }
     }
@@ -1203,8 +1264,9 @@ where
             send(json!([value.clone()])).await;
         }
         last = Some(value);
-        // Off, or with nothing kept, the service's streams say nothing more.
-        let live = on && open(state).is_ok_and(|conn| mode(state, &conn) == Mode::History);
+        // Listen whenever workflows are enabled so definition revisions stream even when
+        // no runs exist yet (Mode::Disabled), as well as run updates in Mode::History.
+        let live = on;
         loop {
             tokio::select! {
                 change = changes.recv(), if live => {
@@ -1382,9 +1444,739 @@ pub(crate) async fn cancel_run(
         .map_err(request_error)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkflowsTarget {
+    target: PathBuf,
+    directory: PathBuf,
+    single: bool,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                None | Some(Component::ParentDir) => out.push(".."),
+                Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_target_from(
+    override_env: Option<&str>,
+    base_dir: &Path,
+    cwd: Option<&Path>,
+) -> WorkflowsTarget {
+    let raw = override_env
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base_dir.join("workflows"));
+    let absolute = if raw.is_absolute() {
+        raw
+    } else if let Some(cwd) = cwd {
+        cwd.join(raw)
+    } else {
+        base_dir.join(raw)
+    };
+    let target = normalize_lexical(&absolute);
+    let single = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| DEFINITION_FILE.is_match(name));
+    let directory = if single {
+        target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(&target)
+            .to_path_buf()
+    } else {
+        target.clone()
+    };
+    WorkflowsTarget {
+        target,
+        directory,
+        single,
+    }
+}
+
+fn workflows_target(state: &AppState) -> WorkflowsTarget {
+    #[cfg(test)]
+    if let Some(overridden) = state
+        .workflow_definitions
+        .test_target
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let cwd = std::env::current_dir().ok();
+        return resolve_target_from(overridden.as_deref(), &state.paths.base_dir, cwd.as_deref());
+    }
+    let env_value = std::env::var("T3CODE_WORKFLOWS").ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_target_from(env_value.as_deref(), &state.paths.base_dir, cwd.as_deref())
+}
+
+#[derive(Clone, Debug)]
+struct DefinitionSummary {
+    revision: u64,
+    problem: Option<String>,
+}
+
+struct DiskDefinitionFile {
+    name: String,
+    source: String,
+    problem: Option<Value>,
+}
+
+struct DiskSnapshot {
+    files: Vec<DiskDefinitionFile>,
+    misnamed: Vec<Value>,
+    extra_problems: Vec<Value>,
+    fingerprint: String,
+}
+
+fn hash_disk_state(
+    target: &WorkflowsTarget,
+    files: &[DiskDefinitionFile],
+    misnamed: &[Value],
+    extra_problems: &[Value],
+) -> String {
+    let mut hasher = Sha256::new();
+    let target_str = target.target.to_string_lossy();
+    hasher.update((target_str.len() as u64).to_le_bytes());
+    hasher.update(target_str.as_bytes());
+    hasher.update([u8::from(target.single)]);
+
+    hasher.update((files.len() as u64).to_le_bytes());
+    for file in files {
+        hasher.update((file.name.len() as u64).to_le_bytes());
+        hasher.update(file.name.as_bytes());
+        hasher.update((file.source.len() as u64).to_le_bytes());
+        hasher.update(file.source.as_bytes());
+        let problem = file
+            .problem
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or_default();
+        hasher.update((problem.len() as u64).to_le_bytes());
+        hasher.update(problem.as_bytes());
+    }
+
+    hasher.update((misnamed.len() as u64).to_le_bytes());
+    for entry in misnamed {
+        let encoded = entry.to_string();
+        hasher.update((encoded.len() as u64).to_le_bytes());
+        hasher.update(encoded.as_bytes());
+    }
+
+    hasher.update((extra_problems.len() as u64).to_le_bytes());
+    for entry in extra_problems {
+        let encoded = entry.to_string();
+        hasher.update((encoded.len() as u64).to_le_bytes());
+        hasher.update(encoded.as_bytes());
+    }
+
+    hex::encode(hasher.finalize())
+}
+
+fn read_definition_file(path: &Path, name: &str) -> DiskDefinitionFile {
+    // Ferrum does not compile or execute user TypeScript workflow definitions.
+    // `workflows` stays empty and `problems` reflects disk readability only; the
+    // Not3 UI uses `files` for editing/saving definition sources on disk.
+    match std::fs::read_to_string(path) {
+        Ok(source) => DiskDefinitionFile {
+            name: name.to_owned(),
+            source,
+            problem: None,
+        },
+        Err(err) => DiskDefinitionFile {
+            name: name.to_owned(),
+            source: String::new(),
+            problem: Some(json!({
+                "message": format!("Could not read {name}: {err}"),
+                "file": name,
+            })),
+        },
+    }
+}
+
+fn inspect_disk(target: &WorkflowsTarget) -> DiskSnapshot {
+    if target.single {
+        let mut files = Vec::new();
+        match std::fs::metadata(&target.target) {
+            Ok(meta) if !meta.is_dir() => {
+                if let Some(name) = target.target.file_name().and_then(|n| n.to_str()) {
+                    files.push(read_definition_file(&target.target, name));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                if let Some(name) = target.target.file_name().and_then(|n| n.to_str()) {
+                    files.push(DiskDefinitionFile {
+                        name: name.to_owned(),
+                        source: String::new(),
+                        problem: Some(json!({
+                            "message": format!("Could not read {name}: {err}"),
+                            "file": name,
+                        })),
+                    });
+                }
+            }
+        }
+        let fingerprint = hash_disk_state(target, &files, &[], &[]);
+        return DiskSnapshot {
+            files,
+            misnamed: Vec::new(),
+            extra_problems: Vec::new(),
+            fingerprint,
+        };
+    }
+
+    let mut files = Vec::new();
+    let mut misnamed = Vec::new();
+    let mut extra_problems = Vec::new();
+    match std::fs::read_dir(&target.directory) {
+        Ok(entries) => {
+            let mut names = Vec::new();
+            for entry in entries.flatten() {
+                if std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()) {
+                    continue;
+                }
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            for name in names {
+                if DEFINITION_FILE.is_match(&name) {
+                    files.push(read_definition_file(&target.directory.join(&name), &name));
+                } else if MISNAMED_FILE.is_match(&name) {
+                    misnamed.push(json!({
+                        "message": format!("It is not loaded. {NAMING}"),
+                        "file": name,
+                    }));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            extra_problems.push(json!({
+                "message": format!("{} could not be read: {err}", target.directory.display())
+            }));
+        }
+    }
+    let fingerprint = hash_disk_state(target, &files, &misnamed, &extra_problems);
+    DiskSnapshot {
+        files,
+        misnamed,
+        extra_problems,
+        fingerprint,
+    }
+}
+
+fn format_told(problem: &Value) -> Option<String> {
+    let message = problem["message"].as_str()?;
+    match problem["file"].as_str() {
+        Some(file) => Some(format!("{file}: {message}")),
+        None => Some(message.to_owned()),
+    }
+}
+
+impl DefinitionsState {
+    fn sync_locked(&self, target: &WorkflowsTarget) -> (DiskSnapshot, DefinitionSummary, bool) {
+        let disk = inspect_disk(target);
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if tracker.target_key.as_ref() != Some(&(target.target.clone(), target.single)) {
+            tracker.target_key = Some((target.target.clone(), target.single));
+            tracker.fingerprint = hash_disk_state(target, &[], &[], &[]);
+        }
+        let mut summary_lines = Vec::new();
+        for file in &disk.files {
+            if let Some(problem) = &file.problem {
+                if let Some(text) = format_told(problem) {
+                    summary_lines.push(text);
+                }
+            }
+        }
+        for problem in disk.misnamed.iter().chain(&disk.extra_problems) {
+            if let Some(text) = format_told(problem) {
+                summary_lines.push(text);
+            }
+        }
+        let next_problem = (!summary_lines.is_empty()).then(|| summary_lines.join("\n"));
+        let did_change = disk.fingerprint != tracker.fingerprint;
+        if did_change {
+            tracker.fingerprint = disk.fingerprint.clone();
+            tracker.revision += 1;
+            tracker.problem = next_problem;
+        }
+        let summary = DefinitionSummary {
+            revision: tracker.revision,
+            problem: tracker.problem.clone(),
+        };
+        (disk, summary, did_change)
+    }
+
+    fn current(&self, state: &AppState) -> DefinitionSummary {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = workflows_target(state);
+        let (_, summary, _) = self.sync_locked(&target);
+        summary
+    }
+}
+
+fn single_refusal(target: &WorkflowsTarget) -> Value {
+    json!({
+        "message": format!("This server reads its workflows from {} alone.", target.target.display())
+    })
+}
+
+/// `workflows.getDefinition` (`WorkflowDefinitions.read`): lists workflow definition
+/// files and naming/read problems in the active workflows target.
+pub(crate) fn get_definition(state: &AppState) -> Value {
+    let target = workflows_target(state);
+    if !enabled(state) {
+        state.workflow_definitions.reset();
+        return json!({
+            "directory": target.directory.to_string_lossy(),
+            "single": target.single,
+            "files": [],
+            "problems": [{"message": OFF}],
+            "revision": 0,
+            "problem": Value::Null,
+        });
+    }
+    let _io = state
+        .workflow_definitions
+        .io_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (disk, summary, did_change) = state.workflow_definitions.sync_locked(&target);
+    if did_change {
+        changed();
+    }
+    let files: Vec<Value> = disk
+        .files
+        .into_iter()
+        .map(|file| {
+            let problems = file.problem.into_iter().collect::<Vec<_>>();
+            json!({
+                "name": file.name,
+                "source": file.source,
+                "workflows": [],
+                "problems": problems,
+            })
+        })
+        .collect();
+    let mut problems = disk.misnamed;
+    problems.extend(disk.extra_problems);
+    json!({
+        "directory": target.directory.to_string_lossy(),
+        "single": target.single,
+        "files": files,
+        "problems": problems,
+        "revision": summary.revision,
+        "problem": summary.problem,
+    })
+}
+
+/// `workflows.saveDefinition` (`WorkflowDefinitions.save`): validates the definition file name,
+/// writes atomically inside the workflows folder, increments revision, and notifies streams.
+pub(crate) fn save_definition(state: &AppState, name: &str, source: &str) -> Value {
+    if !enabled(state) {
+        state.workflow_definitions.reset();
+        return json!({
+            "changed": false,
+            "problems": [{"message": OFF}],
+        });
+    }
+    let _io = state
+        .workflow_definitions
+        .io_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let target = workflows_target(state);
+    if target.single && target.target.file_name().and_then(|n| n.to_str()) != Some(name) {
+        return json!({
+            "changed": false,
+            "problems": [single_refusal(&target)],
+        });
+    }
+    if !DEFINITION_FILE.is_match(name) {
+        return json!({
+            "changed": false,
+            "problems": [{"message": NAMING}],
+        });
+    }
+    if let Err(err) = std::fs::create_dir_all(&target.directory) {
+        return json!({
+            "changed": false,
+            "problems": [{
+                "message": format!("Could not write in {}: {err}", target.directory.display())
+            }],
+        });
+    }
+    let file_path = target.directory.join(name);
+    let mut temp = match tempfile::NamedTempFile::new_in(&target.directory) {
+        Ok(file) => file,
+        Err(err) => {
+            return json!({
+                "changed": false,
+                "problems": [{
+                    "message": format!("Could not write in {}: {err}", target.directory.display())
+                }],
+            });
+        }
+    };
+    if let Err(err) = temp
+        .as_file_mut()
+        .write_all(source.as_bytes())
+        .and_then(|()| temp.as_file_mut().sync_all())
+    {
+        return json!({
+            "changed": false,
+            "problems": [{
+                "message": format!("Could not write {}: {err}", file_path.display())
+            }],
+        });
+    }
+    if let Err(err) = temp.persist(&file_path) {
+        return json!({
+            "changed": false,
+            "problems": [{
+                "message": format!("Could not write {}: {}", file_path.display(), err.error)
+            }],
+        });
+    }
+    let (_, _, did_change) = state.workflow_definitions.sync_locked(&target);
+    if did_change {
+        changed();
+    }
+    json!({
+        "changed": true,
+        "problems": [],
+    })
+}
+
+/// `workflows.deleteDefinition` (`WorkflowDefinitions.remove`): deletes a workflow definition
+/// file unless workflows are disabled, in single-file mode, or the file name is invalid.
+pub(crate) fn delete_definition(state: &AppState, name: &str) -> Value {
+    if !enabled(state) {
+        state.workflow_definitions.reset();
+        return json!({
+            "changed": false,
+            "problems": [{"message": OFF}],
+        });
+    }
+    let _io = state
+        .workflow_definitions
+        .io_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let target = workflows_target(state);
+    if target.single {
+        return json!({
+            "changed": false,
+            "problems": [single_refusal(&target)],
+        });
+    }
+    if !DEFINITION_FILE.is_match(name) {
+        return json!({
+            "changed": false,
+            "problems": [{"message": NAMING}],
+        });
+    }
+    let file_path = target.directory.join(name);
+    if let Err(err) = std::fs::remove_file(&file_path) {
+        return json!({
+            "changed": false,
+            "problems": [{
+                "message": format!("Could not delete {name}: {err}")
+            }],
+        });
+    }
+    let (_, _, did_change) = state.workflow_definitions.sync_locked(&target);
+    if did_change {
+        changed();
+    }
+    json!({
+        "changed": true,
+        "problems": [],
+    })
+}
+
+fn skipped_runs_kept(settings: &Value) -> usize {
+    match settings
+        .get("workflowSkippedRunsKept")
+        .and_then(Value::as_i64)
+    {
+        Some(value) => value.clamp(0, MAX_WORKFLOW_SKIPPED_RUNS_KEPT) as usize,
+        None => settings
+            .get("workflowSkippedRunsKept")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| (value.trunc() as i64).clamp(0, MAX_WORKFLOW_SKIPPED_RUNS_KEPT) as usize)
+            .unwrap_or(DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT),
+    }
+}
+
+/// `WorkflowStore.pruneSkipped`: keeps each workflow's latest `kept` top-level skipped
+/// runs and deletes up to `limit` older engine-pruned skipped runs that invoked no child,
+/// recording their `(workflow, idempotency_key)` receipts so replays stay idempotent.
+fn prune_skipped_once(conn: &mut Connection, kept: usize, limit: usize) -> rusqlite::Result<usize> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    // Named, or SQLite picks the status index and reads every skipped run's row.
+    let mut workflows_stmt = conn.prepare(
+        "SELECT DISTINCT workflow FROM workflow_runs INDEXED BY workflow_runs_skipped
+         WHERE status = 'skipped' AND parent_run_id IS NULL",
+    )?;
+    let workflows = workflows_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(workflows_stmt);
+
+    let mut deleted = 0usize;
+    for workflow in workflows {
+        if deleted >= limit {
+            break;
+        }
+        // rowid breaks ties: a burst of runs can share one started_at across the boundary.
+        let cutoff: Option<(String, i64)> = if kept == 0 {
+            None
+        } else {
+            let offset = i64::try_from(kept - 1).unwrap_or(i64::MAX);
+            let row = conn
+                .query_row(
+                    "SELECT started_at, rowid FROM workflow_runs
+                     INDEXED BY workflow_runs_skipped
+                     WHERE workflow = ?1 AND status = 'skipped' AND parent_run_id IS NULL
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1 OFFSET ?2",
+                    params![&workflow, offset],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            let Some(cutoff) = row else {
+                continue;
+            };
+            Some(cutoff)
+        };
+
+        let remaining = i64::try_from(limit - deleted).unwrap_or(i64::MAX);
+        let ids: Vec<String> = match cutoff {
+            Some((started_at, rowid)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id FROM workflow_runs r INDEXED BY workflow_runs_skipped
+                     WHERE workflow = ?1 AND status = 'skipped' AND parent_run_id IS NULL
+                       AND (started_at, rowid) < (?2, ?3)
+                       AND ended_at IS NOT NULL AND engine_pruned_at IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.parent_run_id = r.run_id)
+                     ORDER BY started_at, rowid LIMIT ?4",
+                )?;
+                let rows = stmt
+                    .query_map(params![&workflow, &started_at, rowid, remaining], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id FROM workflow_runs r INDEXED BY workflow_runs_skipped
+                     WHERE workflow = ?1 AND status = 'skipped' AND parent_run_id IS NULL
+                       AND ended_at IS NOT NULL AND engine_pruned_at IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.parent_run_id = r.run_id)
+                     ORDER BY started_at, rowid LIMIT ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![&workflow, remaining], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let transaction = conn.transaction()?;
+        transaction.execute(
+            &format!(
+                "INSERT INTO workflow_opened_run_receipts (workflow, idempotency_key)
+                 SELECT workflow, idempotency_key FROM workflow_runs
+                 WHERE run_id IN ({placeholders})
+                 ON CONFLICT DO NOTHING"
+            ),
+            rusqlite::params_from_iter(ids.iter()),
+        )?;
+        for table in [
+            "workflow_steps",
+            "workflow_marks",
+            "workflow_run_references",
+            "workflow_runs",
+        ] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE run_id IN ({placeholders})"),
+                rusqlite::params_from_iter(ids.iter()),
+            )?;
+        }
+        transaction.commit()?;
+        deleted += ids.len();
+    }
+    Ok(deleted)
+}
+
+/// Prunes excess skipped top-level workflow runs according to `workflowSkippedRunsKept`
+/// when `workflowsEnabled` is true. Returns the number of deleted rows.
+pub(crate) fn prune_skipped_runs(state: &AppState) -> usize {
+    let settings = state.settings.internal().unwrap_or_default();
+    if settings["workflowsEnabled"] != true {
+        return 0;
+    }
+    let kept = skipped_runs_kept(&settings);
+    let mut conn = match open(state) {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(error = %err, "skipped workflow run prune skipped; database unavailable");
+            return 0;
+        }
+    };
+    let mut total = 0usize;
+    loop {
+        match prune_skipped_once(&mut conn, kept, SKIPPED_PRUNE_BATCH) {
+            Ok(0) => break,
+            Ok(deleted) => {
+                total += deleted;
+                if deleted < SKIPPED_PRUNE_BATCH {
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not prune skipped workflow runs");
+                break;
+            }
+        }
+    }
+    if total > 0 {
+        changed();
+    }
+    total
+}
+
+/// Background loop that prunes older skipped workflow runs on startup, when workflows are
+/// enabled or `workflowSkippedRunsKept` shrinks, and on the hourly sweep interval.
+pub(crate) async fn prune_loop(state: Arc<AppState>) {
+    let initial = state.clone();
+    let _ = tokio::task::spawn_blocking(move || prune_skipped_runs(&initial)).await;
+
+    let mut settings = state.settings.subscribe();
+    let (mut was_enabled, mut last_kept) = {
+        let current = state.settings.internal().unwrap_or_default();
+        (
+            current["workflowsEnabled"] == true,
+            skipped_runs_kept(&current),
+        )
+    };
+    let mut interval = tokio::time::interval(SKIPPED_PRUNE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+
+    loop {
+        let should_prune = tokio::select! {
+            _ = interval.tick() => enabled(&state),
+            recv = settings.recv() => match recv {
+                Err(broadcast::error::RecvError::Closed) => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let current = state.settings.internal().unwrap_or_default();
+                    let now_enabled = current["workflowsEnabled"] == true;
+                    let now_kept = skipped_runs_kept(&current);
+                    let trigger = now_enabled && (!was_enabled || now_kept < last_kept);
+                    was_enabled = now_enabled;
+                    last_kept = now_kept;
+                    trigger
+                }
+            }
+        };
+        if should_prune {
+            let sweep = state.clone();
+            let _ = tokio::task::spawn_blocking(move || prune_skipped_runs(&sweep)).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{auth_service::AuthService, config::RuntimeConfig};
+    use tempfile::TempDir;
+
+    async fn test_state(enabled_flag: bool, skipped_kept: Option<i64>) -> (TempDir, Arc<AppState>) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let state_dir = base.join("userdata");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state = AppState::with_config(
+            &state_dir,
+            Vec::new(),
+            AuthService::new(),
+            RuntimeConfig::default(),
+        )
+        .await
+        .unwrap();
+        state.workflow_definitions.set_test_target(None);
+        let mut patch = serde_json::Map::new();
+        patch.insert("workflowsEnabled".into(), Value::Bool(enabled_flag));
+        if let Some(kept) = skipped_kept {
+            patch.insert("workflowSkippedRunsKept".into(), json!(kept));
+        }
+        state
+            .settings
+            .update(&json!({ "patch": Value::Object(patch) }), false)
+            .unwrap();
+        (root, state)
+    }
+
+    fn insert_skipped_run(
+        conn: &Connection,
+        run_id: &str,
+        workflow: &str,
+        started_at: &str,
+        ended_at: Option<&str>,
+        engine_pruned_at: Option<&str>,
+        parent_run_id: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO workflow_runs (
+               run_id, workflow, version, engine_tag, idempotency_key, title, status,
+               started_at, updated_at, ended_at, parent_run_id, engine_pruned_at
+             ) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'skipped', ?6, ?6, ?7, ?8, ?9)",
+            params![
+                run_id,
+                workflow,
+                format!("{workflow}@1"),
+                format!("key-{run_id}"),
+                run_id,
+                started_at,
+                ended_at,
+                parent_run_id,
+                engine_pruned_at,
+            ],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn mail_addresses_are_tuples() {
@@ -1414,5 +2206,462 @@ mod tests {
             required::<String>(None, "runId").unwrap_err().1,
             "This action needs `runId`."
         );
+    }
+
+    #[test]
+    fn resolves_target_from_env_and_default() {
+        let base = Path::new("/t3-home");
+        let cwd = Path::new("/work");
+
+        let default_target = resolve_target_from(None, base, Some(cwd));
+        assert_eq!(default_target.target, Path::new("/t3-home/workflows"));
+        assert_eq!(default_target.directory, Path::new("/t3-home/workflows"));
+        assert!(!default_target.single);
+
+        let blank_override = resolve_target_from(Some("   "), base, Some(cwd));
+        assert_eq!(blank_override, default_target);
+
+        let relative_dir = resolve_target_from(Some(" ./custom/../wf/ "), base, Some(cwd));
+        assert_eq!(relative_dir.target, Path::new("/work/wf"));
+        assert_eq!(relative_dir.directory, Path::new("/work/wf"));
+        assert!(!relative_dir.single);
+
+        let single_file = resolve_target_from(Some("sub/release.mts"), base, Some(cwd));
+        assert_eq!(single_file.target, Path::new("/work/sub/release.mts"));
+        assert_eq!(single_file.directory, Path::new("/work/sub"));
+        assert!(single_file.single);
+
+        let dot_file = resolve_target_from(Some("/abs/.hidden.ts"), base, Some(cwd));
+        assert_eq!(dot_file.target, Path::new("/abs/.hidden.ts"));
+        assert_eq!(dot_file.directory, Path::new("/abs/.hidden.ts"));
+        assert!(!dot_file.single);
+    }
+
+    #[tokio::test]
+    async fn definitions_disabled_returns_off_errors() {
+        let (_root, state) = test_state(false, None).await;
+        let expected_dir = state.paths.base_dir.join("workflows");
+        assert_eq!(
+            get_definition(&state),
+            json!({
+                "directory": expected_dir.to_string_lossy(),
+                "single": false,
+                "files": [],
+                "problems": [{"message": OFF}],
+                "revision": 0,
+                "problem": Value::Null,
+            })
+        );
+        assert_eq!(
+            save_definition(&state, "../bad", "code"),
+            json!({
+                "changed": false,
+                "problems": [{"message": OFF}],
+            })
+        );
+        assert_eq!(
+            delete_definition(&state, "release.ts"),
+            json!({
+                "changed": false,
+                "problems": [{"message": OFF}],
+            })
+        );
+        assert!(!expected_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn definitions_folder_crud_sorting_misnamed_and_naming_validation() {
+        let (_root, state) = test_state(true, None).await;
+        let wf_dir = state.paths.base_dir.join("workflows");
+
+        let empty = get_definition(&state);
+        assert_eq!(empty["directory"], wf_dir.to_string_lossy().as_ref());
+        assert_eq!(empty["single"], false);
+        assert_eq!(empty["files"], json!([]));
+        assert_eq!(empty["problems"], json!([]));
+        assert_eq!(empty["revision"], 0);
+        assert_eq!(empty["problem"], Value::Null);
+
+        for invalid_name in [
+            "",
+            ".draft.ts",
+            "bad name.ts",
+            "../escape.ts",
+            "sub/nested.ts",
+            "notes.md",
+        ] {
+            let saved = save_definition(&state, invalid_name, "export const x = 1;");
+            assert_eq!(
+                saved,
+                json!({
+                    "changed": false,
+                    "problems": [{"message": NAMING}],
+                }),
+                "invalid save {invalid_name}"
+            );
+            let deleted = delete_definition(&state, invalid_name);
+            assert_eq!(
+                deleted,
+                json!({
+                    "changed": false,
+                    "problems": [{"message": NAMING}],
+                }),
+                "invalid delete {invalid_name}"
+            );
+        }
+
+        assert_eq!(
+            save_definition(&state, "zeta.mjs", "// z\n"),
+            json!({"changed": true, "problems": []})
+        );
+        assert_eq!(
+            save_definition(&state, "alpha.ts", "// a\n"),
+            json!({"changed": true, "problems": []})
+        );
+
+        // Dotfiles, non-code files, and directories are ignored; bad-named code files are flagged.
+        std::fs::write(wf_dir.join(".ignored.ts"), "// draft").unwrap();
+        std::fs::write(wf_dir.join("README.md"), "# docs").unwrap();
+        std::fs::create_dir_all(wf_dir.join("nested.ts")).unwrap();
+        std::fs::write(wf_dir.join("bad name.ts"), "// oops").unwrap();
+
+        let listed = get_definition(&state);
+        assert_eq!(
+            listed["files"],
+            json!([
+                {"name": "alpha.ts", "source": "// a\n", "workflows": [], "problems": []},
+                {"name": "zeta.mjs", "source": "// z\n", "workflows": [], "problems": []},
+            ])
+        );
+        let expected_misnamed = format!("It is not loaded. {NAMING}");
+        assert_eq!(
+            listed["problems"],
+            json!([{"message": expected_misnamed, "file": "bad name.ts"}])
+        );
+        let rev_after_misnamed = listed["revision"].as_u64().unwrap();
+        assert!(rev_after_misnamed >= 2);
+        assert_eq!(
+            listed["problem"],
+            json!(format!("bad name.ts: {expected_misnamed}"))
+        );
+
+        // Idempotent save succeeds without bumping revision.
+        assert_eq!(
+            save_definition(&state, "alpha.ts", "// a\n"),
+            json!({"changed": true, "problems": []})
+        );
+        assert_eq!(get_definition(&state)["revision"], rev_after_misnamed);
+
+        // Updating source atomically updates content and bumps revision.
+        assert_eq!(
+            save_definition(&state, "alpha.ts", "// a2\n"),
+            json!({"changed": true, "problems": []})
+        );
+        let updated = get_definition(&state);
+        assert_eq!(updated["revision"], rev_after_misnamed + 1);
+        assert_eq!(updated["files"][0]["source"], "// a2\n");
+
+        // Deleting an existing file removes it and bumps revision; deleting again fails cleanly.
+        assert_eq!(
+            delete_definition(&state, "alpha.ts"),
+            json!({"changed": true, "problems": []})
+        );
+        assert!(!wf_dir.join("alpha.ts").exists());
+        let after_delete = get_definition(&state);
+        assert_eq!(after_delete["revision"], rev_after_misnamed + 2);
+        assert_eq!(
+            after_delete["files"],
+            json!([{"name": "zeta.mjs", "source": "// z\n", "workflows": [], "problems": []}])
+        );
+
+        let missing_delete = delete_definition(&state, "alpha.ts");
+        assert_eq!(missing_delete["changed"], false);
+        assert!(missing_delete["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Could not delete alpha.ts: "));
+    }
+
+    #[tokio::test]
+    async fn definitions_single_file_mode_enforces_alone_rules() {
+        let (_root, state) = test_state(true, None).await;
+        let single_path = state.paths.base_dir.join("solo").join("only.ts");
+        let single_str = single_path.to_string_lossy().into_owned();
+        state
+            .workflow_definitions
+            .set_test_target(Some(&single_str));
+
+        let initial = get_definition(&state);
+        assert_eq!(initial["single"], true);
+        assert_eq!(
+            initial["directory"],
+            single_path.parent().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(initial["files"], json!([]));
+        assert_eq!(initial["revision"], 0);
+
+        let alone = format!("This server reads its workflows from {single_str} alone.");
+        assert_eq!(
+            save_definition(&state, "other.ts", "export {};"),
+            json!({"changed": false, "problems": [{"message": alone}]})
+        );
+        assert_eq!(
+            save_definition(&state, "only.ts", "// solo\n"),
+            json!({"changed": true, "problems": []})
+        );
+        // Deleting in single-file mode is always refused, even for the matching name.
+        assert_eq!(
+            delete_definition(&state, "only.ts"),
+            json!({"changed": false, "problems": [{"message": alone}]})
+        );
+
+        // Unrelated files in the same directory are not flagged as misnamed in single-file mode.
+        std::fs::write(
+            single_path.parent().unwrap().join("bad sibling.ts"),
+            "// ignored",
+        )
+        .unwrap();
+        let after = get_definition(&state);
+        assert_eq!(after["problems"], json!([]));
+        assert_eq!(after["problem"], Value::Null);
+        assert_eq!(
+            after["files"],
+            json!([{"name": "only.ts", "source": "// solo\n", "workflows": [], "problems": []}])
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_emits_definition_revisions_with_no_runs() {
+        let (_root, state) = test_state(true, None).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let stream_state = state.clone();
+        let handle = tokio::spawn(async move {
+            stream(&stream_state, false, |frame| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(frame);
+                }
+            })
+            .await;
+        });
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first[0]["definition"],
+            json!({"revision": 0, "problem": Value::Null})
+        );
+
+        assert_eq!(
+            save_definition(&state, "release.ts", "// v1\n"),
+            json!({"changed": true, "problems": []})
+        );
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second[0]["definition"],
+            json!({"revision": 1, "problem": Value::Null})
+        );
+
+        assert_eq!(
+            delete_definition(&state, "release.ts"),
+            json!({"changed": true, "problems": []})
+        );
+        let third = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            third[0]["definition"],
+            json!({"revision": 2, "problem": Value::Null})
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn prune_skipped_runs_matches_workflow_store_rules() {
+        assert_eq!(
+            skipped_runs_kept(&json!({})),
+            DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT
+        );
+        assert_eq!(skipped_runs_kept(&json!({"workflowSkippedRunsKept": 0})), 0);
+        assert_eq!(
+            skipped_runs_kept(&json!({"workflowSkippedRunsKept": -5})),
+            0
+        );
+        assert_eq!(
+            skipped_runs_kept(&json!({"workflowSkippedRunsKept": 50000})),
+            10_000
+        );
+
+        let (_root, state) = test_state(true, Some(2)).await;
+        let mut conn = open(&state).unwrap();
+
+        for n in 1..=4 {
+            let run_id = format!("old{n}");
+            let ts = format!("2026-01-01T00:00:0{n}.000Z");
+            insert_skipped_run(&conn, &run_id, "intake", &ts, Some(&ts), Some(&ts), None);
+            conn.execute(
+                "INSERT INTO workflow_steps (run_id, name, kind, status, started_at)
+                 VALUES (?1, 'look', 'step', 'completed', ?2)",
+                params![&run_id, &ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflow_marks (run_id, name, count)
+                 VALUES (?1, 'm', 1)",
+                params![&run_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflow_run_references (run_id, kind, key, address_json, title, steps_json, origin, noted_at)
+                 VALUES (?1, 'issue', 'k', '{}', 'l', '[]', 'step', ?2)",
+                params![&run_id, &ts],
+            )
+            .unwrap();
+        }
+        // Kept: non-skipped run, journal still unpruned (`engine_pruned_at IS NULL`),
+        // skipped parent with child, newest two skipped runs, and skipped run in `sweep`.
+        conn.execute(
+            "INSERT INTO workflow_runs (
+               run_id, workflow, version, engine_tag, idempotency_key, title, status,
+               started_at, updated_at, ended_at, engine_pruned_at
+             ) VALUES ('done', 'intake', 1, 'intake@1', 'key-done', 'done', 'completed',
+                       '2026-01-01T00:00:05.000Z', '2026-01-01T00:00:05.000Z',
+                       '2026-01-01T00:00:05.000Z', '2026-01-01T00:00:05.000Z')",
+            [],
+        )
+        .unwrap();
+        insert_skipped_run(
+            &conn,
+            "journaled",
+            "intake",
+            "2026-01-01T00:00:06.000Z",
+            Some("2026-01-01T00:00:06.000Z"),
+            None,
+            None,
+        );
+        insert_skipped_run(
+            &conn,
+            "parent",
+            "intake",
+            "2026-01-01T00:00:07.000Z",
+            Some("2026-01-01T00:00:07.000Z"),
+            Some("2026-01-01T00:00:07.000Z"),
+            None,
+        );
+        insert_skipped_run(
+            &conn,
+            "invoked",
+            "intake",
+            "2026-01-01T00:00:08.000Z",
+            Some("2026-01-01T00:00:08.000Z"),
+            Some("2026-01-01T00:00:08.000Z"),
+            Some("parent"),
+        );
+        insert_skipped_run(
+            &conn,
+            "new1",
+            "intake",
+            "2026-01-01T00:00:09.000Z",
+            Some("2026-01-01T00:00:09.000Z"),
+            Some("2026-01-01T00:00:09.000Z"),
+            None,
+        );
+        insert_skipped_run(
+            &conn,
+            "new2",
+            "intake",
+            "2026-01-01T00:00:10.000Z",
+            Some("2026-01-01T00:00:10.000Z"),
+            Some("2026-01-01T00:00:10.000Z"),
+            None,
+        );
+        insert_skipped_run(
+            &conn,
+            "other",
+            "sweep",
+            "2026-01-01T00:00:11.000Z",
+            Some("2026-01-01T00:00:11.000Z"),
+            Some("2026-01-01T00:00:11.000Z"),
+            None,
+        );
+
+        // Batch limit splits cleanly across calls.
+        assert_eq!(prune_skipped_once(&mut conn, 2, 3).unwrap(), 3);
+        assert_eq!(prune_skipped_once(&mut conn, 2, 100).unwrap(), 1);
+        assert_eq!(prune_skipped_once(&mut conn, 2, 100).unwrap(), 0);
+
+        let mut remaining_stmt = conn
+            .prepare("SELECT run_id FROM workflow_runs ORDER BY run_id")
+            .unwrap();
+        let remaining: Vec<String> = remaining_stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            [
+                "done",
+                "invoked",
+                "journaled",
+                "new1",
+                "new2",
+                "other",
+                "parent"
+            ]
+        );
+        let child_rows: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM workflow_steps WHERE run_id = 'old1')
+                      + (SELECT COUNT(*) FROM workflow_marks WHERE run_id = 'old1')
+                      + (SELECT COUNT(*) FROM workflow_run_references WHERE run_id = 'old1')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_rows, 0);
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_opened_run_receipts WHERE workflow = 'intake'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 4);
+        drop(remaining_stmt);
+        drop(conn);
+
+        // Updating workflowSkippedRunsKept to 0 honors 0 and prunes remaining prunable skipped runs.
+        state
+            .settings
+            .update(&json!({"patch": {"workflowSkippedRunsKept": 0}}), false)
+            .unwrap();
+        assert_eq!(prune_skipped_runs(&state), 3);
+
+        let conn = open(&state).unwrap();
+        let mut after_zero_stmt = conn
+            .prepare("SELECT run_id FROM workflow_runs ORDER BY run_id")
+            .unwrap();
+        let after_zero: Vec<String> = after_zero_stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(after_zero, ["done", "invoked", "journaled", "parent"]);
+        let sweep_receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_opened_run_receipts WHERE workflow = 'sweep'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sweep_receipts, 1);
     }
 }

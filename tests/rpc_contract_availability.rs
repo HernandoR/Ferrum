@@ -49,9 +49,6 @@ const NOT_YET_SERVED: &[&str] = &[
     // The project layout approval store and queries, provider mode discovery and workflow
     // subject lookup added since fd0331ca. Keep the sweep strict when a handler lands.
     "server.getProviderRuntimeModeLimits",
-    "workflows.getDefinition",
-    "workflows.saveDefinition",
-    "workflows.deleteDefinition",
 ];
 
 /// Prefixes of methods that reach the network or install software once their

@@ -633,6 +633,8 @@ fn invalid_provider_payload_field(method: &str, params: &Value) -> Option<&'stat
         "provider.chatgpt.reconnect-profile" => &["instanceId", "methodId"],
         "provider.chatgpt.import-profile" | "provider.chatgpt.handoff.subscribe" => &["instanceId"],
         "provider.uploadFeedback" => &["threadId"],
+        "workflows.saveDefinition" => &["name", "source"],
+        "workflows.deleteDefinition" => &["name"],
         _ => &[],
     };
     string_fields

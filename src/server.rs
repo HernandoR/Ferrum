@@ -76,6 +76,8 @@ pub struct AppState {
     pub(crate) project_mutation_lock: Mutex<()>,
     pub(crate) find_cache: std::sync::Mutex<crate::thread_search::FindCache>,
     pub(crate) storage_cleanup: crate::storage_cleanup::Reports,
+    /// Tracked workflow definition folder state and monotonically bumped revision.
+    pub(crate) workflow_definitions: crate::workflows::DefinitionsState,
     /// Fork addition: the live backup of the databases, when one is configured.
     pub(crate) live_backup: Option<Arc<crate::database_location::LiveBackup>>,
     pub(crate) pull_request_refresh: Mutex<u64>,
@@ -535,6 +537,7 @@ impl AppState {
             project_mutation_lock: Mutex::new(()),
             find_cache: Default::default(),
             storage_cleanup: Default::default(),
+            workflow_definitions: Default::default(),
             live_backup,
             attachment_sweep_ms: Default::default(),
             pull_request_refresh: Mutex::new(0),
@@ -1694,6 +1697,7 @@ where
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
+    let workflow_prune = tokio::spawn(crate::workflows::prune_loop(state.clone()));
     // T3 Connect: run the stored managed tunnel's relay client while this server listens.
     let policy = &state.settings.policy;
     let endpoint = crate::managed_endpoint::ManagedEndpointRuntime::open(
@@ -1830,6 +1834,7 @@ where
         .stop_ssh_hosts(&state.local.data_dir)
         .await;
     secret_sweep.abort();
+    workflow_prune.abort();
     if let Some(startup) = endpoint_startup {
         startup.abort();
     }
