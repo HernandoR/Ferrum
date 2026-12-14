@@ -312,6 +312,30 @@ pub(crate) fn check(
             "Expected string\n  at [\"instanceId\"]".into(),
         ));
     }
+    if method == "server.getProviderRuntimeModeLimits" {
+        if let Some(defect) =
+            trimmed_non_blank_defect(&params["instanceId"], "instanceId", Some(64))
+        {
+            return Err(Reply::defect(defect));
+        }
+        let instance_id =
+            crate::settings::schema::trim(params["instanceId"].as_str().unwrap_or_default());
+        let valid_instance_id = instance_id
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && instance_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid_instance_id {
+            return Err(Reply::defect(
+                "Expected a string matching the RegExp ^[a-zA-Z][a-zA-Z0-9_-]*$\n  at [\"instanceId\"]".into(),
+            ));
+        }
+        if let Some(defect) = trimmed_non_blank_defect(&params["cwd"], "cwd", None) {
+            return Err(Reply::defect(defect));
+        }
+    }
     if method == "provider.auth.start"
         && params
             .get("callbackMode")

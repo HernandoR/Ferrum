@@ -1482,6 +1482,9 @@ impl ControlPlane {
             "server.probe" => Call::Done(Reply::Success(
                 json!({"serverTime": auth_service::iso(auth_service::now())}),
             )),
+            "server.getProviderRuntimeModeLimits" => {
+                Call::Done(Reply::Success(json!({"limits": []})))
+            }
             "subscribeServerConfig" => {
                 let snapshot = match self.config_snapshot(params, references) {
                     Ok(snapshot) => snapshot,
