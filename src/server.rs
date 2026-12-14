@@ -79,6 +79,8 @@ pub struct AppState {
     pub(crate) pull_request_refresh: Mutex<u64>,
     pub(crate) provider_install_states: Mutex<HashMap<String, serde_json::Value>>,
     pub(crate) provider_auth_states: Mutex<HashMap<String, serde_json::Value>>,
+    /// The Claude Code and Codex sign-in controllers (`provider.auth.*`).
+    pub(crate) provider_auth: crate::provider_auth::ProviderAuth,
     pub(crate) project_clones: Arc<crate::project_clone::Tracker>,
     /// The provider model manifest, refreshed from upstream.
     pub(crate) model_manifest:
@@ -443,6 +445,7 @@ impl AppState {
             pull_request_refresh: Mutex::new(0),
             provider_install_states: Mutex::new(HashMap::new()),
             provider_auth_states: Mutex::new(HashMap::new()),
+            provider_auth: Default::default(),
             project_clones: Arc::default(),
             model_manifest: Arc::new(crate::model_manifest::ModelManifest::new(
                 crate::model_manifest::NativeHost::new(&paths.state_dir, settings.clone()),

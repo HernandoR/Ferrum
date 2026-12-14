@@ -64,7 +64,7 @@ pub(crate) mod claude;
 mod claude_credits;
 mod claude_skills;
 pub(crate) use claude_skills::lenient_json;
-mod codex;
+pub(crate) mod codex;
 mod cursor;
 mod cursor_skills;
 pub(crate) mod fx;
@@ -2172,7 +2172,7 @@ async fn run_collect(
 }
 
 /// A provider CLI's binary: `binaryPath` (with `~` expanded) or `default`.
-fn cli_binary(config: &Value, default: &str) -> String {
+pub(crate) fn cli_binary(config: &Value, default: &str) -> String {
     expand_home(
         config["binaryPath"]
             .as_str()

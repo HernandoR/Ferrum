@@ -32,7 +32,7 @@ const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
 ];
 
 /// Why the session failed, with the reference client's error messages.
-enum SessionError {
+pub(crate) enum SessionError {
     Spawn,
     Exited { code: Option<i32>, stderr: String },
     Request { code: i64, message: String },
@@ -61,7 +61,7 @@ impl SessionError {
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
 
 /// A JSON-RPC session with `codex app-server`.
-struct Session {
+pub(crate) struct Session {
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     pending: Pending,
@@ -76,6 +76,17 @@ impl Session {
         args: &[String],
         env: &ProcessEnv,
         cwd: &Path,
+    ) -> Result<Self, SessionError> {
+        Self::start_with_notifications(binary, args, env, cwd, None)
+    }
+
+    /// [`Self::start`], forwarding the server's notifications to `notifications`.
+    pub(crate) fn start_with_notifications(
+        binary: &str,
+        args: &[String],
+        env: &ProcessEnv,
+        cwd: &Path,
+        notifications: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     ) -> Result<Self, SessionError> {
         let mut command = super::command(binary, args, env, cwd);
         command
@@ -112,6 +123,9 @@ impl Session {
                     continue;
                 };
                 if message.get("method").is_some() {
+                    if let (Some(sink), None) = (&notifications, message.get("id")) {
+                        let _ = sink.send(message);
+                    }
                     continue;
                 }
                 let Some(id) = message["id"].as_i64() else {
@@ -145,7 +159,7 @@ impl Session {
         })
     }
 
-    async fn exited(&mut self) -> SessionError {
+    pub(crate) async fn exited(&mut self) -> SessionError {
         let status = tokio::time::timeout(Duration::from_millis(500), self.child.wait())
             .await
             .ok()
@@ -178,14 +192,21 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
-        let line = json!({"id": id, "method": method, "params": params}).to_string() + "\n";
+        // A request without parameters omits them, as the reference client does.
+        let line = if params.is_null() {
+            json!({"id": id, "method": method})
+        } else {
+            json!({"id": id, "method": method, "params": params})
+        }
+        .to_string()
+            + "\n";
         if self.stdin.write_all(line.as_bytes()).await.is_err() {
             return Err(self.exited().await);
         }
         Ok(rx)
     }
 
-    async fn notify(&mut self, method: &str) {
+    pub(crate) async fn notify(&mut self, method: &str) {
         let line = json!({"method": method}).to_string() + "\n";
         let _ = self.stdin.write_all(line.as_bytes()).await;
     }
@@ -205,12 +226,22 @@ impl Session {
         }
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, SessionError> {
+    pub(crate) async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, SessionError> {
         let reply = self.send(method, params).await?;
         self.wait(reply).await
     }
 
-    async fn stop(mut self) {
+    /// Resolves once the server's output closes (it stopped).
+    pub(crate) async fn closed(&self) {
+        let mut closed = self.closed.clone();
+        let _ = closed.wait_for(|c| *c).await;
+    }
+
+    pub(crate) async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
     }
@@ -1000,9 +1031,42 @@ fn launch(config: &Value, env: &ProcessEnv) -> Launch {
     }
 }
 
+/// `withCodexAppServerClient` for sign-in: a fresh `codex app-server` for
+/// the instance, initialized, whose notifications go to `notifications`.
+pub(crate) async fn sign_in_session(
+    config: &Value,
+    env: &ProcessEnv,
+    notifications: tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Result<Session, SessionError> {
+    let Launch {
+        mut env,
+        binary,
+        args,
+        ..
+    } = launch(config, env);
+    // Sign-in may install what the CLI needs; only status checks stay offline.
+    env.remove("MISE_OFFLINE");
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut session =
+        Session::start_with_notifications(&binary, &args, &env, &cwd, Some(notifications))?;
+    let initialize = session
+        .request(
+            "initialize",
+            json!({"clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": crate::server_runtime::SERVER_VERSION},
+                   "capabilities": {"experimentalApi": true}}),
+        )
+        .await;
+    if let Err(error) = initialize {
+        session.stop().await;
+        return Err(error);
+    }
+    session.notify("initialized").await;
+    Ok(session)
+}
+
 /// The directory holding the instance's `auth.json`, which redemptions are
 /// serialized on (`effectiveHomePath ?? sharedHomePath`).
-pub(super) fn account_key(config: &Value, env: &ProcessEnv) -> String {
+pub(crate) fn account_key(config: &Value, env: &ProcessEnv) -> String {
     let launch = launch(config, env);
     launch
         .env
