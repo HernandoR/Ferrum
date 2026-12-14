@@ -112,6 +112,7 @@ case "$shard" in
     run python3 scripts/bitbucket_settings_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_request_parity.py "${both[@]}"
     run python3 scripts/acp_install_parity.py "${both[@]}"
+    run python3 scripts/provider_auth_parity.py "${both[@]}" --reference-root "$checkout"
     run python3 scripts/relay_provisioning_parity.py "${both[@]}"
     run python3 scripts/client_rpc_parity.py "${both[@]}" --reference-root "$checkout"
     run python3 scripts/relay_client_parity.py "${both[@]}"
