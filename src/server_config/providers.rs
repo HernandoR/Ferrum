@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-fn continuation(id: &str, driver: &str, config: &Value) -> String {
+pub(crate) fn continuation(id: &str, driver: &str, config: &Value) -> String {
     let (kind, var, folder) = match driver {
         "codex" => ("codex", "CODEX_HOME", ".codex"),
         "claudeAgent" => ("claude", "CLAUDE_CONFIG_DIR", ".claude"),
