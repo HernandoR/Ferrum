@@ -68,6 +68,38 @@ pub struct ControlState {
     pub(crate) scheduled_webhook_deliveries_path: PathBuf,
     pub(crate) scheduled_task_events: broadcast::Sender<()>,
     pub(crate) prompt_suggestion_events: broadcast::Sender<Value>,
+    /// Runs that started, queued or completed, and threads deleted: what
+    /// background work reacts to without subscribing to [`Self::events`],
+    /// whose subscribers make every commit work out its live events.
+    pub(crate) run_signals: broadcast::Sender<RunSignal>,
+}
+
+/// A change to a thread's runs, sent after its commit applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RunSignal {
+    /// A run of the thread completed (`RunFinished` or `RunUpdated`).
+    Completed(String),
+    /// A run of the thread started or was queued.
+    Started(String),
+    ThreadDeleted(String),
+}
+
+impl RunSignal {
+    fn of(event: &Event) -> Option<Self> {
+        match event {
+            Event::RunFinished {
+                thread_id, status, ..
+            } if status == "completed" => Some(Self::Completed(thread_id.clone())),
+            Event::RunUpdated(run) if run.status == "completed" => {
+                Some(Self::Completed(run.thread_id.clone()))
+            }
+            Event::RunStarted(run) | Event::RunQueued { run, .. } => {
+                Some(Self::Started(run.thread_id.clone()))
+            }
+            Event::ThreadDeleted { thread_id } => Some(Self::ThreadDeleted(thread_id.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl ControlState {
@@ -115,6 +147,7 @@ impl ControlState {
             scheduled_webhook_deliveries_path,
             scheduled_task_events: broadcast::channel(64).0,
             prompt_suggestion_events: broadcast::channel(64).0,
+            run_signals: broadcast::channel(256).0,
         })
     }
 
@@ -727,6 +760,9 @@ impl ControlState {
         }
         for change in shell_changes {
             let _ = self.shell_events.send(change);
+        }
+        if let Some(signal) = RunSignal::of(&record.event) {
+            let _ = self.run_signals.send(signal);
         }
         let _ = self.events.send(record.clone());
         Ok(record)
