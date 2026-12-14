@@ -1802,7 +1802,7 @@ impl ControlPlane {
     }
 
     fn providers_for(&self, settings: &Value, options: &Value) -> Value {
-        server_config::providers::list_with(
+        let mut providers = server_config::providers::list_with(
             &self.started_at,
             |driver| self.settings.policy.provider_denial(driver),
             |id| self.listed_models.lock().ok()?.get(id).cloned(),
@@ -1810,7 +1810,9 @@ impl ControlPlane {
             options,
             &crate::model_manifest::BUNDLED,
             |_, row| row,
-        )
+        );
+        without_sign_in(&mut providers);
+        providers
     }
 
     /// The `subscribeServerConfig` snapshot. Host facts describe the
@@ -2009,6 +2011,16 @@ impl Call {
     }
 }
 
+/// The control plane runs no provider CLI, so it serves no `provider.auth.*`
+/// call: no provider row may offer an in-app sign-in.
+fn without_sign_in(providers: &mut Value) {
+    for row in providers.as_array_mut().into_iter().flatten() {
+        if let Some(setup) = row.get_mut("setup").and_then(Value::as_object_mut) {
+            setup.insert("canAuthenticate".into(), Value::Bool(false));
+        }
+    }
+}
+
 /// Frames as text, split into parts for clients that asked for them.
 fn encode(connection: &Connection, frames: &[Value]) -> Vec<String> {
     frames
@@ -2186,6 +2198,20 @@ mod tests {
         Host {
             runtime: runtime.clone(),
             workspace: RemoteWorkspace::default(),
+        }
+    }
+
+    #[test]
+    fn the_plane_offers_no_in_app_sign_in() {
+        let plane = plane();
+        let snapshot = plane.config_snapshot(&Value::Null, false).unwrap();
+        let rows = snapshot["providers"].as_array().unwrap();
+        let with_setup: Vec<&Value> = rows.iter().filter(|row| row["setup"].is_object()).collect();
+        assert!(with_setup
+            .iter()
+            .any(|row| row["driver"] == "claudeAgent" || row["driver"] == "codex"));
+        for row in with_setup {
+            assert_eq!(row["setup"]["canAuthenticate"], false, "{row}");
         }
     }
 
