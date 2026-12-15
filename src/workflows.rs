@@ -1919,8 +1919,14 @@ fn skipped_runs_kept(settings: &Value) -> usize {
 /// `WorkflowStore.pruneSkipped`: keeps each workflow's latest `kept` top-level skipped
 /// runs and deletes up to `limit` older engine-pruned skipped runs that invoked no child,
 /// recording their `(workflow, idempotency_key)` receipts so replays stay idempotent.
-fn prune_skipped_once(conn: &mut Connection, kept: usize, limit: usize) -> rusqlite::Result<usize> {
-    if limit == 0 {
+fn prune_skipped_once(
+    conn: &mut Connection,
+    kept: usize,
+    limit: usize,
+    should_stop: impl Fn() -> bool,
+    before_commit: impl Fn(),
+) -> rusqlite::Result<usize> {
+    if limit == 0 || should_stop() {
         return Ok(0);
     }
     // Named, or SQLite picks the status index and reads every skipped run's row.
@@ -1935,7 +1941,7 @@ fn prune_skipped_once(conn: &mut Connection, kept: usize, limit: usize) -> rusql
 
     let mut deleted = 0usize;
     for workflow in workflows {
-        if deleted >= limit {
+        if should_stop() || deleted >= limit {
             break;
         }
         // Take the write lock before selecting the cutoff or candidates. A concurrent
@@ -2018,6 +2024,7 @@ fn prune_skipped_once(conn: &mut Connection, kept: usize, limit: usize) -> rusql
                 rusqlite::params_from_iter(ids.iter()),
             )?;
         }
+        before_commit();
         transaction.commit()?;
         deleted += ids.len();
         // A later workflow may fail; these deletions have already committed.
@@ -2026,10 +2033,55 @@ fn prune_skipped_once(conn: &mut Connection, kept: usize, limit: usize) -> rusql
     Ok(deleted)
 }
 
+/// Test-only pause point before a prune transaction commits, so a lifecycle test can
+/// hold a sweep in flight while the server shuts down.
+#[cfg(test)]
+static PRUNE_TEST_HOOK: Mutex<Option<(PathBuf, Arc<dyn Fn() + Send + Sync>)>> = Mutex::new(None);
+
+#[cfg(test)]
+struct PruneTestHookGuard;
+
+#[cfg(test)]
+impl Drop for PruneTestHookGuard {
+    fn drop(&mut self) {
+        *PRUNE_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn install_prune_test_hook(
+    state_dir: &Path,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> PruneTestHookGuard {
+    let mut slot = PRUNE_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(slot.is_none(), "a prune test hook is already installed");
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
+    *slot = Some((state_dir.to_path_buf(), hook));
+    PruneTestHookGuard
+}
+
+#[cfg(test)]
+fn run_prune_test_hook(state: &AppState) {
+    let hook = {
+        let slot = PRUNE_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some((state_dir, hook)) if state_dir == &state.paths.state_dir => Some(hook.clone()),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn run_prune_test_hook(_state: &AppState) {}
+
 /// Prunes excess skipped top-level workflow runs according to `workflowSkippedRunsKept`
-/// when `workflowsEnabled` is true. Returns the number of deleted rows.
-pub(crate) fn prune_skipped_runs(state: &AppState) -> usize {
-    if !enabled(state) {
+/// when `workflowsEnabled` is true. Returns the number of deleted rows. `stop` ends a
+/// sweep before another batch starts; its open transaction is committed first.
+pub(crate) fn prune_skipped_runs(state: &AppState, stop: &watch::Receiver<bool>) -> usize {
+    if !enabled(state) || *stop.borrow() {
         return 0;
     }
     let mut conn = match open(state) {
@@ -2043,11 +2095,17 @@ pub(crate) fn prune_skipped_runs(state: &AppState) -> usize {
     loop {
         // An older sweep must not keep pruning a backlog under a superseded policy.
         let settings = state.settings.internal().unwrap_or_default();
-        if settings["workflowsEnabled"] != true {
+        if settings["workflowsEnabled"] != true || *stop.borrow() {
             break;
         }
         let kept = skipped_runs_kept(&settings);
-        match prune_skipped_once(&mut conn, kept, SKIPPED_PRUNE_BATCH) {
+        match prune_skipped_once(
+            &mut conn,
+            kept,
+            SKIPPED_PRUNE_BATCH,
+            || *stop.borrow(),
+            || run_prune_test_hook(state),
+        ) {
             Ok(0) => break,
             Ok(deleted) => {
                 total += deleted;
@@ -2066,7 +2124,11 @@ pub(crate) fn prune_skipped_runs(state: &AppState) -> usize {
 
 /// Background loop that prunes older skipped workflow runs on startup, when workflows are
 /// enabled or `workflowSkippedRunsKept` shrinks, and on the hourly sweep interval.
-pub(crate) async fn prune_loop(state: Arc<AppState>) {
+/// `stop` ends the loop between batches without scheduling another sweep.
+pub(crate) async fn prune_loop(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
     // Subscribe before starting the sweep so a settings change during it is not lost.
     let mut settings = state.settings.subscribe();
     let (mut was_enabled, mut last_kept) = {
@@ -2080,7 +2142,12 @@ pub(crate) async fn prune_loop(state: Arc<AppState>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        if *stop.borrow() {
+            return;
+        }
         let should_prune = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
             _ = interval.tick() => enabled(&state),
             recv = settings.recv() => match recv {
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -2095,9 +2162,10 @@ pub(crate) async fn prune_loop(state: Arc<AppState>) {
                 }
             }
         };
-        if should_prune {
+        if should_prune && !*stop.borrow() {
             let sweep = state.clone();
-            let _ = tokio::task::spawn_blocking(move || prune_skipped_runs(&sweep)).await;
+            let stop = stop.clone();
+            let _ = tokio::task::spawn_blocking(move || prune_skipped_runs(&sweep, &stop)).await;
         }
     }
 }
@@ -2555,12 +2623,14 @@ mod tests {
             insert_skipped_run(&conn, id, "intake", at, Some(at), Some(at), None);
         }
         let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (_stop, stop) = watch::channel(false);
         let sweep = || {
             let barrier = barrier.clone();
             let state = state.clone();
+            let stop = stop.clone();
             tokio::task::spawn_blocking(move || {
                 barrier.wait();
-                prune_skipped_runs(&state)
+                prune_skipped_runs(&state, &stop)
             })
         };
         let (a, b) = tokio::join!(sweep(), sweep());
@@ -2689,9 +2759,18 @@ mod tests {
         );
 
         // Batch limit splits cleanly across calls.
-        assert_eq!(prune_skipped_once(&mut conn, 2, 3).unwrap(), 3);
-        assert_eq!(prune_skipped_once(&mut conn, 2, 100).unwrap(), 1);
-        assert_eq!(prune_skipped_once(&mut conn, 2, 100).unwrap(), 0);
+        assert_eq!(
+            prune_skipped_once(&mut conn, 2, 3, || false, || {}).unwrap(),
+            3
+        );
+        assert_eq!(
+            prune_skipped_once(&mut conn, 2, 100, || false, || {}).unwrap(),
+            1
+        );
+        assert_eq!(
+            prune_skipped_once(&mut conn, 2, 100, || false, || {}).unwrap(),
+            0
+        );
 
         let mut remaining_stmt = conn
             .prepare("SELECT run_id FROM workflow_runs ORDER BY run_id")
@@ -2739,7 +2818,8 @@ mod tests {
             .settings
             .update(&json!({"patch": {"workflowSkippedRunsKept": 0}}), false)
             .unwrap();
-        assert_eq!(prune_skipped_runs(&state), 3);
+        let (_stop, stop) = watch::channel(false);
+        assert_eq!(prune_skipped_runs(&state, &stop), 3);
 
         let conn = open(&state).unwrap();
         let mut after_zero_stmt = conn
@@ -2759,5 +2839,130 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sweep_receipts, 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_active_prune_before_final_backup_and_ownership_release() {
+        fn run_ids(conn: &Connection) -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT run_id FROM workflow_runs ORDER BY started_at, rowid")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let state_dir = base.join("userdata");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let database_dir = base.join("databases");
+        let state = AppState::with_config(
+            &state_dir,
+            Vec::new(),
+            AuthService::new(),
+            RuntimeConfig {
+                database_dir: Some(database_dir),
+                ..RuntimeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        state.workflow_definitions.set_test_target(None);
+        state
+            .settings
+            .update(
+                &json!({"patch": {"workflowsEnabled": true, "workflowSkippedRunsKept": 1}}),
+                false,
+            )
+            .unwrap();
+
+        // One run is kept and more than one batch is prunable, so the sweep has a
+        // second batch to schedule after the one held below.
+        let mut conn = open(&state).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            for n in 0..SKIPPED_PRUNE_BATCH + 2 {
+                let id = format!("run-{n:03}");
+                let ts = format!("2026-01-01T00:{:02}:{:02}.000Z", n / 60, n % 60);
+                insert_skipped_run(&tx, &id, "intake", &ts, Some(&ts), Some(&ts), None);
+            }
+            tx.commit().unwrap();
+        }
+        drop(conn);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let arrived_tx = Mutex::new(Some(arrived_tx));
+        let release_rx = Mutex::new(release_rx);
+        let hook_guard = install_prune_test_hook(&state.paths.state_dir, move || {
+            if let Some(arrived) = arrived_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = arrived.send(());
+                let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
+        });
+
+        let ownership =
+            crate::server_runtime::ServerOwnership::acquire(&state.paths.runtime_state).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut closing = state.closing.subscribe();
+        let server = tokio::spawn(crate::serve_bound(
+            state.clone(),
+            listener,
+            Some(ownership),
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        tokio::task::spawn_blocking(move || {
+            arrived_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("the prune sweep never reached its commit")
+        })
+        .await
+        .unwrap();
+
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            closing.wait_for(|closed| *closed),
+        )
+        .await
+        .expect("the server did not begin shutting down")
+        .unwrap();
+
+        // Shutdown stops the sweep before `closing` is set. Releasing the pause
+        // commits its open transaction; the sweep must not schedule another batch.
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), server)
+            .await
+            .expect("the server did not finish shutting down")
+            .unwrap()
+            .unwrap();
+        drop(hook_guard);
+
+        let conn = open(&state).unwrap();
+        assert_eq!(run_ids(&conn), ["run-500", "run-501"]);
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_opened_run_receipts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, SKIPPED_PRUNE_BATCH as i64);
+
+        let backup_dir = state.live_backup.clone().unwrap().dir().to_path_buf();
+        let backup = rusqlite::Connection::open_with_flags(
+            backup_dir.join(crate::statev2::FILE_NAME),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(run_ids(&backup), ["run-500", "run-501"]);
+
+        assert!(!state.paths.runtime_state.exists());
+        drop(crate::server_runtime::ServerOwnership::acquire(&state.paths.runtime_state).unwrap());
     }
 }
