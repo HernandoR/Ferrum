@@ -980,11 +980,10 @@ const NOT_SWEPT: &[&str] = &[
 /// shrink. A method that starts answering must come off it, and a method that
 /// stops answering fails the sweep.
 const NOT_YET_IN_THE_CONTROL_PLANE: &[&str] = &[
-    // The project layout approval store and queries, provider mode discovery and workflow
-    // subject lookup added since fd0331ca. Keep the sweep strict when a handler lands.
+    // The project layout approval store and queries and workflow subject
+    // lookup added since fd0331ca. Keep the sweep strict when a handler lands.
     "workspace.layoutCommands",
     "workspace.approveLayoutCommands",
-    "server.getProviderRuntimeModeLimits",
     "workflows.about",
     // Added upstream after 052ca497 (pin moved to fd0331ca); not served anywhere yet.
     "agentFeedback.answerRequest",
@@ -1234,7 +1233,7 @@ async fn request(server: &Server, tag: &str, payload: Value) -> Vec<String> {
 /// test sent them to the plane.
 #[tokio::test]
 async fn no_contract_newly_answers_registered_but_unavailable_in_the_control_plane() {
-    let (_dir, server) = connected_plane().await;
+    let (dir, server) = connected_plane().await;
     let mut unavailable = Vec::new();
     for contract in t3code_server::RPC_CONTRACTS {
         if NOT_SWEPT.contains(&contract.tag) {
@@ -1277,6 +1276,15 @@ async fn no_contract_newly_answers_registered_but_unavailable_in_the_control_pla
         served.is_empty(),
         "these contracts now answer in the control plane; take them off NOT_YET_IN_THE_CONTROL_PLANE: {served:?}"
     );
+    let limits = exit(
+        &request(
+            &server,
+            "server.getProviderRuntimeModeLimits",
+            json!({"instanceId":"claudeAgent","cwd":dir.path().join("project")}),
+        )
+        .await,
+    );
+    assert_eq!(limits, json!({"_tag":"Success","value":{"limits":[]}}));
 }
 
 fn exit(replies: &[String]) -> Value {

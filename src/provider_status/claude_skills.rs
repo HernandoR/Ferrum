@@ -119,7 +119,7 @@ pub(super) fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// `tokenizeCliArgs`.
-fn tokenize_cli_args(input: &str) -> Vec<String> {
+pub(super) fn tokenize_cli_args(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -221,7 +221,7 @@ fn strict_json(path: &Path) -> Option<Value> {
 }
 
 /// `claudeManagedDirectory`.
-fn managed_directory(env: &ProcessEnv) -> Option<PathBuf> {
+pub(super) fn managed_directory(env: &ProcessEnv) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         Some(PathBuf::from("/Library/Application Support/ClaudeCode"))
     } else if cfg!(windows) {
@@ -239,7 +239,7 @@ fn windows_value(env: &ProcessEnv, name: &str) -> Option<String> {
 }
 
 /// `claudeManagedSettingsPaths`.
-fn managed_settings_paths(env: &ProcessEnv) -> Vec<PathBuf> {
+pub(super) fn managed_settings_paths(env: &ProcessEnv) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if cfg!(windows) {
         if let Some(data) = windows_value(env, "ProgramData") {

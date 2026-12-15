@@ -45,14 +45,7 @@ const NOT_SWEPT: &[&str] = &[
 
 /// Methods in the pinned reference that this server does not serve yet: they answer "registered but unavailable".
 /// One that starts answering must come off this list.
-const NOT_YET_SERVED: &[&str] = &[
-    // The project layout approval store and queries, provider mode discovery and workflow
-    // subject lookup added since fd0331ca. Keep the sweep strict when a handler lands.
-    "server.getProviderRuntimeModeLimits",
-    "workflows.getDefinition",
-    "workflows.saveDefinition",
-    "workflows.deleteDefinition",
-];
+const NOT_YET_SERVED: &[&str] = &[];
 
 /// Prefixes of methods that reach the network or install software once their
 /// payload decodes. They get an empty payload, which the shared checks reject
@@ -80,6 +73,9 @@ fn desktop_payload(method: &str) -> Option<Value> {
         "server.updateSettings" => json!({"patch":{"compactIdleThreads":true}}),
         "orchestration.getOlderSettledThreads" => {
             json!({"before":{"settledAt":"2030-01-01T00:00:00.000Z","threadId":"thread-1"},"limit":25})
+        }
+        "server.getProviderRuntimeModeLimits" => {
+            json!({"instanceId":"unknown-provider","cwd":"/tmp"})
         }
         _ => return None,
     })
@@ -197,7 +193,7 @@ struct Server {
     cookie: String,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 async fn start() -> Server {
@@ -208,7 +204,23 @@ async fn start() -> Server {
     std::env::set_var("PATH", &empty);
     std::env::set_var("HOME", home.path());
     let paths = ServerPaths::from_base(home.path().join("t3"));
+    std::env::set_var("T3CODE_WORKFLOWS", paths.base_dir.join("workflows"));
     std::fs::create_dir_all(&paths.state_dir).unwrap();
+    let claude = home.path().join("claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("remote-settings.json"),
+        r#"{"disableAutoMode":"disable"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        paths.state_dir.join("settings.json"),
+        json!({"providerInstances":{"claude-fixture":{
+            "driver":"claudeAgent","enabled":false,"config":{"homePath":claude}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let ownership = ServerOwnership::acquire(&paths.runtime_state).unwrap();
     let config = RuntimeConfig {
         mode: "web".into(),
@@ -233,7 +245,7 @@ async fn start() -> Server {
         cookie,
         stop,
         task,
-        _home: home,
+        home,
     }
 }
 
@@ -241,6 +253,40 @@ impl Server {
     async fn stop(self) {
         let _ = self.stop.send(());
         let _ = tokio::time::timeout(Duration::from_secs(10), self.task).await;
+    }
+}
+
+async fn assert_runtime_mode_limits(server: &Server) {
+    let workspace = server.home.path().join("workspace");
+    let project = workspace.join(".claude");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"disableAutoMode":"disable"}"#,
+    )
+    .unwrap();
+    let remote = server.home.path().join("claude/remote-settings.json");
+    for (settings, expected) in [
+        (
+            r#"{"disableAutoMode":"disable"}"#,
+            json!({"limits":[{"mode":"auto","reason":"managed-settings"}]}),
+        ),
+        (
+            r#"{"disableAutoMode":"disable","permissions":{"disableBypassPermissionsMode":true}}"#,
+            json!({"limits":[]}),
+        ),
+    ] {
+        std::fs::write(&remote, settings).unwrap();
+        let frames = call(
+            server.port,
+            &server.cookie,
+            "server.getProviderRuntimeModeLimits",
+            json!({"instanceId":"\u{feff}claude-fixture ", "cwd":workspace}),
+        )
+        .await;
+        let exit = &frames.last().expect("an exit")["exit"];
+        assert_eq!(exit["_tag"], "Success");
+        assert_eq!(exit["value"], expected);
     }
 }
 
@@ -275,10 +321,14 @@ async fn no_contract_is_registered_but_unavailable() {
         "assets.createUrl",
         "server.updateSettings",
         "orchestration.getOlderSettledThreads",
+        "server.getProviderRuntimeModeLimits",
     ] {
         let frames = call(server.port, &server.cookie, method, payload(method)).await;
         let exit = frames.last().expect("an exit");
         assert_eq!(exit["exit"]["_tag"], "Success", "{method}: {exit}");
+        if method == "server.getProviderRuntimeModeLimits" {
+            assert_eq!(exit["exit"]["value"], json!({"limits":[]}));
+        }
     }
     for (method, body) in [
         (
@@ -315,6 +365,39 @@ async fn no_contract_is_registered_but_unavailable() {
             "{method}: {exit}"
         );
     }
+    // Exercise the three actual WS handlers with workflows enabled, not just the off response.
+    for (method, input, expected) in [
+        (
+            "server.updateSettings",
+            json!({"patch": {"workflowsEnabled": true}}),
+            None,
+        ),
+        (
+            "workflows.saveDefinition",
+            json!({"name": "check.ts", "source": "// source\n"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+        ("workflows.getDefinition", json!({}), None),
+        (
+            "workflows.deleteDefinition",
+            json!({"name": "check.ts"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+    ] {
+        let frames = call(server.port, &server.cookie, method, input).await;
+        let exit = &frames.last().expect("an exit")["exit"];
+        assert_eq!(exit["_tag"], "Success", "{method}: {exit}");
+        if let Some(expected) = expected {
+            assert_eq!(exit["value"], expected, "{method}");
+        }
+        if method == "workflows.getDefinition" {
+            assert_eq!(
+                exit["value"]["files"],
+                json!([{"name": "check.ts", "source": "// source\n", "workflows": [], "problems": []}])
+            );
+        }
+    }
+    assert_runtime_mode_limits(&server).await;
     server.stop().await;
     assert!(
         failures.is_empty(),

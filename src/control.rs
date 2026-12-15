@@ -1482,6 +1482,11 @@ impl ControlPlane {
             "server.probe" => Call::Done(Reply::Success(
                 json!({"serverTime": auth_service::iso(auth_service::now())}),
             )),
+            "server.getProviderRuntimeModeLimits" => {
+                // The Workers control plane cannot inspect the provider host's
+                // user and managed settings. Report no discovered limit.
+                Call::Done(Reply::Success(json!({"limits": []})))
+            }
             "subscribeServerConfig" => {
                 let snapshot = match self.config_snapshot(params, references) {
                     Ok(snapshot) => snapshot,
@@ -2255,6 +2260,29 @@ mod tests {
 
     fn send(plane: &Arc<ControlPlane>, connection: &mut Connection, frame: Value) -> Vec<Value> {
         parse(now(plane.on_message(connection, &frame.to_string())))
+    }
+
+    #[test]
+    fn workers_runtime_mode_limits_validate_but_do_not_probe_provider_settings() {
+        let plane = plane();
+        let mut connection = owner(&plane);
+        let mut call = |payload| {
+            let method = "server.getProviderRuntimeModeLimits";
+            send(
+                &plane,
+                &mut connection,
+                json!({"_tag":"Request","id":"1","tag":method,"payload":payload,"headers":[]}),
+            )
+            .remove(0)["exit"]
+                .clone()
+        };
+        for id in ["claudeAgent", "unknown-provider"] {
+            let exit = call(json!({"instanceId":id,"cwd":"/workspace/project"}));
+            assert_eq!(exit["_tag"], "Success");
+            assert_eq!(exit["value"], json!({"limits":[]}));
+        }
+        let exit = call(json!({"instanceId":"claudeAgent","cwd":" "}));
+        assert_eq!(exit["cause"][0]["_tag"], "Die");
     }
 
     #[test]
