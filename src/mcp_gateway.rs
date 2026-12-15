@@ -2152,11 +2152,150 @@ mod native {
         url: String,
     }
 
+    /// The live provider session a native sign-in was started in. Completion
+    /// only reaches the agent while the same live session still holds it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LiveSessionRef {
+        driver: String,
+        instance_id: String,
+        provider_session_id: String,
+        native_thread_id: String,
+    }
+
+    /// What the provider's native `start` gave the browser. A callback that
+    /// does not match it belongs to an older attempt and must not reach the
+    /// provider session.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct NativeCallbackFlow {
+        state: Option<String>,
+        redirect: Option<String>,
+    }
+
+    impl NativeCallbackFlow {
+        fn from_authorization_url(authorization_url: Option<&str>) -> Self {
+            let Some(url) = authorization_url.and_then(|url| Url::parse(url).ok()) else {
+                return Self::default();
+            };
+            let param = |name: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+                    .filter(|value| !value.is_empty())
+            };
+            let redirect = param("redirect_uri")
+                .and_then(|uri| Url::parse(&uri).ok())
+                .map(|uri| format!("{}{}", uri.origin().ascii_serialization(), uri.path()));
+            Self {
+                state: param("state"),
+                redirect,
+            }
+        }
+
+        fn matches(&self, callback_url: &str) -> bool {
+            if self.state.is_none() && self.redirect.is_none() {
+                return true;
+            }
+            let Some(callback) = parse_pasted(callback_url) else {
+                return false;
+            };
+            if let Some(expected) = &self.state {
+                let actual = callback
+                    .query_pairs()
+                    .find(|(key, _)| key == "state")
+                    .map(|(_, value)| value.into_owned());
+                if actual.as_deref() != Some(expected.as_str()) {
+                    return false;
+                }
+            }
+            if let Some(expected) = &self.redirect {
+                let actual = format!(
+                    "{}{}",
+                    callback.origin().ascii_serialization(),
+                    callback.path()
+                );
+                if actual != *expected {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct AgentSignIn {
         attempt_id: u64,
         server: String,
         started_at: i64,
+        session: LiveSessionRef,
+        flow: NativeCallbackFlow,
+    }
+
+    enum NativeSessionState {
+        Live(LiveSessionRef),
+        Ended,
+        Unsupported,
+    }
+
+    /// The live session a native sign-in can reach, as the thread's projection
+    /// reports it. Mirrors `provider_mcp_sign_in::resolve` without touching the
+    /// workspace or starting anything.
+    fn native_session_state(
+        store: &crate::Store,
+        thread_id: &str,
+        provider_thread_id: &str,
+    ) -> NativeSessionState {
+        let Some(thread) = store
+            .threads
+            .get(thread_id)
+            .filter(|thread| thread.stored_row()["deletedAt"].is_null())
+        else {
+            return NativeSessionState::Ended;
+        };
+        let projection = thread.projection();
+        if !projection_session_is_live(&projection, thread_id, provider_thread_id) {
+            return NativeSessionState::Ended;
+        }
+        let Some(provider_thread) = projection["providerThreads"]
+            .as_array()
+            .and_then(|entries| {
+                entries.iter().find(|entry| {
+                    entry["id"].as_str() == Some(provider_thread_id)
+                        && entry["appThreadId"]
+                            .as_str()
+                            .is_none_or(|app| app == thread_id)
+                })
+            })
+        else {
+            return NativeSessionState::Ended;
+        };
+        let driver = provider_thread["driver"].as_str().unwrap_or_default();
+        if !matches!(
+            driver,
+            crate::workspace::provider::CLAUDE_AGENT | crate::workspace::provider::CODEX
+        ) {
+            return NativeSessionState::Unsupported;
+        }
+        let Some(native_thread_id) = provider_thread["nativeThreadRef"]["nativeId"]
+            .as_str()
+            .filter(|native| !native.is_empty())
+        else {
+            return NativeSessionState::Ended;
+        };
+        let Some(provider_session_id) = provider_thread["providerSessionId"]
+            .as_str()
+            .filter(|session| !session.is_empty())
+        else {
+            return NativeSessionState::Ended;
+        };
+        NativeSessionState::Live(LiveSessionRef {
+            driver: driver.to_owned(),
+            instance_id: provider_thread["providerInstanceId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            provider_session_id: provider_session_id.to_owned(),
+            native_thread_id: native_thread_id.to_owned(),
+        })
     }
 
     #[derive(Clone, Debug)]
@@ -2412,6 +2551,17 @@ mod native {
             pending || owned || gateway
         }
 
+        fn clear_agent_attempt_id(&mut self, attempt_key: &str, attempt_id: u64) -> bool {
+            let owned = self
+                .agent_owners
+                .get(attempt_key)
+                .is_some_and(|owner| owner.attempt_id == attempt_id);
+            if owned {
+                self.agent_owners.remove(attempt_key);
+            }
+            owned
+        }
+
         fn remove_pending_attempt_id(&mut self, attempt_key: &str, attempt_id: u64) {
             let pending = self
                 .pending
@@ -2434,6 +2584,72 @@ mod native {
             self.gateway_owners
                 .retain(|_, owner| owner.server != server);
             self.agent_owners.retain(|_, owner| owner.server != server);
+        }
+
+        /// Expires only stale attempts on reads and completion. Capacity
+        /// eviction belongs to insertion, so looking an attempt up never drops
+        /// a valid owner when the map is full.
+        fn expire_attempts(&mut self, now: i64) {
+            let expired: Vec<(String, u64)> = self
+                .pending
+                .iter()
+                .filter(|(_, attempt)| now - attempt.started_at > PENDING_TTL_MS)
+                .map(|(key, attempt)| (key.clone(), attempt.attempt_id))
+                .chain(
+                    self.gateway_owners
+                        .iter()
+                        .filter(|(_, owner)| now - owner.started_at > PENDING_TTL_MS)
+                        .map(|(key, owner)| (key.clone(), owner.attempt_id)),
+                )
+                .chain(
+                    self.agent_owners
+                        .iter()
+                        .filter(|(_, owner)| now - owner.started_at > PENDING_TTL_MS)
+                        .map(|(key, owner)| (key.clone(), owner.attempt_id)),
+                )
+                .collect();
+            for (key, attempt_id) in expired {
+                self.clear_attempt_id(&key, attempt_id);
+            }
+        }
+
+        fn insert_pending(&mut self, key: String, attempt: PendingSignIn) {
+            let evicted = evict_for_insert(
+                &mut self.pending,
+                &key,
+                |attempt| attempt.started_at,
+                |attempt| attempt.attempt_id,
+            );
+            for (evicted_key, attempt_id) in evicted {
+                self.clear_attempt_id(&evicted_key, attempt_id);
+            }
+            self.pending.insert(key, attempt);
+        }
+
+        fn insert_gateway_owner(&mut self, key: String, owner: GatewayOwner) {
+            let evicted = evict_for_insert(
+                &mut self.gateway_owners,
+                &key,
+                |owner| owner.started_at,
+                |owner| owner.attempt_id,
+            );
+            for (evicted_key, attempt_id) in evicted {
+                self.clear_attempt_id(&evicted_key, attempt_id);
+            }
+            self.gateway_owners.insert(key, owner);
+        }
+
+        fn insert_agent_owner(&mut self, key: String, owner: AgentSignIn) {
+            let evicted = evict_for_insert(
+                &mut self.agent_owners,
+                &key,
+                |owner| owner.started_at,
+                |owner| owner.attempt_id,
+            );
+            for (evicted_key, attempt_id) in evicted {
+                self.clear_attempt_id(&evicted_key, attempt_id);
+            }
+            self.agent_owners.insert(key, owner);
         }
     }
 
@@ -2462,36 +2678,31 @@ mod native {
         }
     }
 
-    fn prune_pending(pending: &mut HashMap<String, PendingSignIn>, now: i64) {
-        pending.retain(|_, v| now - v.started_at <= PENDING_TTL_MS);
-        while pending.len() >= MAX_PENDING_ENTRIES {
-            let Some(oldest) = pending
+    /// Makes room for a new key in a bounded attempt map, returning the
+    /// evicted `(key, attempt_id)` pairs so callers can clear paired ownership.
+    /// Updating an existing key does not evict another attempt.
+    fn evict_for_insert<V>(
+        map: &mut HashMap<String, V>,
+        key: &str,
+        started_at: impl Fn(&V) -> i64,
+        attempt_id: impl Fn(&V) -> u64,
+    ) -> Vec<(String, u64)> {
+        if map.contains_key(key) {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while map.len() >= MAX_PENDING_ENTRIES {
+            let Some(oldest) = map
                 .iter()
-                .min_by_key(|(_, v)| v.started_at)
-                .map(|(k, _)| k.clone())
+                .min_by_key(|(_, value)| started_at(value))
+                .map(|(key, value)| (key.clone(), attempt_id(value)))
             else {
                 break;
             };
-            pending.remove(&oldest);
+            map.remove(&oldest.0);
+            evicted.push(oldest);
         }
-    }
-
-    fn prune_gateway_owners(owners: &mut HashMap<String, GatewayOwner>, now: i64) {
-        owners.retain(|_, owner| now - owner.started_at <= PENDING_TTL_MS);
-    }
-
-    fn prune_agent_owners(owners: &mut HashMap<String, AgentSignIn>, now: i64) {
-        owners.retain(|_, owner| now - owner.started_at <= PENDING_TTL_MS);
-        while owners.len() >= MAX_PENDING_ENTRIES {
-            let Some(oldest) = owners
-                .iter()
-                .min_by_key(|(_, owner)| owner.started_at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            owners.remove(&oldest);
-        }
+        evicted
     }
 
     type EnvironmentServerEntry = (String, Value, bool, String);
@@ -2701,6 +2912,7 @@ mod native {
             sign_in.pending.remove(attempt_key);
             sign_in.gateway_owners.remove(attempt_key);
             sign_in.agent_owners.remove(attempt_key);
+            sign_in.expire_attempts(now_ms());
         }
 
         fn clear_attempt_id(&self, attempt_key: &str, attempt_id: u64) {
@@ -2710,46 +2922,125 @@ mod native {
                 .clear_attempt_id(attempt_key, attempt_id);
         }
 
-        fn begin_agent_attempt(&self, attempt_key: &str, server: &str) {
+        fn clear_agent_attempt_id(&self, attempt_key: &str, attempt_id: u64) -> bool {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_agent_attempt_id(attempt_key, attempt_id)
+        }
+
+        /// Records a native sign-in only after the provider's `start`
+        /// succeeded, bound to the live session it ran in and the flow it
+        /// returned. Replaces any earlier attempt on this surface.
+        async fn begin_agent_attempt(
+            &self,
+            state: &AppState,
+            thread_id: &str,
+            provider_thread_id: &str,
+            attempt_key: &str,
+            server: &str,
+            authorization_url: Option<&str>,
+        ) -> bool {
+            let session = {
+                let store = state.store.read().await;
+                match native_session_state(&store, thread_id, provider_thread_id) {
+                    NativeSessionState::Live(session) => Some(session),
+                    _ => None,
+                }
+            };
+            let flow = NativeCallbackFlow::from_authorization_url(authorization_url);
             let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
             sign_in.pending.remove(attempt_key);
             sign_in.gateway_owners.remove(attempt_key);
             sign_in.agent_owners.remove(attempt_key);
-            let attempt_id = sign_in.next_attempt_id();
             let started_at = now_ms();
-            sign_in.agent_owners.insert(
+            sign_in.expire_attempts(started_at);
+            let Some(session) = session else {
+                return false;
+            };
+            let attempt_id = sign_in.next_attempt_id();
+            sign_in.insert_agent_owner(
                 attempt_key.to_owned(),
                 AgentSignIn {
                     attempt_id,
                     server: server.to_owned(),
                     started_at,
+                    session,
+                    flow,
                 },
             );
+            true
         }
 
-        fn has_agent_attempt(&self, attempt_key: &str) -> bool {
-            let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            sign_in
-                .agent_owners
-                .get(attempt_key)
-                .is_some_and(|owner| now_ms() - owner.started_at <= PENDING_TTL_MS)
+        #[cfg(test)]
+        pub(crate) fn expire_provider_attempt_for_test(
+            &self,
+            thread_id: &str,
+            provider_thread_id: &str,
+            server: &str,
+        ) {
+            let key = thread_attempt_key(&ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            });
+            let by_ms = PENDING_TTL_MS + 1;
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(attempt) = sign_in.pending.get_mut(&key) {
+                attempt.started_at = attempt.started_at.saturating_sub(by_ms);
+            }
+            if let Some(owner) = sign_in.gateway_owners.get_mut(&key) {
+                owner.started_at = owner.started_at.saturating_sub(by_ms);
+            }
+            if let Some(owner) = sign_in.agent_owners.get_mut(&key) {
+                owner.started_at = owner.started_at.saturating_sub(by_ms);
+            }
         }
 
-        fn clear_agent_attempt(&self, attempt_key: &str) {
-            self.sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .agent_owners
-                .remove(attempt_key);
+        #[cfg(test)]
+        pub(crate) async fn begin_native_attempt_for_test(
+            &self,
+            state: &AppState,
+            thread_id: &str,
+            provider_thread_id: &str,
+            server: &str,
+            authorization_url: Option<&str>,
+        ) -> bool {
+            let key = thread_attempt_key(&ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            });
+            self.begin_agent_attempt(
+                state,
+                thread_id,
+                provider_thread_id,
+                &key,
+                server,
+                authorization_url,
+            )
+            .await
         }
 
-        fn has_gateway_attempt(&self, attempt_key: &str) -> bool {
-            let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            sign_in.pending.contains_key(attempt_key)
-                || sign_in
-                    .gateway_owners
-                    .get(attempt_key)
-                    .is_some_and(|owner| now_ms() - owner.started_at <= PENDING_TTL_MS)
+        #[cfg(test)]
+        pub(crate) fn override_agent_session_for_test(
+            &self,
+            thread_id: &str,
+            provider_thread_id: &str,
+            server: &str,
+            provider_session_id: &str,
+        ) -> bool {
+            let key = thread_attempt_key(&ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            });
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(owner) = sign_in.agent_owners.get_mut(&key) else {
+                return false;
+            };
+            owner.session.provider_session_id = provider_session_id.to_owned();
+            true
         }
 
         #[cfg(test)]
@@ -3121,6 +3412,7 @@ mod native {
             let sign_outs_at_start = {
                 let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
                 sign_in.begin_attempt(&start_attempt_key);
+                sign_in.expire_attempts(now_ms());
                 sign_in.sign_outs.get(&key).copied().unwrap_or(0)
             };
             let Some(discovery) = self.discover(url).await else {
@@ -3216,13 +3508,11 @@ mod native {
                         format!("Start the sign-in to {server_name} again."),
                     ));
                 }
-                prune_pending(&mut sign_in.pending, started_at);
-                prune_gateway_owners(&mut sign_in.gateway_owners, started_at);
-                prune_agent_owners(&mut sign_in.agent_owners, started_at);
+                sign_in.expire_attempts(started_at);
                 let attempt_id = sign_in.next_attempt_id();
                 let owner_key = start_attempt_key.clone();
                 let owner_grant_key = key.clone();
-                sign_in.pending.insert(
+                sign_in.insert_pending(
                     start_attempt_key,
                     PendingSignIn {
                         attempt_id,
@@ -3242,7 +3532,7 @@ mod native {
                     },
                 );
                 if owner.is_some() {
-                    sign_in.gateway_owners.insert(
+                    sign_in.insert_gateway_owner(
                         owner_key,
                         GatewayOwner {
                             attempt_id,
@@ -3265,6 +3555,7 @@ mod native {
             server_name: &str,
             transport: &Value,
             callback_url: &str,
+            expected_attempt_id: Option<u64>,
         ) -> Result<ClaimedSignIn, OAuthError> {
             let url = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
@@ -3278,6 +3569,14 @@ mod native {
                     format!("Start the sign-in to {server_name} again."),
                 ));
             };
+            // A newer start replaced the attempt this callback belonged to:
+            // reject the old callback without touching the current one.
+            if expected_attempt_id.is_some_and(|attempt_id| attempt.attempt_id != attempt_id) {
+                return Err(OAuthError::new(
+                    server_name,
+                    format!("Start the sign-in to {server_name} again."),
+                ));
+            }
             if attempt.claimed {
                 return Err(OAuthError::new(
                     server_name,
@@ -3670,7 +3969,7 @@ mod native {
             let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
             *sign_in.sign_outs.entry(grant_key.to_owned()).or_insert(0) += 1;
             sign_in.clear_grant_attempts(grant_key);
-            prune_pending(&mut sign_in.pending, now_ms());
+            sign_in.expire_attempts(now_ms());
             let removed = self.documents.remove(&self.secret_path(grant_key));
             if let Err(error) = &removed {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -3737,6 +4036,7 @@ mod native {
             }
             let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
             sign_in.clear_server_attempts(server_name);
+            sign_in.expire_attempts(now_ms());
             Ok(())
         }
 
@@ -4281,10 +4581,11 @@ mod native {
                     return reply;
                 }
             };
-            let claimed = match self.claim_attempt(&attempt_key, server, &transport, callback_url) {
-                Ok(claimed) => claimed,
-                Err(err) => return sign_in_fail(server, err.detail),
-            };
+            let claimed =
+                match self.claim_attempt(&attempt_key, server, &transport, callback_url, None) {
+                    Ok(claimed) => claimed,
+                    Err(err) => return sign_in_fail(server, err.detail),
+                };
             let grant = match self.exchange_claim(server, &claimed).await {
                 Ok(grant) => grant,
                 Err(err) => {
@@ -4457,14 +4758,30 @@ mod native {
                         .await
                         {
                             Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
-                                self.begin_agent_attempt(&attempt_key, server);
+                                self.begin_agent_attempt(
+                                    state,
+                                    thread_id,
+                                    provider_thread_id,
+                                    &attempt_key,
+                                    server,
+                                    Some(&url),
+                                )
+                                .await;
                                 Reply::Success(json!({
                                     "authorizationUrl": url,
                                     "signedInAt": Value::Null,
                                 }))
                             }
                             Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
-                                self.begin_agent_attempt(&attempt_key, server);
+                                self.begin_agent_attempt(
+                                    state,
+                                    thread_id,
+                                    provider_thread_id,
+                                    &attempt_key,
+                                    server,
+                                    None,
+                                )
+                                .await;
                                 Reply::Success(json!({
                                     "authorizationUrl": Value::Null,
                                     "signedInAt": crate::auth_service::iso(now_ms()),
@@ -4480,14 +4797,30 @@ mod native {
                 .await
             {
                 Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
-                    self.begin_agent_attempt(&attempt_key, server);
+                    self.begin_agent_attempt(
+                        state,
+                        thread_id,
+                        provider_thread_id,
+                        &attempt_key,
+                        server,
+                        Some(&url),
+                    )
+                    .await;
                     Reply::Success(json!({
                         "authorizationUrl": url,
                         "signedInAt": Value::Null,
                     }))
                 }
                 Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
-                    self.begin_agent_attempt(&attempt_key, server);
+                    self.begin_agent_attempt(
+                        state,
+                        thread_id,
+                        provider_thread_id,
+                        &attempt_key,
+                        server,
+                        None,
+                    )
+                    .await;
                     Reply::Success(json!({
                         "authorizationUrl": Value::Null,
                         "signedInAt": crate::auth_service::iso(now_ms()),
@@ -4525,15 +4858,29 @@ mod native {
                 server: server.to_owned(),
             };
             let attempt_key = thread_attempt_key(&owner);
-            let started = self
-                .sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .get(&attempt_key)
-                .map(|attempt| (attempt.transport.clone(), attempt.attempt_id));
+            state.load_whole([thread_id.to_owned()]).await;
+            let (started, gateway_owned, agent_owned) = {
+                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                sign_in.expire_attempts(now_ms());
+                let started = sign_in
+                    .pending
+                    .get(&attempt_key)
+                    .filter(|attempt| attempt.server == server)
+                    .map(|attempt| (attempt.transport.clone(), attempt.attempt_id));
+                let gateway_owned = started.is_some()
+                    || sign_in
+                        .gateway_owners
+                        .get(&attempt_key)
+                        .is_some_and(|owner| owner.server == server);
+                let agent_owned = sign_in
+                    .agent_owners
+                    .get(&attempt_key)
+                    .filter(|owner| owner.server == server)
+                    .cloned();
+                (started, gateway_owned, agent_owned)
+            };
 
-            if self.has_gateway_attempt(&attempt_key) {
+            if gateway_owned {
                 let Some((started_transport, attempt_id)) = started else {
                     // The owner was fixed at a T3 start; a consumed or failed
                     // callback never falls back to the agent's own sign-in.
@@ -4557,6 +4904,7 @@ mod native {
                     server,
                     &current_transport,
                     callback_url,
+                    Some(attempt_id),
                 ) {
                     Ok(claimed) => claimed,
                     Err(err) => return sign_in_fail(server, err.detail),
@@ -4603,35 +4951,76 @@ mod native {
                 };
             }
 
-            let agent_owned = self.has_agent_attempt(&attempt_key);
-            match crate::provider_mcp_sign_in::complete(
-                state,
-                thread_id,
-                provider_thread_id,
-                server,
-                callback_url,
-            )
-            .await
-            {
-                Ok(()) => {
-                    if agent_owned {
-                        self.clear_agent_attempt(&attempt_key);
+            if let Some(agent) = agent_owned {
+                let session_state = {
+                    let store = state.store.read().await;
+                    native_session_state(&store, thread_id, provider_thread_id)
+                };
+                match session_state {
+                    NativeSessionState::Ended => {
+                        self.clear_agent_attempt_id(&attempt_key, agent.attempt_id);
+                        return sign_in_fail(server, SESSION_ENDED_DETAIL);
                     }
-                    Reply::Success(json!({
-                        "signedInAt": crate::auth_service::iso(now_ms()),
-                    }))
-                }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
-                    if agent_owned {
-                        self.clear_agent_attempt(&attempt_key);
+                    NativeSessionState::Unsupported => {
+                        return sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL);
                     }
-                    sign_in_fail(server, SESSION_ENDED_DETAIL)
+                    NativeSessionState::Live(current) => {
+                        if current != agent.session {
+                            self.clear_agent_attempt_id(&attempt_key, agent.attempt_id);
+                            return sign_in_fail(server, SESSION_ENDED_DETAIL);
+                        }
+                    }
                 }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                if !agent.flow.matches(callback_url) {
+                    return sign_in_fail(
+                        server,
+                        "That address isn't from this sign-in. Paste the address your browser went to after you approved.",
+                    );
+                }
+                return match crate::provider_mcp_sign_in::complete(
+                    state,
+                    thread_id,
+                    provider_thread_id,
+                    server,
+                    callback_url,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if !self.clear_agent_attempt_id(&attempt_key, agent.attempt_id) {
+                            sign_in_fail(server, format!("Start the sign-in to {server} again."))
+                        } else {
+                            Reply::Success(json!({
+                                "signedInAt": crate::auth_service::iso(now_ms()),
+                            }))
+                        }
+                    }
+                    Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
+                        self.clear_agent_attempt_id(&attempt_key, agent.attempt_id);
+                        sign_in_fail(server, SESSION_ENDED_DETAIL)
+                    }
+                    Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                        sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
+                    }
+                    Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
+                        sign_in_fail(server, detail)
+                    }
+                };
+            }
+
+            // No live ownership: never infer a native completion from a missing,
+            // expired, replaced or consumed gateway owner.
+            let session_state = {
+                let store = state.store.read().await;
+                native_session_state(&store, thread_id, provider_thread_id)
+            };
+            match session_state {
+                NativeSessionState::Ended => sign_in_fail(server, SESSION_ENDED_DETAIL),
+                NativeSessionState::Unsupported => {
                     sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
                 }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
-                    sign_in_fail(server, detail)
+                NativeSessionState::Live(_) => {
+                    sign_in_fail(server, format!("Start the sign-in to {server} again."))
                 }
             }
         }
@@ -5359,6 +5748,165 @@ mod native {
     #[cfg(test)]
     mod internal_tests {
         use super::*;
+
+        #[test]
+        fn at_capacity_lookups_do_not_evict_and_bounded_inserts_clear_paired_owners() {
+            let now = 1_000_000;
+            let mut state = OAuthSignInState {
+                pending: HashMap::new(),
+                gateway_owners: HashMap::new(),
+                agent_owners: HashMap::new(),
+                sign_outs: HashMap::new(),
+                next_attempt_id: 0,
+            };
+            let key =
+                |kind: &str, index: usize| format!("thread\u{0}t\u{0}{kind}-{index}\u{0}linear");
+            let pending = |attempt_id: u64, started_at: i64, index: usize| PendingSignIn {
+                attempt_id,
+                grant_key: format!("grant-{index}"),
+                server: "linear".into(),
+                transport: json!({}),
+                claimed: false,
+                started_at,
+                configured_client: false,
+                state: format!("state-{index}"),
+                verifier: format!("verifier-{index}"),
+                redirect_uri: "http://127.0.0.1:4321/callback".into(),
+                client_id: "client".into(),
+                issued_client_secret: None,
+                discovery: Discovery {
+                    issuer: "https://issuer.example".into(),
+                    authorization_endpoint: "https://issuer.example/authorize".into(),
+                    token_endpoint: "https://issuer.example/token".into(),
+                    registration_endpoint: None,
+                    scopes: Vec::new(),
+                    basic_auth_only: false,
+                },
+                url: "https://mcp.example/mcp".into(),
+            };
+
+            for index in 0..MAX_PENDING_ENTRIES {
+                let started_at = now - (MAX_PENDING_ENTRIES - index) as i64;
+                let paired = key("paired", index);
+                let pending_id = state.next_attempt_id();
+                state.insert_pending(paired.clone(), pending(pending_id, started_at, index));
+                state.insert_gateway_owner(
+                    paired,
+                    GatewayOwner {
+                        attempt_id: pending_id,
+                        server: "linear".into(),
+                        grant_key: format!("grant-{index}"),
+                        started_at,
+                    },
+                );
+                let agent_id = state.next_attempt_id();
+                state.insert_agent_owner(
+                    key("agent", index),
+                    AgentSignIn {
+                        attempt_id: agent_id,
+                        server: "linear".into(),
+                        started_at,
+                        session: LiveSessionRef {
+                            driver: "codex".into(),
+                            instance_id: "codex".into(),
+                            provider_session_id: format!("session-{index}"),
+                            native_thread_id: format!("native-{index}"),
+                        },
+                        flow: NativeCallbackFlow::default(),
+                    },
+                );
+            }
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES);
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+            assert_eq!(state.agent_owners.len(), MAX_PENDING_ENTRIES);
+
+            // A lookup/completion at capacity only expires stale rows; it must
+            // not evict a valid attempt to make room.
+            state.expire_attempts(now);
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES);
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+            assert_eq!(state.agent_owners.len(), MAX_PENDING_ENTRIES);
+
+            // Replacing an existing key at capacity does not evict anything.
+            let existing = key("paired", 0);
+            let existing_id = state.pending[&existing].attempt_id;
+            let existing_started = state.pending[&existing].started_at;
+            state.insert_pending(existing.clone(), pending(existing_id, existing_started, 0));
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES);
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+            assert!(state.gateway_owners.contains_key(&existing));
+
+            // Inserting a new pending attempt evicts the oldest pending attempt
+            // together with its matching gateway owner.
+            let oldest_paired = key("paired", 0);
+            let older = key("paired", 1);
+            let new_paired = key("paired", MAX_PENDING_ENTRIES);
+            let new_id = state.next_attempt_id();
+            state.insert_pending(
+                new_paired.clone(),
+                pending(new_id, now + 1, MAX_PENDING_ENTRIES),
+            );
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES);
+            assert!(!state.pending.contains_key(&oldest_paired));
+            assert!(!state.gateway_owners.contains_key(&oldest_paired));
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES - 1);
+            assert!(state.gateway_owners.contains_key(&older));
+            assert_eq!(state.agent_owners.len(), MAX_PENDING_ENTRIES);
+
+            state.insert_gateway_owner(
+                new_paired.clone(),
+                GatewayOwner {
+                    attempt_id: new_id,
+                    server: "linear".into(),
+                    grant_key: format!("grant-{MAX_PENDING_ENTRIES}"),
+                    started_at: now + 1,
+                },
+            );
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+            assert!(state.gateway_owners.contains_key(&new_paired));
+
+            // Evicting a gateway owner at capacity also clears its paired
+            // pending attempt.
+            let extra_id = state.next_attempt_id();
+            state.insert_gateway_owner(
+                key("paired", MAX_PENDING_ENTRIES + 1),
+                GatewayOwner {
+                    attempt_id: extra_id,
+                    server: "linear".into(),
+                    grant_key: "grant-extra".into(),
+                    started_at: now + 2,
+                },
+            );
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+            assert!(!state.gateway_owners.contains_key(&older));
+            assert!(!state.pending.contains_key(&older));
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES - 1);
+            assert_eq!(state.agent_owners.len(), MAX_PENDING_ENTRIES);
+
+            // Agent ownership inserts are bounded the same way.
+            let oldest_agent = key("agent", 0);
+            let new_agent_id = state.next_attempt_id();
+            state.insert_agent_owner(
+                key("agent", MAX_PENDING_ENTRIES),
+                AgentSignIn {
+                    attempt_id: new_agent_id,
+                    server: "linear".into(),
+                    started_at: now + 3,
+                    session: LiveSessionRef {
+                        driver: "codex".into(),
+                        instance_id: "codex".into(),
+                        provider_session_id: "session-new".into(),
+                        native_thread_id: "native-new".into(),
+                    },
+                    flow: NativeCallbackFlow::default(),
+                },
+            );
+            assert_eq!(state.agent_owners.len(), MAX_PENDING_ENTRIES);
+            assert!(!state.agent_owners.contains_key(&oldest_agent));
+            assert_eq!(state.pending.len(), MAX_PENDING_ENTRIES - 1);
+            assert_eq!(state.gateway_owners.len(), MAX_PENDING_ENTRIES);
+        }
+
         #[tokio::test]
         async fn oauth_start_and_sign_out_atomic_generation_and_cache_bounds() {
             use axum::{routing::get, Json, Router};
@@ -8234,7 +8782,8 @@ mod native_tests {
             "Start the sign-in to linear again."
         );
 
-        // Turning Labs back on without re-running start must NOT revive the cleared owner.
+        // Turning Labs back on without re-running start must NOT revive the
+        // cleared owner or fall through to the agent's own sign-in.
         write_settings(true);
         let Reply::Failure(no_owner) = dispatch_rpc(
             &state,
@@ -8252,7 +8801,7 @@ mod native_tests {
         };
         assert_eq!(
             no_owner["error"]["detail"],
-            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+            "Start the sign-in to linear again."
         );
 
         // Re-start for (t-signin, pt_id, linear).
@@ -8679,6 +9228,36 @@ mod native_tests {
             "Start the sign-in to linear again."
         );
 
+        // Once the failed attempt's owner expires, its callback still cannot
+        // infer the agent's own sign-in.
+        state
+            .mcp_gateway
+            .expire_provider_attempt_for_test("t-signin", &pt_id, "linear");
+        let Reply::Failure(expired) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expired callback must fail");
+        };
+        assert_eq!(
+            expired["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        assert!(!state.mcp_gateway.holds_token("linear", &transport));
+        assert_eq!(
+            slow.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
         // A new start replaces the failed attempt's owner.
         slow.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         let callback = start(&state, &pt_id).await;
@@ -8705,8 +9284,236 @@ mod native_tests {
         let Reply::Success(_) = fresh.await.unwrap() else {
             panic!("fresh start must complete");
         };
-        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
         assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_completion_without_start_does_not_reach_the_agent() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        // No start for this surface: completion must not infer the agent's
+        // own sign-in from a missing gateway owner.
+        let Reply::Failure(missing_start) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/cb?code=1&state=2"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("completion without a start must fail");
+        };
+        assert_eq!(
+            missing_start["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+        assert!(!state.mcp_gateway.holds_token(
+            "linear",
+            &json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] })
+        ));
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_completion_rejects_replaced_and_native_switched_callbacks() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        // A busy run keeps the live session open across the first completion.
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, true).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+
+        // A newer gateway start replaces the pending callback; the old one is
+        // rejected without disturbing the newer attempt.
+        let Reply::Success(start_a) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected first start Success");
+        };
+        let (state_a, redirect_a) =
+            callback_from_auth_url(start_a["authorizationUrl"].as_str().unwrap());
+        let callback_a = format!("{redirect_a}?code=a&state={state_a}");
+        let Reply::Success(start_b) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected second start Success");
+        };
+        let (state_b, redirect_b) =
+            callback_from_auth_url(start_b["authorizationUrl"].as_str().unwrap());
+        let callback_b = format!("{redirect_b}?code=b&state={state_b}");
+        let Reply::Failure(replaced) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback_a
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("old callback must not complete the newer attempt");
+        };
+        assert_eq!(
+            replaced["error"]["detail"],
+            "That address isn't from this sign-in. Paste the address your browser went to after you approved."
+        );
+        let Reply::Success(finished) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback_b
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("replacement callback must still complete");
+        };
+        assert!(finished["signedInAt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        // A native start replaces the gateway ownership: the old gateway
+        // callback cannot reach the native completion or clear its owner.
+        let Reply::Success(start_c) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected third start Success");
+        };
+        let (state_c, redirect_c) =
+            callback_from_auth_url(start_c["authorizationUrl"].as_str().unwrap());
+        let callback_c = format!("{redirect_c}?code=c&state={state_c}");
+        assert!(
+            state
+                .mcp_gateway
+                .begin_native_attempt_for_test(
+                    &state,
+                    "t-signin",
+                    &pt_id,
+                    "linear",
+                    Some("https://auth.example/authorize?state=native-state"),
+                )
+                .await,
+            "fixture has a live native session"
+        );
+        let Reply::Failure(stale_native) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback_c
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("old gateway callback must not reach the native attempt");
+        };
+        assert_eq!(
+            stale_native["error"]["detail"],
+            "That address isn't from this sign-in. Paste the address your browser went to after you approved."
+        );
+        let Reply::Failure(native_current) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/cb?code=n&state=native-state"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("native attempt still needs its own callback to reach the agent");
+        };
+        assert_eq!(
+            native_current["error"]["detail"], UNSUPPORTED_AGENT_SIGN_IN_DETAIL,
+            "the current native owner must not have been cleared by the stale callback"
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn native_completion_requires_the_started_live_session() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            state
+                .mcp_gateway
+                .begin_native_attempt_for_test(
+                    &state,
+                    "t-signin",
+                    &pt_id,
+                    "linear",
+                    Some("https://auth.example/authorize?state=native-state"),
+                )
+                .await
+        );
+        assert!(state.mcp_gateway.override_agent_session_for_test(
+            "t-signin",
+            &pt_id,
+            "linear",
+            "an-earlier-session"
+        ));
+        let Reply::Failure(replaced_session) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/cb?code=n&state=native-state"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("completion against a different live session must fail");
+        };
+        assert_eq!(replaced_session["error"]["detail"], SESSION_ENDED_DETAIL);
 
         server_task.abort();
     }
