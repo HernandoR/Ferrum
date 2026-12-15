@@ -6759,10 +6759,9 @@ mod native_tests {
                 .resume_for(crate::workspace::provider::CODEX),
             Some("native-signin-1".to_owned())
         );
-        assert_eq!(
-            thread.projection()["providerSessions"][0]["status"],
-            "stopped"
-        );
+        let projection = thread.projection();
+        assert_eq!(projection["providerSessions"], json!([]));
+        assert_eq!(projection["providerThreads"][0]["id"], pt_id);
 
         std::env::remove_var(env_var);
         server_task.abort();
@@ -6987,7 +6986,8 @@ mod native_tests {
             })
         );
 
-        // Disabled via thread toolOverrides -> gateway_target is None -> live session falls back to agent message.
+        // A thread override both disables the gateway target and detaches the
+        // idle session, leaving neither an eligible gateway nor a live agent.
         crate::dispatch_orchestration_command(
             state.clone(),
             json!({
@@ -6999,7 +6999,7 @@ mod native_tests {
         )
         .await
         .unwrap();
-        let Reply::Failure(disabled_live) = dispatch_rpc(
+        let Reply::Failure(disabled) = dispatch_rpc(
             &state,
             "provider.mcpSignIn.start",
             &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
@@ -7008,10 +7008,8 @@ mod native_tests {
         .unwrap() else {
             panic!("expected failure");
         };
-        assert_eq!(
-            disabled_live["error"]["detail"],
-            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
-        );
+        assert_eq!(disabled["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(disabled["error"]["detail"], SESSION_ENDED_DETAIL);
 
         server_task.abort();
         no_oauth_task.abort();
