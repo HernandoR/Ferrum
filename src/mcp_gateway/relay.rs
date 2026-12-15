@@ -12,7 +12,7 @@
 
 use crate::mcp_gateway::{
     apply_thread_tool_overrides, expand_server_environment_references, mcp_server_variable_record,
-    merge_project_disabled_skills, merge_project_mcp_servers, parse_credential_destination,
+    merge_project_mcp_servers, parse_credential_destination,
 };
 use crate::mcp_oauth::ThreadScope;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,6 @@ pub(crate) struct RouteServer {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PreparedRoute {
     pub servers: Vec<RouteServer>,
-    pub disabled_skills: Vec<String>,
     /// Changes with the effective servers, routes and secrets; hashed so it
     /// never carries a secret.
     pub fingerprint: String,
@@ -147,26 +146,11 @@ impl Registry {
             env_servers,
             project_entry.and_then(|entry| entry.get("mcpServers")),
         );
-        let env_disabled: Vec<String> = tools["disabledSkills"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|name| name.as_str().map(str::to_owned))
-            .collect();
-        let project_disabled = merge_project_disabled_skills(
-            &env_disabled,
-            project_entry.and_then(|entry| entry.get("disabledSkills")),
-        );
-        let (effective_servers, effective_disabled) = apply_thread_tool_overrides(
+        let (effective_servers, _) = apply_thread_tool_overrides(
             &project_servers,
-            &project_disabled,
+            &[],
             input.tool_overrides.filter(|value| value.is_object()),
         );
-        let disabled_skills: Vec<String> = effective_disabled
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
 
         let mut servers = Vec::new();
         let mut candidates = BTreeMap::new();
@@ -222,12 +206,11 @@ impl Registry {
             }
         }
 
-        let fingerprint = route_fingerprint(&servers, &candidates, &disabled_skills);
+        let fingerprint = route_fingerprint(&servers, &candidates);
         if !input.enabled {
             self.remove_where(|thread, _| thread == input.thread_id);
             return PreparedRoute {
                 servers,
-                disabled_skills,
                 fingerprint,
             };
         }
@@ -267,7 +250,6 @@ impl Registry {
 
         PreparedRoute {
             servers,
-            disabled_skills,
             fingerprint,
         }
     }
@@ -486,12 +468,8 @@ impl UpstreamRoute {
     }
 }
 
-fn route_fingerprint(
-    servers: &[RouteServer],
-    candidates: &BTreeMap<String, Value>,
-    disabled_skills: &[String],
-) -> String {
-    if servers.is_empty() && candidates.is_empty() && disabled_skills.is_empty() {
+fn route_fingerprint(servers: &[RouteServer], candidates: &BTreeMap<String, Value>) -> String {
+    if servers.is_empty() && candidates.is_empty() {
         return String::new();
     }
     // The provider's T3 bearer is rewritten out of the fingerprint material;
@@ -520,7 +498,6 @@ fn route_fingerprint(
     let material = json!({
         "servers": redacted,
         "candidates": candidates,
-        "disabledSkills": disabled_skills,
     });
     hex::encode(Sha256::digest(material.to_string().as_bytes()))
 }
@@ -1965,7 +1942,6 @@ mod tests {
             prepared.servers[0].transport,
             json!({"type":"stdio","command":"echo","args":[],"env":[]})
         );
-        assert_eq!(prepared.disabled_skills, vec!["build", "lint"]);
         assert!(!prepared.fingerprint.is_empty());
         let json_text = serde_json::to_string(&prepared).unwrap();
         assert!(!json_text.contains("upstream-secret"));
@@ -1985,6 +1961,32 @@ mod tests {
         assert!(fresh.active());
         registry.policy_changed();
         assert!(!fresh.active());
+
+        // A skill-only change leaves the MCP route, fingerprint and binding
+        // untouched, so the provider session does not restart for it.
+        let stable = registry.upstream(&scope, "signed-in").unwrap();
+        assert!(stable.active());
+        let mut skill_only = tools.clone();
+        skill_only["disabledSkills"] = json!(["build", "deploy"]);
+        skill_only["projectSettingsOverrides"]["proj"]["disabledSkills"] =
+            json!({ "lint": false, "deploy": true });
+        let skill_changed = registry.prepare(
+            RouteInput {
+                enabled: true,
+                thread_id: "t1",
+                provider_instance_id: "codex",
+                credential_id: "cred-1",
+                endpoint: "http://127.0.0.1:9/mcp",
+                authorization_header: "Bearer t3-token",
+                tools: &skill_only,
+                project_id: Some("proj"),
+                tool_overrides: Some(&json!({"skills": {"lint": true}})),
+            },
+            &holds,
+        );
+        assert_eq!(prepared.fingerprint, skill_changed.fingerprint);
+        assert_eq!(prepared.servers, skill_changed.servers);
+        assert!(stable.active());
 
         let mut changed = tools.clone();
         changed["mcpServers"]["unsigned"]["transport"]["headers"] = json!([
@@ -2007,6 +2009,7 @@ mod tests {
         assert_ne!(prepared.fingerprint, next.fingerprint);
         assert!(next.fingerprint.len() >= 32);
         assert!(!next.fingerprint.contains("rotated"));
+        assert!(!stable.active());
 
         // Disabling the gateway removes the binding and leaves servers unrewritten.
         let off = registry.prepare(
