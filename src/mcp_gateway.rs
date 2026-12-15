@@ -2097,8 +2097,23 @@ mod native {
         url: String,
     }
 
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct ThreadSignInKey {
+        thread_id: String,
+        provider_thread_id: String,
+        server: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ThreadSignIn {
+        owner: ThreadSignInKey,
+        transport: Value,
+    }
+
     #[derive(Clone, Debug)]
     struct PendingSignIn {
+        // The settings RPC and thread RPC share stored grants, not callbacks.
+        thread: Option<ThreadSignIn>,
         started_at: i64,
         configured_client: bool,
         state: String,
@@ -2115,7 +2130,6 @@ mod native {
         pub server: String,
         pub detail: String,
         pub rejected: bool,
-        pub untrusted: bool,
     }
 
     impl OAuthError {
@@ -2124,7 +2138,6 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: false,
-                untrusted: false,
             }
         }
         fn rejected(server: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -2132,15 +2145,6 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: true,
-                untrusted: false,
-            }
-        }
-        fn untrusted(server: impl Into<String>, detail: impl Into<String>) -> Self {
-            Self {
-                server: server.into(),
-                detail: detail.into(),
-                rejected: false,
-                untrusted: true,
             }
         }
         pub(crate) fn to_rpc_error(&self) -> Value {
@@ -2346,21 +2350,11 @@ mod native {
     type AgentConfigSource<'a> = (&'a str, &'a str, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
     type OwnedAgentConfigSource = (String, String, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
 
-    #[derive(Clone, Debug)]
-    enum SignInOwner {
-        T3 {
-            transport: Value,
-        },
-        #[allow(dead_code)]
-        Agent,
-    }
-
     pub(crate) struct McpGatewayInner {
         secrets_dir: PathBuf,
         documents: Arc<dyn DocumentStore>,
         http: reqwest::Client,
         sign_in: Mutex<OAuthSignInState>,
-        thread_sign_in_owners: Mutex<HashMap<(String, String, String), SignInOwner>>,
         discovered: Mutex<HashMap<String, DiscoveryEntry>>,
         unsaved: Mutex<HashMap<String, StoredToken>>,
         refresh_locks: KeyedLockMap,
@@ -2396,7 +2390,6 @@ mod native {
                         pending: HashMap::new(),
                         sign_outs: HashMap::new(),
                     }),
-                    thread_sign_in_owners: Mutex::new(HashMap::new()),
                     discovered: Mutex::new(HashMap::new()),
                     unsaved: Mutex::new(HashMap::new()),
                     refresh_locks: Mutex::new(HashMap::new()),
@@ -2823,10 +2816,11 @@ mod native {
             Ok((client_id.to_owned(), issued_secret))
         }
 
-        pub(crate) async fn oauth_start(
+        async fn oauth_start(
             &self,
             server_name: &str,
             transport: &Value,
+            owner: Option<ThreadSignInKey>,
         ) -> Result<String, OAuthError> {
             let Some(url) = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
@@ -2853,7 +2847,7 @@ mod native {
                 ));
             };
             if !token_endpoint_trusted(transport, &discovery.issuer, &discovery.token_endpoint) {
-                return Err(OAuthError::untrusted(
+                return Err(OAuthError::new(
                     server_name,
                     format!(
                         "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -2867,7 +2861,7 @@ mod native {
                 .and_then(Value::as_str);
             let (client_id, issued_client_secret) = if let Some(cid) = registered {
                 if !configured_issuer_allowed(transport, &discovery.issuer) {
-                    return Err(OAuthError::untrusted(
+                    return Err(OAuthError::new(
                         server_name,
                         format!(
                             "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -2940,9 +2934,18 @@ mod native {
                     ));
                 }
                 prune_pending(&mut sign_in.pending, started_at);
+                if let Some(owner) = &owner {
+                    sign_in.pending.retain(|_, attempt| {
+                        attempt.thread.as_ref().is_none_or(|t| &t.owner != owner)
+                    });
+                }
                 sign_in.pending.insert(
                     key,
                     PendingSignIn {
+                        thread: owner.map(|owner| ThreadSignIn {
+                            owner,
+                            transport: transport.clone(),
+                        }),
                         started_at,
                         configured_client: registered.is_some(),
                         state,
@@ -2958,11 +2961,12 @@ mod native {
             Ok(auth_url.to_string())
         }
 
-        pub(crate) async fn oauth_complete(
+        async fn oauth_complete(
             &self,
             server_name: &str,
             transport: &Value,
             callback_url: &str,
+            expected_state: Option<&str>,
         ) -> Result<(), OAuthError> {
             let url = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
@@ -2972,7 +2976,14 @@ mod native {
             let attempt = {
                 let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
                 let now = now_ms();
-                let valid = sign_in.pending.get(&key).is_some_and(|a| {
+                let matching = sign_in
+                    .pending
+                    .get(&key)
+                    .filter(|attempt| match expected_state {
+                        Some(state) => attempt.thread.is_some() && attempt.state == state,
+                        None => attempt.thread.is_none(),
+                    });
+                let valid = matching.filter(|a| {
                     now - a.started_at <= PENDING_TTL_MS
                         && a.url == url
                         && grant_matches(
@@ -2983,12 +2994,11 @@ mod native {
                             &a.discovery.token_endpoint,
                         )
                 });
-                if valid {
-                    sign_in.pending.get(&key).cloned()
-                } else {
+                let attempt = valid.cloned();
+                if attempt.is_none() && matching.is_some() {
                     sign_in.pending.remove(&key);
-                    None
                 }
+                attempt
             };
             let Some(attempt) = attempt else {
                 return Err(OAuthError::new(
@@ -3071,15 +3081,10 @@ mod native {
                 url: attempt.url.clone(),
             };
             let _guard = self.acquire_lock(&key).await;
-            let still_current = self
-                .sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .get(&key)
-                .is_some_and(|cur| {
-                    cur.state == attempt.state && cur.started_at == attempt.started_at
-                });
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            let still_current = sign_in.pending.get(&key).is_some_and(|cur| {
+                cur.state == attempt.state && cur.started_at == attempt.started_at
+            });
             if !still_current {
                 return Err(OAuthError::new(
                     server_name,
@@ -3097,12 +3102,7 @@ mod native {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
-            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            if sign_in.pending.get(&key).is_some_and(|cur| {
-                cur.state == attempt.state && cur.started_at == attempt.started_at
-            }) {
-                sign_in.pending.remove(&key);
-            }
+            sign_in.pending.remove(&key);
             Ok(())
         }
 
@@ -3791,7 +3791,7 @@ mod native {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
-            match self.oauth_start(server, &transport).await {
+            match self.oauth_start(server, &transport, None).await {
                 Ok(authorization_url) => {
                     Reply::Success(json!({ "authorizationUrl": authorization_url }))
                 }
@@ -3812,7 +3812,10 @@ mod native {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
-            match self.oauth_complete(server, &transport, callback_url).await {
+            match self
+                .oauth_complete(server, &transport, callback_url, None)
+                .await
+            {
                 Ok(()) => Reply::Success(json!({
                     "signedInAt": crate::auth_service::iso(now_ms()),
                 })),
@@ -3915,47 +3918,36 @@ mod native {
             );
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
-            let owner_key = (
-                thread_id.to_owned(),
-                provider_thread_id.to_owned(),
-                server.to_owned(),
-            );
-            self.thread_sign_in_owners
+            let owner = ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            };
+            self.sign_in
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&owner_key);
+                .pending
+                .retain(|_, attempt| attempt.thread.as_ref().is_none_or(|t| t.owner != owner));
 
-            let gateway_failure = if let Some(transport) = self
+            if let Some(transport) = self
                 .gateway_target(state, thread_id, provider_thread_id, server, None)
                 .await
             {
-                match self.oauth_start(server, &transport).await {
-                    Ok(authorization_url) => {
-                        self.thread_sign_in_owners
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(owner_key, SignInOwner::T3 { transport });
-                        return Reply::Success(json!({
-                            "authorizationUrl": authorization_url,
-                            "signedInAt": Value::Null,
-                        }));
-                    }
-                    Err(err) if err.untrusted => {
-                        return sign_in_fail(server, err.detail);
-                    }
-                    Err(err) => Some(err.detail),
-                }
-            } else {
-                None
-            };
+                // Ferrum has no agent-owned fallback. Preserve the gateway
+                // error even when the agent session is live.
+                return match self.oauth_start(server, &transport, Some(owner)).await {
+                    Ok(authorization_url) => Reply::Success(json!({
+                        "authorizationUrl": authorization_url,
+                        "signedInAt": Value::Null,
+                    })),
+                    Err(err) => sign_in_fail(server, err.detail),
+                };
+            }
 
             if resolve_live_session(state, thread_id, provider_thread_id).await {
                 sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
             } else {
-                sign_in_fail(
-                    server,
-                    gateway_failure.unwrap_or_else(|| SESSION_ENDED_DETAIL.to_owned()),
-                )
+                sign_in_fail(server, SESSION_ENDED_DETAIL)
             }
         }
 
@@ -3973,23 +3965,28 @@ mod native {
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
             let callback_url =
                 crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
-            let owner_key = (
-                thread_id.to_owned(),
-                provider_thread_id.to_owned(),
-                server.to_owned(),
-            );
-
-            let owner = self
-                .thread_sign_in_owners
+            let attempt = self
+                .sign_in
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&owner_key)
-                .cloned();
+                .pending
+                .values()
+                .find_map(|attempt| {
+                    let thread = attempt.thread.as_ref()?;
+                    (thread.owner.thread_id == thread_id
+                        && thread.owner.provider_thread_id == provider_thread_id
+                        && thread.owner.server == server)
+                        .then(|| (attempt.state.clone(), thread.transport.clone()))
+                });
 
-            if let Some(SignInOwner::T3 {
-                transport: started_transport,
-            }) = owner
-            {
+            if let Some((attempt_state, started_transport)) = attempt {
+                let forget = || {
+                    self.sign_in
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending
+                        .retain(|_, attempt| attempt.state != attempt_state);
+                };
                 let Some(current_transport) = self
                     .gateway_target(
                         state,
@@ -4000,22 +3997,20 @@ mod native {
                     )
                     .await
                 else {
-                    self.thread_sign_in_owners
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&owner_key);
+                    forget();
                     return sign_in_fail(server, format!("Start the sign-in to {server} again."));
                 };
 
                 return match self
-                    .oauth_complete(server, &current_transport, callback_url)
+                    .oauth_complete(
+                        server,
+                        &current_transport,
+                        callback_url,
+                        Some(&attempt_state),
+                    )
                     .await
                 {
                     Ok(()) => {
-                        self.thread_sign_in_owners
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&owner_key);
                         self.server_changed(server);
                         reopen_through_gateway(state, thread_id, provider_thread_id).await;
                         Reply::Success(json!({
@@ -4024,10 +4019,7 @@ mod native {
                     }
                     Err(err) => {
                         if err.rejected {
-                            self.thread_sign_in_owners
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&owner_key);
+                            forget();
                         }
                         sign_in_fail(server, err.detail)
                     }
@@ -4551,7 +4543,7 @@ mod native {
             let svc_start = svc.clone();
             let t_start = transport.clone();
             let start_handle =
-                tokio::spawn(async move { svc_start.oauth_start("race", &t_start).await });
+                tokio::spawn(async move { svc_start.oauth_start("race", &t_start, None).await });
             entered.notified().await;
             svc.oauth_sign_out("race", &transport).await.unwrap();
             proceed.notify_one();
@@ -6898,6 +6890,8 @@ mod native_tests {
     async fn provider_mcp_sign_in_live_session_and_untrusted_refusal() {
         let (base, server_task) =
             spawn_provider_oauth_mock(MockProviderOAuthMode::UntrustedTokenEndpoint).await;
+        let (no_oauth_base, no_oauth_task) =
+            spawn_provider_oauth_mock(MockProviderOAuthMode::NoOAuth).await;
         let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
 
         // Live session with Labs off -> agent cannot sign in from T3 Code.
@@ -6939,6 +6933,10 @@ mod native_tests {
                     "linear": {
                         "enabled": true,
                         "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                    },
+                    "no-oauth": {
+                        "enabled": true,
+                        "transport": { "type": "http", "url": format!("{no_oauth_base}/mcp"), "headers": [] }
                     }
                 }
             }))
@@ -6959,6 +6957,24 @@ mod native_tests {
         assert_eq!(
             untrusted["error"]["detail"],
             "linear sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
+        );
+
+        let Reply::Failure(no_oauth) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "no-oauth" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected gateway failure");
+        };
+        assert_eq!(
+            no_oauth["error"],
+            json!({
+                "_tag": "ProviderMcpSignInError",
+                "server": "no-oauth",
+                "detail": "no-oauth doesn't offer an OAuth sign-in."
+            })
         );
 
         // Disabled via thread toolOverrides -> gateway_target is None -> live session falls back to agent message.
@@ -6988,6 +7004,7 @@ mod native_tests {
         );
 
         server_task.abort();
+        no_oauth_task.abort();
     }
 
     #[cfg(feature = "native")]
@@ -7124,6 +7141,22 @@ mod native_tests {
             panic!("expected wrong-owner failure");
         };
         assert_eq!(wrong_owner["error"]["detail"], SESSION_ENDED_DETAIL);
+
+        // Settings can use the eventual grant but must not take over a callback
+        // opened by the thread, whose completion also reconnects the session.
+        let Reply::Failure(wrong_surface) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.complete",
+            &json!({ "server": "linear", "callbackUrl": cb2 }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected callback to stay with the thread");
+        };
+        assert_eq!(
+            wrong_surface["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
 
         // Completing on the real owner succeeds and stores the token, while keeping the busy live session intact.
         let Reply::Success(done) = dispatch_rpc(
