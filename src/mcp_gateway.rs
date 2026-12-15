@@ -2,6 +2,10 @@
 //! OAuth client sign-in for upstream HTTP MCP servers, server icon lookup,
 //! and thread tool-override / MCP server secret helpers (T3 Code v0.1.15).
 
+#[cfg(feature = "native")]
+#[path = "mcp_gateway/relay.rs"]
+pub(crate) mod relay;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -21,7 +25,7 @@ use futures_util::StreamExt;
 #[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "native")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(feature = "native")]
 use std::time::Duration;
 
@@ -2104,16 +2108,39 @@ mod native {
         server: String,
     }
 
-    #[derive(Clone, Debug)]
-    struct ThreadSignIn {
-        owner: ThreadSignInKey,
-        transport: Value,
+    /// Attempts are keyed by the surface that started them, not by the grant
+    /// they will write: a start in Settings or another thread must not replace
+    /// a valid pending callback for the same grant.
+    fn settings_attempt_key(server: &str) -> String {
+        format!("settings\u{0}{server}")
+    }
+
+    fn thread_attempt_key(owner: &ThreadSignInKey) -> String {
+        format!(
+            "thread\u{0}{}\u{0}{}\u{0}{}",
+            owner.thread_id, owner.provider_thread_id, owner.server
+        )
+    }
+
+    fn attempt_key(server: &str, owner: Option<&ThreadSignInKey>) -> String {
+        match owner {
+            Some(owner) => thread_attempt_key(owner),
+            None => settings_attempt_key(server),
+        }
     }
 
     #[derive(Clone, Debug)]
     struct PendingSignIn {
-        // The settings RPC and thread RPC share stored grants, not callbacks.
-        thread: Option<ThreadSignIn>,
+        attempt_id: u64,
+        /// The stored grant this attempt writes (`oauth_secret_key`).
+        grant_key: String,
+        server: String,
+        /// The expanded transport the attempt was started for. Completion
+        /// revalidates the current policy target against it.
+        transport: Value,
+        /// Set once a matching callback claims the attempt for exchange, so a
+        /// second completion can never redeem the same callback.
+        claimed: bool,
         started_at: i64,
         configured_client: bool,
         state: String,
@@ -2126,10 +2153,38 @@ mod native {
     }
 
     #[derive(Clone, Debug)]
+    struct AgentSignIn {
+        attempt_id: u64,
+        server: String,
+        started_at: i64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatewayOwner {
+        attempt_id: u64,
+        server: String,
+        grant_key: String,
+        started_at: i64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ClaimedSignIn {
+        attempt_key: String,
+        attempt: PendingSignIn,
+        code: String,
+        grant_key: String,
+        sign_out_generation: u64,
+        transport: Value,
+    }
+
+    #[derive(Clone, Debug)]
     pub(crate) struct OAuthError {
         pub server: String,
         pub detail: String,
         pub rejected: bool,
+        /// The sign-in server or its token endpoint is not trusted by this
+        /// server's configuration; no agent may sign it in either.
+        pub untrusted: bool,
     }
 
     impl OAuthError {
@@ -2138,6 +2193,7 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: false,
+                untrusted: false,
             }
         }
         fn rejected(server: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -2145,6 +2201,15 @@ mod native {
                 server: server.into(),
                 detail: detail.into(),
                 rejected: true,
+                untrusted: false,
+            }
+        }
+        fn untrusted(server: impl Into<String>, detail: impl Into<String>) -> Self {
+            Self {
+                server: server.into(),
+                detail: detail.into(),
+                rejected: false,
+                untrusted: true,
             }
         }
         pub(crate) fn to_rpc_error(&self) -> Value {
@@ -2303,7 +2368,73 @@ mod native {
 
     struct OAuthSignInState {
         pending: HashMap<String, PendingSignIn>,
+        gateway_owners: HashMap<String, GatewayOwner>,
+        agent_owners: HashMap<String, AgentSignIn>,
         sign_outs: HashMap<String, u64>,
+        next_attempt_id: u64,
+    }
+
+    impl OAuthSignInState {
+        fn next_attempt_id(&mut self) -> u64 {
+            self.next_attempt_id += 1;
+            self.next_attempt_id
+        }
+
+        /// Replaces any attempt of this surface with the new start.
+        fn begin_attempt(&mut self, attempt_key: &str) {
+            self.pending.remove(attempt_key);
+            self.gateway_owners.remove(attempt_key);
+            self.agent_owners.remove(attempt_key);
+        }
+
+        fn clear_attempt_id(&mut self, attempt_key: &str, attempt_id: u64) -> bool {
+            let pending = self
+                .pending
+                .get(attempt_key)
+                .is_some_and(|attempt| attempt.attempt_id == attempt_id);
+            if pending {
+                self.pending.remove(attempt_key);
+            }
+            let owned = self
+                .agent_owners
+                .get(attempt_key)
+                .is_some_and(|owner| owner.attempt_id == attempt_id);
+            if owned {
+                self.agent_owners.remove(attempt_key);
+            }
+            let gateway = self
+                .gateway_owners
+                .get(attempt_key)
+                .is_some_and(|owner| owner.attempt_id == attempt_id);
+            if gateway {
+                self.gateway_owners.remove(attempt_key);
+            }
+            pending || owned || gateway
+        }
+
+        fn remove_pending_attempt_id(&mut self, attempt_key: &str, attempt_id: u64) {
+            let pending = self
+                .pending
+                .get(attempt_key)
+                .is_some_and(|attempt| attempt.attempt_id == attempt_id);
+            if pending {
+                self.pending.remove(attempt_key);
+            }
+        }
+
+        fn clear_grant_attempts(&mut self, grant_key: &str) {
+            self.pending
+                .retain(|_, attempt| attempt.grant_key != grant_key);
+            self.gateway_owners
+                .retain(|_, owner| owner.grant_key != grant_key);
+        }
+
+        fn clear_server_attempts(&mut self, server: &str) {
+            self.pending.retain(|_, attempt| attempt.server != server);
+            self.gateway_owners
+                .retain(|_, owner| owner.server != server);
+            self.agent_owners.retain(|_, owner| owner.server != server);
+        }
     }
 
     type KeyedLockMap = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -2345,6 +2476,24 @@ mod native {
         }
     }
 
+    fn prune_gateway_owners(owners: &mut HashMap<String, GatewayOwner>, now: i64) {
+        owners.retain(|_, owner| now - owner.started_at <= PENDING_TTL_MS);
+    }
+
+    fn prune_agent_owners(owners: &mut HashMap<String, AgentSignIn>, now: i64) {
+        owners.retain(|_, owner| now - owner.started_at <= PENDING_TTL_MS);
+        while owners.len() >= MAX_PENDING_ENTRIES {
+            let Some(oldest) = owners
+                .iter()
+                .min_by_key(|(_, owner)| owner.started_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            owners.remove(&oldest);
+        }
+    }
+
     type EnvironmentServerEntry = (String, Value, bool, String);
     type EnvironmentServers = (bool, Vec<EnvironmentServerEntry>);
     type AgentConfigSource<'a> = (&'a str, &'a str, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
@@ -2362,6 +2511,35 @@ mod native {
         server_epochs: Mutex<HashMap<String, u64>>,
     }
 
+    type GatewayInstances = Mutex<Vec<(PathBuf, Weak<McpGatewayInner>)>>;
+
+    /// Live gateways by secrets directory, so a settings write that removes
+    /// or changes an MCP server can revoke the grant and any in-flight attempt
+    /// without changing `AppState`'s construction order.
+    static GATEWAY_INSTANCES: LazyLock<GatewayInstances> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    fn register_gateway(secrets_dir: &Path, inner: &Arc<McpGatewayInner>) {
+        let mut instances = GATEWAY_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        instances.retain(|(_, weak)| weak.strong_count() > 0);
+        instances.retain(|(dir, _)| dir != secrets_dir);
+        instances.push((secrets_dir.to_path_buf(), Arc::downgrade(inner)));
+    }
+
+    fn gateway_instances_for(secrets_dir: &Path) -> Vec<Arc<McpGatewayInner>> {
+        let mut instances = GATEWAY_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::new();
+        instances.retain(|(dir, weak)| {
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            if dir == secrets_dir {
+                live.push(inner);
+            }
+            true
+        });
+        live
+    }
+
     #[derive(Clone)]
     pub(crate) struct McpGatewayService {
         inner: Arc<McpGatewayInner>,
@@ -2374,6 +2552,54 @@ mod native {
         }
     }
 
+    impl McpGatewayInner {
+        fn grant_generation(&self, key: &str) -> u64 {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sign_outs
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// The stored or unsaved grant for `key`, without matching it to a
+        /// transport. Used only while choosing which grants to keep.
+        fn raw_token(&self, key: &str) -> Option<StoredToken> {
+            if let Some(held) = self
+                .unsaved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned()
+            {
+                return Some(held);
+            }
+            let path = self.secrets_dir.join(format!("{key}.bin"));
+            let bytes = self.documents.read_optional(&path).ok()??;
+            serde_json::from_slice::<StoredToken>(&bytes).ok()
+        }
+
+        /// Removes the grant and any attempt for `grant_key`, and bumps the
+        /// grant generation so an in-flight exchange or refresh cannot write it
+        /// back.
+        fn revoke_grant_key(&self, grant_key: &str) -> std::io::Result<()> {
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            *sign_in.sign_outs.entry(grant_key.to_owned()).or_insert(0) += 1;
+            sign_in.clear_grant_attempts(grant_key);
+            self.unsaved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(grant_key);
+            let path = self.secrets_dir.join(format!("{grant_key}.bin"));
+            match self.documents.remove(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
     impl McpGatewayService {
         pub(crate) fn new(secrets_dir: PathBuf, documents: Arc<dyn DocumentStore>) -> Self {
             let http = reqwest::Client::builder()
@@ -2381,22 +2607,25 @@ mod native {
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .expect("reqwest client");
-            Self {
-                inner: Arc::new(McpGatewayInner {
-                    secrets_dir,
-                    documents,
-                    http,
-                    sign_in: Mutex::new(OAuthSignInState {
-                        pending: HashMap::new(),
-                        sign_outs: HashMap::new(),
-                    }),
-                    discovered: Mutex::new(HashMap::new()),
-                    unsaved: Mutex::new(HashMap::new()),
-                    refresh_locks: Mutex::new(HashMap::new()),
-                    icon_cache: Mutex::new(HashMap::new()),
-                    server_epochs: Mutex::new(HashMap::new()),
+            let inner = Arc::new(McpGatewayInner {
+                secrets_dir,
+                documents,
+                http,
+                sign_in: Mutex::new(OAuthSignInState {
+                    pending: HashMap::new(),
+                    gateway_owners: HashMap::new(),
+                    agent_owners: HashMap::new(),
+                    sign_outs: HashMap::new(),
+                    next_attempt_id: 0,
                 }),
-            }
+                discovered: Mutex::new(HashMap::new()),
+                unsaved: Mutex::new(HashMap::new()),
+                refresh_locks: Mutex::new(HashMap::new()),
+                icon_cache: Mutex::new(HashMap::new()),
+                server_epochs: Mutex::new(HashMap::new()),
+            });
+            register_gateway(&inner.secrets_dir, &inner);
+            Self { inner }
         }
 
         async fn acquire_lock(&self, key: &str) -> KeyedLockGuard {
@@ -2465,6 +2694,62 @@ mod native {
             let mut epochs = self.server_epochs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = epochs.entry(name.to_owned()).or_insert(0);
             *entry += 1;
+        }
+
+        fn clear_attempt(&self, attempt_key: &str) {
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            sign_in.pending.remove(attempt_key);
+            sign_in.gateway_owners.remove(attempt_key);
+            sign_in.agent_owners.remove(attempt_key);
+        }
+
+        fn clear_attempt_id(&self, attempt_key: &str, attempt_id: u64) {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_attempt_id(attempt_key, attempt_id);
+        }
+
+        fn begin_agent_attempt(&self, attempt_key: &str, server: &str) {
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            sign_in.pending.remove(attempt_key);
+            sign_in.gateway_owners.remove(attempt_key);
+            sign_in.agent_owners.remove(attempt_key);
+            let attempt_id = sign_in.next_attempt_id();
+            let started_at = now_ms();
+            sign_in.agent_owners.insert(
+                attempt_key.to_owned(),
+                AgentSignIn {
+                    attempt_id,
+                    server: server.to_owned(),
+                    started_at,
+                },
+            );
+        }
+
+        fn has_agent_attempt(&self, attempt_key: &str) -> bool {
+            let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            sign_in
+                .agent_owners
+                .get(attempt_key)
+                .is_some_and(|owner| now_ms() - owner.started_at <= PENDING_TTL_MS)
+        }
+
+        fn clear_agent_attempt(&self, attempt_key: &str) {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .agent_owners
+                .remove(attempt_key);
+        }
+
+        fn has_gateway_attempt(&self, attempt_key: &str) -> bool {
+            let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            sign_in.pending.contains_key(attempt_key)
+                || sign_in
+                    .gateway_owners
+                    .get(attempt_key)
+                    .is_some_and(|owner| now_ms() - owner.started_at <= PENDING_TTL_MS)
         }
 
         #[cfg(test)]
@@ -2832,14 +3117,12 @@ mod native {
                 ));
             };
             let key = oauth_secret_key(server_name, url);
-            let sign_outs_at_start = self
-                .sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sign_outs
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
+            let start_attempt_key = attempt_key(server_name, owner.as_ref());
+            let sign_outs_at_start = {
+                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                sign_in.begin_attempt(&start_attempt_key);
+                sign_in.sign_outs.get(&key).copied().unwrap_or(0)
+            };
             let Some(discovery) = self.discover(url).await else {
                 return Err(OAuthError::new(
                     server_name,
@@ -2847,7 +3130,7 @@ mod native {
                 ));
             };
             if !token_endpoint_trusted(transport, &discovery.issuer, &discovery.token_endpoint) {
-                return Err(OAuthError::new(
+                return Err(OAuthError::untrusted(
                     server_name,
                     format!(
                         "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -2861,7 +3144,7 @@ mod native {
                 .and_then(Value::as_str);
             let (client_id, issued_client_secret) = if let Some(cid) = registered {
                 if !configured_issuer_allowed(transport, &discovery.issuer) {
-                    return Err(OAuthError::new(
+                    return Err(OAuthError::untrusted(
                         server_name,
                         format!(
                             "{server_name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
@@ -2934,18 +3217,19 @@ mod native {
                     ));
                 }
                 prune_pending(&mut sign_in.pending, started_at);
-                if let Some(owner) = &owner {
-                    sign_in.pending.retain(|_, attempt| {
-                        attempt.thread.as_ref().is_none_or(|t| &t.owner != owner)
-                    });
-                }
+                prune_gateway_owners(&mut sign_in.gateway_owners, started_at);
+                prune_agent_owners(&mut sign_in.agent_owners, started_at);
+                let attempt_id = sign_in.next_attempt_id();
+                let owner_key = start_attempt_key.clone();
+                let owner_grant_key = key.clone();
                 sign_in.pending.insert(
-                    key,
+                    start_attempt_key,
                     PendingSignIn {
-                        thread: owner.map(|owner| ThreadSignIn {
-                            owner,
-                            transport: transport.clone(),
-                        }),
+                        attempt_id,
+                        grant_key: key,
+                        server: server_name.to_owned(),
+                        transport: transport.clone(),
+                        claimed: false,
                         started_at,
                         configured_client: registered.is_some(),
                         state,
@@ -2957,55 +3241,65 @@ mod native {
                         url: url.to_owned(),
                     },
                 );
+                if owner.is_some() {
+                    sign_in.gateway_owners.insert(
+                        owner_key,
+                        GatewayOwner {
+                            attempt_id,
+                            server: server_name.to_owned(),
+                            grant_key: owner_grant_key,
+                            started_at,
+                        },
+                    );
+                }
             }
             Ok(auth_url.to_string())
         }
 
-        async fn oauth_complete(
+        /// Claims the single matching callback for exchange. A stale attempt is
+        /// removed; a mismatched paste keeps the attempt; a claimed attempt can
+        /// never be redeemed twice.
+        fn claim_attempt(
             &self,
+            attempt_key: &str,
             server_name: &str,
             transport: &Value,
             callback_url: &str,
-            expected_state: Option<&str>,
-        ) -> Result<(), OAuthError> {
+        ) -> Result<ClaimedSignIn, OAuthError> {
             let url = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
                 .flatten()
                 .unwrap_or_default();
-            let key = oauth_secret_key(server_name, url);
-            let attempt = {
-                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-                let now = now_ms();
-                let matching = sign_in
-                    .pending
-                    .get(&key)
-                    .filter(|attempt| match expected_state {
-                        Some(state) => attempt.thread.is_some() && attempt.state == state,
-                        None => attempt.thread.is_none(),
-                    });
-                let valid = matching.filter(|a| {
-                    now - a.started_at <= PENDING_TTL_MS
-                        && a.url == url
-                        && grant_matches(
-                            transport,
-                            Some(a.configured_client),
-                            &a.client_id,
-                            &a.discovery.issuer,
-                            &a.discovery.token_endpoint,
-                        )
-                });
-                let attempt = valid.cloned();
-                if attempt.is_none() && matching.is_some() {
-                    sign_in.pending.remove(&key);
-                }
-                attempt
-            };
-            let Some(attempt) = attempt else {
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            let Some(attempt) = sign_in.pending.get(attempt_key).cloned() else {
                 return Err(OAuthError::new(
                     server_name,
                     format!("Start the sign-in to {server_name} again."),
                 ));
             };
+            if attempt.claimed {
+                return Err(OAuthError::new(
+                    server_name,
+                    format!("Start the sign-in to {server_name} again."),
+                ));
+            }
+            let stale = now - attempt.started_at > PENDING_TTL_MS
+                || attempt.url != url
+                || !grant_matches(
+                    transport,
+                    Some(attempt.configured_client),
+                    &attempt.client_id,
+                    &attempt.discovery.issuer,
+                    &attempt.discovery.token_endpoint,
+                );
+            if stale {
+                sign_in.clear_attempt_id(attempt_key, attempt.attempt_id);
+                return Err(OAuthError::new(
+                    server_name,
+                    format!("Start the sign-in to {server_name} again."),
+                ));
+            }
             let Some(callback) = parse_pasted(callback_url) else {
                 return Err(OAuthError::new(
                     server_name,
@@ -3043,12 +3337,34 @@ mod native {
                 } else {
                     format!("{server_name} didn't finish the sign-in. Start again.")
                 };
+                sign_in.clear_attempt_id(attempt_key, attempt.attempt_id);
                 return Err(OAuthError::new(server_name, detail));
             };
+            let grant_key = attempt.grant_key.clone();
+            let generation = sign_in.sign_outs.get(&grant_key).copied().unwrap_or(0);
+            if let Some(current) = sign_in.pending.get_mut(attempt_key) {
+                current.claimed = true;
+            }
+            Ok(ClaimedSignIn {
+                attempt_key: attempt_key.to_owned(),
+                attempt,
+                code,
+                grant_key,
+                sign_out_generation: generation,
+                transport: transport.clone(),
+            })
+        }
+
+        async fn exchange_claim(
+            &self,
+            server_name: &str,
+            claimed: &ClaimedSignIn,
+        ) -> Result<StoredToken, OAuthError> {
+            let attempt = &claimed.attempt;
             let secret = attempt.issued_client_secret.clone().or_else(|| {
                 attempt
                     .configured_client
-                    .then(|| configured_secret(transport).map(str::to_owned))
+                    .then(|| configured_secret(&claimed.transport).map(str::to_owned))
                     .flatten()
             });
             let (access_token, refresh_token, expires_at) = self
@@ -3057,7 +3373,7 @@ mod native {
                     &attempt.discovery.token_endpoint,
                     vec![
                         ("grant_type", "authorization_code".into()),
-                        ("code", code),
+                        ("code", claimed.code.clone()),
                         ("redirect_uri", attempt.redirect_uri.clone()),
                         ("code_verifier", attempt.verifier.clone()),
                         ("resource", attempt.url.clone()),
@@ -3067,7 +3383,7 @@ mod native {
                     attempt.discovery.basic_auth_only,
                 )
                 .await?;
-            let grant = StoredToken {
+            Ok(StoredToken {
                 access_token,
                 refresh_token,
                 expires_at,
@@ -3079,30 +3395,60 @@ mod native {
                 basic_auth: attempt.discovery.basic_auth_only.then_some(true),
                 resource: attempt.url.clone(),
                 url: attempt.url.clone(),
-            };
-            let _guard = self.acquire_lock(&key).await;
+            })
+        }
+
+        /// Drops the claimed callback and its secrets. Gateway ownership is kept
+        /// until a new start, sign-out or policy drift so a failed exchange
+        /// cannot fall through to the agent's own sign-in.
+        fn abandon_claim(&self, claimed: &ClaimedSignIn) {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_pending_attempt_id(&claimed.attempt_key, claimed.attempt.attempt_id);
+        }
+
+        /// Saves a grant only while its attempt is still current and no sign-out,
+        /// revocation or policy cleanup superseded it during the exchange.
+        async fn save_claim(
+            &self,
+            server_name: &str,
+            claimed: &ClaimedSignIn,
+            grant: &StoredToken,
+        ) -> Result<(), OAuthError> {
+            let _guard = self.acquire_lock(&claimed.grant_key).await;
             let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            let still_current = sign_in.pending.get(&key).is_some_and(|cur| {
-                cur.state == attempt.state && cur.started_at == attempt.started_at
-            });
-            if !still_current {
+            let still_current = sign_in
+                .pending
+                .get(&claimed.attempt_key)
+                .is_some_and(|cur| cur.attempt_id == claimed.attempt.attempt_id && cur.claimed);
+            let generation = sign_in
+                .sign_outs
+                .get(&claimed.grant_key)
+                .copied()
+                .unwrap_or(0);
+            if !still_current || generation != claimed.sign_out_generation {
+                sign_in.remove_pending_attempt_id(&claimed.attempt_key, claimed.attempt.attempt_id);
                 return Err(OAuthError::new(
                     server_name,
                     format!("Start the sign-in to {server_name} again."),
                 ));
             }
-            self.write_stored(server_name, &attempt.url, &grant)
-                .map_err(|_| {
-                    OAuthError::new(
-                        server_name,
-                        format!("Couldn't save the sign-in to {server_name}."),
-                    )
-                })?;
+            if self
+                .write_stored(server_name, &claimed.attempt.url, grant)
+                .is_err()
+            {
+                sign_in.remove_pending_attempt_id(&claimed.attempt_key, claimed.attempt.attempt_id);
+                return Err(OAuthError::new(
+                    server_name,
+                    format!("Couldn't save the sign-in to {server_name}."),
+                ));
+            }
             self.unsaved
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-            sign_in.pending.remove(&key);
+                .remove(&claimed.grant_key);
+            sign_in.remove_pending_attempt_id(&claimed.attempt_key, claimed.attempt.attempt_id);
             Ok(())
         }
 
@@ -3138,18 +3484,21 @@ mod native {
                 .flatten()?;
             let key = oauth_secret_key(server_name, url);
             let _guard = self.acquire_lock(&key).await;
+            let generation = self.grant_generation(&key);
             let token = self.read_stored(server_name, transport)?;
-            if self
-                .unsaved
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&key)
-                && self.write_stored(server_name, url, &token).is_ok()
             {
-                self.unsaved
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+                // A sign-out or settings cleanup while reading must not let a
+                // revoked grant through.
+                let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                    return None;
+                }
+                drop(sign_in);
+                let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+                if unsaved.contains_key(&key) && self.write_stored(server_name, url, &token).is_ok()
+                {
+                    unsaved.remove(&key);
+                }
             }
             let now = now_ms();
             let rejected = refused.is_some_and(|r| r == token.access_token);
@@ -3158,11 +3507,25 @@ mod native {
                     .expires_at
                     .is_none_or(|exp| exp - now > REFRESH_MARGIN_MS)
             {
+                let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                    return None;
+                }
                 return Some(token);
             }
             let Some(refresh_token) = token.refresh_token.clone() else {
                 if !rejected && token.expires_at.is_some_and(|exp| exp > now) {
+                    let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                    if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                        return None;
+                    }
                     return Some(token);
+                }
+                {
+                    let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                    if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                        return None;
+                    }
                 }
                 self.forget_stored(server_name, url);
                 return None;
@@ -3182,35 +3545,44 @@ mod native {
                     token.basic_auth == Some(true),
                 )
                 .await;
-            match refreshed {
-                Err(err) => {
-                    let after = now_ms();
-                    let usable = (!rejected && token.expires_at.is_some_and(|exp| exp > after))
-                        .then_some(token);
-                    if err.rejected && usable.is_none() {
-                        self.forget_stored(server_name, url);
-                    }
-                    usable
+            {
+                let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                    // Revoked while the refresh was in flight: the rotated
+                    // grant must not be restored or handed out.
+                    return None;
                 }
-                Ok((access_token, next_refresh, expires_at)) => {
-                    let next = StoredToken {
-                        access_token,
-                        refresh_token: next_refresh.or(Some(refresh_token)),
-                        expires_at,
-                        ..token
-                    };
-                    if self.write_stored(server_name, url, &next).is_ok() {
-                        self.unsaved
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key);
-                    } else {
-                        self.unsaved
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key, next.clone());
+                drop(sign_in);
+                match refreshed {
+                    Err(err) => {
+                        let after = now_ms();
+                        let usable = (!rejected && token.expires_at.is_some_and(|exp| exp > after))
+                            .then_some(token);
+                        if err.rejected && usable.is_none() {
+                            self.forget_stored(server_name, url);
+                        }
+                        usable
                     }
-                    Some(next)
+                    Ok((access_token, next_refresh, expires_at)) => {
+                        let next = StoredToken {
+                            access_token,
+                            refresh_token: next_refresh.or(Some(refresh_token)),
+                            expires_at,
+                            ..token
+                        };
+                        let sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                        if sign_in.sign_outs.get(&key).copied().unwrap_or(0) != generation {
+                            return None;
+                        }
+                        let write = self.write_stored(server_name, url, &next).is_ok();
+                        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+                        if write {
+                            unsaved.remove(&key);
+                        } else {
+                            unsaved.insert(key, next.clone());
+                        }
+                        Some(next)
+                    }
                 }
             }
         }
@@ -3221,6 +3593,19 @@ mod native {
             transport: &Value,
         ) -> Option<String> {
             self.fresh_token(server_name, transport, None)
+                .await
+                .map(|t| t.access_token)
+        }
+
+        /// A token for a request whose upstream refused `rejected`; a refresh
+        /// goes ahead even when the stored token has not reached its margin.
+        pub(crate) async fn access_token_after_rejection(
+            &self,
+            server_name: &str,
+            transport: &Value,
+            rejected: &str,
+        ) -> Option<String> {
+            self.fresh_token(server_name, transport, Some(rejected))
                 .await
                 .map(|t| t.access_token)
         }
@@ -3270,17 +3655,25 @@ mod native {
                 .flatten()
                 .unwrap_or_default();
             let key = oauth_secret_key(server_name, url);
-            let _guard = self.acquire_lock(&key).await;
-            {
-                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-                *sign_in.sign_outs.entry(key.clone()).or_insert(0) += 1;
-                sign_in.pending.remove(&key);
-                prune_pending(&mut sign_in.pending, now_ms());
-            }
-            match self.documents.remove(&self.secret_path(&key)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
+            self.sign_out_grant_key(server_name, &key).await
+        }
+
+        /// Signs out one grant key (name and expanded URL), clearing every
+        /// attempt for that key and bumping its generation so an in-flight
+        /// exchange or refresh cannot write it back.
+        async fn sign_out_grant_key(
+            &self,
+            server_name: &str,
+            grant_key: &str,
+        ) -> Result<(), OAuthError> {
+            let _guard = self.acquire_lock(grant_key).await;
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            *sign_in.sign_outs.entry(grant_key.to_owned()).or_insert(0) += 1;
+            sign_in.clear_grant_attempts(grant_key);
+            prune_pending(&mut sign_in.pending, now_ms());
+            let removed = self.documents.remove(&self.secret_path(grant_key));
+            if let Err(error) = &removed {
+                if error.kind() != std::io::ErrorKind::NotFound {
                     return Err(OAuthError::new(
                         server_name,
                         format!("Couldn't sign out of {server_name}."),
@@ -3290,7 +3683,60 @@ mod native {
             self.unsaved
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+                .remove(grant_key);
+            Ok(())
+        }
+
+        /// Signs out every grant this server name reaches through environment
+        /// or project overrides, and any attempt started for it.
+        pub(crate) async fn sign_out_server(
+            &self,
+            state: &AppState,
+            server_name: &str,
+        ) -> Result<(), OAuthError> {
+            let tools = state.settings.mcp_tools_settings().ok();
+            let mut urls = Vec::new();
+            if let Some(tools) = &tools {
+                let mut collect = |entry: Option<&Value>| {
+                    let Some(transport) = entry
+                        .and_then(|entry| entry.get("transport"))
+                        .filter(|transport| transport["type"] == "http")
+                    else {
+                        return;
+                    };
+                    let expanded = self.expand_transport(transport);
+                    if let Some(url) = expanded["url"].as_str().filter(|url| !url.is_empty()) {
+                        urls.push(url.to_owned());
+                    }
+                };
+                collect(tools["mcpServers"].get(server_name));
+                for project in tools["projectSettingsOverrides"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, project)| project)
+                {
+                    collect(project.get("mcpServers").and_then(|m| m.get(server_name)));
+                }
+            }
+            let pending_urls: Vec<String> = self
+                .sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .values()
+                .filter(|attempt| attempt.server == server_name)
+                .map(|attempt| attempt.url.clone())
+                .collect();
+            urls.extend(pending_urls);
+            urls.sort();
+            urls.dedup();
+            for url in urls {
+                self.sign_out_grant_key(server_name, &oauth_secret_key(server_name, &url))
+                    .await?;
+            }
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            sign_in.clear_server_attempts(server_name);
             Ok(())
         }
 
@@ -3589,7 +4035,25 @@ mod native {
             name: &str,
             config: Option<&Value>,
         ) -> Result<Value, (&'static str, String)> {
-            self.save_server_with(&state.settings, name, config).await
+            let before = state.settings.mcp_tools_settings().ok().and_then(|tools| {
+                tools["mcpServers"]
+                    .get(name)
+                    .and_then(|entry| entry.get("transport"))
+                    .cloned()
+            });
+            let result = self.save_server_with(&state.settings, name, config).await;
+            if result.is_ok() {
+                let after = config.and_then(|entry| entry.get("transport"));
+                let changed = match (&before, after) {
+                    (Some(before), Some(after)) => !self.same_address(before, after),
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if changed {
+                    state.relay.server_changed(name);
+                }
+            }
+            result
         }
 
         async fn save_server_with(
@@ -3642,7 +4106,7 @@ mod native {
             }
 
             let saved = settings
-                .update_mcp_server(None, name, config)
+                .update_mcp_server_without_reconcile(None, name, config)
                 .map_err(|err| {
                     let code = if err["operation"] == "write-managed-setting" {
                         "capability_denied"
@@ -3787,6 +4251,7 @@ mod native {
         ) -> Reply {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
+            self.clear_attempt(&settings_attempt_key(server));
             let transport = match self.gateway_server(state, server) {
                 Ok(t) => t,
                 Err(reply) => return reply,
@@ -3801,25 +4266,50 @@ mod native {
 
         pub(crate) async fn rpc_gateway_sign_in_complete(
             &self,
-            state: &AppState,
+            state: &Arc<AppState>,
             params: &Value,
         ) -> Reply {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
             let callback_url =
                 crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
+            let attempt_key = settings_attempt_key(server);
             let transport = match self.gateway_server(state, server) {
                 Ok(t) => t,
-                Err(reply) => return reply,
+                Err(reply) => {
+                    self.clear_attempt(&attempt_key);
+                    return reply;
+                }
             };
-            match self
-                .oauth_complete(server, &transport, callback_url, None)
-                .await
-            {
-                Ok(()) => Reply::Success(json!({
-                    "signedInAt": crate::auth_service::iso(now_ms()),
-                })),
-                Err(err) => Reply::Failure(json!({ "_tag": "Fail", "error": err.to_rpc_error() })),
+            let claimed = match self.claim_attempt(&attempt_key, server, &transport, callback_url) {
+                Ok(claimed) => claimed,
+                Err(err) => return sign_in_fail(server, err.detail),
+            };
+            let grant = match self.exchange_claim(server, &claimed).await {
+                Ok(grant) => grant,
+                Err(err) => {
+                    self.abandon_claim(&claimed);
+                    return sign_in_fail(server, err.detail);
+                }
+            };
+            // Policy or configuration may have changed during the exchange.
+            let still_valid = match self.gateway_server(state, server) {
+                Ok(current) => same_gateway_transport(&current, &claimed.transport),
+                Err(_) => false,
+            };
+            if !still_valid {
+                self.abandon_claim(&claimed);
+                return sign_in_fail(server, format!("Start the sign-in to {server} again."));
+            }
+            match self.save_claim(server, &claimed, &grant).await {
+                Ok(()) => {
+                    self.server_changed(server);
+                    connect_signed_in_for_settings(state, server).await;
+                    Reply::Success(json!({
+                        "signedInAt": crate::auth_service::iso(now_ms()),
+                    }))
+                }
+                Err(err) => sign_in_fail(server, err.detail),
             }
         }
 
@@ -3832,16 +4322,30 @@ mod native {
                     return sign_in_fail(server, "Couldn't read this environment's settings.")
                 }
             };
-            let Some((_, transport, _, _)) = servers.into_iter().find(|(n, _, _, _)| n == server)
-            else {
+            let has_env = servers.iter().any(|(n, _, _, _)| n == server);
+            let has_project = state
+                .settings
+                .mcp_tools_settings()
+                .ok()
+                .and_then(|tools| tools["projectSettingsOverrides"].as_object().cloned())
+                .is_some_and(|projects| {
+                    projects.values().any(|project| {
+                        project
+                            .get("mcpServers")
+                            .and_then(|servers| servers.get(server))
+                            .is_some()
+                    })
+                });
+            if !has_env && !has_project {
                 return sign_in_fail(
                     server,
                     format!("{server} isn't one of this environment's servers."),
                 );
-            };
-            match self.oauth_sign_out(server, &transport).await {
+            }
+            match self.sign_out_server(state, server).await {
                 Ok(()) => {
                     self.server_changed(server);
+                    state.relay.server_changed(server);
                     Reply::Success(Value::Null)
                 }
                 Err(err) => Reply::Failure(json!({ "_tag": "Fail", "error": err.to_rpc_error() })),
@@ -3909,7 +4413,7 @@ mod native {
 
         pub(crate) async fn rpc_provider_mcp_sign_in_start(
             &self,
-            state: &AppState,
+            state: &Arc<AppState>,
             params: &Value,
         ) -> Reply {
             let thread_id =
@@ -3924,31 +4428,80 @@ mod native {
                 provider_thread_id: provider_thread_id.to_owned(),
                 server: server.to_owned(),
             };
-            self.sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .retain(|_, attempt| attempt.thread.as_ref().is_none_or(|t| t.owner != owner));
+            let attempt_key = thread_attempt_key(&owner);
+            self.clear_attempt(&attempt_key);
 
             if let Some(transport) = self
                 .gateway_target(state, thread_id, provider_thread_id, server, None)
                 .await
             {
-                // Ferrum has no agent-owned fallback. Preserve the gateway
-                // error even when the agent session is live.
-                return match self.oauth_start(server, &transport, Some(owner)).await {
-                    Ok(authorization_url) => Reply::Success(json!({
-                        "authorizationUrl": authorization_url,
-                        "signedInAt": Value::Null,
-                    })),
-                    Err(err) => sign_in_fail(server, err.detail),
-                };
+                let gateway_start = self.oauth_start(server, &transport, Some(owner)).await;
+                match gateway_start {
+                    Ok(authorization_url) => {
+                        return Reply::Success(json!({
+                            "authorizationUrl": authorization_url,
+                            "signedInAt": Value::Null,
+                        }));
+                    }
+                    Err(err) if err.untrusted => return sign_in_fail(server, err.detail),
+                    Err(err) => {
+                        // T3 could not sign this server in; the agent's own
+                        // sign-in may still handle it when its session supports
+                        // MCP sign-in. Untrusted destinations never fall back.
+                        return match crate::provider_mcp_sign_in::start(
+                            state,
+                            thread_id,
+                            provider_thread_id,
+                            server,
+                        )
+                        .await
+                        {
+                            Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
+                                self.begin_agent_attempt(&attempt_key, server);
+                                Reply::Success(json!({
+                                    "authorizationUrl": url,
+                                    "signedInAt": Value::Null,
+                                }))
+                            }
+                            Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
+                                self.begin_agent_attempt(&attempt_key, server);
+                                Reply::Success(json!({
+                                    "authorizationUrl": Value::Null,
+                                    "signedInAt": crate::auth_service::iso(now_ms()),
+                                }))
+                            }
+                            Err(_) => sign_in_fail(server, err.detail),
+                        };
+                    }
+                }
             }
 
-            if resolve_live_session(state, thread_id, provider_thread_id).await {
-                sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
-            } else {
-                sign_in_fail(server, SESSION_ENDED_DETAIL)
+            match crate::provider_mcp_sign_in::start(state, thread_id, provider_thread_id, server)
+                .await
+            {
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
+                    self.begin_agent_attempt(&attempt_key, server);
+                    Reply::Success(json!({
+                        "authorizationUrl": url,
+                        "signedInAt": Value::Null,
+                    }))
+                }
+                Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
+                    self.begin_agent_attempt(&attempt_key, server);
+                    Reply::Success(json!({
+                        "authorizationUrl": Value::Null,
+                        "signedInAt": crate::auth_service::iso(now_ms()),
+                    }))
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
+                    sign_in_fail(server, SESSION_ENDED_DETAIL)
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                    sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
+                    sign_in_fail(server, detail)
+                }
             }
         }
 
@@ -3966,27 +4519,25 @@ mod native {
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
             let callback_url =
                 crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
-            let attempt = self
+            let owner = ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            };
+            let attempt_key = thread_attempt_key(&owner);
+            let started = self
                 .sign_in
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pending
-                .values()
-                .find_map(|attempt| {
-                    let thread = attempt.thread.as_ref()?;
-                    (thread.owner.thread_id == thread_id
-                        && thread.owner.provider_thread_id == provider_thread_id
-                        && thread.owner.server == server)
-                        .then(|| (attempt.state.clone(), thread.transport.clone()))
-                });
+                .get(&attempt_key)
+                .map(|attempt| (attempt.transport.clone(), attempt.attempt_id));
 
-            if let Some((attempt_state, started_transport)) = attempt {
-                let forget = || {
-                    self.sign_in
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending
-                        .retain(|_, attempt| attempt.state != attempt_state);
+            if self.has_gateway_attempt(&attempt_key) {
+                let Some((started_transport, attempt_id)) = started else {
+                    // The owner was fixed at a T3 start; a consumed or failed
+                    // callback never falls back to the agent's own sign-in.
+                    return sign_in_fail(server, format!("Start the sign-in to {server} again."));
                 };
                 let Some(current_transport) = self
                     .gateway_target(
@@ -3998,39 +4549,90 @@ mod native {
                     )
                     .await
                 else {
-                    forget();
+                    self.clear_attempt_id(&attempt_key, attempt_id);
                     return sign_in_fail(server, format!("Start the sign-in to {server} again."));
                 };
-
-                return match self
-                    .oauth_complete(
+                let claimed = match self.claim_attempt(
+                    &attempt_key,
+                    server,
+                    &current_transport,
+                    callback_url,
+                ) {
+                    Ok(claimed) => claimed,
+                    Err(err) => return sign_in_fail(server, err.detail),
+                };
+                let grant = match self.exchange_claim(server, &claimed).await {
+                    Ok(grant) => grant,
+                    Err(err) => {
+                        self.abandon_claim(&claimed);
+                        return sign_in_fail(server, err.detail);
+                    }
+                };
+                // The gateway policy or the thread's effective server may have
+                // changed while the token exchange was in flight.
+                let still_valid = self
+                    .gateway_target(
+                        state,
+                        thread_id,
+                        provider_thread_id,
                         server,
-                        &current_transport,
-                        callback_url,
-                        Some(&attempt_state),
+                        Some(&started_transport),
                     )
                     .await
-                {
+                    .is_some_and(|current| same_gateway_transport(&current, &claimed.transport));
+                if !still_valid {
+                    self.abandon_claim(&claimed);
+                    self.clear_attempt_id(&attempt_key, attempt_id);
+                    return sign_in_fail(server, format!("Start the sign-in to {server} again."));
+                }
+                return match self.save_claim(server, &claimed, &grant).await {
                     Ok(()) => {
+                        self.clear_attempt_id(&attempt_key, attempt_id);
                         self.server_changed(server);
-                        reopen_through_gateway(state, thread_id, provider_thread_id).await;
-                        Reply::Success(json!({
-                            "signedInAt": crate::auth_service::iso(now_ms()),
-                        }))
-                    }
-                    Err(err) => {
-                        if err.rejected {
-                            forget();
+                        let reconnect =
+                            connect_signed_in_thread(state, thread_id, provider_thread_id, server)
+                                .await;
+                        match reconnect {
+                            Ok(()) => Reply::Success(json!({
+                                "signedInAt": crate::auth_service::iso(now_ms()),
+                            })),
+                            Err(detail) => sign_in_fail(server, detail),
                         }
-                        sign_in_fail(server, err.detail)
                     }
+                    Err(err) => sign_in_fail(server, err.detail),
                 };
             }
 
-            if resolve_live_session(state, thread_id, provider_thread_id).await {
-                sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
-            } else {
-                sign_in_fail(server, SESSION_ENDED_DETAIL)
+            let agent_owned = self.has_agent_attempt(&attempt_key);
+            match crate::provider_mcp_sign_in::complete(
+                state,
+                thread_id,
+                provider_thread_id,
+                server,
+                callback_url,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if agent_owned {
+                        self.clear_agent_attempt(&attempt_key);
+                    }
+                    Reply::Success(json!({
+                        "signedInAt": crate::auth_service::iso(now_ms()),
+                    }))
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
+                    if agent_owned {
+                        self.clear_agent_attempt(&attempt_key);
+                    }
+                    sign_in_fail(server, SESSION_ENDED_DETAIL)
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                    sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
+                    sign_in_fail(server, detail)
+                }
             }
         }
 
@@ -4309,22 +4911,193 @@ mod native {
         }
     }
 
-    async fn resolve_live_session(
-        state: &AppState,
-        thread_id: &str,
-        provider_thread_id: &str,
-    ) -> bool {
-        state.load_whole([thread_id.to_owned()]).await;
-        let store = state.store.read().await;
-        super::thread_session_is_live(&store, thread_id, provider_thread_id)
+    fn expand_mcp_transport(transport: &Value) -> Value {
+        let lookup = |name: &str| std::env::var(name).ok();
+        expand_server_environment_references(transport, &lookup)
+            .unwrap_or_else(|| transport.clone())
     }
 
+    fn configured_http_servers(tools: &Value) -> Vec<(String, String, Value)> {
+        let mut servers = Vec::new();
+        let mut push = |scope: &str, map: Option<&Value>| {
+            for (name, entry) in map.and_then(Value::as_object).into_iter().flatten() {
+                let Some(transport) = entry.get("transport").filter(|t| t["type"] == "http") else {
+                    continue;
+                };
+                let expanded = expand_mcp_transport(transport);
+                if expanded["url"].as_str().is_some_and(|u| !u.is_empty()) {
+                    servers.push((scope.to_owned(), name.clone(), expanded));
+                }
+            }
+        };
+        push("env", tools.get("mcpServers"));
+        for (project_id, overrides) in tools["projectSettingsOverrides"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            push(
+                &format!("project:{project_id}"),
+                overrides.get("mcpServers"),
+            );
+        }
+        servers
+    }
+
+    fn raw_grant_for(
+        documents: &Arc<dyn DocumentStore>,
+        secrets_dir: &Path,
+        key: &str,
+    ) -> Option<StoredToken> {
+        for inner in gateway_instances_for(secrets_dir) {
+            if let Some(token) = inner.raw_token(key) {
+                return Some(token);
+            }
+        }
+        let bytes = documents
+            .read_optional(&secrets_dir.join(format!("{key}.bin")))
+            .ok()??;
+        serde_json::from_slice::<StoredToken>(&bytes).ok()
+    }
+
+    fn transport_can_use_grant(transport: &Value, token: &StoredToken) -> bool {
+        transport["url"].as_str() == Some(token.url.as_str())
+            && grant_matches(
+                transport,
+                token.configured_client,
+                &token.client_id,
+                &token.issuer,
+                &token.token_endpoint,
+            )
+    }
+
+    fn revoke_grant_everywhere(
+        documents: &Arc<dyn DocumentStore>,
+        secrets_dir: &Path,
+        key: &str,
+    ) -> std::io::Result<()> {
+        let instances = gateway_instances_for(secrets_dir);
+        if instances.is_empty() {
+            return match documents.remove(&secrets_dir.join(format!("{key}.bin"))) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+        for inner in instances {
+            inner.revoke_grant_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Reconciles stored grants after any settings write that changes MCP
+    /// servers (environment or project overrides), matching `saveServer`'s
+    /// before/after cleanup for project entries too.
+    pub(crate) fn cleanup_mcp_grants_after_settings_change(
+        documents: &Arc<dyn DocumentStore>,
+        secrets_dir: &Path,
+        before_tools: &Value,
+        after_tools: &Value,
+    ) -> Result<(), String> {
+        let before = configured_http_servers(before_tools);
+        let after = configured_http_servers(after_tools);
+        let url_of = |transport: &Value| transport["url"].as_str().map(str::to_owned);
+        let same_address =
+            |left: &Value, right: &Value| url_of(left).is_some() && url_of(left) == url_of(right);
+
+        // An address newly taken by an entry that did not have it before must
+        // not find a leftover grant for it unless another config still uses it.
+        for (scope, name, transport) in &after {
+            let previous = before.iter().find(|(s, n, _)| s == scope && n == name);
+            if previous.is_some_and(|(_, _, old)| same_address(old, transport)) {
+                continue;
+            }
+            let Some(url) = url_of(transport) else {
+                continue;
+            };
+            let key = oauth_secret_key(name, &url);
+            let Some(token) = raw_grant_for(documents, secrets_dir, &key) else {
+                continue;
+            };
+            let used_before = before
+                .iter()
+                .any(|(_, n, t)| n == name && transport_can_use_grant(t, &token));
+            if used_before {
+                continue;
+            }
+            revoke_grant_everywhere(documents, secrets_dir, &key)
+                .map_err(|_| format!("Couldn't clear an old sign-in for {name} at {url}."))?;
+        }
+
+        // An entry that was removed or changed signs out the address it left,
+        // unless a remaining entry for that name can still use the grant.
+        for (scope, name, old_transport) in &before {
+            let current = after.iter().find(|(s, n, _)| s == scope && n == name);
+            if current.is_some_and(|(_, _, transport)| same_address(old_transport, transport)) {
+                continue;
+            }
+            let Some(url) = url_of(old_transport) else {
+                continue;
+            };
+            let key = oauth_secret_key(name, &url);
+            let token = raw_grant_for(documents, secrets_dir, &key);
+            let still_used = match &token {
+                Some(token) => after
+                    .iter()
+                    .any(|(_, n, t)| n == name && transport_can_use_grant(t, token)),
+                None => after
+                    .iter()
+                    .any(|(_, n, t)| n == name && url_of(t).as_deref() == Some(url.as_str())),
+            };
+            if still_used {
+                continue;
+            }
+            revoke_grant_everywhere(documents, secrets_dir, &key).map_err(|_| {
+                format!(
+                    "Saved, but T3 Code couldn't sign out of the old address for {name}: {url}."
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn projection_session_has_pending_background(projection: &Value, session_id: &str) -> bool {
+        projection["providerThreads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|provider_thread| {
+                provider_thread["providerSessionId"].as_str() == Some(session_id)
+                    && provider_thread["pendingBackgroundTasks"]
+                        .as_array()
+                        .is_some_and(|tasks| !tasks.is_empty())
+            })
+    }
+
+    fn projection_session_is_busy(projection: &Value, session_id: &str) -> bool {
+        projection["providerSessions"]
+            .as_array()
+            .and_then(|sessions| {
+                sessions
+                    .iter()
+                    .find(|s| s["id"].as_str() == Some(session_id))
+            })
+            .is_some_and(|session| {
+                matches!(session["status"].as_str(), Some("running" | "starting"))
+            })
+    }
+
+    /// Detaches an idle live provider session so the next turn reopens it
+    /// through the gateway. The idle check runs under the command mutation lock,
+    /// together with the detach, so work that starts meanwhile keeps its
+    /// session; busy or shared sessions are left running.
     async fn reopen_through_gateway(
         state: &Arc<AppState>,
         thread_id: &str,
         provider_thread_id: &str,
     ) {
         state.load_whole([thread_id.to_owned()]).await;
+        let _guard = state.project_mutation_lock.lock().await;
         let should_detach = {
             let store = state.store.read().await;
             let Some(thread) = store
@@ -4354,22 +5127,18 @@ mod native {
                     })
                 })
                 .and_then(|entry| entry["providerSessionId"].as_str());
-            let session_busy = session_id.is_some_and(|sid| {
-                projection["providerSessions"]
-                    .as_array()
-                    .and_then(|sessions| sessions.iter().find(|s| s["id"].as_str() == Some(sid)))
-                    .is_some_and(|s| s["status"] == "running")
-            });
-            if session_busy {
+            if session_id.is_some_and(|sid| {
+                projection_session_is_busy(&projection, sid)
+                    || projection_session_has_pending_background(&projection, sid)
+            }) {
                 return;
             }
-            if let Some(sid) = session_id.filter(|sid| !sid.ends_with(":shared")) {
+            if let Some(sid) = session_id {
                 let others_working = store.threads.iter().any(|(other_id, other)| {
-                    if other_id == thread_id
-                        || !other.stored_row()["deletedAt"].is_null()
-                        || (!other.provider.session_live()
-                            && other.runs_a_detach_stops().is_empty())
-                    {
+                    if other_id == thread_id || !other.stored_row()["deletedAt"].is_null() {
+                        return false;
+                    }
+                    if !other.provider.session_live() && other.runs_a_detach_stops().is_empty() {
                         return false;
                     }
                     let other_proj = other.projection();
@@ -4377,17 +5146,18 @@ mod native {
                         other_proj["providerSessions"]
                             .as_array()
                             .is_some_and(|sessions| {
-                                sessions.iter().any(|s| {
-                                    s["id"].as_str() == Some(sid)
+                                sessions.iter().any(|session| {
+                                    session["id"].as_str() == Some(sid)
                                         && matches!(
-                                            s["status"].as_str(),
+                                            session["status"].as_str(),
                                             Some("ready" | "running" | "starting")
                                         )
                                 })
                             });
                     shares_session
                         && (!other.runs_a_detach_stops().is_empty()
-                            || super::projection_has_unfinished_work(&other_proj))
+                            || super::projection_has_unfinished_work(&other_proj)
+                            || projection_session_has_pending_background(&other_proj, sid))
                 });
                 if others_working {
                     return;
@@ -4399,6 +5169,147 @@ mod native {
             let _ =
                 crate::orchestration::detach_session(state, thread_id, "manual_shutdown", false)
                     .await;
+        }
+    }
+
+    enum NativeReconnect {
+        Reconnected,
+        Reopen,
+    }
+
+    async fn native_mcp_sign_in_reconnect(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        provider_thread_id: &str,
+        server: &str,
+    ) -> Result<NativeReconnect, String> {
+        match crate::provider_mcp_sign_in::reconnect(state, thread_id, provider_thread_id, server)
+            .await
+        {
+            Ok(true) => Ok(NativeReconnect::Reconnected),
+            Ok(false) => Ok(NativeReconnect::Reopen),
+            Err(crate::provider_mcp_sign_in::SignInFailure::Ended)
+            | Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                Ok(NativeReconnect::Reopen)
+            }
+            Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => Err(detail),
+        }
+    }
+
+    /// Reconnects or safely reopens one thread's session after a sign-in.
+    async fn connect_signed_in_thread(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        provider_thread_id: &str,
+        server: &str,
+    ) -> Result<(), String> {
+        state.load_whole([thread_id.to_owned()]).await;
+        let (provider_instance_id, has_session) = {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return Ok(());
+            };
+            let projection = thread.projection();
+            let Some(entry) = projection["providerThreads"]
+                .as_array()
+                .and_then(|entries| {
+                    entries.iter().find(|entry| {
+                        entry["id"].as_str() == Some(provider_thread_id)
+                            && entry["appThreadId"]
+                                .as_str()
+                                .is_none_or(|app| app == thread_id)
+                    })
+                })
+            else {
+                return Ok(());
+            };
+            let instance = entry["providerInstanceId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            // Presence of this provider session is a separate identity check
+            // from the gateway's own credential (ThreadScope UUID); native
+            // reconnect resolves the live provider session itself.
+            let has_session = entry["providerSessionId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty());
+            (instance, has_session)
+        };
+        if !has_session {
+            return Ok(());
+        }
+        let routed_current = crate::mcp_gateway::relay::route_current_for(
+            state,
+            thread_id,
+            &provider_instance_id,
+            server,
+        )
+        .await;
+        if !routed_current {
+            reopen_through_gateway(state, thread_id, provider_thread_id).await;
+            return Ok(());
+        }
+        // Native reconnect when the live agent supports it; otherwise fall
+        // back to safely reopening an idle session.
+        match native_mcp_sign_in_reconnect(state, thread_id, provider_thread_id, server).await {
+            Ok(NativeReconnect::Reconnected) => Ok(()),
+            Ok(NativeReconnect::Reopen) => {
+                reopen_through_gateway(state, thread_id, provider_thread_id).await;
+                Ok(())
+            }
+            Err(detail) => Err(detail),
+        }
+    }
+
+    /// After a Settings sign-in completes, reconnects each live session whose
+    /// current route offers the server, best effort per session.
+    async fn connect_signed_in_for_settings(state: &Arc<AppState>, server: &str) {
+        let threads = state.relay.threads_offering(server);
+        for thread_id in threads {
+            state.load_whole([thread_id.clone()]).await;
+            let provider_threads: Vec<String> = {
+                let store = state.store.read().await;
+                let Some(thread) = store
+                    .threads
+                    .get(&thread_id)
+                    .filter(|t| t.stored_row()["deletedAt"].is_null())
+                else {
+                    continue;
+                };
+                let projection = thread.projection();
+                projection["providerThreads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| {
+                        entry["providerSessionId"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty())
+                    })
+                    .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+                    .collect()
+            };
+            for provider_thread_id in provider_threads {
+                let Some(candidate) = state
+                    .mcp_gateway
+                    .gateway_target(state, &thread_id, &provider_thread_id, server, None)
+                    .await
+                else {
+                    continue;
+                };
+                if !state.mcp_gateway.holds_token(server, &candidate) {
+                    continue;
+                }
+                if let Err(error) =
+                    connect_signed_in_thread(state, &thread_id, &provider_thread_id, server).await
+                {
+                    tracing::warn!(%error, thread_id, server, "mcp-sign-in.reconnect-failed");
+                }
+            }
         }
     }
 
@@ -4829,11 +5740,166 @@ mod native {
                 "refused policy-locked write must NOT clear existing OAuth grant"
             );
         }
+
+        #[tokio::test]
+        async fn revoked_grant_is_not_restored_by_in_flight_refresh() {
+            use axum::{routing::post, Json, Router};
+            use tokio::sync::Notify;
+
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let started_clone = started.clone();
+            let release_clone = release.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let app = Router::new().route(
+                "/token",
+                post(move || {
+                    let started = started_clone.clone();
+                    let release = release_clone.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Json(json!({
+                            "access_token": "rotated-again",
+                            "refresh_token": "rotated-refresh-2",
+                            "expires_in": 3600,
+                        }))
+                    }
+                }),
+            );
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let docs: Arc<dyn DocumentStore> = Arc::new(crate::persistence::FsStore);
+            let svc = McpGatewayService::new(dir.path().to_path_buf(), docs);
+            let mcp_url = format!("{base}/mcp");
+            let transport = json!({
+                "type": "http",
+                "url": mcp_url,
+                "headers": [],
+                "oauth": { "clientId": "cid-refresh" }
+            });
+            let initial = StoredToken {
+                access_token: "old-access".into(),
+                refresh_token: Some("old-refresh".into()),
+                expires_at: Some(now_ms() - 1_000),
+                token_endpoint: format!("{base}/token"),
+                client_id: "cid-refresh".into(),
+                issued_client_secret: None,
+                configured_client: Some(true),
+                issuer: base.clone(),
+                basic_auth: None,
+                resource: mcp_url.clone(),
+                url: mcp_url.clone(),
+            };
+            svc.write_stored("refresh-revoke", &mcp_url, &initial)
+                .unwrap();
+            let key = oauth_secret_key("refresh-revoke", &mcp_url);
+
+            let refresh_wait = started.notified();
+            let svc_call = svc.clone();
+            let transport_call = transport.clone();
+            let refresh = tokio::spawn(async move {
+                svc_call
+                    .access_token("refresh-revoke", &transport_call)
+                    .await
+            });
+            refresh_wait.await;
+            // Settings cleanup revokes the grant while the refresh is in flight.
+            svc.revoke_grant_key(&key).unwrap();
+            release.notify_one();
+            assert_eq!(refresh.await.unwrap(), None);
+            assert!(!svc.holds_token("refresh-revoke", &transport));
+            assert!(svc.read_stored("refresh-revoke", &transport).is_none());
+            assert!(!svc
+                .unsaved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key));
+
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn access_token_after_rejection_refreshes_a_fresh_token() {
+            use axum::{routing::post, Json, Router};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = calls.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let app = Router::new().route(
+                "/token",
+                post(move || {
+                    let calls = calls_clone.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "access_token": "fresh-token",
+                            "expires_in": 3600,
+                        }))
+                    }
+                }),
+            );
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let docs: Arc<dyn DocumentStore> = Arc::new(crate::persistence::FsStore);
+            let svc = McpGatewayService::new(dir.path().to_path_buf(), docs);
+            let mcp_url = format!("{base}/mcp");
+            let transport = json!({
+                "type": "http",
+                "url": mcp_url,
+                "headers": [],
+                "oauth": { "clientId": "cid-reject" }
+            });
+            let initial = StoredToken {
+                access_token: "stale-token".into(),
+                refresh_token: Some("refresh".into()),
+                expires_at: Some(now_ms() + 3_600_000),
+                token_endpoint: format!("{base}/token"),
+                client_id: "cid-reject".into(),
+                issued_client_secret: None,
+                configured_client: Some(true),
+                issuer: base.clone(),
+                basic_auth: None,
+                resource: mcp_url.clone(),
+                url: mcp_url.clone(),
+            };
+            svc.write_stored("rejected", &mcp_url, &initial).unwrap();
+
+            assert_eq!(
+                svc.access_token_after_rejection("rejected", &transport, "stale-token")
+                    .await
+                    .as_deref(),
+                Some("fresh-token")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                svc.access_token_after_rejection("rejected", &transport, "another-token")
+                    .await
+                    .as_deref(),
+                Some("fresh-token")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            server_task.abort();
+        }
     }
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{dispatch_rpc, McpGatewayService};
+pub(crate) use native::{
+    cleanup_mcp_grants_after_settings_change, dispatch_rpc, McpGatewayService,
+};
 
 // ── Tests ───────────────────────────────────────────────────────────
 
@@ -6531,6 +7597,85 @@ mod native_tests {
     }
 
     #[cfg(feature = "native")]
+    #[derive(Clone)]
+    struct SlowOAuthState {
+        base: String,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        token_calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(feature = "native")]
+    async fn spawn_slow_oauth_mock() -> (String, SlowOAuthState, tokio::task::JoinHandle<()>) {
+        use axum::{routing::get, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let state = SlowOAuthState {
+            base: base.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            token_calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(|AxumState(s): AxumState<SlowOAuthState>| async move {
+                    Json(json!({
+                        "issuer": s.base,
+                        "authorization_endpoint": format!("{}/authorize", s.base),
+                        "token_endpoint": format!("{}/token", s.base),
+                        "registration_endpoint": format!("{}/register", s.base),
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"],
+                    }))
+                }),
+            )
+            .route(
+                "/register",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(json!({
+                            "client_id": "slow-client-1",
+                            "token_endpoint_auth_method": "none",
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/token",
+                post(|AxumState(s): AxumState<SlowOAuthState>| async move {
+                    let call = s.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    s.started.notify_one();
+                    s.release.notified().await;
+                    if s.fail.load(Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "invalid_client" })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "access_token": format!("slow-access-{call}"),
+                            "refresh_token": format!("slow-refresh-{call}"),
+                            "expires_in": 3600,
+                        })),
+                    )
+                }),
+            )
+            .with_state(state.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, state, handle)
+    }
+
+    #[cfg(feature = "native")]
     async fn setup_provider_sign_in_fixture(
         live_session: bool,
         busy_run: bool,
@@ -7196,6 +8341,652 @@ mod native_tests {
                 .session_live(),
             "busy provider session must stay open on complete"
         );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    fn settings_for_linear(base: &str) -> Value {
+        json!({
+            "mcpGatewayEnabled": true,
+            "mcpServers": {
+                "linear": {
+                    "enabled": true,
+                    "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                }
+            }
+        })
+    }
+
+    #[cfg(feature = "native")]
+    fn callback_from_auth_url(auth_url: &str) -> (String, String) {
+        let url = url::Url::parse(auth_url).unwrap();
+        let state = url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let redirect = url
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        (state, redirect)
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn settings_completion_rejects_drift_during_exchange() {
+        let (base, slow, server_task) = spawn_slow_oauth_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        state.disable_provider_status_checks();
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(started) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected start Success");
+        };
+        let (oauth_state, redirect) =
+            callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+        let callback = format!("{redirect}?code=settings-drift&state={oauth_state}");
+
+        let started_token = slow.started.notified();
+        let complete_state = state.clone();
+        let complete = tokio::spawn(async move {
+            dispatch_rpc(
+                &complete_state,
+                "mcpGateway.signIn.complete",
+                &json!({ "server": "linear", "callbackUrl": callback }),
+            )
+            .await
+            .unwrap()
+        });
+        started_token.await;
+        let mut changed = settings_for_linear(&base);
+        changed["mcpServers"]["linear"]["transport"]["url"] = json!(format!("{base}/moved"));
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+        slow.release.notify_one();
+
+        let Reply::Failure(drifted) = complete.await.unwrap() else {
+            panic!("settings drift during exchange must fail");
+        };
+        assert_eq!(drifted["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(
+            drifted["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        assert!(!state.mcp_gateway.holds_token("linear", &transport));
+        assert_eq!(
+            slow.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn concurrent_callbacks_claim_once_and_reject_the_second() {
+        let (base, slow, server_task) = spawn_slow_oauth_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        state.disable_provider_status_checks();
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(started) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected start Success");
+        };
+        let (oauth_state, redirect) =
+            callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+        let callback = format!("{redirect}?code=code-concurrent&state={oauth_state}");
+
+        let started_token = slow.started.notified();
+        let complete_state = state.clone();
+        let complete_callback = callback.clone();
+        let first = tokio::spawn(async move {
+            dispatch_rpc(
+                &complete_state,
+                "mcpGateway.signIn.complete",
+                &json!({ "server": "linear", "callbackUrl": complete_callback }),
+            )
+            .await
+            .unwrap()
+        });
+        started_token.await;
+
+        let Reply::Failure(second) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.complete",
+            &json!({ "server": "linear", "callbackUrl": callback }),
+        )
+        .await
+        .unwrap() else {
+            panic!("second concurrent callback must fail");
+        };
+        assert_eq!(second["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(
+            second["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+
+        slow.release.notify_one();
+        let Reply::Success(first) = first.await.unwrap() else {
+            panic!("first callback must complete");
+        };
+        assert!(first["signedInAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            slow.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the callback must be exchanged once"
+        );
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        // A consumed callback cannot be replayed.
+        let Reply::Failure(replay) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.complete",
+            &json!({ "server": "linear", "callbackUrl": callback }),
+        )
+        .await
+        .unwrap() else {
+            panic!("replayed callback must fail");
+        };
+        assert_eq!(
+            replay["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_completion_rejects_settings_drift_during_exchange() {
+        let (base, slow, server_task) = spawn_slow_oauth_mock().await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(started) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected start Success");
+        };
+        let (oauth_state, redirect) =
+            callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+        let callback = format!("{redirect}?code=code-drift&state={oauth_state}");
+
+        let started_token = slow.started.notified();
+        let complete_state = state.clone();
+        let complete_pt = pt_id.clone();
+        let complete = tokio::spawn(async move {
+            dispatch_rpc(
+                &complete_state,
+                "provider.mcpSignIn.complete",
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": complete_pt,
+                    "server": "linear",
+                    "callbackUrl": callback
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        started_token.await;
+
+        let mut changed = settings_for_linear(&base);
+        changed["mcpGatewayEnabled"] = json!(false);
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+        slow.release.notify_one();
+
+        let Reply::Failure(drifted) = complete.await.unwrap() else {
+            panic!("drift during exchange must fail");
+        };
+        assert_eq!(drifted["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(
+            drifted["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        assert!(
+            !state.mcp_gateway.holds_token("linear", &transport),
+            "drifted exchange must not store a grant"
+        );
+        assert_eq!(
+            slow.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn failed_gateway_exchange_keeps_owner_and_needs_a_new_start() {
+        let (base, slow, server_task) = spawn_slow_oauth_mock().await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        async fn start(state: &Arc<AppState>, pt_id: &str) -> String {
+            let Reply::Success(started) = dispatch_rpc(
+                state,
+                "provider.mcpSignIn.start",
+                &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected start Success");
+            };
+            let (oauth_state, redirect) =
+                callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+            format!("{redirect}?code=owner&state={oauth_state}")
+        }
+
+        let callback = start(&state, &pt_id).await;
+        slow.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started_token = slow.started.notified();
+        let complete_state = state.clone();
+        let complete_pt = pt_id.clone();
+        let complete_callback = callback.clone();
+        let first = tokio::spawn(async move {
+            dispatch_rpc(
+                &complete_state,
+                "provider.mcpSignIn.complete",
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": complete_pt,
+                    "server": "linear",
+                    "callbackUrl": complete_callback
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        started_token.await;
+        slow.release.notify_one();
+        let Reply::Failure(failed) = first.await.unwrap() else {
+            panic!("rejected exchange must fail");
+        };
+        assert_eq!(
+            failed["error"]["detail"],
+            "linear didn't accept the client. Check its client ID and secret."
+        );
+
+        // Retrying the failed callback stays on the gateway owner; it never
+        // falls through to the agent's own sign-in.
+        let Reply::Failure(retried) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("retried callback must fail");
+        };
+        assert_eq!(
+            retried["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
+
+        // A new start replaces the failed attempt's owner.
+        slow.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let callback = start(&state, &pt_id).await;
+        let started_token = slow.started.notified();
+        let complete_state = state.clone();
+        let complete_pt = pt_id.clone();
+        let complete_callback = callback;
+        let fresh = tokio::spawn(async move {
+            dispatch_rpc(
+                &complete_state,
+                "provider.mcpSignIn.complete",
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": complete_pt,
+                    "server": "linear",
+                    "callbackUrl": complete_callback
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        started_token.await;
+        slow.release.notify_one();
+        let Reply::Success(_) = fresh.await.unwrap() else {
+            panic!("fresh start must complete");
+        };
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn settings_and_thread_callbacks_do_not_overwrite_each_other() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(settings_start) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected settings start Success");
+        };
+        let (settings_state, settings_redirect) =
+            callback_from_auth_url(settings_start["authorizationUrl"].as_str().unwrap());
+        let Reply::Success(thread_start) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("thread start must not overwrite the settings attempt");
+        };
+        let (thread_state, thread_redirect) =
+            callback_from_auth_url(thread_start["authorizationUrl"].as_str().unwrap());
+        assert_ne!(settings_state, thread_state);
+
+        let Reply::Success(_) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.complete",
+            &json!({
+                "server": "linear",
+                "callbackUrl": format!("{settings_redirect}?code=s&state={settings_state}")
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("settings callback must complete after a thread start");
+        };
+        let Reply::Success(_) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": format!("{thread_redirect}?code=t&state={thread_state}")
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("thread callback must survive the settings completion");
+        };
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn project_grant_cleanup_and_project_aware_sign_out() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        let url = format!("{base}/mcp");
+        let entry = json!({
+            "enabled": true,
+            "transport": { "type": "http", "url": url, "headers": [] }
+        });
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {},
+                "projectSettingsOverrides": {
+                    "proj-signin": { "mcpServers": { "linear": entry.clone() } },
+                    "proj-other": { "mcpServers": { "linear": entry.clone() } }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        async fn sign_in_thread(state: &Arc<AppState>, pt_id: &str) -> Reply {
+            let started = dispatch_rpc(
+                state,
+                "provider.mcpSignIn.start",
+                &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+            )
+            .await
+            .unwrap();
+            let Reply::Success(started) = started else {
+                panic!("expected start Success, got {started:?}");
+            };
+            let (oauth_state, redirect) =
+                callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+            dispatch_rpc(
+                state,
+                "provider.mcpSignIn.complete",
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": pt_id,
+                    "server": "linear",
+                    "callbackUrl": format!("{redirect}?code=project&state={oauth_state}")
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        let transport = json!({ "type": "http", "url": format!("{base}/mcp"), "headers": [] });
+        let Reply::Success(_) = sign_in_thread(&state, &pt_id).await else {
+            panic!("expected project sign-in Success");
+        };
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        // One project still uses the same address and client: keep the grant.
+        state
+            .settings
+            .update_mcp_server(Some("proj-signin"), "linear", None)
+            .unwrap();
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+
+        // The last project using it is removed: the grant goes with it.
+        state
+            .settings
+            .update_mcp_server(Some("proj-other"), "linear", None)
+            .unwrap();
+        assert!(!state.mcp_gateway.holds_token("linear", &transport));
+
+        // Settings sign-out also resolves a project-only server by name.
+        state
+            .settings
+            .update_mcp_server(Some("proj-signin"), "linear", Some(&entry))
+            .unwrap();
+        let Reply::Success(_) = sign_in_thread(&state, &pt_id).await else {
+            panic!("expected second project sign-in Success");
+        };
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+        let Reply::Success(_) =
+            dispatch_rpc(&state, "mcpGateway.signOut", &json!({ "server": "linear" }))
+                .await
+                .unwrap()
+        else {
+            panic!("project-only server must sign out");
+        };
+        assert!(!state.mcp_gateway.holds_token("linear", &transport));
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn provider_completion_preserves_shared_busy_session() {
+        let (base, server_task) = spawn_provider_oauth_mock(MockProviderOAuthMode::Normal).await;
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd-create-other",
+                "threadId": "t-other",
+                "projectId": "proj-signin",
+                "title": "Other Thread",
+                "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web"
+            }),
+        )
+        .await
+        .unwrap();
+        let other_run_id = uuid::Uuid::new_v4();
+        state
+            .commit(crate::store::Event::RunStarted(crate::store::Run {
+                id: other_run_id,
+                thread_id: "t-other".into(),
+                provider: "default".into(),
+                status: "running".into(),
+                started_at: 1,
+                finished_at: None,
+                error: None,
+                user_message_id: None,
+                queue_held: false,
+                restart_cut: None,
+                restart_continuation_of: None,
+                requeued_at: None,
+                background_work: vec![],
+                continuation: None,
+                resend_owed: false,
+                resends: 0,
+                wire_id: None,
+                driver: Some(crate::workspace::provider::CODEX.into()),
+                model_selection: None,
+                output_schema: None,
+                fresh_context: false,
+                ordinal: None,
+                cancelled_in_queue: false,
+                steering_restarts: 0,
+            }))
+            .await
+            .unwrap();
+        state
+            .commit(crate::store::Event::RunProvider {
+                visible_text: None,
+                run_id: other_run_id,
+                thread_id: "t-other".into(),
+                event: crate::workspace::ProviderEvent::ProviderThread {
+                    driver: crate::workspace::provider::CODEX.into(),
+                    native_thread_id: "native-other-1".into(),
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                },
+                position: None,
+            })
+            .await
+            .unwrap();
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&settings_for_linear(&base)).unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(started) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.start",
+            &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected start Success");
+        };
+        let (oauth_state, redirect) =
+            callback_from_auth_url(started["authorizationUrl"].as_str().unwrap());
+        let Reply::Success(_) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": format!("{redirect}?code=shared&state={oauth_state}")
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected complete Success");
+        };
+        let store = state.store.read().await;
+        assert!(
+            store
+                .threads
+                .get("t-signin")
+                .unwrap()
+                .provider
+                .session_live(),
+            "a provider session shared with a busy thread must stay open"
+        );
+        assert!(store
+            .threads
+            .get("t-other")
+            .unwrap()
+            .provider
+            .session_live());
 
         server_task.abort();
     }

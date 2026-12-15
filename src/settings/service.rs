@@ -251,6 +251,27 @@ impl Settings {
         name: &str,
         entry: Option<&Value>,
     ) -> Result<Value, Value> {
+        self.update_mcp_server_with_reconcile(project_id, name, entry, true)
+    }
+
+    /// `save_server_with` already runs its own before/after grant cleanup for
+    /// the environment entry, so it opts out of the shared reconciliation.
+    pub(crate) fn update_mcp_server_without_reconcile(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        entry: Option<&Value>,
+    ) -> Result<Value, Value> {
+        self.update_mcp_server_with_reconcile(project_id, name, entry, false)
+    }
+
+    fn update_mcp_server_with_reconcile(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        entry: Option<&Value>,
+        reconcile_grants: bool,
+    ) -> Result<Value, Value> {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         self.check_mcp_server_writable(project_id, name)?;
@@ -261,6 +282,7 @@ impl Settings {
             raw = json!({});
         }
         let current_tools = extract_mcp_tools_settings(&raw);
+        let before_tools = self.materialize_mcp_tools(&current_tools);
         let mut next_tools = current_tools.clone();
         if let Some(pid) = project_id {
             let projects = next_tools
@@ -337,7 +359,33 @@ impl Settings {
                 let _ = self.documents.remove(&path);
             }
         }
-        Ok(self.materialize_mcp_tools(&disk_tools))
+        let after_tools = self.materialize_mcp_tools(&disk_tools);
+        #[cfg(feature = "native")]
+        if reconcile_grants {
+            crate::mcp_gateway::cleanup_mcp_grants_after_settings_change(
+                &self.documents,
+                &self.secrets_dir,
+                &before_tools,
+                &after_tools,
+            )
+            .map_err(|detail| {
+                let mut error = self.error("write-file");
+                error["cause"] = json!({"name": "Error", "message": detail});
+                error
+            })?;
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (reconcile_grants, &before_tools);
+        drop(guard);
+        if self.changes.receiver_count() > 0 {
+            if let Ok(effective) = self.internal() {
+                let _ = self.changes.send((
+                    secrets::redact(&effective, false),
+                    secrets::redact(&effective, true),
+                ));
+            }
+        }
+        Ok(after_tools)
     }
     fn read_raw_settings(&self) -> anyhow::Result<Value> {
         match self.documents.read(&self.settings_path) {
@@ -614,11 +662,28 @@ impl Settings {
                 e
             })?;
         let prepared = secrets::prepare(current, next);
+        #[cfg(feature = "native")]
+        let before_mcp_tools = self.materialize_mcp_tools(&extract_mcp_tools_settings(&loaded.raw));
         prepared
             .persist(&*self.documents, &self.secrets_dir, |disk| {
                 self.save(disk, &loaded.raw)
             })
             .map_err(|e| self.io_failure(&e.into(), "write-file"))?;
+        #[cfg(feature = "native")]
+        {
+            let after_mcp_tools =
+                self.materialize_mcp_tools(&extract_mcp_tools_settings(&prepared.disk));
+            if before_mcp_tools != after_mcp_tools {
+                if let Err(error) = crate::mcp_gateway::cleanup_mcp_grants_after_settings_change(
+                    &self.documents,
+                    &self.secrets_dir,
+                    &before_mcp_tools,
+                    &after_mcp_tools,
+                ) {
+                    tracing::warn!(%error, "mcp-sign-in.grant-cleanup-failed");
+                }
+            }
+        }
         let effective = self
             .effective(&prepared.disk)
             .map_err(|e| self.io_failure(&e, "read-secret"))?;

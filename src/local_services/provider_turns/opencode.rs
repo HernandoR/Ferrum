@@ -20,8 +20,9 @@ use super::opencode2;
 use super::{cancelled, next_response, program, Sink, TurnEnd};
 use crate::provider_status::opencode as status;
 use crate::workspace::provider::{
-    ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse, SessionReport, SessionStatus,
-    ThreadDisposition, TokenUsage, TurnStatus, OPENCODE,
+    mcp_variable_record, ProviderFailure, ProviderItem, ProviderMcpServer, ProviderTurn,
+    RuntimeResponse, SessionReport, SessionStatus, ThreadDisposition, TokenUsage, TurnStatus,
+    OPENCODE,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use indexmap::IndexMap;
@@ -613,6 +614,48 @@ pub(super) fn request_kind(permission: &str, tool: &str) -> &'static str {
     "command"
 }
 
+/// The `/mcp` add body for one of the user's servers (the 1.x SDK's
+/// `mcp.add` config).
+fn user_mcp_add_body(entry: &ProviderMcpServer) -> Value {
+    let record = |variables: &Value| -> Value {
+        Value::Object(
+            mcp_variable_record(variables)
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect(),
+        )
+    };
+    let config = if entry.kind() == "stdio" {
+        let command = std::iter::once(
+            entry.transport["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+        .chain(
+            entry.transport["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        )
+        .collect::<Vec<_>>();
+        json!({
+            "type": "local",
+            "command": command,
+            "environment": record(&entry.transport["env"]),
+        })
+    } else {
+        json!({
+            "type": "remote",
+            "url": entry.transport["url"].as_str().unwrap_or_default(),
+            "headers": record(&entry.transport["headers"]),
+        })
+    };
+    json!({"name": entry.name, "config": config})
+}
+
 /// What a launch is keyed by.
 fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
     json!([
@@ -624,6 +667,8 @@ fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
             .mcp
             .as_ref()
             .map(|mcp| (&mcp.url, &mcp.authorization)),
+        provider.mcp_servers,
+        provider.mcp_fingerprint,
     ])
     .to_string()
 }
@@ -839,6 +884,21 @@ async fn open(
         }
         oc.has_mcp = true;
         oc.device = mcp.device_tools;
+    }
+    // The user's effective MCP servers, only on a server of the session's own
+    // (an external server shares registrations with every client in the
+    // directory). One that fails to register does not stop the session.
+    if !server.external {
+        for entry in &provider.mcp_servers {
+            let body = user_mcp_add_body(entry);
+            if let Err(detail) = oc
+                .call(reqwest::Method::POST, "/mcp", Some(&body), REQUEST_TIMEOUT)
+                .await
+            {
+                tracing::warn!(server = %entry.name, %detail,
+                    "Could not add an MCP server to OpenCode");
+            }
+        }
     }
     let (connected, accepted) = oneshot::channel();
     oc.stream_task = tokio::spawn(pump(
@@ -2225,5 +2285,68 @@ mod tests {
         );
         assert_eq!(entry["id"], "question-0-schema-vs-flexibility");
         assert_eq!(entry["options"][0]["description"], "Strict schemas");
+    }
+
+    #[test]
+    fn a_route_change_starts_a_new_opencode_session() {
+        let provider = ProviderTurn {
+            mcp: Some(crate::workspace::provider::McpServer {
+                url: "https://t3.example/mcp".into(),
+                authorization: "Bearer t3-session".into(),
+                device_tools: false,
+            }),
+            mcp_servers: vec![crate::workspace::provider::ProviderMcpServer {
+                name: "linear".into(),
+                transport: json!({
+                    "type": "http",
+                    "url": "https://t3.example/mcp/up/linear",
+                    "headers": [{"name": "Authorization",
+                        "value": "Bearer t3-session", "sensitive": true}],
+                }),
+            }],
+            mcp_fingerprint: "fingerprint-a".into(),
+            ..Default::default()
+        };
+        let spec = TurnSpec::default();
+        let first = launch_key(&spec, &provider);
+        let mut same = provider.clone();
+        assert_eq!(first, launch_key(&spec, &same));
+        same.mcp_fingerprint = "fingerprint-b".into();
+        assert_ne!(first, launch_key(&spec, &same));
+        let mut routed = provider.clone();
+        routed.mcp_servers[0].transport["url"] = json!("https://t3.example/mcp/up/other");
+        assert_ne!(first, launch_key(&spec, &routed));
+    }
+
+    #[test]
+    fn user_servers_are_added_with_routed_and_configured_shapes() {
+        let linear = ProviderMcpServer {
+            name: "linear".into(),
+            transport: json!({
+                "type": "http",
+                "url": "https://t3.example/mcp/up/linear",
+                "headers": [{"name": "Authorization", "value": "Bearer t3-session"}],
+            }),
+        };
+        assert_eq!(
+            user_mcp_add_body(&linear),
+            json!({"name": "linear", "config": {"type": "remote",
+                "url": "https://t3.example/mcp/up/linear",
+                "headers": {"Authorization": "Bearer t3-session"}}})
+        );
+        let docs = ProviderMcpServer {
+            name: "docs".into(),
+            transport: json!({
+                "type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+                "env": [{"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                    {"name": "UNSET", "value": "", "valueRedacted": true}],
+            }),
+        };
+        assert_eq!(
+            user_mcp_add_body(&docs),
+            json!({"name": "docs", "config": {"type": "local",
+                "command": ["docs-mcp", "--stdio"],
+                "environment": {"DOCS_TOKEN": "configured"}}})
+        );
     }
 }

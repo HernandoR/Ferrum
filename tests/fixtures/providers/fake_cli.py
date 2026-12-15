@@ -90,7 +90,9 @@ scenario's own "replies" by method; a Pi RPC command from "piReplies" by type; w
 "piSession": true, Pi's get_state, get_entries and fork from a session tree each prompt adds to), so a client that reads its config or
 account first still reaches the scripted steps. A Claude control request is
 answered from CONTROL_REPLIES (or "controlReplies" by subtype). A scenario
-with "silent": true answers nothing, as a CLI that hangs.
+with "silent": true answers nothing, as a CLI that hangs. A "sideNotifications"
+note is {"delay": seconds, "message": {...}} when it arrives after the reply
+(Codex's MCP sign-in verdict, once the browser finishes).
 
 After the last step the CLI waits for its input to close, as the real ones do.
 """
@@ -278,7 +280,15 @@ def answer(message):
             previous = remembered
             remembered = message
             try:
-                sys.stdout.write(json.dumps(fill(note)) + "\n")
+                # A {"delay": seconds, "message": {...}} note arrives that long
+                # after the reply, as Codex's MCP sign-in verdict does once the
+                # browser finishes.
+                if isinstance(note, dict) and "delay" in note:
+                    frame = json.dumps(fill(note["message"]))
+                    threading.Timer(note["delay"], lambda frame=frame: (
+                        sys.stdout.write(frame + "\n"), sys.stdout.flush())).start()
+                else:
+                    sys.stdout.write(json.dumps(fill(note)) + "\n")
             finally:
                 remembered = previous
         sys.stdout.flush()

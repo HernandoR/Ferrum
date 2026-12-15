@@ -6,8 +6,8 @@ use super::{
     Protocol, Sink, TurnEnd,
 };
 use crate::workspace::provider::{
-    PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse, ThreadDisposition,
-    TokenUsage, TurnStatus, CLAUDE_AGENT,
+    mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
+    ThreadDisposition, TokenUsage, TurnStatus, CLAUDE_AGENT,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use futures_util::FutureExt;
@@ -16,6 +16,87 @@ use serde_json::{json, Value};
 
 /// A T3 tool such as `request_secret` can wait an hour; Claude's MCP timeout stays above that.
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
+
+/// Whether the turn's CLI gets any MCP servers (T3's or the user's).
+fn has_mcp(provider: &ProviderTurn) -> bool {
+    provider.mcp.is_some() || !provider.mcp_servers.is_empty()
+}
+
+/// What the thread's kept CLI was launched with, as far as MCP servers go: a
+/// changed route must start a new CLI, since `setMcpServers` runs once per
+/// CLI.
+fn claude_mcp_launch_key(provider: &ProviderTurn) -> Value {
+    json!({
+        "endpoint": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+        "servers": provider.mcp_servers,
+        "fingerprint": provider.mcp_fingerprint,
+    })
+}
+
+/// The servers `setMcpServers` sends: T3's own endpoint and the user's
+/// effective servers, as the reference's `claudeMcpQueryOverrides` builds
+/// them. A gateway-routed server holds only T3's `/mcp/up/<name>` URL and the
+/// session's own bearer.
+fn claude_mcp_servers(provider: &ProviderTurn) -> Option<Value> {
+    let mut servers = serde_json::Map::new();
+    if let Some(mcp) = &provider.mcp {
+        servers.insert(
+            "t3-code".into(),
+            json!({
+                "type": "http",
+                "url": mcp.url,
+                "headers": {"Authorization": mcp.authorization},
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+            }),
+        );
+    }
+    for server in &provider.mcp_servers {
+        servers.insert(
+            server.name.clone(),
+            claude_mcp_server_entry(&server.transport),
+        );
+    }
+    (!servers.is_empty()).then_some(Value::Object(servers))
+}
+
+fn claude_mcp_server_entry(transport: &Value) -> Value {
+    let record = |variables: &Value| -> Value {
+        Value::Object(
+            mcp_variable_record(variables)
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect(),
+        )
+    };
+    if transport["type"] == "stdio" {
+        return json!({
+            "type": "stdio",
+            "command": transport["command"].as_str().unwrap_or_default(),
+            "args": transport["args"].as_array().cloned().unwrap_or_default(),
+            "env": record(&transport["env"]),
+        });
+    }
+    let mut entry = json!({
+        "type": "http",
+        "url": transport["url"].as_str().unwrap_or_default(),
+        "headers": record(&transport["headers"]),
+    });
+    if let Some(oauth) = transport["oauth"].as_object() {
+        if let Some(client_id) = oauth.get("clientId").and_then(Value::as_str) {
+            let mut client = serde_json::Map::new();
+            client.insert("clientId".into(), json!(client_id));
+            if let Some(secret) = oauth
+                .get("clientSecret")
+                .and_then(|secret| secret["value"].as_str().or_else(|| secret.as_str()))
+                .filter(|secret| !secret.is_empty())
+            {
+                client.insert("clientSecret".into(), json!(secret));
+            }
+            entry["oauth"] = Value::Object(client);
+        }
+    }
+    entry
+}
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -448,7 +529,7 @@ impl<'a> Attempt<'a> {
                 .map(|(_, a)| a)
                 .collect::<Vec<_>>(),
             "env": spec.env, "extraEnv": extra_env, "home": provider.home_path,
-            "mcp": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+            "mcp": claude_mcp_launch_key(provider),
         })
         .to_string();
         // A held CLI still has the turns a rollback dropped: never reused then.
@@ -525,7 +606,7 @@ impl<'a> Attempt<'a> {
             }
             options.insert("hasCanUseTool".into(), true.into());
             options.insert("hasEnvironment".into(), true.into());
-            if provider.mcp.is_some() {
+            if has_mcp(provider) {
                 options.insert("hasMcpServers".into(), true.into());
             }
             json!({"type": "query.open", "options": options})
@@ -562,7 +643,7 @@ impl<'a> Attempt<'a> {
                 // reports a missing one as exit 127 (upstream #39299).
                 tracing::warn!(%binary, "Claude Code could not be started");
                 // The SDK still enters and leaves MCP registration after a rejected initialization.
-                if provider.report_startup_phase && provider.mcp.is_some() {
+                if provider.report_startup_phase && has_mcp(provider) {
                     sink.send(ProviderEvent::SessionStartup {
                         phase: Some("mcp".into()),
                     });
@@ -714,24 +795,21 @@ impl<'a> Attempt<'a> {
                 return self.closed().await;
             }
         }
-        // T3's MCP server, acting as the thread, as the reference's query
-        // sets it (`setMcpServers`) before the prompt, once per CLI.
-        if let Some(mcp) = spec
+        // T3's MCP server, acting as the thread, and the user's servers, as
+        // the reference's query sets them (`setMcpServers`) before the prompt,
+        // once per CLI. A changed route changes the launch key, so a reused
+        // CLI already holds its current servers.
+        if let Some(servers) = spec
             .provider
             .as_ref()
-            .and_then(|p| p.mcp.as_ref())
             .filter(|_| !self.reused)
+            .and_then(claude_mcp_servers)
         {
             let request_id = format!("t3-mcp-{}", self.next_control);
             self.mcp_registration = Some(request_id.clone());
             self.next_control += 1;
             let request = json!({"type": "control_request", "request_id": request_id,
-            "request": {"subtype": "mcp_set_servers", "servers": {"t3-code": {
-                "type": "http",
-                "url": mcp.url,
-                "headers": {"Authorization": mcp.authorization},
-                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-            }}}});
+            "request": {"subtype": "mcp_set_servers", "servers": servers}});
             if self.cli.write(&request).await.is_err() {
                 return self.closed().await;
             }
@@ -2326,6 +2404,83 @@ fn result_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use super::*;
+    use crate::workspace::provider::{McpServer, ProviderMcpServer};
+
+    fn provider() -> ProviderTurn {
+        ProviderTurn {
+            mcp: Some(McpServer {
+                url: "https://t3.example/mcp".into(),
+                authorization: "Bearer t3-session".into(),
+                device_tools: false,
+            }),
+            mcp_servers: vec![
+                ProviderMcpServer {
+                    name: "linear".into(),
+                    transport: json!({
+                        "type": "http",
+                        "url": "https://t3.example/mcp/up/linear",
+                        "headers": [{"name": "Authorization",
+                            "value": "Bearer t3-session", "sensitive": true}],
+                    }),
+                },
+                ProviderMcpServer {
+                    name: "docs".into(),
+                    transport: json!({
+                        "type": "stdio",
+                        "command": "docs-mcp",
+                        "args": ["--stdio"],
+                        "env": [
+                            {"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                            {"name": "UNSET", "value": "", "valueRedacted": true},
+                        ],
+                    }),
+                },
+            ],
+            mcp_fingerprint: "fingerprint-a".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mcp_set_servers_carries_t3_and_user_servers_without_upstream_secret() {
+        let servers = claude_mcp_servers(&provider()).unwrap();
+        assert_eq!(
+            servers["t3-code"],
+            json!({"type": "http", "url": "https://t3.example/mcp",
+                "headers": {"Authorization": "Bearer t3-session"},
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS})
+        );
+        assert_eq!(
+            servers["linear"],
+            json!({"type": "http", "url": "https://t3.example/mcp/up/linear",
+                "headers": {"Authorization": "Bearer t3-session"}})
+        );
+        assert_eq!(
+            servers["docs"],
+            json!({"type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+                "env": {"DOCS_TOKEN": "configured"}})
+        );
+    }
+
+    #[test]
+    fn a_route_change_changes_the_launch_key_but_a_same_route_does_not() {
+        let first = provider();
+        let mut same = first.clone();
+        assert_eq!(claude_mcp_launch_key(&first), claude_mcp_launch_key(&same));
+        same.mcp_fingerprint = "fingerprint-b".into();
+        assert_ne!(claude_mcp_launch_key(&first), claude_mcp_launch_key(&same));
+        let mut removed = first.clone();
+        removed.mcp_servers.pop();
+        assert_ne!(
+            claude_mcp_launch_key(&first),
+            claude_mcp_launch_key(&removed)
+        );
     }
 }
 

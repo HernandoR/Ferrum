@@ -1,0 +1,183 @@
+{
+  "replies": {
+    "mcpServerStatus/list": {
+      "data": [
+        {
+          "name": "linear",
+          "runtimeStatus": "authRequired"
+        },
+        {
+          "name": "github",
+          "runtimeStatus": "connected"
+        }
+      ]
+    },
+    "mcpServer/oauth/login": {
+      "authorizationUrl": "https://auth.example/oauth/authorize?response_type=code&client_id=t3&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback&state=state-1"
+    },
+    "config/mcpServer/reload": {}
+  },
+  "sideNotifications": {
+    "mcpServer/oauth/login": [
+      {
+        "delay": 0.4,
+        "message": {
+          "method": "mcpServer/oauthLogin/completed",
+          "params": {
+            "name": "linear",
+            "success": true
+          }
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "expect": "initialize"
+    },
+    {
+      "send": {
+        "id": "$id",
+        "result": {
+          "codexHome": "/tmp/codex-home",
+          "platformFamily": "unix",
+          "platformOs": "linux",
+          "userAgent": "codex_cli_rs/0.170.0"
+        }
+      }
+    },
+    {
+      "expect": "thread/start"
+    },
+    {
+      "send": {
+        "id": "$id",
+        "result": {
+          "thread": {
+            "cliVersion": "0.170.0",
+            "createdAt": 1795225880,
+            "cwd": "/workspace",
+            "ephemeral": false,
+            "modelProvider": "openai",
+            "preview": "",
+            "projectId": null,
+            "sessionId": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d",
+            "source": "appServer",
+            "status": {
+              "type": "idle"
+            },
+            "turns": [],
+            "updatedAt": 1795225880,
+            "id": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d"
+          },
+          "model": "gpt-6.1-sol",
+          "cwd": "/workspace",
+          "approvalPolicy": "never",
+          "sandbox": {
+            "type": "dangerFullAccess"
+          },
+          "approvalsReviewer": "user",
+          "modelProvider": "openai"
+        }
+      }
+    },
+    {
+      "send": {
+        "method": "thread/started",
+        "params": {
+          "thread": {
+            "cliVersion": "0.170.0",
+            "createdAt": 1795225880,
+            "cwd": "/workspace",
+            "ephemeral": false,
+            "modelProvider": "openai",
+            "preview": "",
+            "projectId": null,
+            "sessionId": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d",
+            "source": "appServer",
+            "status": {
+              "type": "idle"
+            },
+            "turns": [],
+            "updatedAt": 1795225880,
+            "id": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d"
+          }
+        }
+      }
+    },
+    {
+      "expect": "turn/start"
+    },
+    {
+      "send": {
+        "id": "$id",
+        "result": {
+          "turn": {
+            "id": "01a1fbcd-0a8c-71e2-94e9-1eb8e07ab835",
+            "rootTurnId": "01a1fbcd-0a8c-71e2-94e9-1eb8e07ab835",
+            "items": [],
+            "itemsView": "notLoaded",
+            "status": "inProgress",
+            "startedAt": null,
+            "completedAt": null,
+            "durationMs": null
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "method": "item/completed",
+        "params": {
+          "item": {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg-sign-in",
+            "text": "Ready.",
+            "phase": "final_answer",
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1795225881000,
+            "completedAtMs": 1795225882000
+          },
+          "threadId": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d",
+          "turnId": "01a1fbcd-0a8c-71e2-94e9-1eb8e07ab835",
+          "completedAtMs": 1795225882000
+        }
+      }
+    },
+    {
+      "send": {
+        "method": "turn/completed",
+        "params": {
+          "threadId": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d",
+          "turn": {
+            "id": "01a1fbcd-0a8c-71e2-94e9-1eb8e07ab835",
+            "rootTurnId": "01a1fbcd-0a8c-71e2-94e9-1eb8e07ab835",
+            "items": [
+              {
+                "type": "agentMessage",
+                "moderation": null,
+                "id": "msg-sign-in",
+                "text": "Ready.",
+                "phase": "final_answer",
+                "memoryCitation": null,
+                "delivery": null,
+                "questions": null,
+                "startedAtMs": 1795225881000,
+                "completedAtMs": 1795225882000
+              }
+            ],
+            "itemsView": "notLoaded",
+            "status": "completed",
+            "error": null,
+            "startedAt": 1795225881000,
+            "completedAt": 1795225882000,
+            "durationMs": 1000
+          }
+        }
+      }
+    }
+  ]
+}

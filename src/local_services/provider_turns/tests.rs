@@ -2,7 +2,8 @@
 //! Claude Code stream-json transcripts (`tests/fixtures/providers`).
 use super::*;
 use crate::workspace::provider::{
-    ProviderTurn, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, CLAUDE_AGENT, FX, GROK, KIRO, OPENCODE, PI,
+    McpServer, ProviderMcpServer, ProviderTurn, TurnStatus, ACP_REGISTRY, ANTIGRAVITY,
+    CLAUDE_AGENT, FX, GROK, KIRO, OPENCODE, PI,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -1461,12 +1462,14 @@ async fn pi_turn_asks_the_user_before_a_command() {
 /// requests are logged to `<log>.http`.
 fn opencode_spec(dir: &Path, scenario: &str, log: &Path) -> TurnSpec {
     let shim = dir.join("opencode");
+    // Quote both paths: a checkout can live under a directory with spaces.
+    let quote = |path: PathBuf| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
     std::fs::write(
         &shim,
         format!(
             "#!/bin/sh\nexec python3 {} {} \"$@\"\n",
-            fixtures().join("fake_opencode.py").display(),
-            fixtures().join(scenario).display()
+            quote(fixtures().join("fake_opencode.py")),
+            quote(fixtures().join(scenario)),
         ),
     )
     .unwrap();
@@ -2372,4 +2375,600 @@ async fn fxs_failed_prompt_says_the_generic_text() {
     let failure = failure.expect("a failure");
     assert_eq!(failure.message, "Provider turn failed.");
     assert_eq!(failure.code, None);
+}
+
+/// The Claude control requests the CLI received (`request` of each).
+fn claude_control_requests(log: &Path) -> Vec<Value> {
+    received(log)
+        .into_iter()
+        .filter(|message| message["type"] == "control_request")
+        .map(|message| message["request"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn claude_mcp_sign_in_asks_the_cli_the_thread_keeps() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let (events, exit) = run(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let (session, _) = native_thread(&events);
+    let session_ref = crate::workspace::ProviderLiveSession {
+        driver: CLAUDE_AGENT.into(),
+        instance_id: "claude".into(),
+        native_thread: session.clone(),
+        app_thread: format!("thread:claude_sign_in.json:{}", log.display()),
+    };
+    let processes = TEST_SERVERS.clone();
+
+    // Start: the CLI's own sign-in page.
+    let start = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        start,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some("https://auth.example/authorize?state=abc".into())
+        }
+    );
+
+    // Complete: the pasted address goes to the CLI normalized, then the server
+    // reconnects.
+    let complete = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "127.0.0.1:4321/cb?code=1&state=abc".into(),
+        },
+    )
+    .await;
+    assert_eq!(complete, ProviderMcpSignInOutcome::Done);
+
+    // A server the CLI reports connected needs no pasted address at all.
+    let already = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Complete {
+            server: "github".into(),
+            callback_url: "not an address".into(),
+        },
+    )
+    .await;
+    assert_eq!(already, ProviderMcpSignInOutcome::Done);
+
+    // Reconnect after T3 signed a server in for its gateway.
+    let reconnect = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Reconnect {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert_eq!(reconnect, ProviderMcpSignInOutcome::Done);
+
+    let requests = claude_control_requests(&log);
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["subtype"] == "mcp_authenticate"
+                && request["serverName"] == "linear"),
+        "{requests:#?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["subtype"] == "mcp_oauth_callback_url"
+                && request["serverName"] == "linear"
+                && request["callbackUrl"] == "http://127.0.0.1:4321/cb?code=1&state=abc"),
+        "{requests:#?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request["subtype"] == "mcp_oauth_callback_url"
+                && request["serverName"] == "github"),
+        "a connected server submits nothing: {requests:#?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["subtype"] == "mcp_reconnect")
+            .count(),
+        2,
+        "{requests:#?}"
+    );
+
+    // Once the CLI is gone, the session is no longer live: nothing is started
+    // for it, and the sign-in says so.
+    processes.claude.close(&session);
+    let gone = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert_eq!(gone, ProviderMcpSignInOutcome::NotLive);
+    assert_eq!(
+        claude_control_requests(&log)
+            .iter()
+            .filter(|request| request["subtype"] == "mcp_authenticate")
+            .count(),
+        1,
+        "no control request reaches a CLI that is gone"
+    );
+
+    // An adapter without a native sign-in signs nothing in.
+    let acp = crate::workspace::ProviderLiveSession {
+        driver: PI.into(),
+        ..session_ref
+    };
+    assert_eq!(
+        super::sign_in::run(
+            &processes,
+            &acp,
+            &ProviderMcpSignIn::Start {
+                server: "linear".into()
+            }
+        )
+        .await,
+        ProviderMcpSignInOutcome::Unsupported
+    );
+}
+
+#[tokio::test]
+async fn codex_mcp_sign_in_asks_the_app_server_of_the_loaded_thread() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_sign_in.json", &log, None);
+    if let Some(provider) = spec.provider.as_mut() {
+        // The instance whose shared app-server keeps the thread loaded.
+        provider.instance_id = "codex-sign-in".into();
+    }
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let (native, _) = native_thread(&events);
+    let session_ref = crate::workspace::ProviderLiveSession {
+        driver: CODEX.into(),
+        instance_id: "codex-sign-in".into(),
+        native_thread: native.clone(),
+        app_thread: format!("thread:codex_sign_in.json:{}", log.display()),
+    };
+    let processes = TEST_SERVERS.clone();
+    // A session naming an instance with no app-server running is not live.
+    let absent = crate::workspace::ProviderLiveSession {
+        instance_id: "absent-instance".into(),
+        ..session_ref.clone()
+    };
+    assert_eq!(
+        codex_sign_in_start(&processes, &absent).await,
+        ProviderMcpSignInOutcome::NotLive
+    );
+    // A thread the app-server does not hold loaded is not asked.
+    let unloaded = crate::workspace::ProviderLiveSession {
+        native_thread: "01a1fbcd-0000-7000-8000-000000000000".into(),
+        ..session_ref.clone()
+    };
+    assert_eq!(
+        codex_sign_in_start(&processes, &unloaded).await,
+        ProviderMcpSignInOutcome::Unsupported
+    );
+
+    // Start: the sign-in page Codex answers with, its redirect and state read.
+    let started = codex_sign_in_start(&processes, &session_ref).await;
+    assert_eq!(
+        started,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some(
+                "https://auth.example/oauth/authorize?response_type=code&client_id=t3\
+                 &redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback&state=state-1"
+                    .into()
+            )
+        }
+    );
+    // A server Codex already reports connected needs no sign-in.
+    let already = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Start {
+            server: "github".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        already,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: None
+        }
+    );
+
+    // Complete: Codex reported the sign-in finished (`mcpServer/oauthLogin/completed`)
+    // when it answered the login request.
+    let complete = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "http://127.0.0.1:4321/callback?code=abc&state=state-1".into(),
+        },
+    )
+    .await;
+    assert_eq!(complete, ProviderMcpSignInOutcome::Done);
+    // Nothing left to complete: the attempt is gone.
+    let again = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "http://127.0.0.1:4321/callback?code=abc&state=state-1".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        again,
+        ProviderMcpSignInOutcome::Refused {
+            detail: "Start the sign-in to linear again.".into()
+        }
+    );
+
+    // Reconnect after T3 signed a server in for its gateway: Codex reloads its
+    // MCP servers.
+    let reconnect = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Reconnect {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert_eq!(reconnect, ProviderMcpSignInOutcome::Done);
+
+    let sent = received(&log);
+    let methods: Vec<&str> = sent
+        .iter()
+        .filter_map(|message| message["method"].as_str())
+        .collect();
+    assert!(
+        methods
+            .iter()
+            .filter(|method| **method == "mcpServerStatus/list")
+            .count()
+            >= 2,
+        "{methods:#?}"
+    );
+    assert!(methods.contains(&"mcpServer/oauth/login"), "{methods:#?}");
+    assert!(methods.contains(&"config/mcpServer/reload"), "{methods:#?}");
+    // Each request names the thread the sign-in binds to.
+    for method in ["mcpServerStatus/list", "mcpServer/oauth/login"] {
+        assert!(
+            sent.iter()
+                .filter(|message| message["method"] == method)
+                .all(|message| message["params"]["threadId"] == native.as_str()),
+            "{sent:#?}"
+        );
+    }
+    // The login asked for `linear` only.
+    assert!(
+        sent.iter()
+            .filter(|message| message["method"] == "mcpServer/oauth/login")
+            .all(|message| message["params"]["name"] == "linear"),
+        "{sent:#?}"
+    );
+}
+
+/// `mcpSignIn.start` of `linear` on a live session.
+async fn codex_sign_in_start(
+    processes: &std::sync::Arc<ProviderProcesses>,
+    session: &crate::workspace::ProviderLiveSession,
+) -> crate::workspace::ProviderMcpSignInOutcome {
+    super::sign_in::run(
+        processes,
+        session,
+        &crate::workspace::ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn codex_mcp_sign_in_reports_a_refused_sign_in() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_sign_in_refused.json", &log, None);
+    if let Some(provider) = spec.provider.as_mut() {
+        provider.instance_id = "codex-sign-in-refused".into();
+    }
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    let (native, _) = native_thread(&events);
+    let session_ref = crate::workspace::ProviderLiveSession {
+        driver: CODEX.into(),
+        instance_id: "codex-sign-in-refused".into(),
+        native_thread: native,
+        app_thread: format!("thread:codex_sign_in_refused.json:{}", log.display()),
+    };
+    let processes = TEST_SERVERS.clone();
+    assert!(matches!(
+        codex_sign_in_start(&processes, &session_ref).await,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some(_)
+        }
+    ));
+    // Codex reports the user refused it (`mcpServer/oauthLogin/completed` with
+    // `success: false`).
+    let complete = super::sign_in::run(
+        &processes,
+        &session_ref,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "http://127.0.0.1:4321/callback?code=abc&state=state-1".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        complete,
+        ProviderMcpSignInOutcome::Refused {
+            detail: "linear didn't accept the sign-in. Start again.".into()
+        }
+    );
+}
+
+/// The T3 endpoint and user servers a routed turn is given.
+fn routed_provider_mcp() -> (McpServer, Vec<ProviderMcpServer>) {
+    (
+        McpServer {
+            url: "http://127.0.0.1:9/mcp".into(),
+            authorization: "Bearer t3-session".into(),
+            device_tools: false,
+        },
+        vec![
+            ProviderMcpServer {
+                name: "linear".into(),
+                transport: json!({
+                    "type": "http",
+                    "url": "http://127.0.0.1:9/mcp/up/linear",
+                    "headers": [{"name": "Authorization",
+                        "value": "Bearer t3-session", "sensitive": true}],
+                }),
+            },
+            ProviderMcpServer {
+                name: "docs".into(),
+                transport: json!({
+                    "type": "stdio",
+                    "command": "docs-mcp",
+                    "args": ["--stdio"],
+                    "env": [
+                        {"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                        {"name": "UNSET", "value": "", "valueRedacted": true},
+                    ],
+                }),
+            },
+        ],
+    )
+}
+
+fn with_routed_mcp(provider: &mut ProviderTurn, fingerprint: &str) {
+    let (mcp, servers) = routed_provider_mcp();
+    provider.mcp = Some(mcp);
+    provider.mcp_servers = servers;
+    provider.mcp_fingerprint = fingerprint.into();
+}
+
+#[tokio::test]
+async fn claude_emits_routed_and_configured_servers_in_mcp_set_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_turn.json", &log, None);
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let request = received(&log)
+        .into_iter()
+        .find(|m| {
+            m.get("type") == Some(&json!("control_request"))
+                && m["request"]["subtype"] == json!("mcp_set_servers")
+        })
+        .expect("mcp_set_servers");
+    assert_eq!(
+        request["request"]["servers"]["linear"],
+        json!({"type": "http", "url": "http://127.0.0.1:9/mcp/up/linear",
+            "headers": {"Authorization": "Bearer t3-session"}})
+    );
+    assert_eq!(
+        request["request"]["servers"]["docs"],
+        json!({"type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+            "env": {"DOCS_TOKEN": "configured"}})
+    );
+    assert_eq!(
+        request["request"]["servers"]["t3-code"]["url"],
+        json!("http://127.0.0.1:9/mcp")
+    );
+}
+
+#[tokio::test]
+async fn a_changed_mcp_route_starts_a_new_claude_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_turn.json", &log, None);
+    let thread = spec.provider.as_ref().unwrap().app_thread_id.clone();
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (first, exit) = run(spec).await;
+    assert!(exit.success, "{first:#?}");
+    let session = native_thread(&first).0;
+    let mut second = fake_spec(
+        CLAUDE_AGENT,
+        "claude_resume_route.json",
+        &log,
+        Some(&session),
+    );
+    let provider = second.provider.as_mut().unwrap();
+    provider.app_thread_id = thread;
+    with_routed_mcp(provider, "fp-b");
+    provider.mcp_servers[0].transport["url"] = json!("http://127.0.0.1:9/mcp/up/other");
+    let (second_events, exit) = run(second).await;
+    assert!(exit.success, "{second_events:#?}");
+    let launches = std::fs::read_to_string(format!("{}.launch", log.display())).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        2,
+        "a changed route must not reuse the old CLI"
+    );
+    let set_servers: Vec<Value> = received(&log)
+        .into_iter()
+        .filter(|m| m["request"]["subtype"] == json!("mcp_set_servers"))
+        .map(|m| m["request"]["servers"].clone())
+        .collect();
+    assert_eq!(set_servers.len(), 2);
+    assert_eq!(
+        set_servers[1]["linear"]["url"],
+        json!("http://127.0.0.1:9/mcp/up/other")
+    );
+}
+
+#[tokio::test]
+async fn codex_emits_routed_and_configured_servers_in_thread_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_turn.json", &log, None);
+    spec.provider.as_mut().unwrap().instance_id = format!("codex-{}", uuid::Uuid::new_v4());
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let thread_start = received(&log)
+        .into_iter()
+        .find(|m| m["method"] == json!("thread/start"))
+        .expect("thread/start");
+    let config = &thread_start["params"]["config"];
+    assert_eq!(
+        config["mcp_servers.linear"],
+        json!({"url": "http://127.0.0.1:9/mcp/up/linear",
+            "http_headers": {"Authorization": "Bearer t3-session"}})
+    );
+    assert_eq!(
+        config["mcp_servers.docs"],
+        json!({"command": "docs-mcp", "args": ["--stdio"],
+            "env": {"DOCS_TOKEN": "configured"}})
+    );
+    assert_eq!(
+        config["mcp_servers.t3-code"]["http_headers"]["Authorization"],
+        json!("Bearer t3-session")
+    );
+}
+
+#[tokio::test]
+async fn acp_emits_routed_and_configured_servers_to_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(ACP_REGISTRY, "acp_turn.json", &log, None);
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let new_session = received(&log)
+        .into_iter()
+        .find(|m| m["method"] == json!("session/new"))
+        .expect("session/new");
+    let servers = new_session["params"]["mcpServers"].as_array().unwrap();
+    let names: Vec<&str> = servers
+        .iter()
+        .filter_map(|server| server["name"].as_str())
+        .collect();
+    assert_eq!(names, ["t3-code", "linear", "docs"]);
+    assert_eq!(servers[1]["args"], json!(["acp-mcp-bridge"]));
+    assert_eq!(
+        servers[2]["env"],
+        json!([{"name": "DOCS_TOKEN", "value": "configured"}])
+    );
+}
+
+#[tokio::test]
+async fn opencode_registers_routed_and_configured_servers_on_its_own_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("oc.log");
+    let mut spec = opencode_spec(dir.path(), "opencode_turn.json", &log);
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (events, exit) = run_opencode(spec).await;
+    assert!(exit.success, "{events:#?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let added: Vec<Value> = opencode_requests(&log)
+        .into_iter()
+        .filter(|r| r["method"] == json!("POST") && r["path"] == json!("/mcp"))
+        .map(|r| r["body"].clone())
+        .collect();
+    let linear = added
+        .iter()
+        .find(|body| body["name"] == json!("linear"))
+        .expect("linear registered");
+    assert_eq!(
+        linear["config"],
+        json!({"type": "remote", "url": "http://127.0.0.1:9/mcp/up/linear",
+            "headers": {"Authorization": "Bearer t3-session"}})
+    );
+    let docs = added
+        .iter()
+        .find(|body| body["name"] == json!("docs"))
+        .expect("docs registered");
+    assert_eq!(
+        docs["config"],
+        json!({"type": "local", "command": ["docs-mcp", "--stdio"],
+            "environment": {"DOCS_TOKEN": "configured"}})
+    );
+}
+
+#[tokio::test]
+async fn opencode2_registers_user_servers_under_thread_names_and_allows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("oc2.log");
+    let processes = std::sync::Arc::new(ProviderProcesses::default());
+    let (_cancel, cancelled) = oneshot::channel();
+    let mut spec = opencode2_spec(dir.path(), "opencode2_turn.json", &log);
+    let thread = spec.provider.as_ref().unwrap().app_thread_id.clone();
+    with_routed_mcp(spec.provider.as_mut().unwrap(), "fp-a");
+    let (events, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
+    stop_opencode2(&processes).await;
+    assert!(exit.success, "{events:#?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let prefix = {
+        use sha2::{Digest, Sha256};
+        format!(
+            "t3u-{}",
+            &hex::encode(Sha256::digest(thread.as_bytes()))[..8]
+        )
+    };
+    let requests = opencode_requests(&log);
+    let linear_name = format!("{prefix}-linear");
+    let path = format!("/api/experimental/mcp/{linear_name}");
+    let put = requests
+        .iter()
+        .find(|r| r["method"] == json!("PUT") && r["path"] == json!(path))
+        .expect("user server registered");
+    assert_eq!(
+        put["body"]["config"],
+        json!({"type": "remote", "url": "http://127.0.0.1:9/mcp/up/linear",
+            "headers": {"Authorization": "Bearer t3-session"}})
+    );
+    let session = requests
+        .iter()
+        .find(|r| r["method"] == json!("POST") && r["path"] == json!("/api/session"))
+        .expect("session created");
+    let rules = session["body"]["permissions"].as_array().unwrap();
+    assert!(rules.iter().any(|r| {
+        r["action"] == json!(format!("{linear_name}_*")) && r["effect"] == json!("allow")
+    }));
 }

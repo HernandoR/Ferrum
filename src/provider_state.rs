@@ -936,6 +936,15 @@ fn provider_instance_id(row: &Value) -> &str {
         .unwrap_or(provider::CODEX)
 }
 
+/// The native host's MCP gateway inputs for one turn: the materialized
+/// `settings.mcp_tools_settings()` and whether the gateway holds a sign-in
+/// for a server (`McpGatewayService::holds_token`).
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) struct ProviderMcpRoute<'a> {
+    pub tools: &'a Value,
+    pub holds_token: &'a dyn Fn(&str, &Value) -> bool,
+}
+
 /// Build a real thread's provider launch, including the thread-scoped MCP
 /// server when the host has an address the provider can reach. Model probes
 /// only need the instance settings and use `provider_turn` directly.
@@ -946,6 +955,20 @@ pub(crate) fn thread_provider_turn(
     thread_id: &str,
     oauth: &crate::mcp_oauth::OAuth,
     endpoint: Option<&str>,
+) -> std::io::Result<Option<ProviderLaunch>> {
+    thread_provider_turn_with_mcp(settings, manifest, store, thread_id, oauth, endpoint, None)
+}
+
+/// [`thread_provider_turn`] with the host's effective MCP tools and gateway
+/// sign-in state, which add the thread's routed MCP servers to the launch.
+pub(crate) fn thread_provider_turn_with_mcp(
+    settings: &Value,
+    manifest: &Value,
+    store: &crate::Store,
+    thread_id: &str,
+    oauth: &crate::mcp_oauth::OAuth,
+    endpoint: Option<&str>,
+    mcp: Option<ProviderMcpRoute<'_>>,
 ) -> std::io::Result<Option<ProviderLaunch>> {
     let Some(thread) = store.threads.get(thread_id) else {
         return Ok(None);
@@ -1000,13 +1023,49 @@ pub(crate) fn thread_provider_turn(
                         .unwrap_or(false),
             )
         };
-        let token =
-            oauth.provider_credential(&thread.id, provider_instance_id(&row), browser, device)?;
+        let instance_id = provider_instance_id(&row);
+        let token = oauth.provider_credential(&thread.id, instance_id, browser, device)?;
         provider.mcp = Some(provider::McpServer {
             url: endpoint.to_owned(),
             authorization: format!("Bearer {token}"),
             device_tools: device,
         });
+        #[cfg(feature = "native")]
+        if let Some(route) = mcp {
+            if let Some(scope) = oauth.provider_scope(&token) {
+                let authorization_header = format!("Bearer {token}");
+                let prepared = oauth.relay().prepare(
+                    crate::mcp_gateway::relay::RouteInput {
+                        enabled: route.tools["mcpGatewayEnabled"].as_bool().unwrap_or(false),
+                        thread_id: &thread.id,
+                        provider_instance_id: &scope.provider_instance_id,
+                        credential_id: &scope.provider_session_id,
+                        endpoint,
+                        authorization_header: &authorization_header,
+                        tools: route.tools,
+                        project_id: project.is_some().then_some(thread.project_id.as_str()),
+                        tool_overrides: row.get("toolOverrides").filter(|v| v.is_object()),
+                    },
+                    route.holds_token,
+                );
+                provider.mcp_servers = prepared
+                    .servers
+                    .into_iter()
+                    .map(|server| provider::ProviderMcpServer {
+                        name: server.name,
+                        transport: server.transport,
+                    })
+                    .collect();
+                provider.mcp_fingerprint = prepared.fingerprint;
+            } else {
+                tracing::warn!(
+                    thread = %thread.id,
+                    "MCP provider credential has no scope; skipping routed servers"
+                );
+            }
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = mcp;
     }
     Ok(Some((provider, env)))
 }
@@ -1092,6 +1151,8 @@ pub(crate) fn provider_turn(
         extra_dirs: Vec::new(),
         claude_settings: claude_launch.1,
         mcp: None,
+        mcp_servers: Vec::new(),
+        mcp_fingerprint: String::new(),
         attachments: Vec::new(),
         turn_ordinal: Some(state.provider_turns() as u64 + 1),
         recovery_prompt: None,

@@ -288,18 +288,33 @@ async fn rewind_provider(
     effect: &CheckpointRestore,
 ) -> Result<crate::workspace::ProviderRewound, String> {
     let settings = state.settings.internal().map_err(|e| e.to_string())?;
+    let mcp_tools = state.settings.mcp_tools_settings().map_err(|error| {
+        tracing::warn!(%error, "could not read MCP tools for a rollback");
+        error.to_string()
+    });
     let (spec, rewind) = {
         let store = state.store.read().await;
         let Some(thread) = store.threads.get(&effect.thread_id) else {
             return Ok(crate::workspace::ProviderRewound::default());
         };
-        let Ok(Some((provider, env))) = crate::provider_state::thread_provider_turn(
+        let holds = |name: &str, transport: &serde_json::Value| {
+            state.mcp_gateway.holds_token(name, transport)
+        };
+        let mcp = mcp_tools
+            .as_ref()
+            .ok()
+            .map(|tools| crate::provider_state::ProviderMcpRoute {
+                tools,
+                holds_token: &holds,
+            });
+        let Ok(Some((provider, env))) = crate::provider_state::thread_provider_turn_with_mcp(
             &settings,
             &crate::model_manifest::BUNDLED,
             &store,
             &effect.thread_id,
             &state.oauth,
             state.mcp_endpoint.get().map(String::as_str),
+            mcp,
         ) else {
             return Ok(crate::workspace::ProviderRewound::default());
         };

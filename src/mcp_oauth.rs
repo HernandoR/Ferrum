@@ -594,6 +594,10 @@ pub struct OAuth {
     reference: reference_sessions::ReferenceSessions,
     /// The credentials of the MCP server each thread's provider CLI is given.
     threads: thread_credentials::ThreadCredentials,
+    /// Per-provider-session gateway route bindings, shared with the native
+    /// server's HTTP relay.
+    #[cfg(feature = "native")]
+    relay: crate::mcp_gateway::relay::Registry,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -709,7 +713,37 @@ impl OAuth {
             #[cfg(feature = "native")]
             reference: reference_sessions::ReferenceSessions::new(dir),
             threads: Default::default(),
+            #[cfg(feature = "native")]
+            relay: Default::default(),
         })
+    }
+    /// Shares the server's relay registry with this OAuth service, so route
+    /// preparation and the HTTP relay use one set of bindings.
+    #[cfg(feature = "native")]
+    pub(crate) fn with_relay(mut self, relay: crate::mcp_gateway::relay::Registry) -> Self {
+        self.relay = relay;
+        self
+    }
+    #[cfg(feature = "native")]
+    pub(crate) fn relay(&self) -> &crate::mcp_gateway::relay::Registry {
+        &self.relay
+    }
+    /// The live thread scope an issued provider session credential acts as;
+    /// `None` for any other token.
+    #[cfg(feature = "native")]
+    pub(crate) fn provider_scope(&self, token: &str) -> Option<ThreadScope> {
+        self.threads.resolve(token, now_ms())
+    }
+    /// The live provider session credential scope for this thread and
+    /// instance, without issuing or touching one.
+    #[cfg(feature = "native")]
+    pub(crate) fn provider_scope_for(
+        &self,
+        thread_id: &str,
+        provider_instance_id: &str,
+    ) -> Option<ThreadScope> {
+        self.threads
+            .live_scope_for(thread_id, provider_instance_id, now_ms())
     }
     /// Reads the reference's sessions from `database` rather than from the
     /// `statev2.sqlite` beside the state (`--database-dir`).
@@ -937,8 +971,17 @@ impl OAuth {
         browser: bool,
         device: bool,
     ) -> std::io::Result<String> {
-        self.threads
-            .issue(thread, instance, now_ms(), browser, device)
+        let token = self
+            .threads
+            .issue(thread, instance, now_ms(), browser, device)?;
+        // A new provider session (another instance, or a fresh context)
+        // replaces the thread's credential; routes bound to the old one end.
+        #[cfg(feature = "native")]
+        if let Some(scope) = self.threads.scope_of(&token) {
+            self.relay
+                .credential_issued(&scope.thread_id, &scope.provider_session_id);
+        }
+        Ok(token)
     }
 
     /// A turn of `thread_id` started, so its credential stays live.
@@ -949,6 +992,9 @@ impl OAuth {
     }
     /// Ends `thread_id`'s credential.
     pub fn revoke_thread_credential(&self, thread_id: &str) {
+        // No route or open relay outlives the credential that authenticated it.
+        #[cfg(feature = "native")]
+        self.relay.forget_thread(thread_id);
         if let Err(error) = self.threads.revoke_thread(thread_id) {
             tracing::error!(%error, "could not remove MCP thread credential");
         }

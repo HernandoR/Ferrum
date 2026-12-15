@@ -1061,6 +1061,14 @@ async fn call(workspace: &dyn Workspace, op: &str, args: &Value) -> OpResult {
             workspace.retire_provider_wake(&wake);
             Ok(Value::Null)
         }
+        op::PROVIDER_MCP_SIGN_IN => {
+            let request: proto::ProviderMcpSignInArgs = parse(args)?;
+            let outcome = workspace
+                .provider_mcp_sign_in(request.session, request.action)
+                .await;
+            serde_json::to_value(outcome)
+                .map_err(|e| WireError::new(ErrorCode::Internal, e.to_string()))
+        }
         _ => Err(WireError::new(
             ErrorCode::UnknownOp,
             format!("unknown op: {op}"),

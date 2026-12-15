@@ -276,6 +276,17 @@ impl Workspace for LocalWorkspace {
     fn unload_provider_thread(&self, instance: &str, thread: &str) {
         self.providers.unload_thread(instance, thread);
     }
+    fn provider_mcp_sign_in<'a>(
+        &'a self,
+        session: crate::workspace::ProviderLiveSession,
+        action: crate::workspace::ProviderMcpSignIn,
+    ) -> crate::workspace::WorkspaceFuture<'a, crate::workspace::ProviderMcpSignInOutcome> {
+        async move {
+            crate::local_services::provider_turns::mcp_sign_in(&self.providers, &session, &action)
+                .await
+        }
+        .boxed()
+    }
     fn provider_wakes(
         &self,
     ) -> Option<mpsc::UnboundedReceiver<crate::workspace::provider::ProviderWake>> {

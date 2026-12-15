@@ -71,6 +71,68 @@ pub struct ProviderRewound {
     pub head: Option<Option<String>>,
 }
 
+/// The live provider session a provider-native MCP sign-in reaches: the CLI
+/// the thread keeps running between its turns, and the exact native thread or
+/// session of it (`mcpSignIn` in the reference's provider adapter).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLiveSession {
+    /// The provider's driver: `codex` or `claudeAgent`, the two whose CLIs sign
+    /// their own MCP servers in.
+    pub driver: String,
+    /// The provider instance: its shared Codex app-server, or the Claude CLI
+    /// the thread keeps.
+    pub instance_id: String,
+    /// The native thread or session (`nativeThreadRef.nativeId`), which binds
+    /// the sign-in to one session and nowhere else.
+    pub native_thread: String,
+    /// The app thread whose turns the session runs.
+    pub app_thread: String,
+}
+
+/// One step of a provider-native MCP sign-in, on a live session.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "action")]
+pub enum ProviderMcpSignIn {
+    /// Begin signing `server` in: the reference's `mcpSignIn.start`.
+    Start { server: String },
+    /// Finish it with the address the browser was sent to:
+    /// `mcpSignIn.complete`.
+    Complete {
+        server: String,
+        callback_url: String,
+    },
+    /// Connect `server` again in the live session, after T3 signed it in for
+    /// its gateway: `mcpSignIn.reconnect`.
+    Reconnect { server: String },
+}
+
+/// What a [`Workspace::provider_mcp_sign_in`] step did. Every outcome the
+/// reference's adapter interface can give, so a remote workspace reports the
+/// same ones as a local one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum ProviderMcpSignInOutcome {
+    /// `start` only: the page to approve the sign-in on; `None` when the server
+    /// needs none any more (it is already connected).
+    AuthorizationUrl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization_url: Option<String>,
+    },
+    /// `complete` and `reconnect` done.
+    Done,
+    /// This agent can't sign its MCP servers in from T3 Code: its driver has no
+    /// native sign-in (or reconnect), as the reference's adapters without
+    /// `mcpSignIn` say.
+    Unsupported,
+    /// No live agent process holds the session: it ended, or the CLI was
+    /// released. Nothing is started for a sign-in.
+    NotLive,
+    /// The provider refused. `detail` is a line for the user, never a callback
+    /// URL, code or token (the reference's `ProviderMcpSignInError.detail`).
+    Refused { detail: String },
+}
+
 /// A repository a thread checkpoints in its own scope (see
 /// [`Workspace::checkpoint_repositories`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -479,6 +541,17 @@ pub trait Workspace: MaybeSendSync {
     /// shared app-server once its turn ended, or close its Claude session's
     /// running CLI, as the reference does.
     fn unload_provider_thread(&self, _instance: &str, _thread: &str) {}
+    /// A provider-native MCP sign-in (or reconnect) on the live session
+    /// `session` names (`mcpSignIn` in the reference). T3 never starts a
+    /// session for a sign-in: a workspace that runs no provider processes, or
+    /// whose driver has none, answers [`ProviderMcpSignInOutcome::Unsupported`].
+    fn provider_mcp_sign_in<'a>(
+        &'a self,
+        _session: ProviderLiveSession,
+        _action: ProviderMcpSignIn,
+    ) -> WorkspaceFuture<'a, ProviderMcpSignInOutcome> {
+        boxed_future(async { ProviderMcpSignInOutcome::Unsupported })
+    }
     /// The wakes of provider CLIs this workspace keeps running between
     /// turns ([`provider::ProviderWake`]); taken once. None for a
     /// workspace that reports none.

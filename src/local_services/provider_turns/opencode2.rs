@@ -24,8 +24,8 @@ use super::opencode::{self, Sessions, Stream};
 use super::{cancelled, next_response, Sink, TurnEnd};
 use crate::provider_status::opencode as status;
 use crate::workspace::provider::{
-    OpenCode2Thread, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
-    ThreadDisposition, TokenUsage, TurnStatus, OPENCODE,
+    mcp_variable_record, OpenCode2Thread, ProviderFailure, ProviderItem, ProviderTurn,
+    RuntimeResponse, ThreadDisposition, TokenUsage, TurnStatus, OPENCODE,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use serde_json::{json, Value};
@@ -216,6 +216,13 @@ struct Mcp {
     credential: String,
 }
 
+/// One of the user's MCP servers registered for a thread on a shared server.
+#[derive(Clone, PartialEq)]
+struct UserMcp {
+    name: String,
+    directory: String,
+}
+
 /// A thread's OpenCode session and what T3 last wrote to it
 /// (`ThreadState`).
 #[derive(Clone, Default)]
@@ -229,6 +236,9 @@ struct ThreadState {
     /// The session's model, as OpenCode reports it.
     model: Option<Value>,
     mcp: Option<Mcp>,
+    /// The user's servers registered for the thread, kept until a removal
+    /// succeeds.
+    user_mcp: Vec<UserMcp>,
     /// Permissions the user allowed for the session (`acceptForSession`).
     grants: Vec<Value>,
     /// The previous turn ended locally while OpenCode may still run it.
@@ -531,18 +541,25 @@ impl Shared {
         threads.remove(&key)
     }
 
+    async fn remove_one_mcp(&self, name: &str, directory: &str) {
+        let path = format!("/api/experimental/mcp/{}", opencode::encode(name));
+        let _ = self
+            .call(
+                reqwest::Method::DELETE,
+                &path,
+                Some(directory),
+                None,
+                INVENTORY_TIMEOUT,
+            )
+            .await;
+    }
+
     async fn remove_mcp(&self, thread: &ThreadState) {
         if let Some(mcp) = &thread.mcp {
-            let path = format!("/api/experimental/mcp/{}", opencode::encode(&mcp.name));
-            let _ = self
-                .call(
-                    reqwest::Method::DELETE,
-                    &path,
-                    Some(&mcp.directory),
-                    None,
-                    INVENTORY_TIMEOUT,
-                )
-                .await;
+            self.remove_one_mcp(&mcp.name, &mcp.directory).await;
+        }
+        for mcp in &thread.user_mcp {
+            self.remove_one_mcp(&mcp.name, &mcp.directory).await;
         }
     }
 
@@ -743,12 +760,26 @@ impl Shared {
         } else {
             self.agent_paths(&thread.directory, &[&thread.agent]).await
         };
+        let prefix = user_mcp_prefix(&provider.app_thread_id);
+        let wanted: Vec<String> = provider
+            .mcp_servers
+            .iter()
+            .map(|server| user_mcp_name(&prefix, &server.name))
+            .collect();
+        let stale: Vec<String> = thread
+            .user_mcp
+            .iter()
+            .map(|mcp| mcp.name.clone())
+            .filter(|name| !wanted.contains(name))
+            .collect();
         session_rules(
             provider.runtime_mode(),
             plan,
             &paths,
             if full { &[] } else { &thread.grants },
             &mcp_server_name(&provider.app_thread_id),
+            &wanted,
+            &stale,
         )
     }
 }
@@ -848,6 +879,58 @@ fn mcp_server_name(thread: &str) -> String {
     format!("t3-code-{}", &digest[..16])
 }
 
+/// `userMcpServerPrefix`: each thread registers its own copies of the user's
+/// servers on a shared OpenCode server.
+fn user_mcp_prefix(thread: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(thread.as_bytes()));
+    format!("t3u-{}", &digest[..8])
+}
+
+fn user_mcp_name(prefix: &str, name: &str) -> String {
+    format!("{prefix}-{name}")
+}
+
+/// The config of one of the user's servers, as OpenCode 2 registers it.
+fn user_mcp_config(server: &crate::workspace::provider::ProviderMcpServer) -> Value {
+    let record = |variables: &Value| -> Value {
+        Value::Object(
+            mcp_variable_record(variables)
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect(),
+        )
+    };
+    if server.kind() == "stdio" {
+        let command = std::iter::once(
+            server.transport["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+        .chain(
+            server.transport["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        )
+        .collect::<Vec<_>>();
+        json!({
+            "type": "local",
+            "command": command,
+            "environment": record(&server.transport["env"]),
+        })
+    } else {
+        json!({
+            "type": "remote",
+            "url": server.transport["url"].as_str().unwrap_or_default(),
+            "headers": record(&server.transport["headers"]),
+        })
+    }
+}
+
 fn rule(action: &str, effect: &str) -> Value {
     json!({"action": action, "resource": "*", "effect": effect})
 }
@@ -861,6 +944,8 @@ fn session_rules(
     paths: &[Value],
     grants: &[Value],
     mcp_name: &str,
+    user_mcp_servers: &[String],
+    stale_user_mcp_servers: &[String],
 ) -> Value {
     let mut rules = if runtime_mode == "full-access" {
         vec![rule("*", "allow")]
@@ -886,6 +971,22 @@ fn session_rules(
     rules.push(json!({"action": "t3-code-*", "resource": "*", "effect": "deny"}));
     rules.push(json!({"action": format!("{mcp_name}_*"), "resource": "*", "effect": "allow"}));
     rules.push(rule("t3u-*", "deny"));
+    // Only the servers settings give the thread, so one T3 failed to remove
+    // stays denied. Names may hold `_`, so the longer pattern goes last and
+    // wins.
+    let mut user_rules: Vec<(String, Value)> = user_mcp_servers
+        .iter()
+        .map(|name| {
+            let action = format!("{name}_*");
+            (action.clone(), rule(&action, "allow"))
+        })
+        .chain(stale_user_mcp_servers.iter().map(|name| {
+            let action = format!("{name}_*");
+            (action.clone(), rule(&action, "deny"))
+        }))
+        .collect();
+    user_rules.sort_by_key(|(action, _)| action.len());
+    rules.extend(user_rules.into_iter().map(|(_, rule)| rule));
     Value::Array(rules)
 }
 
@@ -1508,9 +1609,9 @@ impl Turn<'_> {
                 credential: mcp.authorization.clone(),
             });
         if self.state.mcp.is_some() && self.state.mcp != wanted {
-            let state = self.state.clone();
-            self.shared.remove_mcp(&state).await;
-            self.state.mcp = None;
+            if let Some(mcp) = self.state.mcp.take() {
+                self.shared.remove_one_mcp(&mcp.name, &mcp.directory).await;
+            }
         }
         let mut available = false;
         if let (Some(wanted), Some(mcp)) = (wanted, provider.mcp.as_ref()) {
@@ -1542,6 +1643,7 @@ impl Turn<'_> {
                 }
             }
         }
+        self.prepare_user_mcp(spec).await;
         let device = provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools);
         let instructions =
             crate::agent_instructions::opencode2_instructions(available, device, &provider.model);
@@ -1563,6 +1665,85 @@ impl Turn<'_> {
             self.state.instructions = Some(instructions);
         }
         Ok(())
+    }
+
+    /// `prepareUserMcp`: registers the user's servers for the thread under
+    /// names only its rules allow, and removes the ones settings no longer
+    /// give it. Each server is optional: one OpenCode rejects is logged and
+    /// the turn still runs.
+    async fn prepare_user_mcp(&mut self, spec: &TurnSpec) {
+        let provider = self.provider;
+        let directory = spec.cwd.as_str();
+        let prefix = user_mcp_prefix(&provider.app_thread_id);
+        let mut kept = Vec::new();
+        for mcp in std::mem::take(&mut self.state.user_mcp) {
+            if mcp.directory == directory
+                && provider
+                    .mcp_servers
+                    .iter()
+                    .any(|server| user_mcp_name(&prefix, &server.name) == mcp.name)
+            {
+                kept.push(mcp);
+                continue;
+            }
+            let path = format!("/api/experimental/mcp/{}", opencode::encode(&mcp.name));
+            let removed = self
+                .shared
+                .call(
+                    reqwest::Method::DELETE,
+                    &path,
+                    Some(&mcp.directory),
+                    None,
+                    INVENTORY_TIMEOUT,
+                )
+                .await;
+            if let Err(error) = removed {
+                if error.tag.as_deref() != Some("McpServerNotFoundError") {
+                    kept.push(mcp);
+                }
+            }
+        }
+        self.state.user_mcp = kept;
+        if provider.mcp_servers.is_empty() && self.state.user_mcp.is_empty() {
+            return;
+        }
+        let mut fresh = false;
+        for server in &provider.mcp_servers {
+            let name = user_mcp_name(&prefix, &server.name);
+            if !self
+                .state
+                .user_mcp
+                .iter()
+                .any(|mcp| mcp.name == name && mcp.directory == directory)
+            {
+                // Tracked before the add, so Stop also removes one an
+                // interruption cut short.
+                self.state.user_mcp.push(UserMcp {
+                    name: name.clone(),
+                    directory: directory.to_owned(),
+                });
+                fresh = true;
+            }
+            let config = user_mcp_config(server);
+            let path = format!("/api/experimental/mcp/{}", opencode::encode(&name));
+            if let Err(error) = self
+                .shared
+                .call(
+                    reqwest::Method::PUT,
+                    &path,
+                    Some(directory),
+                    Some(&json!({"config": config})),
+                    INVENTORY_TIMEOUT,
+                )
+                .await
+            {
+                tracing::warn!(server = %server.name, error = %error.message,
+                    "Could not add an MCP server to OpenCode");
+            }
+        }
+        if fresh && !crate::workspace::provider::version_at_least(&self.shared.version, (2, 2, 6)) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     fn report_thread(&self, resumed: bool) {
@@ -2483,7 +2664,15 @@ mod tests {
 
     #[test]
     fn rules_end_with_the_threads_mcp_server() {
-        let rules = session_rules("approval-required", false, &[], &[], "t3-code-thread_1");
+        let rules = session_rules(
+            "approval-required",
+            false,
+            &[],
+            &[],
+            "t3-code-thread_1",
+            &[],
+            &[],
+        );
         let rules = rules.as_array().unwrap();
         assert_eq!(rules[0], rule("shell", "ask"));
         assert_eq!(rules[1], rule("edit", "ask"));
@@ -2492,7 +2681,7 @@ mod tests {
             json!({"action": "t3-code-thread_1_*", "resource": "*", "effect": "allow"})
         );
         assert_eq!(rules.last().unwrap(), &rule("t3u-*", "deny"));
-        let full = session_rules("full-access", false, &[], &[], "t3-code-x");
+        let full = session_rules("full-access", false, &[], &[], "t3-code-x", &[], &[]);
         assert_eq!(full[0], rule("*", "allow"));
         assert_eq!(full.as_array().unwrap().len(), 4);
     }
@@ -2507,6 +2696,67 @@ mod tests {
         );
         let long = mcp_server_name(&"x".repeat(80));
         assert!(long.starts_with("t3-code-") && long.len() == 24);
+        let prefix = user_mcp_prefix("thread:abc");
+        assert!(prefix.starts_with("t3u-") && prefix.len() == 12);
+        assert_eq!(user_mcp_name(&prefix, "linear"), format!("{prefix}-linear"));
+    }
+
+    #[test]
+    fn user_server_configs_keep_routed_bearer_and_configured_values() {
+        let linear = crate::workspace::provider::ProviderMcpServer {
+            name: "linear".into(),
+            transport: json!({
+                "type": "http",
+                "url": "https://t3.example/mcp/up/linear",
+                "headers": [{"name": "Authorization", "value": "Bearer t3-session"}],
+            }),
+        };
+        assert_eq!(
+            user_mcp_config(&linear),
+            json!({"type": "remote", "url": "https://t3.example/mcp/up/linear",
+                "headers": {"Authorization": "Bearer t3-session"}})
+        );
+        let docs = crate::workspace::provider::ProviderMcpServer {
+            name: "docs".into(),
+            transport: json!({
+                "type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+                "env": [{"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                    {"name": "UNSET", "value": "", "valueRedacted": true}],
+            }),
+        };
+        assert_eq!(
+            user_mcp_config(&docs),
+            json!({"type": "local", "command": ["docs-mcp", "--stdio"],
+                "environment": {"DOCS_TOKEN": "configured"}})
+        );
+    }
+
+    #[test]
+    fn user_mcp_rules_allow_this_threads_servers_and_deny_stale_ones() {
+        let prefix = user_mcp_prefix("thread:abc");
+        let first = user_mcp_name(&prefix, "docs");
+        let second = user_mcp_name(&prefix, "docs_wiki");
+        let stale = user_mcp_name(&prefix, "old");
+        let rules = session_rules(
+            "approval-required",
+            false,
+            &[],
+            &[],
+            "t3-code-thread_abc",
+            &[second.clone(), first.clone()],
+            std::slice::from_ref(&stale),
+        );
+        let rules = rules.as_array().unwrap();
+        let actions: Vec<&str> = rules
+            .iter()
+            .skip(rules.len() - 3)
+            .filter_map(|rule| rule["action"].as_str())
+            .collect();
+        // Shorter patterns come first, so a longer name's allow wins for it.
+        assert_eq!(actions[0], format!("{stale}_*"));
+        assert_eq!(actions[1], format!("{first}_*"));
+        assert_eq!(actions[2], format!("{second}_*"));
+        assert_eq!(rules.last().unwrap()["effect"], json!("allow"));
     }
 
     #[test]

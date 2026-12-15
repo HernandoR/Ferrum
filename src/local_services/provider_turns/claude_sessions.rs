@@ -27,6 +27,10 @@ use tokio::sync::mpsc;
 /// timeout).
 pub(super) const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(30 * 60);
 
+/// How long a live control request to a kept CLI may take before its waiter is
+/// answered as failed.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Each reported wake's token, so retiring a stale one leaves a newer alone.
 static WAKE_TOKENS: AtomicU64 = AtomicU64::new(1);
 
@@ -78,6 +82,22 @@ enum Control {
     /// The continuation run reported for wake `token` ended without
     /// starting (`retireOfferedWake`): drop the wake it would have shown.
     Retire(u64),
+    /// Answer a live control request (`mcpSignIn`): write this control request
+    /// to the CLI and send back the response the CLI answers it with, so the
+    /// running CLI serves what the reference's live query serves.
+    Request {
+        request: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, ()>>,
+    },
+}
+
+/// Why a live control request was not answered.
+pub(super) enum ControlError {
+    /// No kept CLI holds the session: one is in the middle of a turn, or it was
+    /// released.
+    NotLive,
+    /// The CLI refused the request, or did not answer it.
+    Failed,
 }
 
 /// Where a session's wakes go: the app thread whose turns it runs.
@@ -223,6 +243,28 @@ impl Sessions {
         }
     }
 
+    /// Answer the Claude control request `request` on the kept CLI of
+    /// `session`, as the reference asks its live query (`mcp_status`,
+    /// `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_reconnect`).
+    pub(super) async fn control(
+        &self,
+        session: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ControlError> {
+        let sender = self.lock().get(session).map(|live| live.control.clone());
+        let Some(sender) = sender else {
+            return Err(ControlError::NotLive);
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if sender.send(Control::Request { request, reply }).is_err() {
+            return Err(ControlError::NotLive);
+        }
+        match tokio::time::timeout(CONTROL_TIMEOUT, answer).await {
+            Ok(Ok(Ok(response))) => Ok(response),
+            Ok(Ok(Err(()))) | Ok(Err(_)) | Err(_) => Err(ControlError::Failed),
+        }
+    }
+
     /// Close `session`'s CLI, if it runs (a detach).
     pub(crate) fn close(&self, session: &str) {
         if let Some(live) = self.lock().remove(session) {
@@ -327,6 +369,8 @@ fn empty_task_notification_success(message: &Value) -> bool {
 /// Read the idle CLI until it is taken back. A background subagent's own messages are recorded
 /// as they arrive; what else it writes stays buffered, in order, for the next turn; the first
 /// wake boundary reports a wake, and no other is reported until that one is taken or retired.
+/// Live control requests (`mcpSignIn`) are written to the CLI and answered by
+/// the `control_response` they get, which stays out of the buffer.
 async fn read_idle(
     mut cli: Cli,
     mut commands: mpsc::UnboundedReceiver<Control>,
@@ -334,6 +378,10 @@ async fn read_idle(
 ) -> Cli {
     // The token of the wake reported and not yet retired.
     let mut reported: Option<u64> = None;
+    // Live control requests waiting for the CLI's answer, by request id.
+    let mut pending: HashMap<String, tokio::sync::oneshot::Sender<Result<Value, ()>>> =
+        HashMap::new();
+    let mut requests = 0u64;
     let mut open = true;
     loop {
         tokio::select! {
@@ -347,12 +395,26 @@ async fn read_idle(
                     }
                 }
                 Some(Control::Retire(_)) => {}
+                Some(Control::Request { request, reply }) => {
+                    requests += 1;
+                    let request_id = format!("t3-live-{requests}");
+                    let frame = serde_json::json!({"type": "control_request",
+                        "request_id": request_id, "request": request});
+                    if cli.write(&frame).await.is_ok() {
+                        pending.insert(request_id, reply);
+                    } else {
+                        let _ = reply.send(Err(()));
+                    }
+                }
             },
             line = cli.read_line(), if open => match line {
                 Some(line) => {
                     let boundary = wake_boundary(&line);
                     let message = serde_json::from_str::<Value>(&line).ok();
                     if let Some(message) = &message {
+                        if answer_control_response(message, &mut pending) {
+                            continue;
+                        }
                         cli.background.observe_idle(message);
                         // A background subagent's own message is recorded as it arrives, as
                         // the reference's adapter routes it, not kept for the wake turn.
@@ -377,6 +439,29 @@ async fn read_idle(
             },
         }
     }
+}
+
+/// The `control_response` a live control request waited for, answered to its
+/// waiter; false for any other message (or another request's response, which
+/// the turn that sent it handles).
+fn answer_control_response(
+    message: &Value,
+    pending: &mut HashMap<String, tokio::sync::oneshot::Sender<Result<Value, ()>>>,
+) -> bool {
+    if message["type"] != "control_response" {
+        return false;
+    }
+    let response = &message["response"];
+    let Some(reply) = pending.remove(response["request_id"].as_str().unwrap_or_default()) else {
+        return false;
+    };
+    let answer = if response["subtype"] == "success" {
+        Ok(response.get("response").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(())
+    };
+    let _ = reply.send(answer);
+    true
 }
 
 #[cfg(test)]

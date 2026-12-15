@@ -23,6 +23,7 @@ mod opencode2;
 pub(crate) mod pi;
 mod read_only_command;
 mod requests;
+mod sign_in;
 
 pub(crate) use codex_server::Registry as CodexServers;
 
@@ -214,6 +215,17 @@ pub(crate) async fn list_models(spec: TurnSpec) -> anyhow::Result<Vec<serde_json
         anyhow::bail!("provider driver `{}` lists no models", provider.driver);
     }
     codex::list_models(&spec, &provider).await
+}
+
+/// A provider-native MCP sign-in (or reconnect) on the live session `session`
+/// names: the reference's `mcpSignIn`, through the CLI the thread keeps
+/// running. Never starts a session or a CLI for it.
+pub(crate) async fn mcp_sign_in(
+    processes: &ProviderProcesses,
+    session: &crate::workspace::ProviderLiveSession,
+    action: &crate::workspace::ProviderMcpSignIn,
+) -> crate::workspace::ProviderMcpSignInOutcome {
+    sign_in::run(processes, session, action).await
 }
 
 /// Rewinds the provider thread a turn of `spec` would resume, as the reference's rollback

@@ -178,6 +178,36 @@ impl ThreadCredentials {
         Ok(token)
     }
 
+    /// The scope a freshly issued token acts as, without touching liveness.
+    #[cfg(feature = "native")]
+    pub(super) fn scope_of(&self, token: &str) -> Option<ThreadScope> {
+        let records = self.records.lock().unwrap();
+        records
+            .get(&super::hashed(token))
+            .map(|record| record.scope.clone())
+    }
+
+    /// The live provider session scope issued for this thread and instance,
+    /// without issuing or touching a credential.
+    #[cfg(feature = "native")]
+    pub(super) fn live_scope_for(
+        &self,
+        thread_id: &str,
+        provider_instance_id: &str,
+        now_ms: i64,
+    ) -> Option<ThreadScope> {
+        let records = self.records.lock().unwrap();
+        records
+            .values()
+            .find(|record| {
+                record.scope.thread_id == thread_id
+                    && record.scope.provider_instance_id == provider_instance_id
+                    && !record.expired
+                    && now_ms.saturating_sub(record.last_alive_ms) <= LIVENESS_WINDOW_MS
+            })
+            .map(|record| record.scope.clone())
+    }
+
     pub(super) fn device_access(&self, scope: &ThreadScope) -> bool {
         let records = self.records.lock().unwrap();
         records
