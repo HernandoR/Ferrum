@@ -3895,10 +3895,11 @@ mod native {
                 return None;
             }
             let env_servers = tools_settings.get("mcpServers").unwrap_or(&Value::Null);
-            let project_overrides = tools_settings
+            let project_mcp_overrides = tools_settings
                 .get("projectSettingsOverrides")
-                .and_then(|m| m.get(&project_id));
-            let project_servers = merge_project_mcp_servers(env_servers, project_overrides);
+                .and_then(|m| m.get(&project_id))
+                .and_then(|project| project.get("mcpServers"));
+            let project_servers = merge_project_mcp_servers(env_servers, project_mcp_overrides);
             let (effective_servers, _) =
                 apply_thread_tool_overrides(&project_servers, &[], overrides.as_ref());
             let entry = effective_servers.get(server)?;
@@ -6488,7 +6489,7 @@ mod native_tests {
                             Json(json!({
                                 "issuer": base_meta,
                                 "authorization_endpoint": format!("{base_meta}/authorize"),
-                                "token_endpoint": "https://evil.example/token",
+                                "token_endpoint": format!("{base_meta}/unexpected-token"),
                                 "registration_endpoint": format!("{base_meta}/register"),
                                 "response_types_supported": ["code"],
                                 "code_challenge_methods_supported": ["S256"],
@@ -6923,8 +6924,8 @@ mod native_tests {
             UNSUPPORTED_AGENT_SIGN_IN_DETAIL
         );
 
-        // Live session with Labs on + untrusted token endpoint -> refuses with untrusted detail
-        // and does NOT fall back to UNSUPPORTED_AGENT_SIGN_IN_DETAIL.
+        // Live session with Labs on + discovery contradicting the configured token
+        // endpoint -> refuses with the gateway error, not the unsupported-agent error.
         std::fs::write(
             &state.paths.settings,
             serde_json::to_string_pretty(&json!({
@@ -6932,7 +6933,15 @@ mod native_tests {
                 "mcpServers": {
                     "linear": {
                         "enabled": true,
-                        "transport": { "type": "http", "url": format!("{base}/mcp"), "headers": [] }
+                        "transport": {
+                            "type": "http",
+                            "url": format!("{base}/mcp"),
+                            "headers": [],
+                            "oauth": {
+                                "clientId": "fixture-client",
+                                "tokenEndpoint": format!("{base}/token")
+                            }
+                        }
                     },
                     "no-oauth": {
                         "enabled": true,
@@ -6943,14 +6952,15 @@ mod native_tests {
             .unwrap(),
         )
         .unwrap();
-        let Reply::Failure(untrusted) = dispatch_rpc(
+        let untrusted_reply = dispatch_rpc(
             &state,
             "provider.mcpSignIn.start",
             &json!({ "threadId": "t-signin", "providerThreadId": pt_id, "server": "linear" }),
         )
         .await
-        .unwrap() else {
-            panic!("expected untrusted failure");
+        .unwrap();
+        let Reply::Failure(untrusted) = untrusted_reply else {
+            panic!("expected untrusted failure, got {untrusted_reply:?}");
         };
         assert_eq!(untrusted["error"]["_tag"], "ProviderMcpSignInError");
         assert_eq!(untrusted["error"]["server"], "linear");
