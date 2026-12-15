@@ -564,6 +564,49 @@ async fn run_call(
         crate::workflows::stream(state, method == "workflows.counts", send).await;
         return Reply::Success(Value::Null);
     }
+    if method == "workflows.getDefinition" {
+        let state = Arc::clone(state);
+        return match tokio::task::spawn_blocking(move || crate::workflows::get_definition(&state))
+            .await
+        {
+            Ok(result) => Reply::Success(result),
+            Err(err) => Reply::Failure(json!({
+                "_tag": "Fail",
+                "error": crate::workflows::task_error(&err)
+            })),
+        };
+    }
+    if method == "workflows.saveDefinition" {
+        let name = params["name"].as_str().unwrap_or_default().to_owned();
+        let source = params["source"].as_str().unwrap_or_default().to_owned();
+        let state = Arc::clone(state);
+        return match tokio::task::spawn_blocking(move || {
+            crate::workflows::save_definition(&state, &name, &source)
+        })
+        .await
+        {
+            Ok(result) => Reply::Success(result),
+            Err(err) => Reply::Failure(json!({
+                "_tag": "Fail",
+                "error": crate::workflows::task_error(&err)
+            })),
+        };
+    }
+    if method == "workflows.deleteDefinition" {
+        let name = params["name"].as_str().unwrap_or_default().to_owned();
+        let state = Arc::clone(state);
+        return match tokio::task::spawn_blocking(move || {
+            crate::workflows::delete_definition(&state, &name)
+        })
+        .await
+        {
+            Ok(result) => Reply::Success(result),
+            Err(err) => Reply::Failure(json!({
+                "_tag": "Fail",
+                "error": crate::workflows::task_error(&err)
+            })),
+        };
+    }
     if method == "workflows.about" {
         return match crate::workflows::about(state, params) {
             Ok(result) => Reply::Success(result),

@@ -76,6 +76,8 @@ pub struct AppState {
     pub(crate) project_mutation_lock: Mutex<()>,
     pub(crate) find_cache: std::sync::Mutex<crate::thread_search::FindCache>,
     pub(crate) storage_cleanup: crate::storage_cleanup::Reports,
+    /// Tracked workflow definition folder state and monotonically bumped revision.
+    pub(crate) workflow_definitions: crate::workflows::DefinitionsState,
     /// Fork addition: the live backup of the databases, when one is configured.
     pub(crate) live_backup: Option<Arc<crate::database_location::LiveBackup>>,
     pub(crate) pull_request_refresh: Mutex<u64>,
@@ -535,6 +537,7 @@ impl AppState {
             project_mutation_lock: Mutex::new(()),
             find_cache: Default::default(),
             storage_cleanup: Default::default(),
+            workflow_definitions: Default::default(),
             live_backup,
             attachment_sweep_ms: Default::default(),
             pull_request_refresh: Mutex::new(0),
@@ -1694,6 +1697,16 @@ where
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
+    let (workflow_prune_stop, workflow_prune_stop_rx) = tokio::sync::watch::channel(false);
+    let (workflow_prune_done, workflow_prune_done_rx) = oneshot::channel::<()>();
+    let workflow_prune = tokio::spawn({
+        let state = state.clone();
+        async move {
+            crate::workflows::prune_loop(state, workflow_prune_stop_rx).await;
+            let _ = workflow_prune_done.send(());
+        }
+    });
+    let workflow_watch = tokio::spawn(crate::workflows::watch_definitions(state.clone()));
     // T3 Connect: run the stored managed tunnel's relay client while this server listens.
     let policy = &state.settings.policy;
     let endpoint = crate::managed_endpoint::ManagedEndpointRuntime::open(
@@ -1782,8 +1795,10 @@ where
     let (stopping_tx, stopping_rx) = oneshot::channel::<()>();
     let stopping_endpoint = endpoint.clone();
     let stopping_state = state.clone();
+    let stopping_prune_stop = workflow_prune_stop.clone();
     // The last live backup starts with the shutdown, beside the wait for open connections,
-    // so the two together stay inside a launcher's 10 s after SIGTERM.
+    // so the two together stay inside a launcher's 10 s after SIGTERM. It waits for
+    // the workflow prune sweep in flight first, so the backup includes that commit.
     let (final_backup_tx, final_backup_rx) = oneshot::channel::<tokio::task::JoinHandle<()>>();
     let server = axum::serve(
         listener,
@@ -1792,14 +1807,21 @@ where
     .with_graceful_shutdown(async move {
         shutdown.await;
         info!("shutting down t3code server");
+        // Stop scheduling skipped-run prune batches. A sweep already running finishes
+        // its open transaction; the connection grace below starts without waiting
+        // for that drain.
+        stopping_prune_stop.send_replace(true);
         stopping_state.stop_provider_runtime().await;
         if let Some(task) = live_backup {
             task.abort();
         }
         if let Some(backup) = stopping_state.live_backup.clone() {
-            let _ = final_backup_tx.send(tokio::spawn(
-                backup.final_run(crate::database_location::SHUTDOWN_BACKUP_LIMIT),
-            ));
+            let _ = final_backup_tx.send(tokio::spawn(async move {
+                let _ = workflow_prune_done_rx.await;
+                backup
+                    .final_run(crate::database_location::SHUTDOWN_BACKUP_LIMIT)
+                    .await;
+            }));
         }
         stopping_endpoint.begin_shutdown();
         let _ = stopping_tx.send(());
@@ -1817,6 +1839,10 @@ where
             Ok(())
         }
     };
+    // Stop scheduling new prune batches (also set by the shutdown future) and join
+    // the loop, which drains an active blocking sweep, before the last backup and
+    // releasing ownership.
+    workflow_prune_stop.send_replace(true);
     cleanup.abort();
     eviction.abort();
     pull_request_links.abort();
@@ -1830,6 +1856,8 @@ where
         .stop_ssh_hosts(&state.local.data_dir)
         .await;
     secret_sweep.abort();
+    let _ = workflow_prune.await;
+    workflow_watch.abort();
     if let Some(startup) = endpoint_startup {
         startup.abort();
     }

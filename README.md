@@ -166,6 +166,7 @@ Based on `main` and the parity test suites:
 - **Delegated tasks (embeddable control plane):** A child cannot run in its own worktree (`isolation: "worktree"`).
 - **Secrets in schedules:** Scheduled tasks cannot use secrets yet, and the embeddable control plane stores no secrets.
 - **Claude workflows:** Rust's Claude sessions do not run workflow tasks.
+- **Server workflow definitions:** Ferrum can edit sources in its workflow folder, notify clients of edits made on disk, and read and prune imported run history. It does not load, validate, or execute JavaScript or TypeScript workflow definitions. Per-file workflow lists are empty, and a successful save means the source was written, not that it can run.
 
 #### AI providers
 - **Cursor turns:** Cursor gets status checks, but cannot run agent turns yet.

@@ -45,12 +45,7 @@ const NOT_SWEPT: &[&str] = &[
 
 /// Methods in the pinned reference that this server does not serve yet: they answer "registered but unavailable".
 /// One that starts answering must come off this list.
-const NOT_YET_SERVED: &[&str] = &[
-    // Keep the sweep strict when a workflow definition handler lands.
-    "workflows.getDefinition",
-    "workflows.saveDefinition",
-    "workflows.deleteDefinition",
-];
+const NOT_YET_SERVED: &[&str] = &[];
 
 /// Prefixes of methods that reach the network or install software once their
 /// payload decodes. They get an empty payload, which the shared checks reject
@@ -209,6 +204,7 @@ async fn start() -> Server {
     std::env::set_var("PATH", &empty);
     std::env::set_var("HOME", home.path());
     let paths = ServerPaths::from_base(home.path().join("t3"));
+    std::env::set_var("T3CODE_WORKFLOWS", paths.base_dir.join("workflows"));
     std::fs::create_dir_all(&paths.state_dir).unwrap();
     let claude = home.path().join("claude");
     std::fs::create_dir_all(&claude).unwrap();
@@ -332,6 +328,38 @@ async fn no_contract_is_registered_but_unavailable() {
         assert_eq!(exit["exit"]["_tag"], "Success", "{method}: {exit}");
         if method == "server.getProviderRuntimeModeLimits" {
             assert_eq!(exit["exit"]["value"], json!({"limits":[]}));
+        }
+    }
+    // Exercise the three actual WS handlers with workflows enabled, not just the off response.
+    for (method, input, expected) in [
+        (
+            "server.updateSettings",
+            json!({"patch": {"workflowsEnabled": true}}),
+            None,
+        ),
+        (
+            "workflows.saveDefinition",
+            json!({"name": "check.ts", "source": "// source\n"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+        ("workflows.getDefinition", json!({}), None),
+        (
+            "workflows.deleteDefinition",
+            json!({"name": "check.ts"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+    ] {
+        let frames = call(server.port, &server.cookie, method, input).await;
+        let exit = &frames.last().expect("an exit")["exit"];
+        assert_eq!(exit["_tag"], "Success", "{method}: {exit}");
+        if let Some(expected) = expected {
+            assert_eq!(exit["value"], expected, "{method}");
+        }
+        if method == "workflows.getDefinition" {
+            assert_eq!(
+                exit["value"]["files"],
+                json!([{"name": "check.ts", "source": "// source\n", "workflows": [], "problems": []}])
+            );
         }
     }
     assert_runtime_mode_limits(&server).await;
