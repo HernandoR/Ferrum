@@ -22,6 +22,8 @@ Steps:
 
   {"expect": "turn/start"}   read until a message whose method, type or
                              request.subtype matches; remember it
+  {"remember": "name"}      keep a copy of the remembered message under that
+                             name, for "$named.name.path" in a later step
   {"expectReply": "id"}      read until the reply to request "id"
   {"branch": {"thread/start": "codex_turn.json",
               "thread/resume": "codex_resume.json"}}
@@ -90,9 +92,10 @@ scenario's own "replies" by method; a Pi RPC command from "piReplies" by type; w
 "piSession": true, Pi's get_state, get_entries and fork from a session tree each prompt adds to), so a client that reads its config or
 account first still reaches the scripted steps. A Claude control request is
 answered from CONTROL_REPLIES (or "controlReplies" by subtype). A scenario
-with "silent": true answers nothing, as a CLI that hangs. A "sideNotifications"
-note is {"delay": seconds, "message": {...}} when it arrives after the reply
-(Codex's MCP sign-in verdict, once the browser finishes).
+with "silent": true answers nothing, as a CLI that hangs. "sideNotifications" are
+plain protocol messages sent after the reply they belong to; "sideNotificationDelays"
+names, by position, the seconds one waits first (Codex's MCP sign-in verdict arrives
+once the browser finishes).
 
 After the last step the CLI waits for its input to close, as the real ones do.
 """
@@ -276,21 +279,24 @@ def answer(message):
         # A JSON-RPC 2.0 client (ACP) gets the version back.
         version = {"jsonrpc": message["jsonrpc"]} if "jsonrpc" in message else {}
         sys.stdout.write(json.dumps({**version, "id": message["id"], "result": SIDE_REPLIES[method]}) + "\n")
-        for note in scenario.get("sideNotifications", {}).get(method, []):
+        notes = scenario.get("sideNotifications", {}).get(method, [])
+        # A note that arrives later than the reply, as Codex's MCP sign-in
+        # verdict does once the browser finishes: "sideNotificationDelays" gives
+        # the seconds to wait per note, by its position (none: with the reply).
+        delays = scenario.get("sideNotificationDelays", {}).get(method, [])
+        for at, note in enumerate(notes):
             previous = remembered
             remembered = message
             try:
-                # A {"delay": seconds, "message": {...}} note arrives that long
-                # after the reply, as Codex's MCP sign-in verdict does once the
-                # browser finishes.
-                if isinstance(note, dict) and "delay" in note:
-                    frame = json.dumps(fill(note["message"]))
-                    threading.Timer(note["delay"], lambda frame=frame: (
-                        sys.stdout.write(frame + "\n"), sys.stdout.flush())).start()
-                else:
-                    sys.stdout.write(json.dumps(fill(note)) + "\n")
+                frame = json.dumps(fill(note)) + "\n"
             finally:
                 remembered = previous
+            delay = delays[at] if at < len(delays) else 0
+            if delay:
+                threading.Timer(delay, lambda frame=frame: (
+                    sys.stdout.write(frame), sys.stdout.flush())).start()
+            else:
+                sys.stdout.write(frame)
         sys.stdout.flush()
     subtype = (message.get("request") or {}).get("subtype")
     if message.get("type") == "control_request":
@@ -606,6 +612,18 @@ def fill(value):
             return claude_session()
         if value == "$request_id":
             return remembered.get("request_id")
+        if value.startswith("$named."):
+            # A dotted path into a message a {"remember": "name"} step kept.
+            name, _, path = value[len("$named."):].partition(".")
+            found = remembered_by_name.get(name)
+            for key in path.split(".") if path else []:
+                if isinstance(found, list) and key.isdigit() and int(key) < len(found):
+                    found = found[int(key)]
+                elif isinstance(found, dict):
+                    found = found.get(key)
+                else:
+                    found = None
+            return found
         if value == "$uuid":
             return remembered.get("uuid")
         return value
@@ -621,9 +639,10 @@ def load(name):
     with open(os.path.join(directory, name)) as source:
         return json.load(source)
 
-
 index = 0
 repeat_from = int(scenario.get("repeatFrom", 0))
+# Messages a {"remember": "name"} step kept, by name ("$named.name.path").
+remembered_by_name = {}
 rounds = 0
 # The steps wrapped: the next step taken starts the next round.
 wrapped = False
@@ -694,6 +713,8 @@ while index < len(steps) or resumes:
             if message.get("id") == step["expectReply"] and "method" not in message:
                 break
             answer(message)
+    elif "remember" in step:
+        remembered_by_name[step["remember"]] = dict(remembered)
     elif "send" in step or "sendTogether" in step:
         frames = [step["send"]] if "send" in step else step["sendTogether"]
         if any(ends_tool(frame) for frame in frames):

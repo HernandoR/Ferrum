@@ -1700,7 +1700,7 @@ impl Session {
     }
 }
 
-fn thread_not_found(error: &Value) -> bool {
+pub(super) fn thread_not_found(error: &Value) -> bool {
     error["message"].as_str().is_some_and(|message| {
         message.starts_with("thread not found:") || message.contains("no rollout found")
     })
@@ -2043,7 +2043,7 @@ fn initialize_params() -> Value {
 /// What `thread/start` and `thread/resume` carry: the reference's thread config, with the app
 /// thread the CLI's shells report as theirs, the folder and the model. The turn carries the
 /// runtime policy, as the reference sends it.
-fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
+pub(super) fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
     let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
     let mut config = json!({
         "tools.update_plan.enabled": true,

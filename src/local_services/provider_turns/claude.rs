@@ -362,6 +362,12 @@ struct Attempt<'a> {
     device_hook: bool,
     runtime_mode: String,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
+    /// Live control requests (`mcpSignIn`) for this session's CLI, which the
+    /// turn answers while it runs: the CLI is the session's whoever reads it.
+    control: super::claude_sessions::LiveControl,
+    /// Whether any sender can still send a live control command: all are
+    /// dropped only after the turn ends.
+    control_open: bool,
     /// Permission requests waiting for the user, by request id.
     pending: HashMap<String, PendingPermission>,
     /// The model's context window, the usage's `maxTokens`.
@@ -533,13 +539,13 @@ impl<'a> Attempt<'a> {
         })
         .to_string();
         // A held CLI still has the turns a rollback dropped: never reused then.
-        let (running, switched_from) =
+        let (running, switched_from, control) =
             match resume.filter(|_| !fork && provider.resume_at.is_none()) {
                 Some(id) => match sessions.take(id, &launch, &selection).await {
-                    Some((cli, from)) => (Some(cli), from),
-                    None => (None, None),
+                    Some((cli, from, control)) => (Some(cli), from, Some(control)),
+                    None => (None, None, None),
                 },
-                None => (None, None),
+                None => (None, None, None),
             };
         let reused = running.is_some();
         if let (Some(flag), Some(id)) = (&new_session, &session) {
@@ -657,6 +663,12 @@ impl<'a> Attempt<'a> {
             }
         };
         cli.subagents.begin_turn();
+        // A CLI this turn started (or resumed by a new process) gets its own
+        // live control channel; a reused CLI's came with it.
+        let control = match control {
+            Some(control) => control,
+            None => sessions.control_channel(session.as_deref()),
+        };
         let mut attempt = Attempt {
             sink,
             cli,
@@ -684,6 +696,8 @@ impl<'a> Attempt<'a> {
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             runtime_mode: provider.runtime_mode().to_owned(),
             responses,
+            control,
+            control_open: true,
             pending: HashMap::new(),
             context_window: provider.context_window,
             stream_usage: None,
@@ -740,16 +754,23 @@ impl<'a> Attempt<'a> {
             }
         }
         let Attempt {
-            mut cli, session, ..
+            mut cli,
+            session,
+            control,
+            ..
         } = attempt;
         match session {
             Some(session) if keep && cli.alive() => {
                 let route = super::claude_sessions::WakeRoute {
                     app_thread_id: provider.app_thread_id.clone(),
                 };
-                sessions.keep(session, cli, launch, selection, route)
+                sessions.keep(session, cli, launch, selection, route, control)
             }
             _ => {
+                // The CLI is gone: no sign-in step reaches it any more.
+                if let Some(session) = &session {
+                    sessions.unregister(session);
+                }
                 cli.close().await;
             }
         }
@@ -911,6 +932,22 @@ impl<'a> Attempt<'a> {
         loop {
             let line = tokio::select! {
                 line = self.cli.next_line() => line,
+                command = self.control.next(), if self.control_open => {
+                    // A live control request (`mcpSignIn`) is the session's
+                    // while the turn runs too: written to the CLI here,
+                    // answered in `handle`.
+                    match command {
+                        Some(super::claude_sessions::Control::Request { request, reply }) => {
+                            self.control.request(&mut self.cli, request, reply).await;
+                        }
+                        Some(
+                            super::claude_sessions::Control::Stop
+                            | super::claude_sessions::Control::Retire(_),
+                        ) => {}
+                        None => self.control_open = false,
+                    }
+                    continue;
+                }
                 _ = cancelled(cancel), if !self.interrupted => {
                     // A thread change detached the session: the reference
                     // stops the session's process, and the turn's stream
@@ -1123,6 +1160,9 @@ impl<'a> Attempt<'a> {
                 .as_str()
                 .is_some_and(|id| !id.is_empty() && self.session.as_deref() != Some(id));
         if kind == "control_response" {
+            // A live control request's own answer (`mcpSignIn`) goes to its
+            // waiter, the turn's own ones below to the startup phase.
+            self.control.answer(&message);
             let request = message["response"]["request_id"].as_str();
             if request.is_some_and(|id| id.starts_with("t3-initialize-"))
                 && self.mcp_registration.is_some()

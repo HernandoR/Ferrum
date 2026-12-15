@@ -1,0 +1,147 @@
+{
+  "controlReplies": {
+    "mcp_authenticate": {
+      "requiresUserAction": true,
+      "authUrl": "https://auth.example/authorize?state=handover"
+    }
+  },
+  "steps": [
+    {
+      "expect": "user"
+    },
+    {
+      "send": {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "$session",
+        "model": "claude-opus-5-5",
+        "cwd": "/workspace",
+        "permissionMode": "bypassPermissions",
+        "uuid": "00000000-0000-4000-8000-000000000011",
+        "tools": [
+          "Bash"
+        ]
+      }
+    },
+    {
+      "send": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-opus-5-5",
+          "id": "msg_sign_in",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Idle."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 1,
+            "output_tokens": 1
+          }
+        },
+        "parent_tool_use_id": null,
+        "session_id": "$session",
+        "uuid": "00000000-0000-4000-8000-000000000021"
+      }
+    },
+    {
+      "send": {
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": 1,
+        "num_turns": 1,
+        "result": "Idle.",
+        "stop_reason": "end_turn",
+        "session_id": "$session",
+        "usage": {
+          "input_tokens": 1,
+          "output_tokens": 1
+        },
+        "uuid": "00000000-0000-4000-8000-000000000022"
+      }
+    },
+    {
+      "expect": "mcp_authenticate"
+    },
+    {
+      "remember": "signin"
+    },
+    {
+      "expect": "user"
+    },
+    {
+      "send": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "$named.signin.request_id",
+          "response": {
+            "requiresUserAction": true,
+            "authUrl": "https://auth.example/authorize?state=handover"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "$session",
+        "model": "claude-opus-5-5",
+        "cwd": "/workspace",
+        "permissionMode": "bypassPermissions",
+        "uuid": "00000000-0000-4000-8000-000000000011",
+        "tools": [
+          "Bash"
+        ]
+      }
+    },
+    {
+      "send": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-opus-5-5",
+          "id": "msg_sign_in",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Continued."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 1,
+            "output_tokens": 1
+          }
+        },
+        "parent_tool_use_id": null,
+        "session_id": "$session",
+        "uuid": "00000000-0000-4000-8000-000000000023"
+      }
+    },
+    {
+      "send": {
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": 1,
+        "num_turns": 1,
+        "result": "Continued.",
+        "stop_reason": "end_turn",
+        "session_id": "$session",
+        "usage": {
+          "input_tokens": 1,
+          "output_tokens": 1
+        },
+        "uuid": "00000000-0000-4000-8000-000000000024"
+      }
+    }
+  ]
+}

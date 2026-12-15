@@ -568,10 +568,10 @@ impl AppServer {
 
     /// Send a request to the app-server that is no turn's (the reference's
     /// shared `client.request`) and wait for its reply, leaving
-    /// notifications in between to the turns. Err says why it went unanswered.
-    async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
+    /// notifications in between to the turns.
+    async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, Refusal> {
         if self.exited.borrow().is_some() {
-            return Err("the Codex app-server has ended".into());
+            return Err(Refusal::Unanswered);
         }
         // Its own session, so the reply comes back here while the process is
         // kept alive for the request and every turn keeps its own channel.
@@ -591,9 +591,7 @@ impl AppServer {
             message["params"] = params;
         }
         if self.write_line(&message).await.is_err() {
-            return Err(format!(
-                "the Codex app-server could not be written to for {method}"
-            ));
+            return Err(Refusal::Unanswered);
         }
         let reply = tokio::time::timeout(LIVE_REQUEST_TIMEOUT, async {
             while let Some(line) = lines.recv().await {
@@ -607,14 +605,12 @@ impl AppServer {
             None
         })
         .await
-        .map_err(|_| format!("the Codex app-server did not answer {method}"))?;
+        .map_err(|_| Refusal::Unanswered)?;
         let Some(message) = reply else {
-            return Err(format!(
-                "the Codex app-server ended before answering {method}"
-            ));
+            return Err(Refusal::Unanswered);
         };
-        if message.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(format!("the Codex app-server refused {method}"));
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            return Err(Refusal::Rpc(error.clone()));
         }
         Ok(message.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -806,11 +802,25 @@ impl Drop for Probe {
     }
 }
 
+/// Why a request that is no turn's went unanswered.
+pub(super) enum Refusal {
+    /// The app-server refused it with this JSON-RPC error object.
+    Rpc(Value),
+    /// No answer came: the process ended, or did not answer in time.
+    Unanswered,
+}
+
 /// Codex's `mcpSignIn`: the shared app-server's `mcpServerStatus/list`,
 /// `mcpServer/oauth/login` and `config/mcpServer/reload`, bound to the one
-/// loaded native thread the notice named. A thread the app-server unloaded
-/// would have to be resumed first, which is a turn's work, so it answers
-/// [`ProviderMcpSignInOutcome::Unsupported`].
+/// native thread the notice named.
+///
+/// A thread the app-server unloaded is loaded again the way the reference's
+/// `withLoadedThread` does: on Codex's thread-not-found answer, `thread/resume`
+/// with the thread's own launch (which the control plane sent with the
+/// session, never guessed here), then the request again. The thread stays in
+/// the app-server already running for its instance: no process and no session
+/// is started for it. Without that launch there is no live provider thread to
+/// bind to, and the answer is [`ProviderMcpSignInOutcome::Unsupported`].
 pub(crate) async fn mcp_sign_in(
     registry: &Registry,
     session: &crate::workspace::ProviderLiveSession,
@@ -831,30 +841,31 @@ pub(crate) async fn mcp_sign_in(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(native);
-    if !loaded {
+    if !loaded && resume_params(session, native).is_none() {
         return ProviderMcpSignInOutcome::Unsupported;
     }
     match action {
         ProviderMcpSignIn::Start { server: name } => {
             // A notice can outlive its problem, as when another client signed
             // the server in.
-            let connected = server
-                .request(
-                    "mcpServerStatus/list",
-                    json!({"serverName": name, "threadId": native, "detail": "toolsAndAuthOnly"}),
-                )
-                .await
-                .ok()
-                .is_some_and(|status| {
-                    status["data"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|entry| {
-                            entry["name"].as_str() == Some(name.as_str())
-                                && entry["runtimeStatus"] == "connected"
-                        })
-                });
+            let connected = request_thread(
+                &server,
+                session,
+                "mcpServerStatus/list",
+                json!({"serverName": name, "threadId": native, "detail": "toolsAndAuthOnly"}),
+            )
+            .await
+            .ok()
+            .is_some_and(|status| {
+                status["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["name"].as_str() == Some(name.as_str())
+                            && entry["runtimeStatus"] == "connected"
+                    })
+            });
             if connected {
                 return ProviderMcpSignInOutcome::AuthorizationUrl {
                     authorization_url: None,
@@ -862,12 +873,13 @@ pub(crate) async fn mcp_sign_in(
             }
             // With the thread named, Codex reconnects the server there once the
             // sign-in succeeds.
-            let Ok(reply) = server
-                .request(
-                    "mcpServer/oauth/login",
-                    json!({"name": name, "threadId": native}),
-                )
-                .await
+            let Ok(reply) = request_thread(
+                &server,
+                session,
+                "mcpServer/oauth/login",
+                json!({"name": name, "threadId": native}),
+            )
+            .await
             else {
                 return ProviderMcpSignInOutcome::Refused {
                     detail: format!("Couldn't start the sign-in to {name}."),
@@ -1002,6 +1014,52 @@ pub(crate) async fn mcp_sign_in(
             }
         }
     }
+}
+
+/// A request about `session`'s native thread, loading the thread again when
+/// Codex says it does not hold it (`withLoadedThread` in the reference):
+/// `thread/resume` with the thread's own launch, then the request again.
+async fn request_thread(
+    server: &Arc<AppServer>,
+    session: &crate::workspace::ProviderLiveSession,
+    method: &str,
+    params: Value,
+) -> Result<Value, Refusal> {
+    let answer = server.request(method, params.clone()).await;
+    let Err(Refusal::Rpc(error)) = &answer else {
+        return answer;
+    };
+    if !super::codex::thread_not_found(error) {
+        return answer;
+    }
+    let Some(resume) = resume_params(session, &session.native_thread) else {
+        return answer;
+    };
+    server.request("thread/resume", resume).await?;
+    server.request(method, params).await
+}
+
+/// The `thread/resume` parameters that load `native` in the app-server it
+/// already ran on: the thread's own turn launch as the control plane sent it
+/// (`thread_params` in `codex.rs`), never a guessed one. None when the launch
+/// names another driver or another native thread.
+fn resume_params(session: &crate::workspace::ProviderLiveSession, native: &str) -> Option<Value> {
+    let resume = session.resume.as_deref()?;
+    let provider = &resume.provider;
+    if provider.driver != crate::workspace::provider::CODEX
+        || provider.resume.as_deref() != Some(native)
+    {
+        return None;
+    }
+    let spec = crate::workspace::TurnSpec {
+        cwd: resume.cwd.clone(),
+        ..Default::default()
+    };
+    let mut params = super::codex::thread_params(&spec, provider);
+    params["threadId"] = json!(native);
+    // The reference resumes without replaying the thread's turns.
+    params["excludeTurns"] = json!(true);
+    Some(params)
 }
 
 /// `callback.host`: the host and its port, as the reference names where Codex

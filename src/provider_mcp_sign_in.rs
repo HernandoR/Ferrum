@@ -10,7 +10,9 @@
 //! [`SignInFailure::Unsupported`].
 use crate::server::AppState;
 use crate::workspace::provider::{CLAUDE_AGENT, CODEX};
-use crate::workspace::{ProviderLiveSession, ProviderMcpSignIn, ProviderMcpSignInOutcome};
+use crate::workspace::{
+    ProviderLiveResume, ProviderLiveSession, ProviderMcpSignIn, ProviderMcpSignInOutcome,
+};
 use std::sync::Arc;
 
 /// Where the agent path of a sign-in started.
@@ -189,6 +191,41 @@ async fn resolve(
     else {
         return Err(SignInFailure::Ended);
     };
+    // Codex loads a thread it has unloaded again only with the thread's own
+    // launch parameters (`thread/resume`, the reference's `withLoadedThread`),
+    // which come from the same place the thread's turns do. Nothing is guessed
+    // here: a launch that names another driver or another native thread is no
+    // launch for this session.
+    let resume = if driver == CODEX {
+        state
+            .settings
+            .internal()
+            .ok()
+            .and_then(|settings| {
+                crate::provider_state::thread_provider_turn(
+                    &settings,
+                    &crate::model_manifest::BUNDLED,
+                    &store,
+                    thread_id,
+                    &state.oauth,
+                    state.mcp_endpoint.get().map(String::as_str),
+                )
+                .ok()
+                .flatten()
+            })
+            .map(|(provider, _)| provider)
+            .filter(|provider| {
+                provider.driver == CODEX && provider.resume.as_deref() == Some(native_thread)
+            })
+            .map(|provider| {
+                Box::new(ProviderLiveResume {
+                    cwd: thread.cwd.clone(),
+                    provider,
+                })
+            })
+    } else {
+        None
+    };
     Ok(ProviderLiveSession {
         driver: driver.to_owned(),
         instance_id: provider_thread["providerInstanceId"]
@@ -200,6 +237,7 @@ async fn resolve(
             .as_str()
             .unwrap_or(thread_id)
             .to_owned(),
+        resume,
     })
 }
 

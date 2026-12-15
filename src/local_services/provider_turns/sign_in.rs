@@ -8,7 +8,7 @@
 //! Kiro, Muse) answer [`ProviderMcpSignInOutcome::Unsupported`], as the
 //! reference's server says their users see "This agent can't sign MCP servers
 //! in from T3 Code."
-use super::claude_sessions::{self, ControlError};
+use super::claude_sessions::{self, ControlError, SignInOwner};
 use crate::workspace::provider::{CLAUDE_AGENT, CODEX};
 use crate::workspace::{ProviderLiveSession, ProviderMcpSignIn, ProviderMcpSignInOutcome};
 use serde_json::{json, Value};
@@ -30,6 +30,10 @@ pub(crate) async fn run(
 /// Claude Code's `mcpSignIn`: control requests to the CLI the thread keeps
 /// (`mcp_authenticate`, `mcp_status`, `mcp_oauth_callback_url`,
 /// `mcp_reconnect`). Every detail is the reference's.
+///
+/// A sign-in a CLI began is completed only in that same CLI: one that replaced
+/// it for the session (`Sessions::sign_in_owner`) never receives its callback
+/// address, which belongs to the CLI that holds its state.
 async fn claude(
     sessions: &Arc<claude_sessions::Sessions>,
     session: &ProviderLiveSession,
@@ -51,10 +55,16 @@ async fn claude(
                 Err(ControlError::Failed) => return failed(),
             };
             // `requiresUserAction: true` with an `authUrl`: the page to approve
-            // on. Otherwise the server needs none any more.
+            // on, which this CLI holds the state for. Otherwise the server
+            // needs none any more.
             let url = (reply["requiresUserAction"] == true)
                 .then(|| reply["authUrl"].as_str().map(str::to_owned))
                 .flatten();
+            if url.is_some() {
+                sessions.began_sign_in(native, server);
+            } else {
+                sessions.forget_sign_in(native, server);
+            }
             ProviderMcpSignInOutcome::AuthorizationUrl {
                 authorization_url: url,
             }
@@ -63,6 +73,17 @@ async fn claude(
             server,
             callback_url,
         } => {
+            // A CLI that replaced the one this sign-in began in does not get
+            // its callback address: it never started the flow.
+            if matches!(
+                sessions.sign_in_owner(native, server),
+                SignInOwner::Replaced
+            ) {
+                sessions.forget_sign_in(native, server);
+                return ProviderMcpSignInOutcome::Refused {
+                    detail: format!("Start the sign-in to {server} again."),
+                };
+            }
             // A browser on this machine may already have finished it on
             // Claude's own page.
             match control(json!({"subtype": "mcp_status"})).await {
@@ -77,6 +98,7 @@ async fn claude(
                                     && status["status"] == "connected"
                             });
                     if connected {
+                        sessions.forget_sign_in(native, server);
                         return ProviderMcpSignInOutcome::Done;
                     }
                 }
@@ -111,7 +133,10 @@ async fn claude(
             // The CLI reconnects after its own callback page, but not after a
             // pasted address.
             match control(json!({"subtype": "mcp_reconnect", "serverName": server})).await {
-                Ok(_) => ProviderMcpSignInOutcome::Done,
+                Ok(_) => {
+                    sessions.forget_sign_in(native, server);
+                    ProviderMcpSignInOutcome::Done
+                }
                 Err(ControlError::NotLive) => ProviderMcpSignInOutcome::NotLive,
                 Err(ControlError::Failed) => ProviderMcpSignInOutcome::Refused {
                     detail: reconnect_failed(server),

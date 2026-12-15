@@ -2400,6 +2400,7 @@ async fn claude_mcp_sign_in_asks_the_cli_the_thread_keeps() {
         instance_id: "claude".into(),
         native_thread: session.clone(),
         app_thread: format!("thread:claude_sign_in.json:{}", log.display()),
+        resume: None,
     };
     let processes = TEST_SERVERS.clone();
 
@@ -2545,6 +2546,7 @@ async fn codex_mcp_sign_in_asks_the_app_server_of_the_loaded_thread() {
         instance_id: "codex-sign-in".into(),
         native_thread: native.clone(),
         app_thread: format!("thread:codex_sign_in.json:{}", log.display()),
+        resume: None,
     };
     let processes = TEST_SERVERS.clone();
     // A session naming an instance with no app-server running is not live.
@@ -2668,6 +2670,122 @@ async fn codex_mcp_sign_in_asks_the_app_server_of_the_loaded_thread() {
     );
 }
 
+#[tokio::test]
+async fn codex_mcp_sign_in_loads_an_unloaded_thread_with_its_own_launch() {
+    use crate::workspace::provider::{McpServer, ProviderTurn};
+    use crate::workspace::{ProviderLiveResume, ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_sign_in_resume.json", &log, None);
+    if let Some(provider) = spec.provider.as_mut() {
+        provider.instance_id = "codex-resume".into();
+    }
+    let app_thread = format!("thread:codex_sign_in_resume.json:{}", log.display());
+    let (events, exit) = run(spec).await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    let (native, _) = native_thread(&events);
+    let processes = TEST_SERVERS.clone();
+    // The app-server unloads the thread once the turn is over, as it does when
+    // the thread sits idle, or a detach unloads it.
+    super::codex_server::unload_thread(&processes.codex, "codex-resume", &native);
+    wait_for_received(&log, |message| message["method"] == "thread/unsubscribe").await;
+
+    let target = crate::workspace::ProviderLiveSession {
+        driver: CODEX.into(),
+        instance_id: "codex-resume".into(),
+        native_thread: native.clone(),
+        app_thread: app_thread.clone(),
+        resume: None,
+    };
+    // Without the thread's launch there is nothing to load it with: no session
+    // is started for a sign-in, so the answer is unsupported.
+    assert_eq!(
+        codex_sign_in_start(&processes, &target).await,
+        ProviderMcpSignInOutcome::Unsupported
+    );
+
+    // The thread's own turn launch, which the control plane composes: the T3
+    // MCP server with the thread's credential, its model, its runtime mode.
+    let with_launch = crate::workspace::ProviderLiveSession {
+        resume: Some(Box::new(ProviderLiveResume {
+            cwd: "/workspace".into(),
+            provider: ProviderTurn {
+                driver: CODEX.into(),
+                instance_id: "codex-resume".into(),
+                model: "gpt-6.1-sol".into(),
+                resume: Some(native.clone()),
+                runtime_mode: "full-access".into(),
+                app_thread_id: app_thread.clone(),
+                mcp: Some(McpServer {
+                    url: "http://127.0.0.1:9999/mcp".into(),
+                    authorization: "Bearer thread-credential".into(),
+                    device_tools: false,
+                }),
+                ..ProviderTurn::default()
+            },
+        })),
+        ..target.clone()
+    };
+    let started = codex_sign_in_start(&processes, &with_launch).await;
+    assert_eq!(
+        started,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some(
+                "https://auth.example/oauth/authorize?response_type=code&client_id=t3\
+                 &redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback&state=state-1"
+                    .into()
+            )
+        }
+    );
+    // The resume named the same thread, with the launch the control plane sent
+    // and no turns replayed; no process or session was started for it.
+    let sent = received(&log);
+    let resume = sent
+        .iter()
+        .find(|message| message["method"] == "thread/resume")
+        .expect("the thread is loaded again");
+    assert_eq!(resume["params"]["threadId"], json!(native));
+    assert_eq!(resume["params"]["excludeTurns"], json!(true));
+    assert_eq!(resume["params"]["cwd"], json!("/workspace"));
+    assert_eq!(resume["params"]["model"], json!("gpt-6.1-sol"));
+    assert_eq!(
+        resume["params"]["config"]["shell_environment_policy.set.T3CODE_THREAD_ID"],
+        json!(app_thread)
+    );
+    assert_eq!(
+        resume["params"]["config"]["mcp_servers.t3-code"]["url"],
+        json!("http://127.0.0.1:9999/mcp")
+    );
+    assert_eq!(
+        resume["params"]["config"]["mcp_servers.t3-code"]["http_headers"]["Authorization"],
+        json!("Bearer thread-credential")
+    );
+    // The first request was answered thread-not-found before the resume, and
+    // asked again after it.
+    let statuses: Vec<&Value> = sent
+        .iter()
+        .filter(|message| message["method"] == "mcpServerStatus/list")
+        .collect();
+    assert_eq!(statuses.len(), 2, "{sent:#?}");
+    assert!(
+        statuses[0]["id"].as_u64() < resume["id"].as_u64(),
+        "the answer about the unloaded thread came first"
+    );
+
+    // The sign-in completes on the thread the resume loaded.
+    let completed = super::sign_in::run(
+        &processes,
+        &with_launch,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "http://127.0.0.1:4321/callback?code=abc&state=state-1".into(),
+        },
+    )
+    .await;
+    assert_eq!(completed, ProviderMcpSignInOutcome::Done);
+}
+
 /// `mcpSignIn.start` of `linear` on a live session.
 async fn codex_sign_in_start(
     processes: &std::sync::Arc<ProviderProcesses>,
@@ -2681,6 +2799,341 @@ async fn codex_sign_in_start(
         },
     )
     .await
+}
+
+/// Wait until the fake CLI has read a message matching `matches`, so a step of
+/// the sign-in can be timed against what the CLI received.
+async fn wait_for_received(log: &Path, matches: impl Fn(&Value) -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if received(log).iter().any(&matches) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!(
+        "the fake CLI never read the message; received: {:#?}",
+        received(log)
+    );
+}
+
+#[tokio::test]
+async fn claude_mcp_sign_in_serves_the_cli_while_a_turn_runs() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let spec = fake_spec(CLAUDE_AGENT, "claude_sign_in_active_turn.json", &log, None);
+    let (_cancel, cancelled) = oneshot::channel();
+    let mut events = start(spec, cancelled, TEST_SERVERS.clone()).unwrap();
+    // Read the turn until its CLI is mid-turn: the thread is named and the
+    // assistant has answered, while the result is still to come.
+    let mut seen: Vec<ProviderEvent> = Vec::new();
+    let mut session = None;
+    loop {
+        let deadline = std::time::Duration::from_secs(60);
+        let event = tokio::time::timeout(deadline, events.recv())
+            .await
+            .expect("the turn reports")
+            .expect("the turn still runs");
+        match event {
+            TurnEvent::Provider(ProviderEvent::ProviderThread {
+                native_thread_id, ..
+            }) => {
+                session = Some(native_thread_id.clone());
+                seen.push(ProviderEvent::ProviderThread {
+                    driver: CLAUDE_AGENT.into(),
+                    native_thread_id,
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                });
+            }
+            TurnEvent::Provider(event @ ProviderEvent::TurnItem { .. })
+                if matches!(&event, ProviderEvent::TurnItem { item }
+                if item.kind == "assistant_message" && item.status == "completed") =>
+            {
+                seen.push(event);
+                break;
+            }
+            TurnEvent::Provider(event) => seen.push(event),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    let session = session.expect("the turn names its session");
+    let target = crate::workspace::ProviderLiveSession {
+        driver: CLAUDE_AGENT.into(),
+        instance_id: "claude".into(),
+        native_thread: session,
+        app_thread: format!("thread:claude_sign_in_active_turn.json:{}", log.display()),
+        resume: None,
+    };
+    let processes = TEST_SERVERS.clone();
+
+    // The running turn's CLI answers the sign-in: nothing is started or
+    // interrupted for it.
+    let started = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        started,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some("https://auth.example/authorize?state=active".into())
+        }
+    );
+    let completed = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "127.0.0.1:4321/cb?code=1&state=active".into(),
+        },
+    )
+    .await;
+    assert_eq!(completed, ProviderMcpSignInOutcome::Done);
+
+    // The turn the sign-in used finishes on its own, with its text.
+    loop {
+        let deadline = std::time::Duration::from_secs(60);
+        match tokio::time::timeout(deadline, events.recv())
+            .await
+            .expect("the turn finishes")
+            .expect("the turn reports its exit")
+        {
+            TurnEvent::Exited(exit) => {
+                assert!(exit.success, "{exit:?}");
+                break;
+            }
+            TurnEvent::Provider(event) => seen.push(event),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(terminal(&seen), (TurnStatus::Completed, None));
+    assert_eq!(final_text(&seen), "Working.");
+    let requests = claude_control_requests(&log);
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["subtype"] == "mcp_authenticate"
+                && request["serverName"] == "linear"),
+        "{requests:#?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["subtype"] == "mcp_oauth_callback_url"
+                && request["callbackUrl"] == "http://127.0.0.1:4321/cb?code=1&state=active"),
+        "{requests:#?}"
+    );
+}
+
+#[tokio::test]
+async fn claude_mcp_sign_in_started_while_idle_answers_in_the_next_turn() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    // A first turn ends and its CLI stays running for the thread.
+    let (events, exit) = run(fake_spec(
+        CLAUDE_AGENT,
+        "claude_sign_in_handover.json",
+        &log,
+        None,
+    ))
+    .await;
+    assert!(exit.success, "{exit:?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    assert_eq!(final_text(&events), "Idle.");
+    let (session, _) = native_thread(&events);
+    let target = crate::workspace::ProviderLiveSession {
+        driver: CLAUDE_AGENT.into(),
+        instance_id: "claude".into(),
+        native_thread: session.clone(),
+        app_thread: format!("thread:claude_sign_in_handover.json:{}", log.display()),
+        resume: None,
+    };
+    let processes = TEST_SERVERS.clone();
+
+    // Started while the CLI is idle: the fake CLI holds the answer.
+    let sign_in = {
+        let processes = processes.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            super::sign_in::run(
+                &processes,
+                &target,
+                &ProviderMcpSignIn::Start {
+                    server: "linear".into(),
+                },
+            )
+            .await
+        })
+    };
+    wait_for_received(&log, |message| {
+        message["type"] == "control_request" && message["request"]["subtype"] == "mcp_authenticate"
+    })
+    .await;
+
+    // The thread's next turn takes the CLI before the answer comes: the request
+    // crosses to the turn's reader and is answered there, not lost.
+    let (events2, exit2) = run(fake_spec(
+        CLAUDE_AGENT,
+        "claude_sign_in_handover.json",
+        &log,
+        Some(&session),
+    ))
+    .await;
+    assert!(exit2.success, "{exit2:?}");
+    assert_eq!(terminal(&events2), (TurnStatus::Completed, None));
+    assert_eq!(final_text(&events2), "Continued.");
+    let outcome = sign_in.await.unwrap();
+    assert_eq!(
+        outcome,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some("https://auth.example/authorize?state=handover".into())
+        }
+    );
+
+    // The request arrived while the CLI was idle (before the second turn's
+    // prompt), and one CLI served both: the same process read it and the
+    // prompt.
+    let messages: Vec<Value> = std::fs::read_to_string(format!("{}.messages", log.display()))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let parse = |message: &Value| {
+        serde_json::from_str::<Value>(message["line"].as_str().unwrap()).unwrap_or(Value::Null)
+    };
+    let authenticates: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            let line = parse(message);
+            line["type"] == "control_request" && line["request"]["subtype"] == "mcp_authenticate"
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        authenticates.len(),
+        1,
+        "one start, one request: {messages:#?}"
+    );
+    let prompts: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| parse(message)["type"] == "user")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(prompts.len(), 2, "two turns asked: {messages:#?}");
+    assert!(
+        authenticates[0] < prompts[1],
+        "the request arrived while the CLI was idle"
+    );
+    assert_eq!(
+        messages[authenticates[0]]["pid"], messages[prompts[1]]["pid"],
+        "one CLI served the request and the next turn"
+    );
+}
+
+#[tokio::test]
+async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    // A turn ends and its CLI stays running for the thread.
+    let (events, exit) = run(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
+    assert!(exit.success, "{exit:?}");
+    let (session, _) = native_thread(&events);
+    let target = crate::workspace::ProviderLiveSession {
+        driver: CLAUDE_AGENT.into(),
+        instance_id: "claude".into(),
+        native_thread: session.clone(),
+        app_thread: format!("thread:claude_sign_in.json:{}", log.display()),
+        resume: None,
+    };
+    let processes = TEST_SERVERS.clone();
+    let started = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        started,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some(_)
+        }
+    ));
+
+    // A turn launched differently starts a new CLI for the same session: the
+    // one the sign-in started in is closed.
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, Some(&session));
+    if let Some(provider) = spec.provider.as_mut() {
+        provider.launch_args.push("--another-launch".into());
+    }
+    let (events2, exit2) = run(spec).await;
+    assert!(exit2.success, "{exit2:?}");
+    assert_eq!(terminal(&events2), (TurnStatus::Completed, None));
+
+    // The replacement CLI never receives the old sign-in's callback address.
+    let completed = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "127.0.0.1:4321/cb?code=1&state=abc".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        completed,
+        ProviderMcpSignInOutcome::Refused {
+            detail: "Start the sign-in to linear again.".into()
+        }
+    );
+    assert!(
+        !claude_control_requests(&log)
+            .iter()
+            .any(|request| request["subtype"] == "mcp_oauth_callback_url"),
+        "the callback address is the initiating CLI's"
+    );
+
+    // Signing in again in the replacement CLI works: a new start is bound to
+    // it, and completes there.
+    let started = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Start {
+            server: "linear".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        started,
+        ProviderMcpSignInOutcome::AuthorizationUrl {
+            authorization_url: Some(_)
+        }
+    ));
+    let completed = super::sign_in::run(
+        &processes,
+        &target,
+        &ProviderMcpSignIn::Complete {
+            server: "linear".into(),
+            callback_url: "127.0.0.1:4321/cb?code=1&state=abc".into(),
+        },
+    )
+    .await;
+    assert_eq!(completed, ProviderMcpSignInOutcome::Done);
 }
 
 #[tokio::test]
@@ -2700,6 +3153,7 @@ async fn codex_mcp_sign_in_reports_a_refused_sign_in() {
         instance_id: "codex-sign-in-refused".into(),
         native_thread: native,
         app_thread: format!("thread:codex_sign_in_refused.json:{}", log.display()),
+        resume: None,
     };
     let processes = TEST_SERVERS.clone();
     assert!(matches!(

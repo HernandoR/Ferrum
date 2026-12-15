@@ -74,7 +74,7 @@ pub struct ProviderRewound {
 /// The live provider session a provider-native MCP sign-in reaches: the CLI
 /// the thread keeps running between its turns, and the exact native thread or
 /// session of it (`mcpSignIn` in the reference's provider adapter).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderLiveSession {
     /// The provider's driver: `codex` or `claudeAgent`, the two whose CLIs sign
@@ -88,6 +88,25 @@ pub struct ProviderLiveSession {
     pub native_thread: String,
     /// The app thread whose turns the session runs.
     pub app_thread: String,
+    /// What a turn of the thread would be launched with. A provider that
+    /// loads its unloaded thread again to serve a request (`thread/resume` on
+    /// Codex, `withLoadedThread` in the reference) needs the thread's real
+    /// launch, which only the control plane has: the workspace never guesses
+    /// one. Absent when the control plane has none for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Box<ProviderLiveResume>>,
+}
+
+/// The turn launch of a live provider session's thread, as the control plane
+/// composes it for the thread's turns (`provider_state::thread_provider_turn`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLiveResume {
+    /// Where the thread works (the turn's `cwd`).
+    pub cwd: String,
+    /// The turn's provider launch: its driver, model selection, runtime mode
+    /// and the MCP servers the thread's CLI is given.
+    pub provider: provider::ProviderTurn,
 }
 
 /// One step of a provider-native MCP sign-in, on a live session.

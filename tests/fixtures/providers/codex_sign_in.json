@@ -3,14 +3,33 @@
     "mcpServerStatus/list": {
       "data": [
         {
+          "authStatus": "oAuth",
+          "httpOrigin": "https://mcp.example",
           "name": "linear",
-          "runtimeStatus": "authRequired"
+          "pluginId": null,
+          "resourceTemplates": [],
+          "resources": [],
+          "runtimeStatus": "authenticationRequired",
+          "serverCapabilities": null,
+          "serverInfo": null,
+          "tools": {},
+          "toolsError": null
         },
         {
+          "authStatus": "bearerToken",
+          "httpOrigin": "https://mcp.example",
           "name": "github",
-          "runtimeStatus": "connected"
+          "pluginId": null,
+          "resourceTemplates": [],
+          "resources": [],
+          "runtimeStatus": "connected",
+          "serverCapabilities": null,
+          "serverInfo": null,
+          "tools": {},
+          "toolsError": null
         }
-      ]
+      ],
+      "nextCursor": null
     },
     "mcpServer/oauth/login": {
       "authorizationUrl": "https://auth.example/oauth/authorize?response_type=code&client_id=t3&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback&state=state-1"
@@ -20,15 +39,17 @@
   "sideNotifications": {
     "mcpServer/oauth/login": [
       {
-        "delay": 0.4,
-        "message": {
-          "method": "mcpServer/oauthLogin/completed",
-          "params": {
-            "name": "linear",
-            "success": true
-          }
+        "method": "mcpServer/oauthLogin/completed",
+        "params": {
+          "name": "linear",
+          "success": true
         }
       }
+    ]
+  },
+  "sideNotificationDelays": {
+    "mcpServer/oauth/login": [
+      0.4
     ]
   },
   "steps": [
@@ -173,8 +194,8 @@
             "status": "completed",
             "error": null,
             "startedAt": 1795225881000,
-            "completedAt": 1795225882000,
-            "durationMs": 1000
+            "durationMs": 1000,
+            "completedAt": 1795225882000
           }
         }
       }
