@@ -72,6 +72,7 @@ mod fx_skills;
 pub(crate) mod grok;
 pub(crate) mod kiro;
 mod maintenance;
+pub(crate) mod mode_limits;
 pub(crate) mod muse;
 pub(crate) mod opencode;
 pub(crate) mod pi;
@@ -2089,7 +2090,7 @@ fn probe_env(env: &ProcessEnv) -> ProcessEnv {
     env
 }
 
-fn home_dir() -> PathBuf {
+pub(super) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()

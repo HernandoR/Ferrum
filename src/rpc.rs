@@ -2786,6 +2786,11 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             json!({"serverTime": crate::auth_service::iso(crate::auth_service::now())}),
         );
     }
+    if method == "server.getProviderRuntimeModeLimits" {
+        return Reply::Success(
+            crate::provider_status::mode_limits::runtime_mode_limits(state, params).await,
+        );
+    }
     if method == "orchestration.dispatchCommand" {
         // `ThreadMessageIntake.dispatchCommand`: a message's pending uploads
         // become the thread's own attachments before it is dispatched, and
