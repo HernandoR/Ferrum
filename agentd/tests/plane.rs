@@ -994,8 +994,6 @@ const NOT_YET_IN_THE_CONTROL_PLANE: &[&str] = &[
     "peerLinks.subscribeThread",
     "peerLinks.threadHistoryPage",
     "peerLinks.threadItem",
-    "provider.mcpSignIn.complete",
-    "provider.mcpSignIn.start",
     "workflows.answer",
     "workflows.cancel",
     "workflows.counts",
@@ -1245,6 +1243,17 @@ async fn no_contract_newly_answers_registered_but_unavailable_in_the_control_pla
         let payload =
             desktop_payload(contract.tag).unwrap_or_else(|| placeholder_payload(contract.tag));
         let replies = request(&server, contract.tag, payload).await;
+        // These methods answer in the plane but cannot perform OAuth there.
+        if matches!(
+            contract.tag,
+            "provider.mcpSignIn.start" | "provider.mcpSignIn.complete"
+        ) {
+            let result = exit(&replies);
+            assert_eq!(result["_tag"], "Failure", "{}: {result}", contract.tag);
+            let error = &result["cause"][0]["error"];
+            assert_eq!(error["_tag"], "ProviderMcpSignInError", "{result}");
+            assert_eq!(error["server"], "placeholder", "{result}");
+        }
         if replies
             .iter()
             .any(|text| text.contains("registered but unavailable"))
