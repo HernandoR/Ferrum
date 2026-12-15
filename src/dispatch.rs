@@ -330,7 +330,7 @@ pub(crate) fn check(
             "Expected array | null\n  at [\"content\"]".into(),
         ));
     }
-    if let Some(field) = invalid_provider_payload_field(method, params) {
+    if let Some(field) = invalid_string_payload_field(method, params) {
         return Err(Reply::defect(format!(
             "Expected string\n  at [\"{field}\"]"
         )));
@@ -613,7 +613,7 @@ fn checkpoint_diff_schema_defect(method: &str, params: &Value) -> Option<String>
     None
 }
 
-fn invalid_provider_payload_field(method: &str, params: &Value) -> Option<&'static str> {
+fn invalid_string_payload_field(method: &str, params: &Value) -> Option<&'static str> {
     let string_fields: &[&str] = match method {
         "mcpApps.callTool" => &["threadId", "itemId", "name"],
         "mcpApps.toolInfo" => &["threadId", "itemId", "name"],

@@ -205,6 +205,7 @@ async fn start() -> Server {
     std::env::set_var("PATH", &empty);
     std::env::set_var("HOME", home.path());
     let paths = ServerPaths::from_base(home.path().join("t3"));
+    std::env::set_var("T3CODE_WORKFLOWS", paths.base_dir.join("workflows"));
     std::fs::create_dir_all(&paths.state_dir).unwrap();
     let ownership = ServerOwnership::acquire(&paths.runtime_state).unwrap();
     let config = RuntimeConfig {
@@ -276,6 +277,38 @@ async fn no_contract_is_registered_but_unavailable() {
         let frames = call(server.port, &server.cookie, method, payload(method)).await;
         let exit = frames.last().expect("an exit");
         assert_eq!(exit["exit"]["_tag"], "Success", "{method}: {exit}");
+    }
+    // Exercise the three actual WS handlers with workflows enabled, not just the off response.
+    for (method, input, expected) in [
+        (
+            "server.updateSettings",
+            json!({"patch": {"workflowsEnabled": true}}),
+            None,
+        ),
+        (
+            "workflows.saveDefinition",
+            json!({"name": "check.ts", "source": "// source\n"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+        ("workflows.getDefinition", json!({}), None),
+        (
+            "workflows.deleteDefinition",
+            json!({"name": "check.ts"}),
+            Some(json!({"changed": true, "problems": []})),
+        ),
+    ] {
+        let frames = call(server.port, &server.cookie, method, input).await;
+        let exit = &frames.last().expect("an exit")["exit"];
+        assert_eq!(exit["_tag"], "Success", "{method}: {exit}");
+        if let Some(expected) = expected {
+            assert_eq!(exit["value"], expected, "{method}");
+        }
+        if method == "workflows.getDefinition" {
+            assert_eq!(
+                exit["value"]["files"],
+                json!([{"name": "check.ts", "source": "// source\n", "workflows": [], "problems": []}])
+            );
+        }
     }
     server.stop().await;
     assert!(

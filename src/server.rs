@@ -1698,6 +1698,7 @@ where
         state.paths.secrets.clone(),
     ));
     let workflow_prune = tokio::spawn(crate::workflows::prune_loop(state.clone()));
+    let workflow_watch = tokio::spawn(crate::workflows::watch_definitions(state.clone()));
     // T3 Connect: run the stored managed tunnel's relay client while this server listens.
     let policy = &state.settings.policy;
     let endpoint = crate::managed_endpoint::ManagedEndpointRuntime::open(
@@ -1835,6 +1836,7 @@ where
         .await;
     secret_sweep.abort();
     workflow_prune.abort();
+    workflow_watch.abort();
     if let Some(startup) = endpoint_startup {
         startup.abort();
     }
