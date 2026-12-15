@@ -2036,7 +2036,9 @@ fn prune_skipped_once(
 /// Test-only pause point before a prune transaction commits, so a lifecycle test can
 /// hold a sweep in flight while the server shuts down.
 #[cfg(test)]
-static PRUNE_TEST_HOOK: Mutex<Option<(PathBuf, Arc<dyn Fn() + Send + Sync>)>> = Mutex::new(None);
+type PruneTestHook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+static PRUNE_TEST_HOOK: Mutex<Option<(PathBuf, PruneTestHook)>> = Mutex::new(None);
 
 #[cfg(test)]
 struct PruneTestHookGuard;
@@ -2055,7 +2057,7 @@ fn install_prune_test_hook(
 ) -> PruneTestHookGuard {
     let mut slot = PRUNE_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(slot.is_none(), "a prune test hook is already installed");
-    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
+    let hook: PruneTestHook = Arc::new(hook);
     *slot = Some((state_dir.to_path_buf(), hook));
     PruneTestHookGuard
 }
