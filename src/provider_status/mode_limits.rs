@@ -8,10 +8,15 @@ use crate::{local_services::vcs::lexical_path, settings::schema::trim, AppState}
 use serde_json::{json, Value};
 use std::{
     ffi::OsStr,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 const CLAUDE_DRIVER: &str = "claudeAgent";
+/// A settings file is decoded in memory, so the probe bounds it; Git metadata
+/// is a pointer or a short `gitdir:` line.
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GIT_METADATA_BYTES: u64 = 64 * 1024;
 
 /// Compute the disabled runtime modes for `instanceId` at `cwd`.
 pub(crate) async fn runtime_mode_limits(state: &AppState, params: &Value) -> Value {
@@ -424,7 +429,7 @@ async fn find_claude_local_settings_root(cwd: &Path) -> Option<PathBuf> {
             return Some(dir.to_path_buf());
         }
         if meta.is_file() {
-            let Ok(text) = tokio::fs::read_to_string(&dot_git).await else {
+            let Ok(text) = read_probe_file(dot_git, MAX_GIT_METADATA_BYTES).await else {
                 return Some(dir.to_path_buf());
             };
             let gitdir_raw = text.lines().find_map(|line| {
@@ -442,7 +447,9 @@ async fn find_claude_local_settings_root(cwd: &Path) -> Option<PathBuf> {
             } else {
                 dir.join(gitdir_path)
             };
-            if let Ok(common_text) = tokio::fs::read_to_string(gitdir.join("commondir")).await {
+            if let Ok(common_text) =
+                read_probe_file(gitdir.join("commondir"), MAX_GIT_METADATA_BYTES).await
+            {
                 let common_raw = common_text.trim();
                 if !common_raw.is_empty() {
                     let common_path = Path::new(common_raw);
@@ -464,17 +471,64 @@ async fn find_claude_local_settings_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Read a settings or Git metadata file for the probe. Links that resolve to a
+/// regular file still work; a special entry (FIFO, socket, device) is rejected
+/// without blocking, the opened handle is checked again, and the read stays
+/// capped even if the file grows after the metadata check. Missing paths keep
+/// `NotFound`, while every other rejection is `InvalidData`.
+async fn read_probe_file(path: PathBuf, max_bytes: u64) -> io::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let unsupported = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
+        let oversized = || io::Error::new(io::ErrorKind::InvalidData, "probe file too large");
+        // Resolve links first, so a symlinked settings file keeps working, then
+        // open that resolved path without following a link swapped in after it.
+        let path = std::fs::canonicalize(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT: don't follow a link swapped in.
+            options.custom_flags(0x0020_0000);
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(unsupported());
+        }
+        if meta.len() > max_bytes {
+            return Err(oversized());
+        }
+        let file = options.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(unsupported());
+        }
+        let mut text = String::new();
+        file.take(max_bytes + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > max_bytes {
+            return Err(oversized());
+        }
+        Ok(text)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 async fn file_disables_auto_mode(path: &Path) -> bool {
-    let Ok(text) = tokio::fs::read_to_string(path).await else {
+    let Ok(text) = read_probe_file(path.to_path_buf(), MAX_SETTINGS_BYTES).await else {
         return false;
     };
     json_disables_auto_mode(&text)
 }
 
 async fn explicit_settings_file(path: &Path, allow_missing: bool) -> Option<bool> {
-    match tokio::fs::read_to_string(path).await {
+    match read_probe_file(path.to_path_buf(), MAX_SETTINGS_BYTES).await {
         Ok(text) => decode_explicit_settings(&text),
-        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
 }
@@ -845,6 +899,122 @@ mod tests {
         ] {
             assert_eq!(evaluate(invalid).await, None, "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_oversized_settings_keep_the_source_fallback_rules() {
+        let tmp = TempDir::new().unwrap();
+        let config_dir = tmp.path().join("claude-home");
+        let project = tmp.path().join("workspace");
+        let project_file = project.join(".claude/settings.json");
+        let local_file = project.join(".claude/settings.local.json");
+        let remote = config_dir.join("remote-settings.json");
+
+        // An oversized project file is inconclusive for that file only.
+        write_file(
+            &project_file,
+            &format!(
+                r#"{{"disableAutoMode":"disable"}}{}"#,
+                " ".repeat(MAX_SETTINGS_BYTES as usize)
+            ),
+        );
+        let evaluate = || evaluate_mode_limits(&[], &config_dir, tmp.path(), Some(&project), "");
+        assert_eq!(evaluate().await, None);
+        write_file(&local_file, r#"{"disableAutoMode":"disable"}"#);
+        assert_eq!(evaluate().await, Some("project-settings"));
+
+        // An unsupported explicit source is a read failure, not a missing
+        // optional file, and stays inconclusive over the project match.
+        fs::create_dir_all(&remote).unwrap();
+        assert_eq!(evaluate().await, None);
+        fs::remove_dir(&remote).unwrap();
+        fs::rename(&project_file, &remote).unwrap();
+        assert_eq!(evaluate().await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_reads_regular_symlink_targets_and_rejects_special_entries() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("shared-settings.json");
+        let link = tmp.path().join("linked.json");
+        write_file(&target, "{}");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(read_probe_file(link.clone(), 2).await.unwrap(), "{}");
+        assert_eq!(
+            read_probe_file(link, 1).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // A FIFO would block an ordinary open; the probe rejects it instead.
+        let fifo = tmp.path().join("settings.fifo");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_probe_file(fifo, MAX_SETTINGS_BYTES)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_probe_file(PathBuf::from("/dev/null"), MAX_SETTINGS_BYTES)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // The probe still follows a settings symlink that resolves to a file.
+        let config_dir = tmp.path().join("claude-home");
+        let project = tmp.path().join("workspace");
+        write_file(&target, r#"{"disableAutoMode":"disable"}"#);
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&target, project.join(".claude/settings.json")).unwrap();
+        assert_eq!(
+            evaluate_mode_limits(&[], &config_dir, tmp.path(), Some(&project), "").await,
+            Some("project-settings")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn oversized_git_metadata_keeps_the_worktree_local_settings_root() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        let worktree = tmp.path().join("worktree");
+        let gitdir = main.join(".git/worktrees/branch");
+        let pointer = worktree.join(".git");
+        let commondir = gitdir.join("commondir");
+        let valid_pointer = format!("gitdir: {}\n", gitdir.display());
+        write_file(&pointer, &valid_pointer);
+        write_file(&commondir, "../..\n");
+        assert_eq!(find_claude_local_settings_root(&worktree).await, Some(main));
+
+        // Unreadable metadata falls back to the worktree itself, as an
+        // unreadable `.git` pointer already does.
+        write_file(
+            &commondir,
+            &format!("../..{}", " ".repeat(MAX_GIT_METADATA_BYTES as usize)),
+        );
+        assert_eq!(
+            find_claude_local_settings_root(&worktree).await.as_deref(),
+            Some(worktree.as_path())
+        );
+        write_file(&commondir, "../..\n");
+        write_file(
+            &pointer,
+            &format!(
+                "{valid_pointer}{}",
+                " ".repeat(MAX_GIT_METADATA_BYTES as usize)
+            ),
+        );
+        assert_eq!(
+            find_claude_local_settings_root(&worktree).await,
+            Some(worktree)
+        );
     }
 
     #[tokio::test]
