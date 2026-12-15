@@ -1689,7 +1689,7 @@ mod tests {
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
         assert!(anonymous.headers().get("www-authenticate").is_some());
         let other_server = client
-            .post(&format!("{endpoint}/up/other"))
+            .post(format!("{endpoint}/up/other"))
             .bearer_auth(&token)
             .body("{}")
             .send()
@@ -1706,7 +1706,7 @@ mod tests {
         assert_eq!(put.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(put.headers()["allow"], "GET, POST, DELETE");
         let empty = client
-            .get(&format!("{endpoint}/up/"))
+            .get(format!("{endpoint}/up/"))
             .bearer_auth(&token)
             .send()
             .await

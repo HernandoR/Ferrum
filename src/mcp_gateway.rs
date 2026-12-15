@@ -6237,6 +6237,8 @@ enabled = false
 #[cfg(all(test, feature = "native"))]
 mod native_tests {
     use super::*;
+
+    mod provider_mcp_relay;
     use crate::persistence::MemoryStore;
     use axum::{
         extract::State as AxumState,
