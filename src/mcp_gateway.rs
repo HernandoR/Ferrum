@@ -2172,8 +2172,8 @@ mod native {
     }
 
     impl NativeCallbackFlow {
-        fn from_authorization_url(authorization_url: Option<&str>) -> Self {
-            let Some(url) = authorization_url.and_then(|url| Url::parse(url).ok()) else {
+        fn from_authorization_url(authorization_url: &str) -> Self {
+            let Some(url) = Url::parse(authorization_url).ok() else {
                 return Self::default();
             };
             let param = |name: &str| {
@@ -2930,42 +2930,48 @@ mod native {
         }
 
         /// Records a native sign-in only after the provider's `start`
-        /// succeeded, bound to the live session it ran in and the flow it
-        /// returned. Replaces any earlier attempt on this surface.
+        /// succeeded, bound to the flow it returned and to the live session it
+        /// ran in: `started_in` is the session captured before that `start`
+        /// was awaited, and it must still be the thread's live session. Returns
+        /// false, recording nothing and clearing nothing, when its session ended
+        /// or was replaced while the start waited. Replaces any earlier attempt
+        /// on this surface.
         async fn begin_agent_attempt(
             &self,
             state: &AppState,
-            thread_id: &str,
-            provider_thread_id: &str,
-            attempt_key: &str,
-            server: &str,
-            authorization_url: Option<&str>,
+            owner: &ThreadSignInKey,
+            started_in: &LiveSessionRef,
+            authorization_url: &str,
         ) -> bool {
-            let session = {
+            let ThreadSignInKey {
+                thread_id,
+                provider_thread_id,
+                server,
+            } = owner;
+            let still_started_in = {
                 let store = state.store.read().await;
-                match native_session_state(&store, thread_id, provider_thread_id) {
-                    NativeSessionState::Live(session) => Some(session),
-                    _ => None,
-                }
+                matches!(
+                    native_session_state(&store, thread_id, provider_thread_id),
+                    NativeSessionState::Live(session) if &session == started_in
+                )
             };
+            if !still_started_in {
+                return false;
+            }
+            let attempt_key = thread_attempt_key(owner);
             let flow = NativeCallbackFlow::from_authorization_url(authorization_url);
             let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            sign_in.pending.remove(attempt_key);
-            sign_in.gateway_owners.remove(attempt_key);
-            sign_in.agent_owners.remove(attempt_key);
             let started_at = now_ms();
+            sign_in.begin_attempt(&attempt_key);
             sign_in.expire_attempts(started_at);
-            let Some(session) = session else {
-                return false;
-            };
             let attempt_id = sign_in.next_attempt_id();
             sign_in.insert_agent_owner(
-                attempt_key.to_owned(),
+                attempt_key,
                 AgentSignIn {
                     attempt_id,
-                    server: server.to_owned(),
+                    server: server.clone(),
                     started_at,
-                    session,
+                    session: started_in.clone(),
                     flow,
                 },
             );
@@ -3006,20 +3012,82 @@ mod native {
             server: &str,
             authorization_url: Option<&str>,
         ) -> bool {
-            let key = thread_attempt_key(&ThreadSignInKey {
+            let owner = ThreadSignInKey {
                 thread_id: thread_id.to_owned(),
                 provider_thread_id: provider_thread_id.to_owned(),
                 server: server.to_owned(),
-            });
-            self.begin_agent_attempt(
+            };
+            let started_in = {
+                let store = state.store.read().await;
+                native_session_state(&store, thread_id, provider_thread_id)
+            };
+            let NativeSessionState::Live(session) = started_in else {
+                return false;
+            };
+            // An already connected server reports no address: it has no flow a
+            // callback could complete.
+            let Some(authorization_url) = authorization_url else {
+                return false;
+            };
+            self.begin_agent_attempt(state, &owner, &session, authorization_url)
+                .await
+        }
+
+        /// `native_start_reply` for a provider's own start answered by the test
+        /// instead of a live agent process. `ran_in_session` is the provider
+        /// session the start ran in, which the RPC captures from the thread's
+        /// live session before awaiting the agent.
+        #[cfg(test)]
+        pub(crate) async fn native_start_reply_for_test(
+            &self,
+            state: &Arc<AppState>,
+            params: &Value,
+            ran_in_session: &str,
+            gateway_detail: Option<&str>,
+            started: Result<
+                crate::provider_mcp_sign_in::SignInStart,
+                crate::provider_mcp_sign_in::SignInFailure,
+            >,
+        ) -> Reply {
+            let thread_id =
+                crate::settings::schema::trim(params["threadId"].as_str().unwrap_or_default());
+            let provider_thread_id = crate::settings::schema::trim(
+                params["providerThreadId"].as_str().unwrap_or_default(),
+            );
+            let server =
+                crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
+            let owner = ThreadSignInKey {
+                thread_id: thread_id.to_owned(),
+                provider_thread_id: provider_thread_id.to_owned(),
+                server: server.to_owned(),
+            };
+            let started_in = {
+                let store = state.store.read().await;
+                match native_session_state(&store, thread_id, provider_thread_id) {
+                    NativeSessionState::Live(current) => NativeSessionState::Live(LiveSessionRef {
+                        provider_session_id: ran_in_session.to_owned(),
+                        ..current
+                    }),
+                    ended => ended,
+                }
+            };
+            self.native_start_reply(
                 state,
-                thread_id,
-                provider_thread_id,
-                &key,
-                server,
-                authorization_url,
+                &owner,
+                &started_in,
+                gateway_detail.map(str::to_owned),
+                started,
             )
             .await
+        }
+
+        #[cfg(test)]
+        pub(crate) fn agent_attempts_for_test(&self) -> usize {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .agent_owners
+                .len()
         }
 
         #[cfg(test)]
@@ -4712,6 +4780,71 @@ mod native {
             gateway_still_allows(gateway_enabled, entry, &lookup, expected_transport)
         }
 
+        /// The reply for one agent-native start of `owner`'s server on the
+        /// thread's surface. `started_in` is the live session the start ran in,
+        /// captured before it was awaited: an authorization address is reported
+        /// only once ownership of its callback is recorded in that exact
+        /// session, and a start that answered `AlreadySignedIn` owns no flow to
+        /// complete. `gateway_detail` is the line of a T3 gateway start this one
+        /// fell back from, and answers instead when the agent's sign-in cannot
+        /// run either.
+        async fn native_start_reply(
+            &self,
+            state: &Arc<AppState>,
+            owner: &ThreadSignInKey,
+            started_in: &NativeSessionState,
+            gateway_detail: Option<String>,
+            started: Result<
+                crate::provider_mcp_sign_in::SignInStart,
+                crate::provider_mcp_sign_in::SignInFailure,
+            >,
+        ) -> Reply {
+            let ThreadSignInKey { server, .. } = owner;
+            let gateway =
+                |native: &str| gateway_detail.clone().unwrap_or_else(|| native.to_owned());
+            match started {
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
+                    let recorded = match started_in {
+                        NativeSessionState::Live(session) => {
+                            self.begin_agent_attempt(state, owner, session, &url).await
+                        }
+                        _ => false,
+                    };
+                    if !recorded {
+                        // An address whose callback T3 could not bind would send
+                        // the browser to approve a flow no completion can reach.
+                        return sign_in_fail(
+                            server,
+                            gateway(match started_in {
+                                NativeSessionState::Unsupported => UNSUPPORTED_AGENT_SIGN_IN_DETAIL,
+                                _ => SESSION_ENDED_DETAIL,
+                            }),
+                        );
+                    }
+                    Reply::Success(json!({
+                        "authorizationUrl": url,
+                        "signedInAt": Value::Null,
+                    }))
+                }
+                // Already connected: no flow began, so there is nothing to complete.
+                Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
+                    Reply::Success(json!({
+                        "authorizationUrl": Value::Null,
+                        "signedInAt": crate::auth_service::iso(now_ms()),
+                    }))
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
+                    sign_in_fail(server, gateway(SESSION_ENDED_DETAIL))
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
+                    sign_in_fail(server, gateway(UNSUPPORTED_AGENT_SIGN_IN_DETAIL))
+                }
+                Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
+                    sign_in_fail(server, gateway(&detail))
+                }
+            }
+        }
+
         pub(crate) async fn rpc_provider_mcp_sign_in_start(
             &self,
             state: &Arc<AppState>,
@@ -4732,12 +4865,18 @@ mod native {
             let attempt_key = thread_attempt_key(&owner);
             self.clear_attempt(&attempt_key);
 
+            // T3 signs the server in through its gateway when it can. Untrusted
+            // destinations never fall back; any other gateway failure leaves the
+            // agent's own sign-in to answer, keeping that line when it cannot.
+            let mut gateway_detail = None;
             if let Some(transport) = self
                 .gateway_target(state, thread_id, provider_thread_id, server, None)
                 .await
             {
-                let gateway_start = self.oauth_start(server, &transport, Some(owner)).await;
-                match gateway_start {
+                match self
+                    .oauth_start(server, &transport, Some(owner.clone()))
+                    .await
+                {
                     Ok(authorization_url) => {
                         return Reply::Success(json!({
                             "authorizationUrl": authorization_url,
@@ -4745,97 +4884,23 @@ mod native {
                         }));
                     }
                     Err(err) if err.untrusted => return sign_in_fail(server, err.detail),
-                    Err(err) => {
-                        // T3 could not sign this server in; the agent's own
-                        // sign-in may still handle it when its session supports
-                        // MCP sign-in. Untrusted destinations never fall back.
-                        return match crate::provider_mcp_sign_in::start(
-                            state,
-                            thread_id,
-                            provider_thread_id,
-                            server,
-                        )
-                        .await
-                        {
-                            Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
-                                self.begin_agent_attempt(
-                                    state,
-                                    thread_id,
-                                    provider_thread_id,
-                                    &attempt_key,
-                                    server,
-                                    Some(&url),
-                                )
-                                .await;
-                                Reply::Success(json!({
-                                    "authorizationUrl": url,
-                                    "signedInAt": Value::Null,
-                                }))
-                            }
-                            Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
-                                self.begin_agent_attempt(
-                                    state,
-                                    thread_id,
-                                    provider_thread_id,
-                                    &attempt_key,
-                                    server,
-                                    None,
-                                )
-                                .await;
-                                Reply::Success(json!({
-                                    "authorizationUrl": Value::Null,
-                                    "signedInAt": crate::auth_service::iso(now_ms()),
-                                }))
-                            }
-                            Err(_) => sign_in_fail(server, err.detail),
-                        };
-                    }
+                    Err(err) => gateway_detail = Some(err.detail),
                 }
             }
 
-            match crate::provider_mcp_sign_in::start(state, thread_id, provider_thread_id, server)
+            // Gateway-disabled threads may still have a lazy projection here.
+            state.load_whole([thread_id.to_owned()]).await;
+            // The live session the agent's own start runs in, captured before it
+            // is awaited: only a callback bound to this exact session can reach it.
+            let started_in = {
+                let store = state.store.read().await;
+                native_session_state(&store, thread_id, provider_thread_id)
+            };
+            let started =
+                crate::provider_mcp_sign_in::start(state, thread_id, provider_thread_id, server)
+                    .await;
+            self.native_start_reply(state, &owner, &started_in, gateway_detail, started)
                 .await
-            {
-                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(url)) => {
-                    self.begin_agent_attempt(
-                        state,
-                        thread_id,
-                        provider_thread_id,
-                        &attempt_key,
-                        server,
-                        Some(&url),
-                    )
-                    .await;
-                    Reply::Success(json!({
-                        "authorizationUrl": url,
-                        "signedInAt": Value::Null,
-                    }))
-                }
-                Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn) => {
-                    self.begin_agent_attempt(
-                        state,
-                        thread_id,
-                        provider_thread_id,
-                        &attempt_key,
-                        server,
-                        None,
-                    )
-                    .await;
-                    Reply::Success(json!({
-                        "authorizationUrl": Value::Null,
-                        "signedInAt": crate::auth_service::iso(now_ms()),
-                    }))
-                }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Ended) => {
-                    sign_in_fail(server, SESSION_ENDED_DETAIL)
-                }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Unsupported) => {
-                    sign_in_fail(server, UNSUPPORTED_AGENT_SIGN_IN_DETAIL)
-                }
-                Err(crate::provider_mcp_sign_in::SignInFailure::Refused(detail)) => {
-                    sign_in_fail(server, detail)
-                }
-            }
         }
 
         pub(crate) async fn rpc_provider_mcp_sign_in_complete(
@@ -9516,6 +9581,256 @@ mod native_tests {
         assert_eq!(replaced_session["error"]["detail"], SESSION_ENDED_DETAIL);
 
         server_task.abort();
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn native_start_reports_an_address_only_while_it_owns_the_callback() {
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        // The live session the RPC captures before it awaits the agent's start.
+        let live_session = {
+            let store = state.store.read().await;
+            store.threads.get("t-signin").unwrap().projection()["providerThreads"][0]
+                ["providerSessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let recorded_attempts = |state: &AppState| state.mcp_gateway.agent_attempts_for_test();
+        let params = json!({
+            "threadId": "t-signin",
+            "providerThreadId": pt_id,
+            "server": "linear"
+        });
+        let url = "https://auth.example/authorize?state=native-1";
+        let callback = "http://127.0.0.1:4321/cb?code=n&state=native-1";
+
+        // The session this start ran in was replaced while it waited: no address
+        // is reported and no attempt is recorded for its callback.
+        let Reply::Failure(unbound) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &params,
+                "an-earlier-session",
+                None,
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(
+                    url.into(),
+                )),
+            )
+            .await
+        else {
+            panic!("a start that no longer holds its session must not report an address");
+        };
+        assert_eq!(unbound["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(unbound["error"]["server"], "linear");
+        assert_eq!(unbound["error"]["detail"], SESSION_ENDED_DETAIL);
+        assert_eq!(recorded_attempts(&state), 0);
+
+        // A gateway start that failed before it keeps its own line even when the
+        // agent's sign-in then finds it cannot own the callback either.
+        let Reply::Failure(gateway_line) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &params,
+                "an-earlier-session",
+                Some("linear doesn't offer an OAuth sign-in."),
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(
+                    url.into(),
+                )),
+            )
+            .await
+        else {
+            panic!("a start that no longer holds its session must not report an address");
+        };
+        assert_eq!(
+            gateway_line["error"]["detail"],
+            "linear doesn't offer an OAuth sign-in."
+        );
+        assert_eq!(recorded_attempts(&state), 0);
+
+        // In its own live session the address is reported and its callback is
+        // owned: completion reaches the agent (which has no live process behind
+        // this fixture's session, so it answers `Unsupported`).
+        let Reply::Success(owned) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &params,
+                &live_session,
+                None,
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(
+                    url.into(),
+                )),
+            )
+            .await
+        else {
+            panic!("a start in its own live session must report its address");
+        };
+        assert_eq!(owned["authorizationUrl"], url);
+        assert!(owned["signedInAt"].is_null());
+        assert_eq!(recorded_attempts(&state), 1);
+        let Reply::Failure(reached_agent) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("the owned callback must reach the agent");
+        };
+        assert_eq!(
+            reached_agent["error"]["detail"],
+            UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+        );
+
+        // A later start whose session was also replaced is refused without
+        // clearing the attempt that is already recorded.
+        let Reply::Failure(stale) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &params,
+                "an-earlier-session",
+                None,
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(
+                    "https://auth.example/authorize?state=native-2".into(),
+                )),
+            )
+            .await
+        else {
+            panic!("a start that no longer holds its session must not report an address");
+        };
+        assert_eq!(stale["error"]["detail"], SESSION_ENDED_DETAIL);
+        let Reply::Failure(kept) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": callback
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("the recorded attempt must survive a refused start");
+        };
+        assert_eq!(
+            kept["error"]["detail"], UNSUPPORTED_AGENT_SIGN_IN_DETAIL,
+            "a refused start must not clear the attempt recorded before it"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn native_start_records_no_attempt_without_its_live_session() {
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        let url = "https://auth.example/authorize?state=native-gone";
+
+        // The session ended while the agent's own start was awaited.
+        state
+            .commit(crate::store::Event::ProviderSessionDetached {
+                thread_id: "t-signin".into(),
+                run_ids: vec![],
+                reason: "test-stop".into(),
+                fresh: false,
+            })
+            .await
+            .unwrap();
+        let Reply::Failure(refused) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": pt_id,
+                    "server": "linear"
+                }),
+                "any-session",
+                None,
+                Ok(crate::provider_mcp_sign_in::SignInStart::AuthorizationUrl(
+                    url.into(),
+                )),
+            )
+            .await
+        else {
+            panic!("a start without its live session must not report an address");
+        };
+        assert_eq!(refused["error"]["_tag"], "ProviderMcpSignInError");
+        assert_eq!(refused["error"]["server"], "linear");
+        assert_eq!(refused["error"]["detail"], SESSION_ENDED_DETAIL);
+        assert_eq!(
+            state.mcp_gateway.agent_attempts_for_test(),
+            0,
+            "no attempt may be recorded outside the session it started in"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn native_start_already_signed_in_leaves_nothing_to_complete() {
+        let (_dir, state, pt_id) = setup_provider_sign_in_fixture(true, false).await;
+        let live_session = {
+            let store = state.store.read().await;
+            store.threads.get("t-signin").unwrap().projection()["providerThreads"][0]
+                ["providerSessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let Reply::Success(already) = state
+            .mcp_gateway
+            .native_start_reply_for_test(
+                &state,
+                &json!({
+                    "threadId": "t-signin",
+                    "providerThreadId": pt_id,
+                    "server": "linear"
+                }),
+                &live_session,
+                None,
+                Ok(crate::provider_mcp_sign_in::SignInStart::AlreadySignedIn),
+            )
+            .await
+        else {
+            panic!("a server that is already connected needs no approval");
+        };
+        assert!(already["authorizationUrl"].is_null());
+        assert!(already["signedInAt"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty()));
+        assert_eq!(
+            state.mcp_gateway.agent_attempts_for_test(),
+            0,
+            "an already connected server starts no flow to complete"
+        );
+        // Nothing completes against such a start, and no callback reaches the
+        // agent through it.
+        let Reply::Failure(nothing) = dispatch_rpc(
+            &state,
+            "provider.mcpSignIn.complete",
+            &json!({
+                "threadId": "t-signin",
+                "providerThreadId": pt_id,
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/cb?code=n&state=anything"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("an already signed in start must leave no attempt to complete");
+        };
+        assert_eq!(
+            nothing["error"]["detail"],
+            "Start the sign-in to linear again."
+        );
     }
 
     #[cfg(feature = "native")]
