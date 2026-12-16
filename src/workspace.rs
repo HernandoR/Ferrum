@@ -102,8 +102,6 @@ pub struct ProviderLiveSession {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderLiveResume {
-    /// Where the thread works (the turn's `cwd`).
-    pub cwd: String,
     /// The turn's provider launch: its driver, model selection, runtime mode
     /// and the MCP servers the thread's CLI is given.
     pub provider: provider::ProviderTurn,

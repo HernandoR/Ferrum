@@ -337,6 +337,31 @@ async fn provider_mcp_sign_in_routes_next_turn_through_relay_and_sign_out_revoke
         assert!(seen[0].body.contains("protected_ping"));
     }
 
+    // After the turn's own route succeeded, a Codex sign-in resume composes
+    // the same launch: resolve gives the unloaded thread the turn's
+    // materialized MCP route configuration, with the same credential and route
+    // (nothing replaced). The gateway completion detached the idle session, so
+    // model it live again, as a thread whose turn is live would be.
+    {
+        let mut store = state.store.write().await;
+        store
+            .threads
+            .get_mut("t-signin")
+            .unwrap()
+            .provider
+            .session_detached_at = None;
+    }
+    let session = crate::provider_mcp_sign_in::resolve(&state, "t-signin", &provider_thread_id)
+        .await
+        .expect("the live session resolves");
+    let resumed = session.resume.expect("Codex gets the thread's own launch");
+    assert_eq!(resumed.provider.instance_id, turn.instance_id);
+    assert_eq!(resumed.provider.resume, turn.resume);
+    assert_eq!(resumed.provider.mcp_servers, turn.mcp_servers);
+    assert_eq!(resumed.provider.mcp_fingerprint, turn.mcp_fingerprint);
+    assert_eq!(resumed.provider.mcp, turn.mcp);
+    assert!(!resumed.provider.mcp_fingerprint.is_empty());
+
     // Signing out revokes the grant, so the next relay call is rejected before
     // anything reaches the upstream fixture.
     let Reply::Success(signed_out) = crate::mcp_gateway::dispatch_rpc(

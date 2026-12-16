@@ -56,6 +56,10 @@ pub(crate) struct Sessions {
     /// The live CLI each pending sign-in started in, by (session, server):
     /// its control channel's id.
     sign_ins: Mutex<HashMap<(String, String), u64>>,
+    /// Servers a native session already announced needing a sign-in, by
+    /// (session, app thread): cleared when the server connects or the
+    /// session closes, so an idle release does not repeat the notice.
+    announced_sign_ins: Mutex<HashMap<(String, String), HashSet<String>>>,
 }
 
 impl Default for Sessions {
@@ -71,6 +75,7 @@ impl Default for Sessions {
             idle_receiver: Mutex::new(Some(idle_receiver)),
             controls: Mutex::default(),
             sign_ins: Mutex::default(),
+            announced_sign_ins: Mutex::default(),
         }
     }
 }
@@ -461,8 +466,52 @@ impl Sessions {
             .remove(&(session.to_owned(), server.to_owned()));
     }
 
+    /// Claims the one native-adapter sign-in notice for `server` in this
+    /// session; false when it was already announced.
+    pub(super) fn claim_mcp_sign_in_notice(
+        &self,
+        app_thread_id: &str,
+        native_thread_id: &str,
+        server: &str,
+    ) -> bool {
+        self.announced_sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((native_thread_id.to_owned(), app_thread_id.to_owned()))
+            .or_default()
+            .insert(server.to_owned())
+    }
+
+    /// Forgets a sign-in notice once the server connected.
+    pub(super) fn clear_mcp_sign_in_notice(
+        &self,
+        app_thread_id: &str,
+        native_thread_id: &str,
+        server: &str,
+    ) {
+        let key = (native_thread_id.to_owned(), app_thread_id.to_owned());
+        let mut announced = self
+            .announced_sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(servers) = announced.get_mut(&key) {
+            servers.remove(server);
+            if servers.is_empty() {
+                announced.remove(&key);
+            }
+        }
+    }
+
+    fn clear_session_sign_in_notices(&self, session: &str) {
+        self.announced_sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(native, _), _| native != session);
+    }
+
     /// Close `session`'s CLI, if it runs (a detach).
     pub(crate) fn close(&self, session: &str) {
+        self.clear_session_sign_in_notices(session);
         if let Some(live) = self.lock().remove(session) {
             live.idle.abort();
             self.unregister(session);
@@ -478,6 +527,10 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.announced_sign_ins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -581,8 +634,14 @@ async fn read_idle(
     mut control: LiveControl,
     reporter: Reporter,
 ) -> (Cli, LiveControl) {
-    // The token of the wake reported and not yet retired.
-    let mut reported: Option<u64> = None;
+    // The token of the wake reported and not yet retired. A wake whose
+    // lines the previous turn buffered before handing the CLI back is
+    // reported now, as if the idle reader had read it itself.
+    let mut reported: Option<u64> = if cli.buffered_lines().any(wake_boundary) {
+        reporter.report(&mut cli)
+    } else {
+        None
+    };
     let mut open = true;
     loop {
         tokio::select! {
@@ -651,6 +710,22 @@ mod tests {
         let no_effort = json!({"model": "claude-haiku-5-5", "effort": null, "settings": {}});
         assert!(!can_apply_live(&live, &no_effort));
         assert!(can_apply_live(&no_effort, &sonnet));
+    }
+
+    #[test]
+    fn sign_in_notices_are_scoped_to_the_session_and_cleared() {
+        let sessions = Sessions::default();
+        let thread = "thread:notices";
+        let native = "native:notices";
+        assert!(sessions.claim_mcp_sign_in_notice(thread, native, "linear"));
+        assert!(!sessions.claim_mcp_sign_in_notice(thread, native, "linear"));
+        assert!(sessions.claim_mcp_sign_in_notice(thread, native, "docs"));
+        sessions.clear_mcp_sign_in_notice(thread, native, "linear");
+        assert!(sessions.claim_mcp_sign_in_notice(thread, native, "linear"));
+        assert!(sessions.claim_mcp_sign_in_notice(thread, "native:other", "linear"));
+        sessions.close(native);
+        assert!(sessions.claim_mcp_sign_in_notice(thread, native, "linear"));
+        assert!(sessions.claim_mcp_sign_in_notice(thread, native, "docs"));
     }
 
     #[test]

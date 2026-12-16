@@ -15,6 +15,7 @@ use crate::mcp_gateway::{
     merge_project_mcp_servers, parse_credential_destination,
 };
 use crate::mcp_oauth::ThreadScope;
+use crate::workspace::provider::ProviderItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +28,275 @@ use tokio::sync::watch;
 pub(crate) const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
 pub(crate) const PATH_PREFIX: &str = "/mcp/up/";
+
+/// How many gateway sign-in-required keys one registry keeps. An active
+/// route set is far smaller; the cap keeps a long-lived server bounded.
+const MAX_GATEWAY_SIGN_IN_KEYS: usize = 1024;
+
+/// Which of a registry's routed thread servers the relay last found without
+/// a usable sign-in (the reference's `McpGatewayRoute.signInRequired`).
+///
+/// Scoped to a [`Registry`] rather than the process, so a workspace's
+/// provider turns share its state through their provider processes and the
+/// registry clears it as bindings end. A native adapter reports a failed
+/// server as needing a sign-in only when this says the relay did.
+#[derive(Default)]
+pub(crate) struct GatewaySignIn {
+    required: Mutex<HashSet<(String, String)>>,
+}
+
+impl GatewaySignIn {
+    /// A routed request needed a sign-in T3 did not hold.
+    pub(crate) fn mark(&self, thread_id: &str, server: &str) {
+        let mut required = self
+            .required
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if required.len() >= MAX_GATEWAY_SIGN_IN_KEYS {
+            if let Some(oldest) = required.iter().next().cloned() {
+                required.remove(&oldest);
+            }
+        }
+        required.insert((thread_id.to_owned(), server.to_owned()));
+    }
+
+    /// A routed request reached its upstream, so its sign-in is usable again.
+    pub(crate) fn clear(&self, thread_id: &str, server: &str) {
+        self.required
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(thread_id.to_owned(), server.to_owned()));
+    }
+
+    fn clear_server(&self, server: &str) {
+        self.required
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(_, name)| name != server);
+    }
+
+    fn clear_thread(&self, thread_id: &str) {
+        self.required
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(thread, _)| thread != thread_id);
+    }
+
+    /// Whether the gateway last found that `thread_id`'s `server` needed a
+    /// sign-in (`McpProviderSessionConfig.gatewaySignInRequired`).
+    pub(crate) fn required(&self, thread_id: &str, server: &str) -> bool {
+        self.required
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&(thread_id.to_owned(), server.to_owned()))
+    }
+}
+
+/// A `system_notice` item for a required MCP sign-in. It names only the
+/// server, never an authorization URL, callback address or secret.
+pub(crate) fn mcp_sign_in_notice_item(
+    native_id: &str,
+    title: &str,
+    message: &str,
+    server: &str,
+    requested: bool,
+) -> ProviderItem {
+    let mcp_sign_in = if requested {
+        json!({ "server": server, "requested": true })
+    } else {
+        json!({ "server": server })
+    };
+    ProviderItem::new(native_id, "system_notice", "completed")
+        .titled(title)
+        .with("message", message)
+        .with("mcpSignIn", mcp_sign_in)
+}
+
+/// Claude's sign-in notice for a configured MCP server.
+pub(crate) fn claude_mcp_sign_in_notice(native_id: &str, server: &str) -> ProviderItem {
+    mcp_sign_in_notice_item(
+        native_id,
+        &format!("MCP server {server} needs a sign-in"),
+        &format!("The {server} MCP server needs a sign-in before Claude can use it."),
+        server,
+        false,
+    )
+}
+
+/// Codex's startup failure notice, carrying `mcpSignIn` when the failure is
+/// one a sign-in fixes.
+pub(crate) fn codex_mcp_startup_notice(
+    native_id: &str,
+    server: &str,
+    error: Option<&str>,
+    sign_in: bool,
+) -> ProviderItem {
+    let fallback = format!("The {server} MCP server failed to start.");
+    let message = safe_notice_detail(error, &fallback);
+    let mut item = ProviderItem::new(native_id, "system_notice", "completed")
+        .titled(format!("MCP server {server} failed to start"))
+        .with("message", message);
+    if sign_in {
+        item.fields
+            .insert("mcpSignIn".into(), json!({ "server": server }));
+    }
+    item
+}
+
+/// Whether a Codex `mcpServer/startupStatus/updated` failure names a missing
+/// or expired sign-in, in the words Codex uses.
+pub(crate) fn codex_mcp_startup_needs_sign_in(params: &Value) -> bool {
+    params["failureReason"].as_str() == Some("reauthenticationRequired")
+        || params["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("mcp login"))
+}
+
+/// Whether a Claude `mcp_status` server entry needs a sign-in.
+pub(crate) fn claude_mcp_status_needs_sign_in(
+    gateway: &GatewaySignIn,
+    thread_id: &str,
+    status: &Value,
+) -> bool {
+    let Some(name) = status["name"].as_str() else {
+        return false;
+    };
+    // Every claude.ai connector the user never connected reports this too.
+    if name.starts_with("claude.ai ") || status["scope"].as_str() == Some("claudeai") {
+        return false;
+    }
+    match status["status"].as_str() {
+        Some("needs-auth") => true,
+        Some("failed") => gateway.required(thread_id, name),
+        _ => false,
+    }
+}
+
+/// Text safe to put in a notice: a failure message never carries an address,
+/// callback or credential into the thread.
+pub(crate) fn safe_notice_detail(raw: Option<&str>, fallback: &str) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return fallback.to_owned();
+    };
+    let words: Vec<&str> = raw
+        .split_whitespace()
+        .map(|word| {
+            if notice_word_has_payload(word) {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect();
+    let text = words.join(" ");
+    if text.is_empty() {
+        fallback.to_owned()
+    } else {
+        text
+    }
+}
+
+fn notice_word_has_payload(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("www.")
+        || lower.contains("callbackurl")
+        || lower.contains("callback_url")
+        || lower.contains("authorizationurl")
+        || lower.contains("authorization_url")
+        || lower.contains("bearer")
+        || lower.contains("token=")
+        || lower.contains("code=")
+        || lower.contains("secret")
+}
+
+/// Raises the gateway's sign-in notice on the thread's active provider run.
+/// `requested` marks a server an agent just added for the user; a lost
+/// sign-in is announced once per run and server.
+pub(crate) async fn announce_gateway_sign_in(
+    state: &Arc<crate::AppState>,
+    thread_id: &str,
+    server: &str,
+    requested: bool,
+) {
+    state.load_whole([thread_id.to_owned()]).await;
+    let kind = if requested {
+        "requested-sign-in"
+    } else {
+        "sign-in"
+    };
+    let target =
+        {
+            let store = state.store.read().await;
+            let Some(thread) = store.threads.get(thread_id) else {
+                return;
+            };
+            let mut target = None;
+            for run in thread.runs.iter().rev() {
+                let (status, _) = thread.projected_run_status(run);
+                if !matches!(status, "running" | "waiting") {
+                    continue;
+                }
+                let Some(ids) = thread.provider_run_ids(run) else {
+                    continue;
+                };
+                if ids.provider_thread.is_empty() {
+                    continue;
+                }
+                let native_id = format!("mcp-gateway-{kind}:{}:{server}", ids.run);
+                if thread.provider.runs.get(&run.id).is_some_and(|record| {
+                    record.items.iter().any(|known| known.item.id == native_id)
+                }) {
+                    return;
+                }
+                target = Some((run.id, ids.run, native_id));
+                break;
+            }
+            let Some(target) = target else {
+                return;
+            };
+            target
+        };
+    let (run_id, run_wire_id, native_id) = target;
+    let signal = format!("mcp-gateway-{kind}:{server}");
+    let turn_item_id = format!(
+        "turn-item:run:{}:signal:{}",
+        crate::thread_projection::uri_component(&run_wire_id),
+        crate::thread_projection::uri_component(&signal)
+    );
+    let (title, message) = if requested {
+        (
+            format!("Sign in to {server}"),
+            format!("Sign in to {server} to finish setting it up."),
+        )
+    } else {
+        (
+            format!("MCP server {server} needs a sign-in"),
+            format!("Sign in to {server} in T3 Code for the agent to use it."),
+        )
+    };
+    let item = mcp_sign_in_notice_item(&native_id, &title, &message, server, requested)
+        .with_turn_item_id(turn_item_id)
+        .with("providerTurnId", Value::Null)
+        .with("nativeItemRef", Value::Null);
+    if let Err(error) = state
+        .commit(crate::Event::RunProvider {
+            visible_text: None,
+            run_id,
+            thread_id: thread_id.to_owned(),
+            event: crate::workspace::ProviderEvent::TurnItem { item },
+            position: None,
+        })
+        .await
+    {
+        tracing::warn!(
+            %error,
+            thread_id,
+            server,
+            "mcp-gateway.sign-in-notice-failed"
+        );
+    }
+}
 
 /// One effective MCP server the provider session should be configured with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,6 +344,7 @@ struct Inner {
     policy: watch::Sender<u64>,
     server_epochs: Mutex<HashMap<String, watch::Sender<u64>>>,
     client: reqwest::Client,
+    sign_in: Arc<GatewaySignIn>,
 }
 
 struct Binding {
@@ -125,8 +396,16 @@ impl Registry {
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("relay reqwest client"),
+                sign_in: Arc::new(GatewaySignIn::default()),
             }),
         }
+    }
+
+    /// The registry-scoped gateway sign-in-required state, shared with the
+    /// workspace's provider turns so a native adapter can ask whether a
+    /// failed routed server needs T3's sign-in.
+    pub(crate) fn gateway_sign_in(&self) -> Arc<GatewaySignIn> {
+        self.inner.sign_in.clone()
     }
 
     /// Records the session's upstreams and returns its effective servers with
@@ -322,6 +601,7 @@ impl Registry {
             .or_insert_with(|| watch::channel(0).0);
         let next = *sender.borrow() + 1;
         sender.send_replace(next);
+        self.inner.sign_in.clear_server(name);
     }
 
     /// Ends every route held by one thread.
@@ -361,7 +641,7 @@ impl Registry {
     }
 
     fn remove_where(&self, drop_binding: impl Fn(&str, &Binding) -> bool) {
-        let removed: Vec<Arc<Binding>> = {
+        let removed: Vec<(String, Arc<Binding>)> = {
             let mut bindings = self
                 .inner
                 .bindings
@@ -373,11 +653,12 @@ impl Registry {
                 .map(|(thread_id, _)| thread_id.clone())
                 .collect();
             keys.into_iter()
-                .filter_map(|key| bindings.remove(&key))
+                .filter_map(|key| bindings.remove(&key).map(|binding| (key, binding)))
                 .collect()
         };
-        for binding in removed {
+        for (thread_id, binding) in removed {
             binding.revoked.send_replace(true);
+            self.inner.sign_in.clear_thread(&thread_id);
         }
     }
 }
@@ -745,6 +1026,16 @@ mod native {
         session_id: Option<String>,
     }
 
+    /// The messages a client opens a session with, before it calls anything.
+    /// A handshake that fails is the provider's startup failure, which its
+    /// adapter reports; a later call fails mid-turn, where only T3 can ask.
+    fn is_handshake(body: &[u8]) -> bool {
+        serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|message| message["method"].as_str().map(str::to_owned))
+            .is_some_and(|method| matches!(method.as_str(), "initialize" | "server/discover"))
+    }
+
     async fn forward(
         state: &Arc<AppState>,
         scope: &ThreadScope,
@@ -753,6 +1044,10 @@ mod native {
         forwarded: Forwarded,
     ) -> Result<Response, ()> {
         let method = forwarded.method.clone();
+        let handshake = forwarded
+            .body
+            .as_ref()
+            .is_none_or(|body| is_handshake(body));
         let token = match while_routed(
             route,
             access_token(state, &forwarded.name, &route.transport),
@@ -760,7 +1055,11 @@ mod native {
         .await
         {
             Some(Some(token)) => token,
-            Some(None) => return Ok(sign_in_required_response(&forwarded.name)),
+            Some(None) => {
+                return Ok(
+                    sign_in_required_response(state, scope, &forwarded.name, handshake).await,
+                )
+            }
             None => return Ok(StatusCode::NOT_FOUND.into_response()),
         };
         if !authorized(state, bearer, scope, route, &forwarded.name).await {
@@ -783,11 +1082,17 @@ mod native {
             .await
             {
                 Some(Some(next)) => next,
-                Some(None) => return Ok(sign_in_required_response(&forwarded.name)),
+                Some(None) => {
+                    return Ok(
+                        sign_in_required_response(state, scope, &forwarded.name, handshake).await,
+                    )
+                }
                 None => return Ok(StatusCode::NOT_FOUND.into_response()),
             };
             if next == token {
-                return Ok(sign_in_required_response(&forwarded.name));
+                return Ok(
+                    sign_in_required_response(state, scope, &forwarded.name, handshake).await,
+                );
             }
             // Anything may have changed while the refresh waited.
             if !authorized(state, bearer, scope, route, &forwarded.name).await {
@@ -801,7 +1106,9 @@ mod native {
                 };
             response = retried;
             if response.status().as_u16() == 401 {
-                return Ok(sign_in_required_response(&forwarded.name));
+                return Ok(
+                    sign_in_required_response(state, scope, &forwarded.name, handshake).await,
+                );
             }
         }
         if (300..400).contains(&response.status().as_u16()) {
@@ -818,6 +1125,13 @@ mod native {
             ));
         }
         let status = response.status().as_u16();
+        if status < 300 {
+            state
+                .relay
+                .inner
+                .sign_in
+                .clear(&scope.thread_id, &forwarded.name);
+        }
         if let Some(issued) = response
             .headers()
             .get(SESSION_HEADER)
@@ -1099,7 +1413,16 @@ mod native {
             .into_response()
     }
 
-    fn sign_in_required_response(name: &str) -> Response {
+    async fn sign_in_required_response(
+        state: &Arc<AppState>,
+        scope: &ThreadScope,
+        name: &str,
+        handshake: bool,
+    ) -> Response {
+        state.relay.inner.sign_in.mark(&scope.thread_id, name);
+        if !handshake {
+            announce_gateway_sign_in(state, &scope.thread_id, name, false).await;
+        }
         refuse(
             StatusCode::UNAUTHORIZED,
             "mcp_sign_in_required",
@@ -1131,6 +1454,7 @@ pub(crate) use native::{route_current_for, routes, watch_settings};
 mod tests {
     use super::*;
     use crate::rpc_protocol::Reply;
+    use crate::workspace::ProviderEvent;
     use crate::AppState;
     use axum::{
         body::{Body, Bytes},
@@ -2044,5 +2368,591 @@ mod tests {
             .get("clientSecret")
             .is_none());
         assert_eq!(off.servers.len(), 3);
+    }
+
+    async fn start_running_provider_run(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        driver: &str,
+        native_thread: &str,
+    ) -> uuid::Uuid {
+        let run_id = uuid::Uuid::new_v4();
+        state
+            .commit(crate::store::Event::RunStarted(crate::Run {
+                id: run_id,
+                thread_id: thread_id.to_owned(),
+                provider: "default".into(),
+                status: "running".into(),
+                started_at: 1,
+                finished_at: None,
+                error: None,
+                user_message_id: None,
+                queue_held: false,
+                restart_cut: None,
+                restart_continuation_of: None,
+                requeued_at: None,
+                background_work: vec![],
+                continuation: None,
+                resend_owed: false,
+                resends: 0,
+                wire_id: None,
+                driver: Some(driver.to_owned()),
+                model_selection: None,
+                output_schema: None,
+                fresh_context: false,
+                ordinal: None,
+                cancelled_in_queue: false,
+                steering_restarts: 0,
+            }))
+            .await
+            .unwrap();
+        state
+            .commit(crate::store::Event::RunProvider {
+                visible_text: None,
+                run_id,
+                thread_id: thread_id.to_owned(),
+                event: crate::workspace::ProviderEvent::ProviderThread {
+                    driver: driver.to_owned(),
+                    native_thread_id: native_thread.to_owned(),
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                },
+                position: None,
+            })
+            .await
+            .unwrap();
+        run_id
+    }
+
+    async fn thread_turn_items(state: &Arc<AppState>, thread_id: &str) -> Vec<Value> {
+        let store = state.store.read().await;
+        store
+            .threads
+            .get(thread_id)
+            .and_then(|thread| thread.projection()["turnItems"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn gateway_sign_in_notice_is_deduplicated_and_carries_no_payload() {
+        let (_dir, state, fixture, endpoint, token) = setup_fixture().await;
+        let (_scope, _prepared) = prepare_fixture(&state, &endpoint, &token);
+        start_running_provider_run(&state, "t-relay", "codex", "native-relay-1").await;
+        let client = reqwest::Client::new();
+        let url = format!("{endpoint}/up/fixture");
+        let call = || {
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("content-type", "application/json")
+                .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/call"}).to_string())
+        };
+
+        // A successful call clears an older sign-in-required mark.
+        let gateway_sign_in = state.relay.gateway_sign_in();
+        gateway_sign_in.mark("t-relay", "fixture");
+        assert_eq!(call().send().await.unwrap().status(), StatusCode::OK);
+        assert!(!gateway_sign_in.required("t-relay", "fixture"));
+
+        fixture.reject_tokens.store(true, Ordering::SeqCst);
+        fixture.refresh_fails.store(true, Ordering::SeqCst);
+
+        // A handshake that fails is its adapter's startup failure, not a
+        // mid-turn notice. It still marks the route as needing a sign-in.
+        let handshake = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body(json!({"jsonrpc":"2.0","id":1,"method":"initialize"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(handshake.status(), StatusCode::UNAUTHORIZED);
+        assert!(gateway_sign_in.required("t-relay", "fixture"));
+        assert!(thread_turn_items(&state, "t-relay")
+            .await
+            .iter()
+            .all(|item| item["type"] != "system_notice"));
+
+        // A mid-turn call that needs the gateway's sign-in raises one notice.
+        let refused = call().send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = refused.json().await.unwrap();
+        assert_eq!(body["error"], "mcp_sign_in_required");
+        let notices: Vec<Value> = thread_turn_items(&state, "t-relay")
+            .await
+            .into_iter()
+            .filter(|item| item["type"] == "system_notice")
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        let notice = &notices[0];
+        assert_eq!(notice["status"], "completed");
+        assert_eq!(notice["title"], "MCP server fixture needs a sign-in");
+        assert_eq!(
+            notice["message"],
+            "Sign in to fixture in T3 Code for the agent to use it."
+        );
+        assert_eq!(notice["mcpSignIn"], json!({"server": "fixture"}));
+        assert!(notice["providerThreadId"].is_string());
+        assert!(notice["providerTurnId"].is_null());
+        assert!(notice["nativeItemRef"].is_null());
+        let id = notice["id"].as_str().unwrap();
+        assert!(id.starts_with("turn-item:run:"), "{id}");
+        let text = notice.to_string();
+        for forbidden in [
+            &fixture.base,
+            &token,
+            "tok-1",
+            "configured-client-secret",
+            "configured-should-not-send",
+            "callback",
+            "http://",
+            "https://",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden:?}: {text}");
+        }
+
+        // Another refused call updates nothing: the run already has the notice.
+        let again = call().send().await.unwrap();
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+        let notices_after: Vec<Value> = thread_turn_items(&state, "t-relay")
+            .await
+            .into_iter()
+            .filter(|item| item["type"] == "system_notice")
+            .collect();
+        assert_eq!(notices_after.len(), 1, "{notices_after:#?}");
+        assert_eq!(notices_after[0]["id"], notice["id"]);
+    }
+
+    #[test]
+    fn sign_in_notice_helpers_dedupe_and_redact_payloads() {
+        let thread = "thread:notice-helpers";
+        let gateway_sign_in = GatewaySignIn::default();
+        gateway_sign_in.mark(thread, "logs");
+        assert!(gateway_sign_in.required(thread, "logs"));
+        gateway_sign_in.clear(thread, "logs");
+        assert!(!gateway_sign_in.required(thread, "logs"));
+
+        assert!(claude_mcp_status_needs_sign_in(
+            &gateway_sign_in,
+            thread,
+            &json!({"name": "linear", "status": "needs-auth"})
+        ));
+        assert!(!claude_mcp_status_needs_sign_in(
+            &gateway_sign_in,
+            thread,
+            &json!({"name": "claude.ai Gmail", "status": "needs-auth", "scope": "claudeai"})
+        ));
+        assert!(!claude_mcp_status_needs_sign_in(
+            &gateway_sign_in,
+            thread,
+            &json!({"name": "linear", "status": "connected"})
+        ));
+        assert!(!claude_mcp_status_needs_sign_in(
+            &gateway_sign_in,
+            thread,
+            &json!({"name": "linear", "status": "failed"})
+        ));
+        gateway_sign_in.mark(thread, "linear");
+        assert!(claude_mcp_status_needs_sign_in(
+            &gateway_sign_in,
+            thread,
+            &json!({"name": "linear", "status": "failed"})
+        ));
+        gateway_sign_in.clear(thread, "linear");
+
+        assert!(codex_mcp_startup_needs_sign_in(&json!({
+            "failureReason": "reauthenticationRequired"
+        })));
+        assert!(codex_mcp_startup_needs_sign_in(&json!({
+            "error": "Run `codex mcp login login_mcp`."
+        })));
+        assert!(!codex_mcp_startup_needs_sign_in(&json!({
+            "failureReason": null,
+            "error": "connection refused"
+        })));
+
+        let notice = codex_mcp_startup_notice(
+            "mcp-startup-failed:1:login",
+            "login",
+            Some("failed at https://evil.example/callback?code=secret token=abc"),
+            true,
+        );
+        let text = serde_json::to_string(&notice).unwrap();
+        assert!(!text.contains("http"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("token="), "{text}");
+        assert_eq!(notice.fields["mcpSignIn"], json!({"server": "login"}));
+        let without_sign_in =
+            codex_mcp_startup_notice("mcp-startup-failed:1:docs", "docs", None, false);
+        assert!(!without_sign_in.fields.contains_key("mcpSignIn"));
+    }
+
+    fn notice_turn_spec(
+        driver: &str,
+        scenario: &std::path::Path,
+        log: &std::path::Path,
+        thread_id: &str,
+    ) -> crate::workspace::TurnSpec {
+        crate::workspace::TurnSpec {
+            prompt: "Say hello".into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            env: vec![
+                (
+                    "FAKE_PROVIDER_SCENARIO".into(),
+                    scenario.display().to_string(),
+                ),
+                ("FAKE_PROVIDER_LOG".into(), log.display().to_string()),
+            ],
+            provider: Some(crate::workspace::provider::ProviderTurn {
+                driver: driver.into(),
+                binary_path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/providers/fake_cli.py")
+                    .display()
+                    .to_string(),
+                app_thread_id: thread_id.to_owned(),
+                turn_ordinal: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn notice_turn_events(spec: crate::workspace::TurnSpec) -> Vec<ProviderEvent> {
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let processes =
+            Arc::new(crate::local_services::provider_turns::ProviderProcesses::default());
+        let events =
+            crate::local_services::provider_turns::start(spec, cancelled, processes).unwrap();
+        collect_turn_events(events).await
+    }
+
+    async fn collect_turn_events(
+        mut events: tokio::sync::mpsc::UnboundedReceiver<crate::workspace::TurnEvent>,
+    ) -> Vec<ProviderEvent> {
+        let mut provider = Vec::new();
+        let deadline = Duration::from_secs(60);
+        loop {
+            match tokio::time::timeout(deadline, events.recv()).await {
+                Ok(Some(crate::workspace::TurnEvent::Provider(event))) => provider.push(event),
+                Ok(Some(crate::workspace::TurnEvent::Exited(_))) => return provider,
+                Ok(Some(other)) => panic!("unexpected event {other:?}"),
+                Ok(None) => panic!("turn ended without exiting"),
+                Err(_) => panic!("turn timed out: {provider:#?}"),
+            }
+        }
+    }
+
+    fn notice_items(events: &[ProviderEvent]) -> Vec<&ProviderItem> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::TurnItem { item } if item.kind == "system_notice" => Some(item),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn claude_adapter_announces_required_mcp_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("claude_sign_in_notice.json");
+        std::fs::write(
+            &scenario,
+            serde_json::to_string(&json!({
+                "controlReplies": {
+                    "mcp_status": {
+                        "mcpServers": [
+                            {"name": "linear", "status": "needs-auth"},
+                            {"name": "claude.ai Gmail", "status": "needs-auth", "scope": "claudeai"},
+                            {"name": "docs", "status": "connected"}
+                        ]
+                    }
+                },
+                "steps": [
+                    {"expect": "user"},
+                    {"send": {
+                        "type": "system", "subtype": "init",
+                        "session_id": "$session", "model": "claude-opus-5-5",
+                        "cwd": "/workspace", "permissionMode": "bypassPermissions",
+                        "uuid": "00000000-0000-4000-8000-000000000001", "tools": [],
+                        "mcp_servers": [
+                            {"name": "linear", "status": "pending"},
+                            {"name": "claude.ai Gmail", "status": "needs-auth"},
+                            {"name": "docs", "status": "connected"}
+                        ]
+                    }},
+                    {"send": {
+                        "type": "result", "subtype": "success", "is_error": false,
+                        "duration_ms": 1, "num_turns": 1, "result": "Ready.",
+                        "stop_reason": "end_turn", "session_id": "$session",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "uuid": "00000000-0000-4000-8000-000000000002"
+                    }}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let log = dir.path().join("claude.jsonl");
+        let thread_id = format!(
+            "thread:claude-notice:{}:{}",
+            std::process::id(),
+            log.display()
+        );
+        let events = notice_turn_events(notice_turn_spec(
+            crate::workspace::provider::CLAUDE_AGENT,
+            &scenario,
+            &log,
+            &thread_id,
+        ))
+        .await;
+        let notices = notice_items(&events);
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        let notice = notices[0];
+        assert_eq!(
+            notice.title.as_deref(),
+            Some("MCP server linear needs a sign-in")
+        );
+        assert_eq!(
+            notice.fields["message"],
+            "The linear MCP server needs a sign-in before Claude can use it."
+        );
+        assert_eq!(notice.fields["mcpSignIn"], json!({"server": "linear"}));
+    }
+
+    #[tokio::test]
+    async fn codex_adapter_announces_mcp_startup_sign_in_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("codex_sign_in_notice.json");
+        let native_thread = "notice-thread-1";
+        std::fs::write(
+            &scenario,
+            serde_json::to_string(&json!({
+                "steps": [
+                    {"expect": "initialize"},
+                    {"send": {"id": "$id", "result": {
+                        "codexHome": "/tmp/codex-home", "platformFamily": "unix",
+                        "platformOs": "linux", "userAgent": "codex_cli_rs/0.170.0"
+                    }}},
+                    {"expect": "thread/start"},
+                    {"send": {"id": "$id", "result": {
+                        "thread": {"id": native_thread, "cwd": "/workspace", "status": {"type": "idle"}},
+                        "model": "gpt-6.1-sol", "cwd": "/workspace"
+                    }}},
+                    {"expect": "turn/start"},
+                    {"send": {"id": "$id", "result": {
+                        "turn": {"id": "notice-turn-1", "status": "inProgress", "items": []}
+                    }}},
+                    {"send": {"method": "turn/started", "params": {
+                        "threadId": native_thread,
+                        "turn": {"id": "notice-turn-1", "status": "inProgress", "items": []}
+                    }}},
+                    {"send": {"method": "mcpServer/startupStatus/updated", "params": {
+                        "threadId": native_thread, "name": "login_mcp",
+                        "status": "failed", "error": "The login_mcp MCP server is not logged in. Run `codex mcp login login_mcp`.",
+                        "failureReason": null
+                    }}},
+                    {"send": {"method": "mcpServer/startupStatus/updated", "params": {
+                        "threadId": native_thread, "name": "login_mcp",
+                        "status": "failed", "error": "The login_mcp MCP server is not logged in. Run `codex mcp login login_mcp`.",
+                        "failureReason": null
+                    }}},
+                    {"send": {"method": "mcpServer/startupStatus/updated", "params": {
+                        "threadId": native_thread, "name": "docs",
+                        "status": "failed", "error": "docs failed at https://evil.example?token=abc",
+                        "failureReason": null
+                    }}},
+                    {"send": {"method": "turn/completed", "params": {
+                        "threadId": native_thread,
+                        "turn": {"id": "notice-turn-1", "status": "completed", "error": null}
+                    }}}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let log = dir.path().join("codex.jsonl");
+        let thread_id = format!(
+            "thread:codex-notice:{}:{}",
+            std::process::id(),
+            log.display()
+        );
+        let events = notice_turn_events(notice_turn_spec(
+            crate::workspace::provider::CODEX,
+            &scenario,
+            &log,
+            &thread_id,
+        ))
+        .await;
+        let notices = notice_items(&events);
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+        assert_eq!(
+            notices[0].title.as_deref(),
+            Some("MCP server login_mcp failed to start")
+        );
+        assert_eq!(
+            notices[0].fields["mcpSignIn"],
+            json!({"server": "login_mcp"})
+        );
+        assert_eq!(
+            notices[1].title.as_deref(),
+            Some("MCP server docs failed to start")
+        );
+        assert!(!notices[1].fields.contains_key("mcpSignIn"));
+        let text = serde_json::to_string(&notices).unwrap();
+        assert!(!text.contains("http"), "{text}");
+        assert!(!text.contains("token="), "{text}");
+    }
+
+    #[tokio::test]
+    async fn claude_mcp_status_wait_keeps_live_requests_and_hands_over_wakes() {
+        let processes =
+            Arc::new(crate::local_services::provider_turns::ProviderProcesses::default());
+        let mut wakes = processes.take_wakes().expect("the wakes are taken once");
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("claude_status_handover.json");
+        std::fs::write(
+            &scenario,
+            serde_json::to_string(&json!({
+                "steps": [
+                    {"expect": "user"},
+                    {"send": {
+                        "type": "system", "subtype": "init",
+                        "session_id": "$session", "model": "claude-opus-5-5",
+                        "cwd": "/workspace", "permissionMode": "bypassPermissions",
+                        "uuid": "00000000-0000-4000-8000-000000000011", "tools": [],
+                        "mcp_servers": [{"name": "linear", "status": "pending"}]
+                    }},
+                    {"send": {
+                        "type": "result", "subtype": "success", "is_error": false,
+                        "duration_ms": 1, "num_turns": 1, "result": "Ready.",
+                        "stop_reason": "end_turn", "session_id": "$session",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "uuid": "00000000-0000-4000-8000-000000000012"
+                    }},
+                    {"expect": "mcp_status"},
+                    // A live control request from the CLI while the turn
+                    // holds its result is answered, not dropped.
+                    {"send": {
+                        "type": "control_request", "request_id": "cli-live-1",
+                        "request": {"subtype": "hook_callback", "callback_id": "unknown"}
+                    }},
+                    // A wake that starts before the status answer is preserved
+                    // for the idle handover, not consumed by the ending turn.
+                    {"send": {
+                        "type": "system", "subtype": "init",
+                        "session_id": "$session", "model": "claude-opus-5-5",
+                        "cwd": "/workspace", "permissionMode": "bypassPermissions",
+                        "uuid": "00000000-0000-4000-8000-000000000013", "tools": []
+                    }},
+                    {"send": {
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": [
+                            {"type": "text", "text": "Wake after finish."}
+                        ]},
+                        "parent_tool_use_id": null, "session_id": "$session",
+                        "uuid": "00000000-0000-4000-8000-000000000014"
+                    }},
+                    {"send": {
+                        "type": "result", "subtype": "success", "is_error": false,
+                        "duration_ms": 1, "num_turns": 1, "result": "Wake after finish.",
+                        "stop_reason": "end_turn", "session_id": "$session",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "uuid": "00000000-0000-4000-8000-000000000015"
+                    }},
+                    {"send": {
+                        "type": "control_response",
+                        "response": {"subtype": "success", "request_id": "$request_id",
+                            "response": {"mcpServers": [
+                                {"name": "linear", "status": "needs-auth"}
+                            ]}}
+                    }}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let log = dir.path().join("claude.jsonl");
+        let thread_id = format!(
+            "thread:claude-handover:{}:{}",
+            std::process::id(),
+            log.display()
+        );
+        let spec = notice_turn_spec(
+            crate::workspace::provider::CLAUDE_AGENT,
+            &scenario,
+            &log,
+            &thread_id,
+        );
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let events = crate::local_services::provider_turns::start(
+            spec.clone(),
+            cancelled,
+            processes.clone(),
+        )
+        .unwrap();
+        let first = collect_turn_events(events).await;
+        assert_eq!(notice_items(&first).len(), 1, "{first:#?}");
+        let session = first
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                ProviderEvent::ProviderThread {
+                    native_thread_id, ..
+                } => Some(native_thread_id.clone()),
+                _ => None,
+            })
+            .expect("the turn reported its Claude session");
+        assert!(
+            received(&log).iter().any(|message| {
+                message["type"] == "control_response"
+                    && message["response"]["request_id"] == "cli-live-1"
+            }),
+            "the live control request was answered"
+        );
+        let wake = tokio::time::timeout(Duration::from_secs(30), wakes.recv())
+            .await
+            .expect("the handed-over wake is reported")
+            .unwrap();
+        assert_eq!(wake.native_thread_id, session);
+
+        let mut continuation = spec;
+        continuation.turn_id = format!("continuation-{}", uuid::Uuid::new_v4());
+        continuation.provider.as_mut().unwrap().resume = Some(session);
+        continuation.provider.as_mut().unwrap().continuation = true;
+        continuation.provider.as_mut().unwrap().turn_ordinal = Some(2);
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let events = crate::local_services::provider_turns::start(
+            continuation,
+            cancelled,
+            processes.clone(),
+        )
+        .unwrap();
+        let second = collect_turn_events(events).await;
+        assert!(
+            second.iter().any(|event| matches!(event,
+                ProviderEvent::TurnItem { item }
+                    if item.kind == "assistant_message"
+                        && item.fields["text"] == "Wake after finish.")),
+            "{second:#?}"
+        );
+        assert!(!second
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::PromptDelivered { .. })));
+        processes.shutdown(Duration::from_secs(1)).await;
+    }
+
+    fn received(log: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
     }
 }

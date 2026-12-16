@@ -4,6 +4,9 @@ use super::requests;
 use super::{
     cancelled, codex_crashed, next_response, program, sleep_until, Cli, Launch, Sink, TurnEnd,
 };
+use crate::mcp_gateway::relay::{
+    codex_mcp_startup_needs_sign_in, codex_mcp_startup_notice, GatewaySignIn,
+};
 use crate::workspace::provider::{
     mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
     ThreadDisposition, TokenUsage, TurnStatus, CODEX, PROVIDER_RETRY_ITEM,
@@ -55,6 +58,7 @@ pub(super) async fn run(
     responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     servers: std::sync::Arc<super::codex_server::Registry>,
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
 ) {
     let cli = match super::codex_server::acquire(&servers, &spec, &provider, &sink.log) {
         Ok(cli) => cli,
@@ -89,6 +93,11 @@ pub(super) async fn run(
         rate_limits: None,
         turn_usage: TurnUsage::default(),
         thread_id: None,
+        app_thread_id: provider.app_thread_id.clone(),
+        turn_key: provider
+            .turn_ordinal
+            .map_or_else(|| "turn".to_owned(), |ordinal| ordinal.to_string()),
+        gateway_sign_in,
         history_injected: false,
         turn_id: None,
         terminal: None,
@@ -245,6 +254,12 @@ struct Session {
     /// What this turn used so far.
     turn_usage: TurnUsage,
     thread_id: Option<String>,
+    /// The app thread this turn belongs to, for its MCP sign-in notices.
+    app_thread_id: String,
+    /// This turn's key in the thread, naming its sign-in notice items.
+    turn_key: String,
+    /// The gateway's sign-in-required state, for failed routed servers.
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
     /// The turn's context handoff went to the thread with
     /// `thread/inject_items` (reported on its provider turn).
     history_injected: bool,
@@ -1475,9 +1490,55 @@ impl Session {
                 }
                 self.rate_limits = Some(merged);
             }
+            "mcpServer/startupStatus/updated" => self.mcp_startup_status(params),
             "error" => self.error_notice(params),
             _ => {}
         }
+    }
+
+    /// Codex's MCP server startup status: a failed server that needs a
+    /// sign-in asks the thread for one, and any other failure is shown once
+    /// per native thread and server with a message of its own.
+    fn mcp_startup_status(&mut self, params: &Value) {
+        let Some(native_thread) = params["threadId"].as_str() else {
+            return;
+        };
+        let Some(name) = params["name"].as_str() else {
+            return;
+        };
+        match params["status"].as_str() {
+            Some("ready") => {
+                self.cli
+                    .server
+                    .clear_mcp_startup_notice(native_thread, name);
+                return;
+            }
+            Some("failed") => {}
+            _ => return,
+        }
+        let error = params["error"].as_str();
+        let sign_in = codex_mcp_startup_needs_sign_in(params)
+            || self.gateway_sign_in.required(&self.app_thread_id, name);
+        let preview = codex_mcp_startup_notice(
+            &format!("mcp-startup-failed:{}:{name}", self.turn_key),
+            name,
+            error,
+            sign_in,
+        );
+        let message = preview
+            .fields
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !self
+            .cli
+            .server
+            .claim_mcp_startup_notice(native_thread, name, &message)
+        {
+            return;
+        }
+        self.sink.send(ProviderEvent::TurnItem { item: preview });
     }
 
     /// A request from Codex: answered now when the reference answers it

@@ -2467,23 +2467,31 @@ impl Thread {
             out.items.push((index, json!({ HIDDEN_ITEM: true })));
             return;
         }
+        // A system notice hangs on the run's root node rather than a node of
+        // its own, as the reference adapters' notices do.
+        let notice = item.kind == "system_notice";
         // A Claude task's node is named by the task.
-        let node = item_id(
-            "node",
-            driver,
-            item.fields
-                .get("nodeNativeId")
-                .and_then(Value::as_str)
-                .unwrap_or(native),
-        );
+        let node = if notice {
+            ids.root_node.clone()
+        } else {
+            item_id(
+                "node",
+                driver,
+                item.fields
+                    .get("nodeNativeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(native),
+            )
+        };
         let plan = item.kind == "proposed_plan";
         // An ACP item names its native ref itself: its session's tool call
-        // (strong) or its turn's text segment (weak).
+        // (strong) or its turn's text segment (weak); a provider notice is
+        // weak in the reference's adapters.
         let reference = item
             .fields
             .get("nativeItemRef")
             .cloned()
-            .unwrap_or_else(|| native_ref(driver, native, "strong"));
+            .unwrap_or_else(|| native_ref(driver, native, if notice { "weak" } else { "strong" }));
         let started = iso(record.first_at);
         // An item a restart cancelled changed then.
         let cancelled_at = cut.filter(|_| status == "cancelled" && item.status != "cancelled");
@@ -2498,8 +2506,12 @@ impl Thread {
         let completed =
             (!running && !open_tool).then(|| settled.map(iso).unwrap_or_else(|| updated.clone()));
         let mut row = Map::new();
+        let row_id = item
+            .turn_item_id
+            .clone()
+            .unwrap_or_else(|| item_id("turn-item", driver, native));
         for (key, value) in [
-            ("id", json!(item_id("turn-item", driver, native))),
+            ("id", json!(row_id)),
             ("threadId", json!(self.id)),
             ("runId", json!(ids.run)),
             ("nodeId", json!(node)),
@@ -2578,9 +2590,10 @@ impl Thread {
             }));
         }
         // The response streaming filter drops the running assistant node.
-        // Muse's failure row also has no node of its own.
+        // Muse's failure row and a system notice have no node of their own.
         if (running && record.visible_text.is_some())
             || (driver == provider::MUSE && item.kind == "error")
+            || notice
         {
             out.items.push((index, Value::Object(row)));
             return;
@@ -2795,6 +2808,7 @@ mod tests {
                 kind: kind.into(),
                 status: status.into(),
                 title: None,
+                turn_item_id: None,
                 fields,
             },
         }

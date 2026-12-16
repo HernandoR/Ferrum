@@ -5,6 +5,9 @@ use super::{
     cancelled, claude_crashed, next_response, program, sleep_until, Cli, Direction, Launch,
     Protocol, Sink, TurnEnd,
 };
+use crate::mcp_gateway::relay::{
+    claude_mcp_sign_in_notice, claude_mcp_status_needs_sign_in, GatewaySignIn,
+};
 use crate::workspace::provider::{
     mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
     ThreadDisposition, TokenUsage, TurnStatus, CLAUDE_AGENT,
@@ -116,6 +119,7 @@ pub(super) async fn run(
     mut responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     sessions: std::sync::Arc<super::claude_sessions::Sessions>,
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
 ) {
     let mut cancel = Some(cancel);
     let mut resume = provider.resume.clone().filter(|id| !id.is_empty());
@@ -157,6 +161,7 @@ pub(super) async fn run(
         &mut responses,
         &sink,
         &sessions,
+        &gateway_sign_in,
     )
     .await;
     match attempt {
@@ -357,6 +362,27 @@ struct Attempt<'a> {
     open_phase: &'static str,
     startup_phase: Option<&'static str>,
     mcp_registration: Option<String>,
+    /// The app thread this turn belongs to, for its MCP sign-in notices.
+    app_thread_id: String,
+    /// This turn's key in the thread, naming its sign-in notice items.
+    turn_key: String,
+    /// The native session the CLI reported, for sign-in notice dedupe.
+    mcp_native_thread: Option<String>,
+    /// Claude's init listed a server whose sign-in state settles after start.
+    check_mcp_sign_ins: bool,
+    /// The provider session's own state, which closes its sign-in notices and
+    /// remembers the ones already shown.
+    sessions: std::sync::Arc<super::claude_sessions::Sessions>,
+    /// The gateway's sign-in-required state, for failed routed servers.
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
+    /// The `mcp_status` request this turn sent while finishing, and the
+    /// result held until its answer arrives.
+    mcp_status_request: Option<String>,
+    pending_mcp_result: Option<Value>,
+    mcp_status_deadline: Option<tokio::time::Instant>,
+    /// Lines read while holding the result for `mcp_status`, kept in order
+    /// for the CLI's handover to its next turn or idle reader.
+    deferred_lines: Vec<String>,
     /// Whether the CLI was given the SubagentStart hook that adds the device
     /// text (the thread may use devices), which also numbers its Stop hook.
     device_hook: bool,
@@ -396,6 +422,16 @@ struct Attempt<'a> {
     usage_reported: bool,
 }
 
+/// The MCP server statuses in a `control_response` to `mcp_status`.
+fn mcp_status_servers(message: &Value) -> Vec<Value> {
+    let response = &message["response"];
+    response["response"]["mcpServers"]
+        .as_array()
+        .or_else(|| response["mcpServers"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// One model call's usage as it streams (`message_start`, then deltas).
 struct StreamUsage {
     message_id: String,
@@ -415,6 +451,7 @@ impl<'a> Attempt<'a> {
         responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
         sink: &'a Sink,
         sessions: &std::sync::Arc<super::claude_sessions::Sessions>,
+        gateway_sign_in: &std::sync::Arc<GatewaySignIn>,
     ) -> Outcome {
         let binary = program(&provider.binary_path, "claude");
         let mode = if provider.interaction_mode() == "plan" {
@@ -679,7 +716,19 @@ impl<'a> Attempt<'a> {
             resume,
             reused,
             switched_from,
+            mcp_native_thread: session.clone(),
             session,
+            app_thread_id: provider.app_thread_id.clone(),
+            turn_key: provider
+                .turn_ordinal
+                .map_or_else(|| "turn".to_owned(), |ordinal| ordinal.to_string()),
+            check_mcp_sign_ins: false,
+            sessions: sessions.clone(),
+            gateway_sign_in: gateway_sign_in.clone(),
+            mcp_status_request: None,
+            pending_mcp_result: None,
+            mcp_status_deadline: None,
+            deferred_lines: Vec::new(),
             answered: false,
             interrupted: false,
             message_id: None,
@@ -976,6 +1025,12 @@ impl<'a> Attempt<'a> {
                     continue;
                 }
                 _ = sleep_until(deadline) => return Outcome::Ended(TurnEnd::interrupted(true)),
+                _ = sleep_until(self.mcp_status_deadline), if self.mcp_status_deadline.is_some() => {
+                    if let Some(outcome) = self.finish_mcp_status(Vec::new()) {
+                        return outcome;
+                    }
+                    continue;
+                }
                 _ = sleep_until(self.next_fork_poll), if self.next_fork_poll.is_some() => {
                     self.poll_forks().await;
                     continue;
@@ -991,6 +1046,12 @@ impl<'a> Attempt<'a> {
                 }
                 return self.closed().await;
             };
+            if self.mcp_status_request.is_some() {
+                if let Some(outcome) = self.handle_while_finishing(line).await {
+                    return outcome;
+                }
+                continue;
+            }
             if let Some(outcome) = self.handle_available(line).await {
                 return outcome;
             }
@@ -1159,6 +1220,9 @@ impl<'a> Attempt<'a> {
             && message["session_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty() && self.session.as_deref() != Some(id));
+        if kind == "system" && message["subtype"] == "init" {
+            self.observe_mcp_init(&message);
+        }
         if kind == "control_response" {
             // A live control request's own answer (`mcpSignIn`) goes to its
             // waiter, the turn's own ones below to the startup phase.
@@ -1322,10 +1386,136 @@ impl<'a> Attempt<'a> {
                         message["terminal_reason"].as_str(),
                         Some("aborted_streaming" | "aborted_tools")
                     ) => {}
-            "result" => return Some(self.result(&message)),
+            "result" => {
+                if self.check_mcp_sign_ins && self.mcp_status_request.is_none() {
+                    const MCP_STATUS_TIMEOUT: std::time::Duration =
+                        std::time::Duration::from_secs(2);
+                    let request_id = format!("t3-mcp-status-{}", self.next_control);
+                    self.next_control += 1;
+                    let request = json!({
+                        "type": "control_request",
+                        "request_id": request_id,
+                        "request": {"subtype": "mcp_status"}
+                    });
+                    if self.cli.write(&request).await.is_ok() {
+                        self.mcp_status_request = Some(request_id);
+                        self.pending_mcp_result = Some(message.clone());
+                        self.mcp_status_deadline =
+                            Some(tokio::time::Instant::now() + MCP_STATUS_TIMEOUT);
+                        return None;
+                    }
+                }
+                return Some(self.result(&message));
+            }
             _ => {}
         }
         None
+    }
+
+    /// One line while the turn holds its result for `mcp_status`: the reply
+    /// finishes the turn, a live control request or response is served as
+    /// usual, and any other line is kept for the CLI's normal handover (the
+    /// next turn or an idle wake), not consumed by this one.
+    async fn handle_while_finishing(&mut self, line: String) -> Option<Outcome> {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            self.deferred_lines.push(line);
+            return None;
+        };
+        match message["type"].as_str() {
+            Some("control_response") => {
+                if message["response"]["request_id"].as_str() == self.mcp_status_request.as_deref()
+                {
+                    let statuses = mcp_status_servers(&message);
+                    return self.finish_mcp_status(statuses);
+                }
+                self.control.answer(&message);
+                None
+            }
+            Some("control_request") => {
+                self.answer(&message).await;
+                None
+            }
+            Some("control_cancel_request") => {
+                self.withdraw(&message["request_id"]);
+                None
+            }
+            _ => {
+                self.deferred_lines.push(line);
+                None
+            }
+        }
+    }
+
+    /// Finishes the held turn once its `mcp_status` answers (or times out),
+    /// showing a sign-in notice for each server that needs one.
+    fn finish_mcp_status(&mut self, statuses: Vec<Value>) -> Option<Outcome> {
+        self.mcp_status_request = None;
+        self.mcp_status_deadline = None;
+        for line in std::mem::take(&mut self.deferred_lines) {
+            self.cli.buffer_line(line);
+        }
+        self.check_mcp_sign_ins = statuses.iter().any(|status| status["status"] == "pending");
+        let native = self.mcp_native_thread.clone().unwrap_or_default();
+        for status in &statuses {
+            let Some(name) = status["name"].as_str() else {
+                continue;
+            };
+            if status["status"] == "connected" {
+                self.sessions
+                    .clear_mcp_sign_in_notice(&self.app_thread_id, &native, name);
+                continue;
+            }
+            if !claude_mcp_status_needs_sign_in(&self.gateway_sign_in, &self.app_thread_id, status)
+            {
+                continue;
+            }
+            if !self
+                .sessions
+                .claim_mcp_sign_in_notice(&self.app_thread_id, &native, name)
+            {
+                continue;
+            }
+            let native_item_id = format!("mcp-sign-in:{}:{name}", self.turn_key);
+            self.sink.send(ProviderEvent::TurnItem {
+                item: claude_mcp_sign_in_notice(&native_item_id, name),
+            });
+        }
+        let result = self.pending_mcp_result.take()?;
+        Some(self.result(&result))
+    }
+
+    /// The servers Claude's `system/init` lists: connected ones clear their
+    /// old sign-in notice, and any still connecting or needing a sign-in
+    /// makes the turn check `mcp_status` when it ends.
+    fn observe_mcp_init(&mut self, message: &Value) {
+        let Some(servers) = message["mcp_servers"].as_array() else {
+            return;
+        };
+        self.mcp_native_thread = message["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.session.clone());
+        let native = self.mcp_native_thread.clone().unwrap_or_default();
+        for server in servers {
+            let Some(name) = server["name"].as_str() else {
+                continue;
+            };
+            if server["status"] == "connected" {
+                self.sessions
+                    .clear_mcp_sign_in_notice(&self.app_thread_id, &native, name);
+            }
+        }
+        self.check_mcp_sign_ins = servers.iter().any(|server| {
+            let Some(name) = server["name"].as_str() else {
+                return false;
+            };
+            !name.starts_with("claude.ai ")
+                && matches!(
+                    server["status"].as_str(),
+                    Some("pending" | "needs-auth" | "failed")
+                )
+        });
     }
 
     fn stream_event(&mut self, event: &Value) {

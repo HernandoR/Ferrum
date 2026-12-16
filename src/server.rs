@@ -508,6 +508,7 @@ impl AppState {
         ));
         let provider_status = crate::provider_status::ProviderStatus::new(&paths);
         local.share_opencode_servers(provider_status.opencode().clone());
+        local.share_gateway_sign_in(relay.gateway_sign_in());
         Ok(Arc::new(Self {
             control,
             scheduled_database,

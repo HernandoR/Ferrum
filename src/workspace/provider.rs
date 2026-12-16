@@ -853,6 +853,16 @@ pub struct ProviderItem {
     pub status: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// The turn item id the projection gives this item, when it is not the
+    /// provider item's own (a run signal such as an MCP sign-in notice).
+    /// Optional and omitted when absent, so a reader that predates it reads
+    /// the item by its provider id.
+    #[serde(
+        default,
+        rename = "turnItemId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn_item_id: Option<String>,
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -872,8 +882,13 @@ impl ProviderItem {
             kind: kind.into(),
             status: status.into(),
             title: None,
+            turn_item_id: None,
             fields: Map::new(),
         }
+    }
+    pub fn with_turn_item_id(mut self, id: impl Into<String>) -> Self {
+        self.turn_item_id = Some(id.into());
+        self
     }
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.fields.insert(key.into(), value.into());

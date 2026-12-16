@@ -207,6 +207,10 @@ pub(crate) struct AppServer {
     /// Sign-ins Codex started for its MCP servers (`mcpSignIn`), by server
     /// name: one start per server, as the reference keeps them.
     mcp_sign_ins: Mutex<HashMap<String, Arc<McpSignIn>>>,
+    /// MCP startup failures this app-server's threads already showed, by
+    /// (native thread, server): the last message, so a repeated resume does
+    /// not repeat the notice.
+    shown_mcp_startup: Mutex<HashMap<(String, String), String>>,
 }
 
 /// A sign-in Codex started for one of its MCP servers: the address it said
@@ -339,6 +343,7 @@ impl AppServer {
                 )
                 .map(|log| (log, Mutex::default())),
             mcp_sign_ins: Mutex::default(),
+            shown_mcp_startup: Mutex::default(),
         });
         let reader = Arc::downgrade(&server);
         tokio::spawn(async move {
@@ -551,6 +556,40 @@ impl AppServer {
         }
     }
 
+    /// Claims a Codex MCP startup failure notice; false when this native
+    /// thread already showed the same message.
+    pub(super) fn claim_mcp_startup_notice(
+        &self,
+        native_thread: &str,
+        server: &str,
+        message: &str,
+    ) -> bool {
+        const MAX_SHOWN: usize = 1024;
+        let key = (native_thread.to_owned(), server.to_owned());
+        let mut shown = self
+            .shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shown.get(&key).is_some_and(|previous| previous == message) {
+            return false;
+        }
+        if shown.len() >= MAX_SHOWN {
+            if let Some(oldest) = shown.keys().next().cloned() {
+                shown.remove(&oldest);
+            }
+        }
+        shown.insert(key, message.to_owned());
+        true
+    }
+
+    /// Forgets a server's startup failure once it started.
+    pub(super) fn clear_mcp_startup_notice(&self, native_thread: &str, server: &str) {
+        self.shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(native_thread.to_owned(), server.to_owned()));
+    }
+
     /// Codex reported a server's sign-in finished (`mcpServer/oauthLogin/completed`):
     /// the request waiting on it gets its verdict. A server no start on this
     /// app-server named is ignored, as the reference's adapter ignores it.
@@ -625,6 +664,10 @@ impl AppServer {
         routes.orphans.clear();
         routes.carried.clear();
         drop(routes);
+        self.shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for (_, timer) in self
             .timers
             .lock()
@@ -1042,24 +1085,28 @@ async fn request_thread(
 /// The `thread/resume` parameters that load `native` in the app-server it
 /// already ran on: the thread's own turn launch as the control plane sent it
 /// (`thread_params` in `codex.rs`), never a guessed one. None when the launch
-/// names another driver or another native thread.
+/// names another driver, another instance's app-server or another native
+/// thread.
 fn resume_params(session: &crate::workspace::ProviderLiveSession, native: &str) -> Option<Value> {
     let resume = session.resume.as_deref()?;
     let provider = &resume.provider;
     if provider.driver != crate::workspace::provider::CODEX
+        || provider.instance_id != session.instance_id
         || provider.resume.as_deref() != Some(native)
     {
         return None;
     }
-    let spec = crate::workspace::TurnSpec {
-        cwd: resume.cwd.clone(),
-        ..Default::default()
-    };
-    let mut params = super::codex::thread_params(&spec, provider);
-    params["threadId"] = json!(native);
-    // The reference resumes without replaying the thread's turns.
-    params["excludeTurns"] = json!(true);
-    Some(params)
+    // The reference's sign-in resume on the shared app-server carries the
+    // thread's config only: no cwd or model.
+    let config = super::codex::thread_params(&crate::workspace::TurnSpec::default(), provider)
+        ["config"]
+        .clone();
+    Some(json!({
+        "threadId": native,
+        // The reference resumes without replaying the thread's turns.
+        "excludeTurns": true,
+        "config": config,
+    }))
 }
 
 /// `callback.host`: the host and its port, as the reference names where Codex

@@ -64,6 +64,15 @@ impl LocalWorkspace {
         self.providers.share_opencode_servers(owners);
     }
 
+    /// Share the relay registry's gateway sign-in state with this workspace's
+    /// provider turns.
+    pub(crate) fn share_gateway_sign_in(
+        &self,
+        gateway_sign_in: std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>,
+    ) {
+        self.providers.share_gateway_sign_in(gateway_sign_in);
+    }
+
     /// A workspace that keeps its state (settings, terminal logs, device
     /// state) under `state_dir`, for a process that runs only the workspace.
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {

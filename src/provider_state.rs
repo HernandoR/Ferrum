@@ -929,11 +929,19 @@ impl ProviderState {
 
 type ProviderLaunch = (ProviderTurn, Vec<(String, String)>);
 
-fn provider_instance_id(row: &Value) -> &str {
+pub(crate) fn provider_instance_id(row: &Value) -> &str {
     row["modelSelection"]["instanceId"]
         .as_str()
         .or(row["providerInstanceId"].as_str())
         .unwrap_or(provider::CODEX)
+}
+
+/// The driver `instance_id`'s settings name, falling back to an instance named
+/// after its own driver.
+pub(crate) fn instance_driver<'a>(settings: &'a Value, instance_id: &'a str) -> &'a str {
+    settings["providerInstances"][instance_id]["driver"]
+        .as_str()
+        .unwrap_or(instance_id)
 }
 
 /// The native host's MCP gateway inputs for one turn: the materialized
@@ -1084,7 +1092,7 @@ pub(crate) fn provider_turn(
     let selection = &row["modelSelection"];
     let instance_id = provider_instance_id(row);
     let instance = &settings["providerInstances"][instance_id];
-    let driver = instance["driver"].as_str().unwrap_or(instance_id);
+    let driver = instance_driver(settings, instance_id);
     if !provider::runs_turns(driver) {
         return None;
     }

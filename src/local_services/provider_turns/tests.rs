@@ -2709,7 +2709,6 @@ async fn codex_mcp_sign_in_loads_an_unloaded_thread_with_its_own_launch() {
     // MCP server with the thread's credential, its model, its runtime mode.
     let with_launch = crate::workspace::ProviderLiveSession {
         resume: Some(Box::new(ProviderLiveResume {
-            cwd: "/workspace".into(),
             provider: ProviderTurn {
                 driver: CODEX.into(),
                 instance_id: "codex-resume".into(),
@@ -2747,8 +2746,9 @@ async fn codex_mcp_sign_in_loads_an_unloaded_thread_with_its_own_launch() {
         .expect("the thread is loaded again");
     assert_eq!(resume["params"]["threadId"], json!(native));
     assert_eq!(resume["params"]["excludeTurns"], json!(true));
-    assert_eq!(resume["params"]["cwd"], json!("/workspace"));
-    assert_eq!(resume["params"]["model"], json!("gpt-6.1-sol"));
+    // The shared app-server sign-in resume carries the thread's config only.
+    assert!(resume["params"].get("cwd").is_none(), "{resume:#?}");
+    assert!(resume["params"].get("model").is_none(), "{resume:#?}");
     assert_eq!(
         resume["params"]["config"]["shell_environment_policy.set.T3CODE_THREAD_ID"],
         json!(app_thread)
