@@ -872,6 +872,7 @@ for endpoint do :; done
 case "$endpoint" in
   user) printf '%s' '{"id":72,"login":"demo"}' ;;
   graphql)
+    cat >/dev/null
     printf '%s' '{"data":{"repository":{"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":true,"autoMergeAllowed":false,"viewerPermission":"WRITE","pullRequest":{"state":"OPEN","headRefOid":"0123456789abcdef0123456789abcdef01234567","headRefName":"feature","baseRefName":"main","isCrossRepository":false,"headRepositoryOwner":{"login":"example"},"author":{"login":"demo"},"title":"A pull request","url":"https://github.com/example/proj/pull/7","isDraft":false,"mergeable":"MERGEABLE","additions":1,"deletions":0,"changedFiles":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","baseRef":{"compare":null},"labels":{"nodes":[]},"reviewRequests":{"nodes":[]}}}}}' ;;
   repos/example/proj/actions/runs*) printf '%s' '{"workflow_runs":[]}' ;;
   *) exit 1 ;;
