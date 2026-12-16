@@ -2837,6 +2837,7 @@ mod tests {
                         "uuid": "00000000-0000-4000-8000-000000000012"
                     }},
                     {"expect": "mcp_status"},
+                    {"remember": "mcp_status"},
                     // A live control request from the CLI while the turn
                     // holds its result is answered, not dropped.
                     {"send": {
@@ -2866,9 +2867,13 @@ mod tests {
                         "usage": {"input_tokens": 1, "output_tokens": 1},
                         "uuid": "00000000-0000-4000-8000-000000000015"
                     }},
+                    // The fake CLI reads and logs the server's answer before
+                    // sending the status response, so the turn ending proves
+                    // the live control request was answered in the log.
+                    {"expect": "control_response"},
                     {"send": {
                         "type": "control_response",
-                        "response": {"subtype": "success", "request_id": "$request_id",
+                        "response": {"subtype": "success", "request_id": "$named.mcp_status.request_id",
                             "response": {"mcpServers": [
                                 {"name": "linear", "status": "needs-auth"}
                             ]}}
