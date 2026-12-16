@@ -87,6 +87,7 @@ mod thread_fork;
 mod wire_json;
 #[cfg(feature = "native")]
 pub use settings::policy::ManagedPolicyFileError;
+mod repository_key;
 mod thread_events;
 pub(crate) mod thread_handoff;
 mod thread_history;

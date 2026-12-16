@@ -574,17 +574,58 @@ async fn watch<S: McpHost>(
     Ok(target)
 }
 
+/// The project whose own repository `target` names, as `projectForPullRequest`
+/// matches it against the project's `ownPullRequestRepositories`.
 fn matching<'a>(known: &'a [Value], target: &Value) -> Option<&'a Value> {
-    let key = format!(
-        "{}/{}",
-        target["host"].as_str()?,
-        target["repository"].as_str()?
-    );
+    let host = target["host"].as_str()?;
+    let repository = target["repository"].as_str()?;
     known.iter().find(|p| {
-        p["repositoryIdentity"]["canonicalKey"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&key))
+        let identity = &p["repositoryIdentity"];
+        let Some(key) =
+            crate::repository_key::reference_key(Some(host), repository, Some(identity))
+        else {
+            return false;
+        };
+        crate::repository_key::own_repository_keys(Some(identity)).contains(&key)
     })
+}
+
+fn guide_failure_detail(error: &Value) -> String {
+    error["detail"]
+        .as_str()
+        .or_else(|| error["requirement"].as_str())
+        .or_else(|| error["message"].as_str())
+        .unwrap_or("The review guide could not be read.")
+        .to_owned()
+}
+
+async fn guide_result<S: McpHost>(
+    host: &Arc<S>,
+    write: bool,
+    own: bool,
+    missing: String,
+    params: Value,
+) -> Result<Value, (&'static str, String)> {
+    let method = if write {
+        "pullRequests.generateReviewGuide"
+    } else {
+        "pullRequests.reviewGuide"
+    };
+    match host.provider_dispatch(method.into(), params).await {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e))
+            if !own
+                && matches!(
+                    e["reason"].as_str(),
+                    Some("provider-unsupported" | "repository-without-project")
+                ) =>
+        {
+            Err(("PullRequestProjectNotFoundError", missing))
+        }
+        Some(Err(e)) if write => Err(("PullRequestForgeError", provider_message(&e))),
+        Some(Err(e)) => Err(("PullRequestGuideFailedError", guide_failure_detail(&e))),
+        None => Err(("PullRequestForgeError", provider_message(&Value::Null))),
+    }
 }
 
 async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write: bool) -> Outcome {
@@ -623,6 +664,9 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                 guides.push(json!({"host":input["host"].as_str().unwrap_or(""),"repository":input["repository"].as_str().unwrap_or(""),"number":input["number"].as_u64().unwrap_or(0),"url":input["url"].as_str().unwrap_or(""),"outcome":"failed","detail":reason}));
                 continue;
             }
+            Err(Refusal::Text(reason) | Refusal::Tagged(_, reason)) => {
+                return Err(tagged("PullRequestGuideFailedError", reason));
+            }
             Err(e) => return Err(e),
         };
         let own = matching(&known, &target);
@@ -641,37 +685,8 @@ async fn guides<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value, write:
                         "Review guides are off. Turn them on in Settings → Source control & issues."
                             .to_owned(),
                     ))
-                } else if write {
-                    match host
-                        .provider_dispatch("pullRequests.generateReviewGuide".into(), params)
-                        .await
-                    {
-                        Some(Ok(v)) => Ok(v),
-                        Some(Err(e))
-                            if own.is_none()
-                                && matches!(
-                                    e["reason"].as_str(),
-                                    Some("provider-unsupported" | "repository-without-project")
-                                ) =>
-                        {
-                            Err(("PullRequestProjectNotFoundError", missing))
-                        }
-                        Some(Err(e)) => Err(("PullRequestForgeError", provider_message(&e))),
-                        None => Err(("PullRequestForgeError", provider_message(&Value::Null))),
-                    }
                 } else {
-                    match host
-                        .provider_dispatch("pullRequests.detail".into(), params)
-                        .await
-                    {
-                        Some(Ok(detail)) => Ok(json!({
-                            "guide": null,
-                            "run": null,
-                            "currentHeadSha": detail["headSha"],
-                        })),
-                        Some(Err(e)) => Err(("PullRequestForgeError", provider_message(&e))),
-                        None => Err(("PullRequestForgeError", provider_message(&Value::Null))),
-                    }
+                    guide_result(host, write, own.is_some(), missing, params).await
                 }
             } else {
                 Err(("PullRequestProjectNotFoundError", missing))
@@ -790,4 +805,68 @@ pub(super) async fn call<S: McpHost>(
         t["wasLinked"] = json!(existed);
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(id: &str, identity: Value) -> Value {
+        json!({"id":id,"repositoryIdentity":identity})
+    }
+
+    #[test]
+    fn guide_matching_canonicalizes_repository_keys_like_the_sync_key() {
+        let known = [
+            project(
+                "canonical",
+                json!({"canonicalKey":"bitbucket.org/acme/app","provider":"bitbucket"}),
+            ),
+            project(
+                "stored-alias",
+                json!({"canonicalKey":"altssh.bitbucket.org/me/fork","provider":"bitbucket"}),
+            ),
+            project(
+                "azure",
+                json!({
+                    "canonicalKey":"dev.azure.com/acme/project/_git/web",
+                    "provider":"azure-devops",
+                    "displayName":"acme/project/_git/web",
+                    "name":"web"
+                }),
+            ),
+        ];
+        // A target named through the Bitbucket SSH alias matches the canonical project.
+        assert_eq!(
+            matching(
+                &known,
+                &json!({"host":"altssh.bitbucket.org","repository":"Acme/App","number":7})
+            )
+            .unwrap()["id"],
+            "canonical"
+        );
+        // A project saved under the alias matches the canonical target.
+        assert_eq!(
+            matching(
+                &known,
+                &json!({"host":"bitbucket.org","repository":"Me/Fork","number":7})
+            )
+            .unwrap()["id"],
+            "stored-alias"
+        );
+        // Azure DevOps names the repository by its bare selector.
+        assert_eq!(
+            matching(
+                &known,
+                &json!({"host":"dev.azure.com","repository":"web","number":7})
+            )
+            .unwrap()["id"],
+            "azure"
+        );
+        assert!(matching(
+            &known,
+            &json!({"host":"bitbucket.org","repository":"other/repo","number":7})
+        )
+        .is_none());
+    }
 }

@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+pub use crate::repository_key::canonical_repository_path;
+
 const POSITIVE_TTL: Duration = Duration::from_secs(15 * 60);
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const CACHE_CAPACITY: usize = 512;
@@ -48,47 +50,6 @@ fn strip_git_suffix(path: &str) -> &str {
     } else {
         path
     }
-}
-
-/// decodeURIComponent, which fails on a malformed escape or bytes that are not UTF-8.
-fn decode_uri_component(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let valid = bytes
-                .get(index + 1..index + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
-            if !valid {
-                return None;
-            }
-            index += 3;
-        } else {
-            index += 1;
-        }
-    }
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8()
-        .ok()
-        .map(|decoded| decoded.into_owned())
-}
-
-fn canonical_segment(segment: &str) -> String {
-    match decode_uri_component(segment) {
-        // Lower case before encoding: lowering `%C3%84` never reaches the `Ä` it names.
-        Some(decoded) => {
-            crate::thread_projection::uri_component(&decoded.to_lowercase()).to_lowercase()
-        }
-        None => segment.to_lowercase(),
-    }
-}
-
-/// A repository path in one lower-case spelling, however the remote escaped it.
-pub fn canonical_repository_path(path: &str) -> String {
-    path.split('/')
-        .map(canonical_segment)
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 fn lower_case_remote(value: &str, keep_git_suffix: bool) -> String {
