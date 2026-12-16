@@ -997,6 +997,22 @@ impl Workspace for RemoteWorkspace {
             args: json!(wake),
         }));
     }
+    fn provider_mcp_sign_in<'a>(
+        &'a self,
+        session: crate::workspace::ProviderLiveSession,
+        action: crate::workspace::ProviderMcpSignIn,
+    ) -> WorkspaceFuture<'a, crate::workspace::ProviderMcpSignInOutcome> {
+        boxed(async move {
+            let args = json!(proto::ProviderMcpSignInArgs { session, action });
+            // A workspace that can't be reached, or an agentd older than the
+            // op, holds no live session this server can ask.
+            match self.request(op::PROVIDER_MCP_SIGN_IN, args).await {
+                Ok(outcome) => serde_json::from_value(outcome)
+                    .unwrap_or(crate::workspace::ProviderMcpSignInOutcome::Unsupported),
+                Err(_) => crate::workspace::ProviderMcpSignInOutcome::Unsupported,
+            }
+        })
+    }
     fn list_entries<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
         boxed(self.routed(op::FS_LIST_ENTRIES, input.clone(), "projects.listEntries"))
     }

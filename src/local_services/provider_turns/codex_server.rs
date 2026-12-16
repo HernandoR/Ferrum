@@ -29,6 +29,15 @@ pub(super) const THREAD_UNLOAD_DELAY: Duration = Duration::from_secs(30 * 60);
 pub(super) const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(30 * 60);
 /// How long an unload waits for the thread's turn to end.
 const UNLOAD_WAIT: Duration = Duration::from_secs(15);
+/// How long a request that is no turn's waits for the app-server's reply.
+const LIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `mcpSignIn.complete` waits for Codex's verdict after the browser
+/// reached the callback address, and after it did not (the reference's 30 and
+/// 2 seconds).
+const SIGN_IN_DELIVERED_TIMEOUT: Duration = Duration::from_secs(30);
+const SIGN_IN_NOT_DELIVERED_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the callback request may take.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A host's shared app-servers, by provider instance: one per workspace,
 /// as the reference's provider sessions belong to its server.
@@ -195,6 +204,22 @@ pub(crate) struct AppServer {
     /// Where the frames to and from the process are recorded, and the
     /// thread each belongs to.
     log: Option<(ProtocolLog, Mutex<ThreadRouter>)>,
+    /// Sign-ins Codex started for its MCP servers (`mcpSignIn`), by server
+    /// name: one start per server, as the reference keeps them.
+    mcp_sign_ins: Mutex<HashMap<String, Arc<McpSignIn>>>,
+    /// MCP startup failures this app-server's threads already showed, by
+    /// (native thread, server): the last message, so a repeated resume does
+    /// not repeat the notice.
+    shown_mcp_startup: Mutex<HashMap<(String, String), String>>,
+}
+
+/// A sign-in Codex started for one of its MCP servers: the address it said
+/// the browser returns to, the state it issued, and its verdict
+/// (`mcpServer/oauthLogin/completed`) once it reports one.
+struct McpSignIn {
+    redirect_uri: String,
+    state: String,
+    succeeded: watch::Sender<Option<bool>>,
 }
 
 /// One turn's line to the shared app-server.
@@ -317,6 +342,8 @@ impl AppServer {
                     None,
                 )
                 .map(|log| (log, Mutex::default())),
+            mcp_sign_ins: Mutex::default(),
+            shown_mcp_startup: Mutex::default(),
         });
         let reader = Arc::downgrade(&server);
         tokio::spawn(async move {
@@ -355,6 +382,12 @@ impl AppServer {
         let Some(message) = message else {
             return;
         };
+        // Codex's verdict on a sign-in it started: the start that waits for it
+        // takes it, and no turn sees it.
+        if message["method"] == "mcpServer/oauthLogin/completed" {
+            self.finish_mcp_sign_in(&message["params"]);
+            return;
+        }
         let mut routes = self.lock_routes();
         if message.get("method").is_none() {
             let Some((session, method)) = message["id"]
@@ -523,6 +556,104 @@ impl AppServer {
         }
     }
 
+    /// Claims a Codex MCP startup failure notice; false when this native
+    /// thread already showed the same message.
+    pub(super) fn claim_mcp_startup_notice(
+        &self,
+        native_thread: &str,
+        server: &str,
+        message: &str,
+    ) -> bool {
+        const MAX_SHOWN: usize = 1024;
+        let key = (native_thread.to_owned(), server.to_owned());
+        let mut shown = self
+            .shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shown.get(&key).is_some_and(|previous| previous == message) {
+            return false;
+        }
+        if shown.len() >= MAX_SHOWN {
+            if let Some(oldest) = shown.keys().next().cloned() {
+                shown.remove(&oldest);
+            }
+        }
+        shown.insert(key, message.to_owned());
+        true
+    }
+
+    /// Forgets a server's startup failure once it started.
+    pub(super) fn clear_mcp_startup_notice(&self, native_thread: &str, server: &str) {
+        self.shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(native_thread.to_owned(), server.to_owned()));
+    }
+
+    /// Codex reported a server's sign-in finished (`mcpServer/oauthLogin/completed`):
+    /// the request waiting on it gets its verdict. A server no start on this
+    /// app-server named is ignored, as the reference's adapter ignores it.
+    fn finish_mcp_sign_in(&self, params: &Value) {
+        let Some(name) = params["name"].as_str() else {
+            return;
+        };
+        let sign_ins = self.mcp_sign_ins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sign_in) = sign_ins.get(name) {
+            let _ = sign_in
+                .succeeded
+                .send(Some(params["success"].as_bool().unwrap_or(false)));
+        }
+    }
+
+    /// Send a request to the app-server that is no turn's (the reference's
+    /// shared `client.request`) and wait for its reply, leaving
+    /// notifications in between to the turns.
+    async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, Refusal> {
+        if self.exited.borrow().is_some() {
+            return Err(Refusal::Unanswered);
+        }
+        // Its own session, so the reply comes back here while the process is
+        // kept alive for the request and every turn keeps its own channel.
+        let session = self.next_session.fetch_add(1, Ordering::SeqCst);
+        let (tx, mut lines) = mpsc::unbounded_channel();
+        self.lock_routes().sessions.insert(session, (tx, None));
+        let _probe = Probe {
+            server: Arc::clone(self),
+            session,
+        };
+        let id = self.next_id();
+        self.lock_routes()
+            .replies
+            .insert(id, (session, method.to_owned()));
+        let mut message = json!({"id": id, "method": method});
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        if self.write_line(&message).await.is_err() {
+            return Err(Refusal::Unanswered);
+        }
+        let reply = tokio::time::timeout(LIVE_REQUEST_TIMEOUT, async {
+            while let Some(line) = lines.recv().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if message["id"].as_u64() == Some(id) {
+                    return Some(message);
+                }
+            }
+            None
+        })
+        .await
+        .map_err(|_| Refusal::Unanswered)?;
+        let Some(message) = reply else {
+            return Err(Refusal::Unanswered);
+        };
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            return Err(Refusal::Rpc(error.clone()));
+        }
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+
     /// The process ended: every open turn's channel closes, and the next
     /// turn starts a new process.
     fn closed(&self) {
@@ -533,6 +664,10 @@ impl AppServer {
         routes.orphans.clear();
         routes.carried.clear();
         drop(routes);
+        self.shown_mcp_startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for (_, timer) in self
             .timers
             .lock()
@@ -682,6 +817,330 @@ impl AppServer {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
+}
+
+/// The session a request outside any turn talks to the app-server on: the
+/// request's own, ended with it.
+struct Probe {
+    server: Arc<AppServer>,
+    session: u64,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let idle = {
+            let mut routes = self.server.lock_routes();
+            routes
+                .replies
+                .retain(|_, (session, _)| *session != self.session);
+            routes.sessions.remove(&self.session);
+            routes
+                .children
+                .retain(|_, session| *session != self.session);
+            routes.sessions.is_empty()
+        };
+        if idle && self.server.exited.borrow().is_none() {
+            self.server.schedule_release();
+        }
+    }
+}
+
+/// Why a request that is no turn's went unanswered.
+pub(super) enum Refusal {
+    /// The app-server refused it with this JSON-RPC error object.
+    Rpc(Value),
+    /// No answer came: the process ended, or did not answer in time.
+    Unanswered,
+}
+
+/// Codex's `mcpSignIn`: the shared app-server's `mcpServerStatus/list`,
+/// `mcpServer/oauth/login` and `config/mcpServer/reload`, bound to the one
+/// native thread the notice named.
+///
+/// A thread the app-server unloaded is loaded again the way the reference's
+/// `withLoadedThread` does: on Codex's thread-not-found answer, `thread/resume`
+/// with the thread's own launch (which the control plane sent with the
+/// session, never guessed here), then the request again. The thread stays in
+/// the app-server already running for its instance: no process and no session
+/// is started for it. Without that launch there is no live provider thread to
+/// bind to, and the answer is [`ProviderMcpSignInOutcome::Unsupported`].
+pub(crate) async fn mcp_sign_in(
+    registry: &Registry,
+    session: &crate::workspace::ProviderLiveSession,
+    action: &crate::workspace::ProviderMcpSignIn,
+) -> crate::workspace::ProviderMcpSignInOutcome {
+    use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
+    let server = registry.with(|all| {
+        all.get(&session.instance_id)
+            .filter(|server| server.exited.borrow().is_none())
+            .cloned()
+    });
+    let Some(server) = server else {
+        return ProviderMcpSignInOutcome::NotLive;
+    };
+    let native = session.native_thread.as_str();
+    let loaded = server
+        .loaded
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(native);
+    if !loaded && resume_params(session, native).is_none() {
+        return ProviderMcpSignInOutcome::Unsupported;
+    }
+    match action {
+        ProviderMcpSignIn::Start { server: name } => {
+            // A notice can outlive its problem, as when another client signed
+            // the server in.
+            let connected = request_thread(
+                &server,
+                session,
+                "mcpServerStatus/list",
+                json!({"serverName": name, "threadId": native, "detail": "toolsAndAuthOnly"}),
+            )
+            .await
+            .ok()
+            .is_some_and(|status| {
+                status["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["name"].as_str() == Some(name.as_str())
+                            && entry["runtimeStatus"] == "connected"
+                    })
+            });
+            if connected {
+                return ProviderMcpSignInOutcome::AuthorizationUrl {
+                    authorization_url: None,
+                };
+            }
+            // With the thread named, Codex reconnects the server there once the
+            // sign-in succeeds.
+            let Ok(reply) = request_thread(
+                &server,
+                session,
+                "mcpServer/oauth/login",
+                json!({"name": name, "threadId": native}),
+            )
+            .await
+            else {
+                return ProviderMcpSignInOutcome::Refused {
+                    detail: format!("Couldn't start the sign-in to {name}."),
+                };
+            };
+            let Some(authorization_url) = reply["authorizationUrl"].as_str() else {
+                return ProviderMcpSignInOutcome::Refused {
+                    detail: format!("Couldn't start the sign-in to {name}."),
+                };
+            };
+            // The reference reads the address it got back: with Codex's redirect
+            // and state, the completion waits for Codex's verdict instead of
+            // posting to that address.
+            let Ok(url) = url::Url::parse(authorization_url) else {
+                return ProviderMcpSignInOutcome::Refused {
+                    detail: format!(
+                        "Codex returned a sign-in page for {name} that T3 Code can't open."
+                    ),
+                };
+            };
+            let param = |key: &str| {
+                url.query_pairs()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.into_owned())
+            };
+            if let (Some(redirect_uri), Some(state)) = (param("redirect_uri"), param("state")) {
+                let (succeeded, _) = watch::channel(None);
+                server
+                    .mcp_sign_ins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        name.clone(),
+                        Arc::new(McpSignIn {
+                            redirect_uri,
+                            state,
+                            succeeded,
+                        }),
+                    );
+            }
+            ProviderMcpSignInOutcome::AuthorizationUrl {
+                authorization_url: Some(authorization_url.to_owned()),
+            }
+        }
+        ProviderMcpSignIn::Complete {
+            server: name,
+            callback_url,
+        } => {
+            let sign_in = server
+                .mcp_sign_ins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .cloned();
+            let Some(sign_in) = sign_in else {
+                return ProviderMcpSignInOutcome::Refused {
+                    detail: format!("Start the sign-in to {name} again."),
+                };
+            };
+            let fail = |detail: String| ProviderMcpSignInOutcome::Refused { detail };
+            // A browser on this machine may already have opened Codex's
+            // callback page.
+            let mut verdict = *sign_in.succeeded.borrow();
+            if verdict.is_none() {
+                let callback = match super::sign_in::oauth_callback_url(
+                    callback_url,
+                    &sign_in.redirect_uri,
+                    &sign_in.state,
+                ) {
+                    Ok(callback) => callback,
+                    Err(()) => {
+                        return fail(
+                            "That address isn't from this sign-in. Paste the address your browser went to after you approved."
+                                .into(),
+                        )
+                    }
+                };
+                if !super::sign_in::is_loopback_host(callback.host_str()) {
+                    return fail(format!(
+                        "Codex takes this sign-in at {}. Finish it in a browser that can reach that address.",
+                        callback_host(&callback)
+                    ));
+                }
+                // Codex listens on the machine it runs on, which may not be the
+                // browser's. Its listener closes once a browser reached it, so a
+                // refused request can still win.
+                let delivered = deliver_callback(&callback).await;
+                verdict = tokio::time::timeout(
+                    if delivered {
+                        SIGN_IN_DELIVERED_TIMEOUT
+                    } else {
+                        SIGN_IN_NOT_DELIVERED_TIMEOUT
+                    },
+                    wait_for_verdict(&sign_in.succeeded),
+                )
+                .await
+                .ok()
+                .flatten();
+                if verdict.is_none() {
+                    return fail(if delivered {
+                        format!("Codex didn't finish the sign-in to {name}. Start again.")
+                    } else {
+                        format!("Codex didn't take the sign-in to {name}. Start again.")
+                    });
+                }
+            }
+            // A newer start may have replaced this sign-in while it finished.
+            let mut sign_ins = server
+                .mcp_sign_ins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if sign_ins
+                .get(name)
+                .is_some_and(|current| Arc::ptr_eq(current, &sign_in))
+            {
+                sign_ins.remove(name);
+            }
+            drop(sign_ins);
+            if verdict != Some(true) {
+                return fail(format!("{name} didn't accept the sign-in. Start again."));
+            }
+            ProviderMcpSignInOutcome::Done
+        }
+        ProviderMcpSignIn::Reconnect { server: name } => {
+            // Codex reconnects every loaded thread's servers from their config,
+            // the thread-level entries included.
+            match server.request("config/mcpServer/reload", Value::Null).await {
+                Ok(_) => ProviderMcpSignInOutcome::Done,
+                Err(_) => ProviderMcpSignInOutcome::Refused {
+                    detail: super::sign_in::reconnect_failed(name),
+                },
+            }
+        }
+    }
+}
+
+/// A request about `session`'s native thread, loading the thread again when
+/// Codex says it does not hold it (`withLoadedThread` in the reference):
+/// `thread/resume` with the thread's own launch, then the request again.
+async fn request_thread(
+    server: &Arc<AppServer>,
+    session: &crate::workspace::ProviderLiveSession,
+    method: &str,
+    params: Value,
+) -> Result<Value, Refusal> {
+    let answer = server.request(method, params.clone()).await;
+    let Err(Refusal::Rpc(error)) = &answer else {
+        return answer;
+    };
+    if !super::codex::thread_not_found(error) {
+        return answer;
+    }
+    let Some(resume) = resume_params(session, &session.native_thread) else {
+        return answer;
+    };
+    server.request("thread/resume", resume).await?;
+    server.request(method, params).await
+}
+
+/// The `thread/resume` parameters that load `native` in the app-server it
+/// already ran on: the thread's own turn launch as the control plane sent it
+/// (`thread_params` in `codex.rs`), never a guessed one. None when the launch
+/// names another driver, another instance's app-server or another native
+/// thread.
+fn resume_params(session: &crate::workspace::ProviderLiveSession, native: &str) -> Option<Value> {
+    let resume = session.resume.as_deref()?;
+    let provider = &resume.provider;
+    if provider.driver != crate::workspace::provider::CODEX
+        || provider.instance_id != session.instance_id
+        || provider.resume.as_deref() != Some(native)
+    {
+        return None;
+    }
+    // The reference's sign-in resume on the shared app-server carries the
+    // thread's config only: no cwd or model.
+    let config = super::codex::thread_params(&crate::workspace::TurnSpec::default(), provider)
+        ["config"]
+        .clone();
+    Some(json!({
+        "threadId": native,
+        // The reference resumes without replaying the thread's turns.
+        "excludeTurns": true,
+        "config": config,
+    }))
+}
+
+/// `callback.host`: the host and its port, as the reference names where Codex
+/// takes the sign-in.
+fn callback_host(callback: &url::Url) -> String {
+    let Some(host) = callback.host_str() else {
+        return String::new();
+    };
+    match callback.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+/// Whether the callback address took the sign-in: any answer counts, as the
+/// reference's `HttpClient.get` does, while a refused or unanswered request
+/// does not.
+pub(super) async fn deliver_callback(callback: &url::Url) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CALLBACK_TIMEOUT)
+        .build()
+    else {
+        return false;
+    };
+    client.get(callback.as_str()).send().await.is_ok()
+}
+
+/// Codex's verdict on the sign-in, once `mcpServer/oauthLogin/completed`
+/// reports it.
+async fn wait_for_verdict(succeeded: &watch::Sender<Option<bool>>) -> Option<bool> {
+    let mut verdict = succeeded.subscribe();
+    let waited = verdict.wait_for(Option::is_some).await.ok()?;
+    *waited
 }
 
 impl Conn {

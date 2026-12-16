@@ -40,6 +40,9 @@ pub struct AppState {
     pub(crate) environment_id: String,
     pub oauth: mcp_oauth::OAuth,
     pub(crate) mcp_gateway: crate::mcp_gateway::McpGatewayService,
+    /// Per-provider-session gateway routes, shared with [`Self::oauth`] and
+    /// served at `/mcp/up/<name>`.
+    pub(crate) relay: crate::mcp_gateway::relay::Registry,
     /// Links from this environment to others.
     pub(crate) peer_links: crate::peer_links::PeerLinks,
     /// MCP sessions with linked environments.
@@ -371,8 +374,10 @@ impl AppState {
         let mut private_store =
             crate::private_store::PrivateStore::open_in(&dir, &paths.database_dir)?;
         let log = private_store.log()?;
+        let relay = crate::mcp_gateway::relay::Registry::new();
         let oauth = mcp_oauth::OAuth::open(documents.clone(), &dir)?
-            .with_reference_database(paths.statev2_database());
+            .with_reference_database(paths.statev2_database())
+            .with_relay(relay.clone());
         let mcp_gateway =
             crate::mcp_gateway::McpGatewayService::new(paths.secrets.clone(), documents.clone());
         let mut control = crate::control_state::ControlState::open(auth, documents, log, &dir)?;
@@ -503,6 +508,7 @@ impl AppState {
         ));
         let provider_status = crate::provider_status::ProviderStatus::new(&paths);
         local.share_opencode_servers(provider_status.opencode().clone());
+        local.share_gateway_sign_in(relay.gateway_sign_in());
         Ok(Arc::new(Self {
             control,
             scheduled_database,
@@ -512,6 +518,7 @@ impl AppState {
             environment_id: environment_http::identity(&dir)?,
             oauth,
             mcp_gateway,
+            relay,
             peer_links: crate::peer_links::PeerLinks::new(&dir, &paths.secrets)
                 .with_database_dir(&paths.database_dir),
             peer_mcp: Default::default(),
@@ -616,14 +623,30 @@ impl crate::orchestration::CommandHost for AppState {
                 // configured command.
                 let provider = match self.settings.internal() {
                     Ok(settings) => {
+                        let tools = match self.settings.mcp_tools_settings() {
+                            Ok(tools) => Some(tools),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not read MCP tools for a turn");
+                                None
+                            }
+                        };
+                        let holds = |name: &str, transport: &Value| {
+                            self.mcp_gateway.holds_token(name, transport)
+                        };
                         let store = self.store.read().await;
-                        crate::provider_state::thread_provider_turn(
+                        crate::provider_state::thread_provider_turn_with_mcp(
                             &settings,
                             &crate::model_manifest::BUNDLED,
                             &store,
                             &run.thread_id,
                             &self.oauth,
                             self.mcp_endpoint.get().map(String::as_str),
+                            tools
+                                .as_ref()
+                                .map(|tools| crate::provider_state::ProviderMcpRoute {
+                                    tools,
+                                    holds_token: &holds,
+                                }),
                         )
                     }
                     Err(error) => {
@@ -1070,6 +1093,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/hooks/:hook_id/:token", any(webhook_handler))
         .merge(asset_http::routes())
         .merge(mcp_oauth::routes::<AppState>())
+        // Provider session credentials reach their gateway-routed upstreams here.
+        .merge(crate::mcp_gateway::relay::routes())
         // A linked environment's own MCP session, not an environment session, signs in here.
         .merge(crate::peer_link_http::routes())
         .merge(access_http::routes())
@@ -1697,6 +1722,7 @@ where
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
+    let relay_watch = tokio::spawn(crate::mcp_gateway::relay::watch_settings(state.clone()));
     let (workflow_prune_stop, workflow_prune_stop_rx) = tokio::sync::watch::channel(false);
     let (workflow_prune_done, workflow_prune_done_rx) = oneshot::channel::<()>();
     let workflow_prune = tokio::spawn({
@@ -1856,6 +1882,7 @@ where
         .stop_ssh_hosts(&state.local.data_dir)
         .await;
     secret_sweep.abort();
+    relay_watch.abort();
     let _ = workflow_prune.await;
     workflow_watch.abort();
     if let Some(startup) = endpoint_startup {

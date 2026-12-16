@@ -1,0 +1,84 @@
+{
+  "controlReplies": {
+    "mcp_authenticate": {
+      "requiresUserAction": true,
+      "authUrl": "https://auth.example/authorize?state=abc"
+    },
+    "mcp_status": {
+      "mcpServers": [
+        {
+          "name": "linear",
+          "status": "needs-auth"
+        },
+        {
+          "name": "github",
+          "status": "connected"
+        }
+      ]
+    },
+    "mcp_oauth_callback_url": {},
+    "mcp_reconnect": {},
+    "mcp_toggle": {}
+  },
+  "steps": [
+    {
+      "expect": "user"
+    },
+    {
+      "send": {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "$session",
+        "model": "claude-opus-5-5",
+        "cwd": "/workspace",
+        "permissionMode": "bypassPermissions",
+        "uuid": "00000000-0000-4000-8000-000000000001",
+        "tools": [
+          "Bash"
+        ]
+      }
+    },
+    {
+      "send": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-opus-5-5",
+          "id": "msg_sign_in",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Ready."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 1,
+            "output_tokens": 1
+          }
+        },
+        "parent_tool_use_id": null,
+        "session_id": "$session",
+        "uuid": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "send": {
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": 1,
+        "num_turns": 1,
+        "result": "Ready.",
+        "stop_reason": "end_turn",
+        "session_id": "$session",
+        "usage": {
+          "input_tokens": 1,
+          "output_tokens": 1
+        },
+        "uuid": "00000000-0000-4000-8000-000000000003"
+      }
+    }
+  ]
+}

@@ -132,6 +132,17 @@ pub struct ProviderTurn {
     /// The T3 MCP server the CLI is given, acting as the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpServer>,
+    /// The user's effective MCP servers for this session, next to
+    /// [`Self::mcp`] (`McpProviderSessionTools.servers` in the reference).
+    /// Optional and omitted when empty, so an agentd or control plane that
+    /// predates it sees the same wire bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<ProviderMcpServer>,
+    /// Changes whenever the effective MCP servers or skill switches do,
+    /// without a route change going unnoticed by a reused session.
+    /// Optional and omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mcp_fingerprint: String,
     /// The turn's message attachments (`ChatAttachment`s), each with the
     /// `path` of its saved file. Optional and omitted when empty, so an
     /// agentd or control plane that predates it sees the same wire bytes.
@@ -351,6 +362,63 @@ pub struct McpServer {
     /// agentd or control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_tools: bool,
+}
+
+/// One user-configured MCP server a provider session is given next to T3's
+/// own (`ResolvedMcpServer` in the reference). Its `transport` is the
+/// materialized contract shape (`McpServerTransport`):
+///
+/// - stdio: `{ "type": "stdio", "command", "args", "env": [{name, value, sensitive?}] }`
+/// - http: `{ "type": "http", "url", "headers": [...], "oauth"?: {...} }`
+///
+/// A gateway-routed server already holds T3's `/mcp/up/<name>` URL and only
+/// the session's T3 bearer; its upstream credential stays in the relay.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMcpServer {
+    pub name: String,
+    pub transport: Value,
+}
+
+impl ProviderMcpServer {
+    /// Its transport kind: `stdio` or `http`.
+    pub fn kind(&self) -> &str {
+        self.transport["type"].as_str().unwrap_or_default()
+    }
+
+    /// Whether this is an HTTP server the T3 gateway routes
+    /// (`<endpoint>/up/<name>`).
+    pub fn is_routed(&self, endpoint: &str) -> bool {
+        self.kind() == "http"
+            && self.transport["url"].as_str().is_some_and(|url| {
+                url.starts_with(&format!("{}/up/", endpoint.trim_end_matches('/')))
+            })
+    }
+}
+
+/// Variables as a provider config takes them (`mcpServerVariableRecord`): a
+/// redacted value that never materialized is dropped.
+pub fn mcp_variable_record(variables: &Value) -> std::collections::BTreeMap<String, String> {
+    let mut record = std::collections::BTreeMap::new();
+    for variable in variables.as_array().into_iter().flatten() {
+        let Some(name) = variable["name"].as_str() else {
+            continue;
+        };
+        let value = variable["value"].as_str().unwrap_or_default();
+        if variable["valueRedacted"] == true && value.is_empty() {
+            continue;
+        }
+        record.insert(name.to_owned(), value.to_owned());
+    }
+    record
+}
+
+/// The same variables as `[{name, value}]` entries (the ACP schema's form).
+pub fn mcp_variable_entries(variables: &Value) -> Vec<Value> {
+    mcp_variable_record(variables)
+        .into_iter()
+        .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+        .collect()
 }
 
 impl ProviderTurn {
@@ -785,6 +853,16 @@ pub struct ProviderItem {
     pub status: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// The turn item id the projection gives this item, when it is not the
+    /// provider item's own (a run signal such as an MCP sign-in notice).
+    /// Optional and omitted when absent, so a reader that predates it reads
+    /// the item by its provider id.
+    #[serde(
+        default,
+        rename = "turnItemId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn_item_id: Option<String>,
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -804,8 +882,13 @@ impl ProviderItem {
             kind: kind.into(),
             status: status.into(),
             title: None,
+            turn_item_id: None,
             fields: Map::new(),
         }
+    }
+    pub fn with_turn_item_id(mut self, id: impl Into<String>) -> Self {
+        self.turn_item_id = Some(id.into());
+        self
     }
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.fields.insert(key.into(), value.into());
@@ -857,6 +940,43 @@ pub struct TokenUsage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_empty_mcp_route_keeps_the_wire_bytes_and_a_set_one_roundtrips() {
+        let empty = serde_json::to_value(ProviderTurn::default()).unwrap();
+        assert!(empty.get("mcpServers").is_none(), "{empty}");
+        assert!(empty.get("mcpFingerprint").is_none(), "{empty}");
+        let routed = ProviderTurn {
+            mcp_servers: vec![ProviderMcpServer {
+                name: "linear".into(),
+                transport: json!({
+                    "type": "http",
+                    "url": "https://t3.example/mcp/up/linear",
+                    "headers": [{"name": "Authorization", "value": "Bearer t3-session"}],
+                }),
+            }],
+            mcp_fingerprint: "fp-a".into(),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&routed).unwrap();
+        assert_eq!(wire["mcpFingerprint"], json!("fp-a"));
+        assert_eq!(wire["mcpServers"][0]["name"], json!("linear"));
+        assert_eq!(
+            serde_json::from_value::<ProviderTurn>(wire).unwrap(),
+            routed
+        );
+        assert!(routed.mcp_servers[0].is_routed("https://t3.example/mcp"));
+        assert!(!routed.mcp_servers[0].is_routed("https://other.example/mcp"));
+        assert_eq!(
+            mcp_variable_record(&json!([
+                {"name": "A", "value": "1", "sensitive": true},
+                {"name": "B", "value": "", "valueRedacted": true}
+            ]))
+            .into_iter()
+            .collect::<Vec<_>>(),
+            [("A".to_owned(), "1".to_owned())]
+        );
+    }
 
     #[test]
     fn events_serialize_with_the_reference_names() {

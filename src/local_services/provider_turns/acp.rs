@@ -22,8 +22,8 @@ use super::{
 };
 use crate::thread_projection::uri_component;
 use crate::workspace::provider::{
-    ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse, ThreadDisposition, TurnStatus,
-    ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
+    mcp_variable_entries, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
+    ThreadDisposition, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use changed_paths::ChangedPaths;
@@ -1361,29 +1361,89 @@ impl AcpError {
     }
 }
 
-/// The T3 MCP server the agent is given: this executable as a stdio bridge
-/// to the thread's MCP endpoint (`acp-mcp-bridge`).
-fn mcp_servers(provider: &ProviderTurn) -> Value {
-    let Some(mcp) = &provider.mcp else {
-        return json!([]);
+/// The MCP servers the agent is given: T3's own endpoint through this
+/// executable's stdio bridge (`acp-mcp-bridge`), or over HTTP for an agent
+/// that advertises it, next to the user's effective servers.
+fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
+    let exe = || {
+        std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "t3code-server".into())
     };
-    let command = std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "t3code-server".into());
-    let mut env = vec![
-        json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
-        json!({"name": "T3_ACP_MCP_ENDPOINT", "value": mcp.url}),
-        json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": mcp.authorization}),
-    ];
-    if Flavor::of(provider) == Flavor::Antigravity {
-        env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
+    let exposure = Flavor::of(provider) == Flavor::Antigravity;
+    let bridge = |name: &str, endpoint: &str, authorization: &str| {
+        let mut env = vec![
+            json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
+            json!({"name": "T3_ACP_MCP_ENDPOINT", "value": endpoint}),
+            json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": authorization}),
+        ];
+        if exposure {
+            env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
+        }
+        json!({
+            "name": name,
+            "command": exe(),
+            "args": ["acp-mcp-bridge"],
+            "env": env,
+        })
+    };
+    let user_entry = |server: &crate::workspace::provider::ProviderMcpServer| -> Option<Value> {
+        if server.kind() == "stdio" {
+            return Some(json!({
+                "name": server.name,
+                "command": server.transport["command"].as_str().unwrap_or_default(),
+                "args": server.transport["args"].as_array().cloned().unwrap_or_default(),
+                "env": mcp_variable_entries(&server.transport["env"]),
+            }));
+        }
+        if server.kind() == "http" {
+            return Some(json!({
+                "type": "http",
+                "name": server.name,
+                "url": server.transport["url"].as_str().unwrap_or_default(),
+                "headers": mcp_variable_entries(&server.transport["headers"]),
+            }));
+        }
+        None
+    };
+    let mut servers = Vec::new();
+    if mcp_http {
+        if let Some(mcp) = &provider.mcp {
+            servers.push(json!({
+                "type": "http", "name": "t3-code", "url": mcp.url,
+                "headers": [{"name": "Authorization", "value": mcp.authorization}],
+            }));
+        }
+        servers.extend(provider.mcp_servers.iter().filter_map(user_entry));
+    } else {
+        if let Some(mcp) = &provider.mcp {
+            servers.push(bridge("t3-code", &mcp.url, &mcp.authorization));
+        }
+        for server in &provider.mcp_servers {
+            match server.kind() {
+                "stdio" => servers.extend(user_entry(server)),
+                // Agents without HTTP MCP reach a gateway-routed server
+                // through the stdio bridge, as the reference's
+                // `acpMcpContext` does; a direct HTTP server is dropped.
+                "http"
+                    if provider
+                        .mcp
+                        .as_ref()
+                        .is_some_and(|mcp| server.is_routed(&mcp.url)) =>
+                {
+                    let url = server.transport["url"].as_str().unwrap_or_default();
+                    let authorization = provider
+                        .mcp
+                        .as_ref()
+                        .map(|mcp| mcp.authorization.as_str())
+                        .unwrap_or_default();
+                    servers.push(bridge(&server.name, url, authorization));
+                }
+                _ => {}
+            }
+        }
     }
-    json!([{
-        "name": "t3-code",
-        "command": command,
-        "args": ["acp-mcp-bridge"],
-        "env": env,
-    }])
+    Value::Array(servers)
 }
 
 /// What the generic flavor adds to its agent's environment
@@ -1417,6 +1477,8 @@ fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
             .mcp
             .as_ref()
             .map(|mcp| (&mcp.url, &mcp.authorization)),
+        provider.mcp_servers,
+        provider.mcp_fingerprint,
     ])
     .to_string()
 }
@@ -1543,7 +1605,8 @@ async fn start(
     resume: Option<&str>,
 ) -> Result<bool, AcpError> {
     agent.initialize().await?;
-    let mut mcp = mcp_servers(provider);
+    let use_http_mcp = agent.flavor == Flavor::Antigravity && agent.mcp_http;
+    let mcp = mcp_servers(provider, use_http_mcp);
     // The session's setup carries T3's pull request instructions for an
     // agent that takes them in its system prompt (`antigravitySessionMeta`).
     let mut meta = None;
@@ -1578,12 +1641,6 @@ async fn start(
         if agent.system_prompt_append {
             meta = Some(json!({"antigravity": {"systemPrompt": {
                 "append": crate::agent_instructions::pull_request_linking()}}}));
-        }
-        if agent.mcp_http {
-            if let Some(server) = &provider.mcp {
-                mcp = json!([{"type": "http", "name": "t3-code", "url": server.url,
-                    "headers": [{"name": "Authorization", "value": server.authorization}]}]);
-            }
         }
     }
     let with_meta = |mut params: Value| {
@@ -3981,6 +4038,112 @@ mod tests {
             None
         );
         assert_eq!(requested_command(&json!({}), None), None);
+    }
+
+    fn mcp_provider() -> ProviderTurn {
+        ProviderTurn {
+            driver: ACP_REGISTRY.into(),
+            mcp: Some(crate::workspace::provider::McpServer {
+                url: "https://t3.example/mcp".into(),
+                authorization: "Bearer t3-session".into(),
+                device_tools: false,
+            }),
+            mcp_servers: vec![
+                crate::workspace::provider::ProviderMcpServer {
+                    name: "linear".into(),
+                    transport: json!({
+                        "type": "http",
+                        "url": "https://t3.example/mcp/up/linear",
+                        "headers": [{"name": "Authorization",
+                            "value": "Bearer t3-session", "sensitive": true}],
+                    }),
+                },
+                crate::workspace::provider::ProviderMcpServer {
+                    name: "docs".into(),
+                    transport: json!({
+                        "type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+                        "env": [{"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                            {"name": "UNSET", "value": "", "valueRedacted": true}],
+                    }),
+                },
+                crate::workspace::provider::ProviderMcpServer {
+                    name: "direct".into(),
+                    transport: json!({
+                        "type": "http",
+                        "url": "https://api.example/mcp",
+                        "headers": [{"name": "X-Key", "value": "configured", "sensitive": true}],
+                    }),
+                },
+            ],
+            mcp_fingerprint: "fingerprint-a".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stdio_agents_get_user_stdio_and_bridged_gateway_servers_only() {
+        let provider = mcp_provider();
+        let servers = mcp_servers(&provider, false);
+        let servers = servers.as_array().unwrap();
+        let names: Vec<&str> = servers
+            .iter()
+            .filter_map(|server| server["name"].as_str())
+            .collect();
+        assert_eq!(names, ["t3-code", "linear", "docs"]);
+        let linear = &servers[1];
+        assert_eq!(linear["args"], json!(["acp-mcp-bridge"]));
+        let env: std::collections::HashMap<&str, &str> = linear["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry["value"].as_str()?)))
+            .collect();
+        assert_eq!(
+            env["T3_ACP_MCP_ENDPOINT"],
+            "https://t3.example/mcp/up/linear"
+        );
+        assert_eq!(env["T3_ACP_MCP_AUTHORIZATION"], "Bearer t3-session");
+        assert!(!linear.to_string().contains("configured"));
+        assert_eq!(
+            servers[2]["env"],
+            json!([{"name": "DOCS_TOKEN", "value": "configured"}])
+        );
+        // Without HTTP MCP the direct server is dropped.
+        assert!(!servers.iter().any(|server| server["name"] == "direct"));
+    }
+
+    #[test]
+    fn http_agents_get_user_http_servers_directly() {
+        let provider = mcp_provider();
+        let servers = mcp_servers(&provider, true);
+        let servers = servers.as_array().unwrap();
+        let names: Vec<&str> = servers
+            .iter()
+            .filter_map(|server| server["name"].as_str())
+            .collect();
+        assert_eq!(names, ["t3-code", "linear", "docs", "direct"]);
+        assert_eq!(
+            servers[1],
+            json!({"type": "http", "name": "linear",
+                "url": "https://t3.example/mcp/up/linear",
+                "headers": [{"name": "Authorization", "value": "Bearer t3-session"}]})
+        );
+        assert_eq!(
+            servers[3],
+            json!({"type": "http", "name": "direct", "url": "https://api.example/mcp",
+                "headers": [{"name": "X-Key", "value": "configured"}]})
+        );
+    }
+
+    #[test]
+    fn acp_launch_key_changes_with_the_mcp_route() {
+        let provider = mcp_provider();
+        let spec = TurnSpec::default();
+        let first = launch_key(&spec, &provider);
+        let mut same = provider.clone();
+        assert_eq!(first, launch_key(&spec, &same));
+        same.mcp_fingerprint = "fingerprint-b".into();
+        assert_ne!(first, launch_key(&spec, &same));
     }
 
     #[test]

@@ -1524,6 +1524,28 @@ impl ControlPlane {
             }
             "server.reportClientActivity" => Call::Done(Reply::Success(Value::Null)),
             "preview.reportProfiles" => Call::Done(Reply::Success(Value::Null)),
+            "provider.mcpSignIn.start" | "provider.mcpSignIn.complete" => {
+                let server =
+                    crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
+                let thread_id =
+                    crate::settings::schema::trim(params["threadId"].as_str().unwrap_or_default());
+                let provider_thread_id = crate::settings::schema::trim(
+                    params["providerThreadId"].as_str().unwrap_or_default(),
+                );
+                let store = self.store_now();
+                let detail = if crate::mcp_gateway::thread_session_is_live(
+                    &store,
+                    thread_id,
+                    provider_thread_id,
+                ) {
+                    crate::mcp_gateway::UNSUPPORTED_AGENT_SIGN_IN_DETAIL
+                } else {
+                    crate::mcp_gateway::SESSION_ENDED_DETAIL
+                };
+                Call::Done(crate::mcp_gateway::provider_mcp_sign_in_fail(
+                    server, detail,
+                ))
+            }
             "orchestration.getThreadProjection" => {
                 let store = self.store_now();
                 Call::Done(
@@ -4932,6 +4954,106 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         assert_eq!(
             refused_delete["code"], "invalid_request",
             "{refused_delete}"
+        );
+    }
+
+    #[test]
+    fn control_plane_provider_mcp_sign_in_returns_typed_errors() {
+        use crate::workspace::provider::ProviderEvent;
+
+        let documents = Arc::new(MemoryStore::new());
+        let runtime = Arc::new(ManualRuntime::default());
+        let workspace = RemoteWorkspace::new(1, None);
+        let plane = ControlPlane::open(
+            config(),
+            documents,
+            Box::new(MemoryLog::default()),
+            Host {
+                runtime: runtime.clone(),
+                workspace: workspace.clone(),
+            },
+        )
+        .unwrap();
+        let mut connection = owner(&plane);
+        let agentd = agentd_with_project_folder();
+        now(plane.workspace_connected(agentd.link(&workspace))).unwrap();
+
+        for (method, payload) in [
+            (
+                "provider.mcpSignIn.start",
+                json!({"threadId":"missing","providerThreadId":"pt1","server":"linear"}),
+            ),
+            (
+                "provider.mcpSignIn.complete",
+                json!({
+                    "threadId": "missing",
+                    "providerThreadId": "pt1",
+                    "server": "linear",
+                    "callbackUrl": "http://127.0.0.1:4321/cb?code=1&state=2"
+                }),
+            ),
+        ] {
+            let reply = send(
+                &plane,
+                &mut connection,
+                json!({"_tag":"Request","id":method,"tag":method,"payload":payload,"headers":[]}),
+            );
+            assert_eq!(reply[0]["exit"]["_tag"], "Failure", "{reply:?}");
+            assert_eq!(reply[0]["exit"]["cause"][0]["_tag"], "Fail", "{reply:?}");
+            assert_eq!(
+                reply[0]["exit"]["cause"][0]["error"]["_tag"],
+                "ProviderMcpSignInError"
+            );
+            assert_eq!(
+                reply[0]["exit"]["cause"][0]["error"]["detail"],
+                crate::mcp_gateway::SESSION_ENDED_DETAIL
+            );
+        }
+
+        seed(&plane, &mut connection);
+        dispatch_message(&plane, &mut connection, "hi");
+        runtime.run();
+        let stream = *agentd.turns().keys().max().unwrap();
+        agentd.emit(
+            stream,
+            WireTurnEvent::Provider {
+                event: ProviderEvent::ProviderThread {
+                    driver: "codex".into(),
+                    native_thread_id: "thr_cp_1".into(),
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                },
+            },
+        );
+        runtime.run();
+        let proj = send(
+            &plane,
+            &mut connection,
+            json!({"_tag":"Request","id":"g1","tag":"orchestration.getThreadProjection","payload":{"threadId":"t1"},"headers":[]}),
+        );
+        let pt_id = proj[0]["exit"]["value"]["providerThreads"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let live_reply = send(
+            &plane,
+            &mut connection,
+            json!({"_tag":"Request","id":"live","tag":"provider.mcpSignIn.start","payload":{
+                "threadId":"t1","providerThreadId":pt_id,"server":"linear"
+            },"headers":[]}),
+        );
+        assert_eq!(
+            live_reply[0]["exit"]["cause"][0]["error"]["_tag"],
+            "ProviderMcpSignInError"
+        );
+        assert_eq!(
+            live_reply[0]["exit"]["cause"][0]["error"]["detail"],
+            crate::mcp_gateway::UNSUPPORTED_AGENT_SIGN_IN_DETAIL
         );
     }
 

@@ -217,13 +217,30 @@ pub(crate) fn check(
     }
     if matches!(
         method,
-        "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut"
+        "provider.mcpSignIn.start" | "provider.mcpSignIn.complete"
+    ) {
+        for field in ["threadId", "providerThreadId"] {
+            if let Some(defect) = trimmed_non_blank_defect(&params[field], field, None) {
+                return Err(Reply::defect(defect));
+            }
+        }
+    }
+    if matches!(
+        method,
+        "mcpGateway.signIn.start"
+            | "mcpGateway.signIn.complete"
+            | "mcpGateway.signOut"
+            | "provider.mcpSignIn.start"
+            | "provider.mcpSignIn.complete"
     ) {
         if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
             return Err(Reply::defect(defect));
         }
     }
-    if method == "mcpGateway.signIn.complete" {
+    if matches!(
+        method,
+        "mcpGateway.signIn.complete" | "provider.mcpSignIn.complete"
+    ) {
         if let Some(defect) =
             trimmed_non_blank_defect(&params["callbackUrl"], "callbackUrl", Some(16_384))
         {

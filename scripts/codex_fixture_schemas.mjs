@@ -5,7 +5,7 @@
 //
 //   node scripts/codex_fixture_schemas.mjs <reference-checkout>
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -18,7 +18,7 @@ const pkg = path.join(path.resolve(reference), "packages/effect-codex-app-server
 const require = createRequire(path.join(pkg, "package.json"));
 const Schema = await import(pathToFileURL(require.resolve("effect/Schema")).href);
 const meta = await import(pathToFileURL(path.join(pkg, "src/_generated/meta.gen.ts")).href);
-const fixtures = path.join(path.dirname(new URL(import.meta.url).pathname), "../tests/fixtures/providers");
+const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "../tests/fixtures/providers");
 
 let problems = 0;
 for (const name of fs.readdirSync(fixtures).filter((file) => /^(status_)?codex_.*\.json$/.test(file)).sort()) {

@@ -330,6 +330,41 @@ async fn no_contract_is_registered_but_unavailable() {
             assert_eq!(exit["exit"]["value"], json!({"limits":[]}));
         }
     }
+    for (method, body) in [
+        (
+            "provider.mcpSignIn.start",
+            json!({
+                "threadId": "missing-thread",
+                "providerThreadId": "missing-provider-thread",
+                "server": "linear"
+            }),
+        ),
+        (
+            "provider.mcpSignIn.complete",
+            json!({
+                "threadId": "missing-thread",
+                "providerThreadId": "missing-provider-thread",
+                "server": "linear",
+                "callbackUrl": "http://127.0.0.1:4321/callback?code=abc&state=def"
+            }),
+        ),
+    ] {
+        let frames = call(server.port, &server.cookie, method, body).await;
+        let exit = frames.last().expect("an exit");
+        assert_eq!(exit["exit"]["_tag"], "Failure", "{method}: {exit}");
+        assert_eq!(
+            exit["exit"]["cause"][0]["_tag"], "Fail",
+            "{method} should return Fail rather than Die: {exit}"
+        );
+        assert_eq!(
+            exit["exit"]["cause"][0]["error"]["_tag"], "ProviderMcpSignInError",
+            "{method}: {exit}"
+        );
+        assert_eq!(
+            exit["exit"]["cause"][0]["error"]["server"], "linear",
+            "{method}: {exit}"
+        );
+    }
     // Exercise the three actual WS handlers with workflows enabled, not just the off response.
     for (method, input, expected) in [
         (

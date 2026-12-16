@@ -23,6 +23,7 @@ mod opencode2;
 pub(crate) mod pi;
 mod read_only_command;
 mod requests;
+mod sign_in;
 
 pub(crate) use codex_server::Registry as CodexServers;
 
@@ -38,6 +39,9 @@ pub(crate) struct ProviderProcesses {
     opencode: std::sync::Arc<opencode::Sessions>,
     /// Where the provider processes' protocol frames are recorded.
     events: ProviderEventLog,
+    /// The gateway's sign-in-required state, shared by the server that owns
+    /// the relay and this workspace's provider turns.
+    gateway_sign_in: std::sync::RwLock<std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>>,
 }
 
 impl ProviderProcesses {
@@ -53,6 +57,29 @@ impl ProviderProcesses {
     /// checks'), as the reference has one OpenCode 2 server per instance.
     pub(crate) fn share_opencode_servers(&self, owners: crate::provider_status::opencode::Owners) {
         self.opencode.share_servers(owners);
+    }
+
+    /// Share the relay registry's gateway sign-in state with this workspace's
+    /// provider turns.
+    pub(crate) fn share_gateway_sign_in(
+        &self,
+        gateway_sign_in: std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>,
+    ) {
+        *self
+            .gateway_sign_in
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = gateway_sign_in;
+    }
+
+    /// The gateway sign-in state provider turns ask about failed routed
+    /// servers.
+    pub(crate) fn gateway_sign_in(
+        &self,
+    ) -> std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn> {
+        self.gateway_sign_in
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Unload a detached thread's native thread or session: its Codex thread
@@ -153,6 +180,7 @@ pub(crate) fn start(
             responses,
             sink,
             processes.codex.clone(),
+            processes.gateway_sign_in(),
         ));
     } else if provider.driver == crate::workspace::provider::PI {
         tokio::spawn(pi::run(
@@ -198,6 +226,7 @@ pub(crate) fn start(
             responses,
             sink,
             processes.claude.clone(),
+            processes.gateway_sign_in(),
         ));
     }
     Ok(receiver)
@@ -214,6 +243,17 @@ pub(crate) async fn list_models(spec: TurnSpec) -> anyhow::Result<Vec<serde_json
         anyhow::bail!("provider driver `{}` lists no models", provider.driver);
     }
     codex::list_models(&spec, &provider).await
+}
+
+/// A provider-native MCP sign-in (or reconnect) on the live session `session`
+/// names: the reference's `mcpSignIn`, through the CLI the thread keeps
+/// running. Never starts a session or a CLI for it.
+pub(crate) async fn mcp_sign_in(
+    processes: &ProviderProcesses,
+    session: &crate::workspace::ProviderLiveSession,
+    action: &crate::workspace::ProviderMcpSignIn,
+) -> crate::workspace::ProviderMcpSignInOutcome {
+    sign_in::run(processes, session, action).await
 }
 
 /// Rewinds the provider thread a turn of `spec` would resume, as the reference's rollback

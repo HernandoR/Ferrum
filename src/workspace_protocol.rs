@@ -149,6 +149,10 @@ pub mod op {
     /// The models a provider's CLI lists, run as a turn of the given spec
     /// would run it (`TurnStart`); answers the CLI's raw model entries.
     pub const PROVIDER_MODELS: &str = "provider.models";
+    /// [`super::ProviderMcpSignInArgs`]: a provider-native MCP sign-in (or
+    /// reconnect) on the live provider session named, never a new session.
+    /// Answers a [`crate::workspace::ProviderMcpSignInOutcome`].
+    pub const PROVIDER_MCP_SIGN_IN: &str = "provider.mcpSignIn";
 
     // watch.*: streams agentd feeds by polling every POLL_INTERVAL_MS. Each
     // event is a [`super::Polled`] and is sent only when it changed.
@@ -195,6 +199,15 @@ pub struct ProviderIdleArgs {
     /// Resume after this cursor: the frames agentd still holds after it come first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
+}
+
+/// `provider.mcpSignIn`'s arguments: the live provider session a sign-in runs
+/// against, and the step it takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMcpSignInArgs {
+    pub session: crate::workspace::ProviderLiveSession,
+    pub action: crate::workspace::ProviderMcpSignIn,
 }
 
 /// A request from the server.

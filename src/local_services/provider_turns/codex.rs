@@ -4,9 +4,12 @@ use super::requests;
 use super::{
     cancelled, codex_crashed, next_response, program, sleep_until, Cli, Launch, Sink, TurnEnd,
 };
+use crate::mcp_gateway::relay::{
+    codex_mcp_startup_needs_sign_in, codex_mcp_startup_notice, GatewaySignIn,
+};
 use crate::workspace::provider::{
-    PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse, ThreadDisposition,
-    TokenUsage, TurnStatus, CODEX, PROVIDER_RETRY_ITEM,
+    mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
+    ThreadDisposition, TokenUsage, TurnStatus, CODEX, PROVIDER_RETRY_ITEM,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use serde_json::{json, Value};
@@ -55,6 +58,7 @@ pub(super) async fn run(
     responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     servers: std::sync::Arc<super::codex_server::Registry>,
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
 ) {
     let cli = match super::codex_server::acquire(&servers, &spec, &provider, &sink.log) {
         Ok(cli) => cli,
@@ -89,6 +93,11 @@ pub(super) async fn run(
         rate_limits: None,
         turn_usage: TurnUsage::default(),
         thread_id: None,
+        app_thread_id: provider.app_thread_id.clone(),
+        turn_key: provider
+            .turn_ordinal
+            .map_or_else(|| "turn".to_owned(), |ordinal| ordinal.to_string()),
+        gateway_sign_in,
         history_injected: false,
         turn_id: None,
         terminal: None,
@@ -245,6 +254,12 @@ struct Session {
     /// What this turn used so far.
     turn_usage: TurnUsage,
     thread_id: Option<String>,
+    /// The app thread this turn belongs to, for its MCP sign-in notices.
+    app_thread_id: String,
+    /// This turn's key in the thread, naming its sign-in notice items.
+    turn_key: String,
+    /// The gateway's sign-in-required state, for failed routed servers.
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
     /// The turn's context handoff went to the thread with
     /// `thread/inject_items` (reported on its provider turn).
     history_injected: bool,
@@ -574,10 +589,12 @@ impl Session {
             }
         }
         // What the thread was loaded with: a thread still loaded with the
-        // same model and runtime policy is not resumed again.
+        // same model and runtime policy is not resumed again. A changed MCP
+        // route also needs Codex to load the thread's new config.
         let load_key = json!({
             "model": model, "effort": provider.reasoning_effort, "runtimeMode": self.runtime_mode,
             "interactionMode": provider.interaction_mode(), "cwd": spec.cwd,
+            "mcp": codex_mcp_load_key(provider),
         })
         .to_string();
         if let Some(loaded) = provider
@@ -1473,9 +1490,55 @@ impl Session {
                 }
                 self.rate_limits = Some(merged);
             }
+            "mcpServer/startupStatus/updated" => self.mcp_startup_status(params),
             "error" => self.error_notice(params),
             _ => {}
         }
+    }
+
+    /// Codex's MCP server startup status: a failed server that needs a
+    /// sign-in asks the thread for one, and any other failure is shown once
+    /// per native thread and server with a message of its own.
+    fn mcp_startup_status(&mut self, params: &Value) {
+        let Some(native_thread) = params["threadId"].as_str() else {
+            return;
+        };
+        let Some(name) = params["name"].as_str() else {
+            return;
+        };
+        match params["status"].as_str() {
+            Some("ready") => {
+                self.cli
+                    .server
+                    .clear_mcp_startup_notice(native_thread, name);
+                return;
+            }
+            Some("failed") => {}
+            _ => return,
+        }
+        let error = params["error"].as_str();
+        let sign_in = codex_mcp_startup_needs_sign_in(params)
+            || self.gateway_sign_in.required(&self.app_thread_id, name);
+        let preview = codex_mcp_startup_notice(
+            &format!("mcp-startup-failed:{}:{name}", self.turn_key),
+            name,
+            error,
+            sign_in,
+        );
+        let message = preview
+            .fields
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !self
+            .cli
+            .server
+            .claim_mcp_startup_notice(native_thread, name, &message)
+        {
+            return;
+        }
+        self.sink.send(ProviderEvent::TurnItem { item: preview });
     }
 
     /// A request from Codex: answered now when the reference answers it
@@ -1698,7 +1761,7 @@ impl Session {
     }
 }
 
-fn thread_not_found(error: &Value) -> bool {
+pub(super) fn thread_not_found(error: &Value) -> bool {
     error["message"].as_str().is_some_and(|message| {
         message.starts_with("thread not found:") || message.contains("no rollout found")
     })
@@ -2041,7 +2104,7 @@ fn initialize_params() -> Value {
 /// What `thread/start` and `thread/resume` carry: the reference's thread config, with the app
 /// thread the CLI's shells report as theirs, the folder and the model. The turn carries the
 /// runtime policy, as the reference sends it.
-fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
+pub(super) fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
     let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
     let mut config = json!({
         "tools.update_plan.enabled": true,
@@ -2050,6 +2113,12 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
     });
     if !provider.app_thread_id.is_empty() {
         config["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!(provider.app_thread_id);
+    }
+    // The user's servers first, as `codexUserMcpServers` does; T3's own
+    // reserved names win if a malformed settings row slips through.
+    for server in &provider.mcp_servers {
+        let key = format!("mcp_servers.{}", server.name);
+        config[key] = codex_mcp_server_entry(&server.transport);
     }
     if let Some(mcp) = &provider.mcp {
         // Only T3's servers, so MCP servers from the launch arguments survive.
@@ -2074,6 +2143,55 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         thread_params["model"] = json!(model);
     }
     thread_params
+}
+
+/// What a loaded Codex thread was started or resumed with, as far as MCP
+/// servers go: a changed route re-resumes the thread with its new config.
+fn codex_mcp_load_key(provider: &ProviderTurn) -> Value {
+    json!({
+        "endpoint": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+        "servers": provider.mcp_servers,
+        "fingerprint": provider.mcp_fingerprint,
+    })
+}
+
+/// The user's MCP servers as `mcp_servers.<name>` keys
+/// (`codexUserMcpServers`), leaving servers from Codex's own config alone.
+fn codex_mcp_server_entry(transport: &Value) -> Value {
+    let record = |variables: &Value| -> Value {
+        Value::Object(
+            mcp_variable_record(variables)
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect(),
+        )
+    };
+    if transport["type"] == "stdio" {
+        return json!({
+            "command": transport["command"].as_str().unwrap_or_default(),
+            "args": transport["args"].as_array().cloned().unwrap_or_default(),
+            "env": record(&transport["env"]),
+        });
+    }
+    let mut entry = json!({
+        "url": transport["url"].as_str().unwrap_or_default(),
+        "http_headers": record(&transport["headers"]),
+    });
+    if let Some(oauth) = transport["oauth"].as_object() {
+        if let Some(client_id) = oauth.get("clientId").and_then(Value::as_str) {
+            let mut client = serde_json::Map::new();
+            client.insert("client_id".into(), json!(client_id));
+            if let Some(secret) = oauth
+                .get("clientSecret")
+                .and_then(|secret| secret["value"].as_str().or_else(|| secret.as_str()))
+                .filter(|secret| !secret.is_empty())
+            {
+                client.insert("client_secret".into(), json!(secret));
+            }
+            entry["oauth"] = Value::Object(client);
+        }
+    }
+    entry
 }
 
 /// Rewinds the provider thread the turn of `spec` would resume, as the reference's rollback does
@@ -2358,5 +2476,68 @@ mod tests {
             json!([{"operation":"add","path":"a.txt"}])
         );
         assert!(map_item(&json!({"type":"userMessage","id":"u1"}), true).is_none());
+    }
+
+    #[test]
+    fn thread_params_carry_routed_user_servers_and_the_reuse_key_follows_them() {
+        let provider = ProviderTurn {
+            mcp: Some(crate::workspace::provider::McpServer {
+                url: "https://t3.example/mcp".into(),
+                authorization: "Bearer t3-session".into(),
+                device_tools: false,
+            }),
+            mcp_servers: vec![
+                crate::workspace::provider::ProviderMcpServer {
+                    name: "linear".into(),
+                    transport: json!({
+                        "type": "http",
+                        "url": "https://t3.example/mcp/up/linear",
+                        "headers": [{"name": "Authorization",
+                            "value": "Bearer t3-session", "sensitive": true}],
+                    }),
+                },
+                crate::workspace::provider::ProviderMcpServer {
+                    name: "docs".into(),
+                    transport: json!({
+                        "type": "stdio",
+                        "command": "docs-mcp",
+                        "args": ["--stdio"],
+                        "env": [
+                            {"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                            {"name": "UNSET", "value": "", "valueRedacted": true},
+                        ],
+                    }),
+                },
+            ],
+            mcp_fingerprint: "fingerprint-a".into(),
+            ..Default::default()
+        };
+        let spec = TurnSpec {
+            cwd: "/workspace".into(),
+            ..Default::default()
+        };
+        let params = thread_params(&spec, &provider);
+        assert_eq!(
+            params["config"]["mcp_servers.linear"],
+            json!({"url": "https://t3.example/mcp/up/linear",
+                "http_headers": {"Authorization": "Bearer t3-session"}})
+        );
+        assert_eq!(
+            params["config"]["mcp_servers.docs"],
+            json!({"command": "docs-mcp", "args": ["--stdio"],
+                "env": {"DOCS_TOKEN": "configured"}})
+        );
+        assert_eq!(
+            params["config"]["mcp_servers.t3-code"]["http_headers"]["Authorization"],
+            json!("Bearer t3-session")
+        );
+        let first = codex_mcp_load_key(&provider);
+        let mut same = provider.clone();
+        assert_eq!(first, codex_mcp_load_key(&same));
+        same.mcp_fingerprint = "fingerprint-b".into();
+        assert_ne!(first, codex_mcp_load_key(&same));
+        let mut removed = provider.clone();
+        removed.mcp_servers.pop();
+        assert_ne!(first, codex_mcp_load_key(&removed));
     }
 }

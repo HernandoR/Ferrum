@@ -5,9 +5,12 @@ use super::{
     cancelled, claude_crashed, next_response, program, sleep_until, Cli, Direction, Launch,
     Protocol, Sink, TurnEnd,
 };
+use crate::mcp_gateway::relay::{
+    claude_mcp_sign_in_notice, claude_mcp_status_needs_sign_in, GatewaySignIn,
+};
 use crate::workspace::provider::{
-    PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse, ThreadDisposition,
-    TokenUsage, TurnStatus, CLAUDE_AGENT,
+    mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
+    ThreadDisposition, TokenUsage, TurnStatus, CLAUDE_AGENT,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use futures_util::FutureExt;
@@ -16,6 +19,87 @@ use serde_json::{json, Value};
 
 /// A T3 tool such as `request_secret` can wait an hour; Claude's MCP timeout stays above that.
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
+
+/// Whether the turn's CLI gets any MCP servers (T3's or the user's).
+fn has_mcp(provider: &ProviderTurn) -> bool {
+    provider.mcp.is_some() || !provider.mcp_servers.is_empty()
+}
+
+/// What the thread's kept CLI was launched with, as far as MCP servers go: a
+/// changed route must start a new CLI, since `setMcpServers` runs once per
+/// CLI.
+fn claude_mcp_launch_key(provider: &ProviderTurn) -> Value {
+    json!({
+        "endpoint": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+        "servers": provider.mcp_servers,
+        "fingerprint": provider.mcp_fingerprint,
+    })
+}
+
+/// The servers `setMcpServers` sends: T3's own endpoint and the user's
+/// effective servers, as the reference's `claudeMcpQueryOverrides` builds
+/// them. A gateway-routed server holds only T3's `/mcp/up/<name>` URL and the
+/// session's own bearer.
+fn claude_mcp_servers(provider: &ProviderTurn) -> Option<Value> {
+    let mut servers = serde_json::Map::new();
+    if let Some(mcp) = &provider.mcp {
+        servers.insert(
+            "t3-code".into(),
+            json!({
+                "type": "http",
+                "url": mcp.url,
+                "headers": {"Authorization": mcp.authorization},
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+            }),
+        );
+    }
+    for server in &provider.mcp_servers {
+        servers.insert(
+            server.name.clone(),
+            claude_mcp_server_entry(&server.transport),
+        );
+    }
+    (!servers.is_empty()).then_some(Value::Object(servers))
+}
+
+fn claude_mcp_server_entry(transport: &Value) -> Value {
+    let record = |variables: &Value| -> Value {
+        Value::Object(
+            mcp_variable_record(variables)
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect(),
+        )
+    };
+    if transport["type"] == "stdio" {
+        return json!({
+            "type": "stdio",
+            "command": transport["command"].as_str().unwrap_or_default(),
+            "args": transport["args"].as_array().cloned().unwrap_or_default(),
+            "env": record(&transport["env"]),
+        });
+    }
+    let mut entry = json!({
+        "type": "http",
+        "url": transport["url"].as_str().unwrap_or_default(),
+        "headers": record(&transport["headers"]),
+    });
+    if let Some(oauth) = transport["oauth"].as_object() {
+        if let Some(client_id) = oauth.get("clientId").and_then(Value::as_str) {
+            let mut client = serde_json::Map::new();
+            client.insert("clientId".into(), json!(client_id));
+            if let Some(secret) = oauth
+                .get("clientSecret")
+                .and_then(|secret| secret["value"].as_str().or_else(|| secret.as_str()))
+                .filter(|secret| !secret.is_empty())
+            {
+                client.insert("clientSecret".into(), json!(secret));
+            }
+            entry["oauth"] = Value::Object(client);
+        }
+    }
+    entry
+}
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +119,7 @@ pub(super) async fn run(
     mut responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     sessions: std::sync::Arc<super::claude_sessions::Sessions>,
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
 ) {
     let mut cancel = Some(cancel);
     let mut resume = provider.resume.clone().filter(|id| !id.is_empty());
@@ -76,6 +161,7 @@ pub(super) async fn run(
         &mut responses,
         &sink,
         &sessions,
+        &gateway_sign_in,
     )
     .await;
     match attempt {
@@ -276,11 +362,38 @@ struct Attempt<'a> {
     open_phase: &'static str,
     startup_phase: Option<&'static str>,
     mcp_registration: Option<String>,
+    /// The app thread this turn belongs to, for its MCP sign-in notices.
+    app_thread_id: String,
+    /// This turn's key in the thread, naming its sign-in notice items.
+    turn_key: String,
+    /// The native session the CLI reported, for sign-in notice dedupe.
+    mcp_native_thread: Option<String>,
+    /// Claude's init listed a server whose sign-in state settles after start.
+    check_mcp_sign_ins: bool,
+    /// The provider session's own state, which closes its sign-in notices and
+    /// remembers the ones already shown.
+    sessions: std::sync::Arc<super::claude_sessions::Sessions>,
+    /// The gateway's sign-in-required state, for failed routed servers.
+    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
+    /// The `mcp_status` request this turn sent while finishing, and the
+    /// result held until its answer arrives.
+    mcp_status_request: Option<String>,
+    pending_mcp_result: Option<Value>,
+    mcp_status_deadline: Option<tokio::time::Instant>,
+    /// Lines read while holding the result for `mcp_status`, kept in order
+    /// for the CLI's handover to its next turn or idle reader.
+    deferred_lines: Vec<String>,
     /// Whether the CLI was given the SubagentStart hook that adds the device
     /// text (the thread may use devices), which also numbers its Stop hook.
     device_hook: bool,
     runtime_mode: String,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
+    /// Live control requests (`mcpSignIn`) for this session's CLI, which the
+    /// turn answers while it runs: the CLI is the session's whoever reads it.
+    control: super::claude_sessions::LiveControl,
+    /// Whether any sender can still send a live control command: all are
+    /// dropped only after the turn ends.
+    control_open: bool,
     /// Permission requests waiting for the user, by request id.
     pending: HashMap<String, PendingPermission>,
     /// The model's context window, the usage's `maxTokens`.
@@ -309,6 +422,16 @@ struct Attempt<'a> {
     usage_reported: bool,
 }
 
+/// The MCP server statuses in a `control_response` to `mcp_status`.
+fn mcp_status_servers(message: &Value) -> Vec<Value> {
+    let response = &message["response"];
+    response["response"]["mcpServers"]
+        .as_array()
+        .or_else(|| response["mcpServers"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// One model call's usage as it streams (`message_start`, then deltas).
 struct StreamUsage {
     message_id: String,
@@ -328,6 +451,7 @@ impl<'a> Attempt<'a> {
         responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
         sink: &'a Sink,
         sessions: &std::sync::Arc<super::claude_sessions::Sessions>,
+        gateway_sign_in: &std::sync::Arc<GatewaySignIn>,
     ) -> Outcome {
         let binary = program(&provider.binary_path, "claude");
         let mode = if provider.interaction_mode() == "plan" {
@@ -448,17 +572,17 @@ impl<'a> Attempt<'a> {
                 .map(|(_, a)| a)
                 .collect::<Vec<_>>(),
             "env": spec.env, "extraEnv": extra_env, "home": provider.home_path,
-            "mcp": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+            "mcp": claude_mcp_launch_key(provider),
         })
         .to_string();
         // A held CLI still has the turns a rollback dropped: never reused then.
-        let (running, switched_from) =
+        let (running, switched_from, control) =
             match resume.filter(|_| !fork && provider.resume_at.is_none()) {
                 Some(id) => match sessions.take(id, &launch, &selection).await {
-                    Some((cli, from)) => (Some(cli), from),
-                    None => (None, None),
+                    Some((cli, from, control)) => (Some(cli), from, Some(control)),
+                    None => (None, None, None),
                 },
-                None => (None, None),
+                None => (None, None, None),
             };
         let reused = running.is_some();
         if let (Some(flag), Some(id)) = (&new_session, &session) {
@@ -525,7 +649,7 @@ impl<'a> Attempt<'a> {
             }
             options.insert("hasCanUseTool".into(), true.into());
             options.insert("hasEnvironment".into(), true.into());
-            if provider.mcp.is_some() {
+            if has_mcp(provider) {
                 options.insert("hasMcpServers".into(), true.into());
             }
             json!({"type": "query.open", "options": options})
@@ -562,7 +686,7 @@ impl<'a> Attempt<'a> {
                 // reports a missing one as exit 127 (upstream #39299).
                 tracing::warn!(%binary, "Claude Code could not be started");
                 // The SDK still enters and leaves MCP registration after a rejected initialization.
-                if provider.report_startup_phase && provider.mcp.is_some() {
+                if provider.report_startup_phase && has_mcp(provider) {
                     sink.send(ProviderEvent::SessionStartup {
                         phase: Some("mcp".into()),
                     });
@@ -576,6 +700,12 @@ impl<'a> Attempt<'a> {
             }
         };
         cli.subagents.begin_turn();
+        // A CLI this turn started (or resumed by a new process) gets its own
+        // live control channel; a reused CLI's came with it.
+        let control = match control {
+            Some(control) => control,
+            None => sessions.control_channel(session.as_deref()),
+        };
         let mut attempt = Attempt {
             sink,
             cli,
@@ -586,7 +716,19 @@ impl<'a> Attempt<'a> {
             resume,
             reused,
             switched_from,
+            mcp_native_thread: session.clone(),
             session,
+            app_thread_id: provider.app_thread_id.clone(),
+            turn_key: provider
+                .turn_ordinal
+                .map_or_else(|| "turn".to_owned(), |ordinal| ordinal.to_string()),
+            check_mcp_sign_ins: false,
+            sessions: sessions.clone(),
+            gateway_sign_in: gateway_sign_in.clone(),
+            mcp_status_request: None,
+            pending_mcp_result: None,
+            mcp_status_deadline: None,
+            deferred_lines: Vec::new(),
             answered: false,
             interrupted: false,
             message_id: None,
@@ -603,6 +745,8 @@ impl<'a> Attempt<'a> {
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             runtime_mode: provider.runtime_mode().to_owned(),
             responses,
+            control,
+            control_open: true,
             pending: HashMap::new(),
             context_window: provider.context_window,
             stream_usage: None,
@@ -659,16 +803,23 @@ impl<'a> Attempt<'a> {
             }
         }
         let Attempt {
-            mut cli, session, ..
+            mut cli,
+            session,
+            control,
+            ..
         } = attempt;
         match session {
             Some(session) if keep && cli.alive() => {
                 let route = super::claude_sessions::WakeRoute {
                     app_thread_id: provider.app_thread_id.clone(),
                 };
-                sessions.keep(session, cli, launch, selection, route)
+                sessions.keep(session, cli, launch, selection, route, control)
             }
             _ => {
+                // The CLI is gone: no sign-in step reaches it any more.
+                if let Some(session) = &session {
+                    sessions.unregister(session);
+                }
                 cli.close().await;
             }
         }
@@ -714,24 +865,21 @@ impl<'a> Attempt<'a> {
                 return self.closed().await;
             }
         }
-        // T3's MCP server, acting as the thread, as the reference's query
-        // sets it (`setMcpServers`) before the prompt, once per CLI.
-        if let Some(mcp) = spec
+        // T3's MCP server, acting as the thread, and the user's servers, as
+        // the reference's query sets them (`setMcpServers`) before the prompt,
+        // once per CLI. A changed route changes the launch key, so a reused
+        // CLI already holds its current servers.
+        if let Some(servers) = spec
             .provider
             .as_ref()
-            .and_then(|p| p.mcp.as_ref())
             .filter(|_| !self.reused)
+            .and_then(claude_mcp_servers)
         {
             let request_id = format!("t3-mcp-{}", self.next_control);
             self.mcp_registration = Some(request_id.clone());
             self.next_control += 1;
             let request = json!({"type": "control_request", "request_id": request_id,
-            "request": {"subtype": "mcp_set_servers", "servers": {"t3-code": {
-                "type": "http",
-                "url": mcp.url,
-                "headers": {"Authorization": mcp.authorization},
-                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-            }}}});
+            "request": {"subtype": "mcp_set_servers", "servers": servers}});
             if self.cli.write(&request).await.is_err() {
                 return self.closed().await;
             }
@@ -833,6 +981,22 @@ impl<'a> Attempt<'a> {
         loop {
             let line = tokio::select! {
                 line = self.cli.next_line() => line,
+                command = self.control.next(), if self.control_open => {
+                    // A live control request (`mcpSignIn`) is the session's
+                    // while the turn runs too: written to the CLI here,
+                    // answered in `handle`.
+                    match command {
+                        Some(super::claude_sessions::Control::Request { request, reply }) => {
+                            self.control.request(&mut self.cli, request, reply).await;
+                        }
+                        Some(
+                            super::claude_sessions::Control::Stop
+                            | super::claude_sessions::Control::Retire(_),
+                        ) => {}
+                        None => self.control_open = false,
+                    }
+                    continue;
+                }
                 _ = cancelled(cancel), if !self.interrupted => {
                     // A thread change detached the session: the reference
                     // stops the session's process, and the turn's stream
@@ -861,6 +1025,12 @@ impl<'a> Attempt<'a> {
                     continue;
                 }
                 _ = sleep_until(deadline) => return Outcome::Ended(TurnEnd::interrupted(true)),
+                _ = sleep_until(self.mcp_status_deadline), if self.mcp_status_deadline.is_some() => {
+                    if let Some(outcome) = self.finish_mcp_status(Vec::new()) {
+                        return outcome;
+                    }
+                    continue;
+                }
                 _ = sleep_until(self.next_fork_poll), if self.next_fork_poll.is_some() => {
                     self.poll_forks().await;
                     continue;
@@ -876,6 +1046,12 @@ impl<'a> Attempt<'a> {
                 }
                 return self.closed().await;
             };
+            if self.mcp_status_request.is_some() {
+                if let Some(outcome) = self.handle_while_finishing(line).await {
+                    return outcome;
+                }
+                continue;
+            }
             if let Some(outcome) = self.handle_available(line).await {
                 return outcome;
             }
@@ -1044,7 +1220,13 @@ impl<'a> Attempt<'a> {
             && message["session_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty() && self.session.as_deref() != Some(id));
+        if kind == "system" && message["subtype"] == "init" {
+            self.observe_mcp_init(&message);
+        }
         if kind == "control_response" {
+            // A live control request's own answer (`mcpSignIn`) goes to its
+            // waiter, the turn's own ones below to the startup phase.
+            self.control.answer(&message);
             let request = message["response"]["request_id"].as_str();
             if request.is_some_and(|id| id.starts_with("t3-initialize-"))
                 && self.mcp_registration.is_some()
@@ -1204,10 +1386,136 @@ impl<'a> Attempt<'a> {
                         message["terminal_reason"].as_str(),
                         Some("aborted_streaming" | "aborted_tools")
                     ) => {}
-            "result" => return Some(self.result(&message)),
+            "result" => {
+                if self.check_mcp_sign_ins && self.mcp_status_request.is_none() {
+                    const MCP_STATUS_TIMEOUT: std::time::Duration =
+                        std::time::Duration::from_secs(2);
+                    let request_id = format!("t3-mcp-status-{}", self.next_control);
+                    self.next_control += 1;
+                    let request = json!({
+                        "type": "control_request",
+                        "request_id": request_id,
+                        "request": {"subtype": "mcp_status"}
+                    });
+                    if self.cli.write(&request).await.is_ok() {
+                        self.mcp_status_request = Some(request_id);
+                        self.pending_mcp_result = Some(message.clone());
+                        self.mcp_status_deadline =
+                            Some(tokio::time::Instant::now() + MCP_STATUS_TIMEOUT);
+                        return None;
+                    }
+                }
+                return Some(self.result(&message));
+            }
             _ => {}
         }
         None
+    }
+
+    /// One line while the turn holds its result for `mcp_status`: the reply
+    /// finishes the turn, a live control request or response is served as
+    /// usual, and any other line is kept for the CLI's normal handover (the
+    /// next turn or an idle wake), not consumed by this one.
+    async fn handle_while_finishing(&mut self, line: String) -> Option<Outcome> {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            self.deferred_lines.push(line);
+            return None;
+        };
+        match message["type"].as_str() {
+            Some("control_response") => {
+                if message["response"]["request_id"].as_str() == self.mcp_status_request.as_deref()
+                {
+                    let statuses = mcp_status_servers(&message);
+                    return self.finish_mcp_status(statuses);
+                }
+                self.control.answer(&message);
+                None
+            }
+            Some("control_request") => {
+                self.answer(&message).await;
+                None
+            }
+            Some("control_cancel_request") => {
+                self.withdraw(&message["request_id"]);
+                None
+            }
+            _ => {
+                self.deferred_lines.push(line);
+                None
+            }
+        }
+    }
+
+    /// Finishes the held turn once its `mcp_status` answers (or times out),
+    /// showing a sign-in notice for each server that needs one.
+    fn finish_mcp_status(&mut self, statuses: Vec<Value>) -> Option<Outcome> {
+        self.mcp_status_request = None;
+        self.mcp_status_deadline = None;
+        for line in std::mem::take(&mut self.deferred_lines) {
+            self.cli.buffer_line(line);
+        }
+        self.check_mcp_sign_ins = statuses.iter().any(|status| status["status"] == "pending");
+        let native = self.mcp_native_thread.clone().unwrap_or_default();
+        for status in &statuses {
+            let Some(name) = status["name"].as_str() else {
+                continue;
+            };
+            if status["status"] == "connected" {
+                self.sessions
+                    .clear_mcp_sign_in_notice(&self.app_thread_id, &native, name);
+                continue;
+            }
+            if !claude_mcp_status_needs_sign_in(&self.gateway_sign_in, &self.app_thread_id, status)
+            {
+                continue;
+            }
+            if !self
+                .sessions
+                .claim_mcp_sign_in_notice(&self.app_thread_id, &native, name)
+            {
+                continue;
+            }
+            let native_item_id = format!("mcp-sign-in:{}:{name}", self.turn_key);
+            self.sink.send(ProviderEvent::TurnItem {
+                item: claude_mcp_sign_in_notice(&native_item_id, name),
+            });
+        }
+        let result = self.pending_mcp_result.take()?;
+        Some(self.result(&result))
+    }
+
+    /// The servers Claude's `system/init` lists: connected ones clear their
+    /// old sign-in notice, and any still connecting or needing a sign-in
+    /// makes the turn check `mcp_status` when it ends.
+    fn observe_mcp_init(&mut self, message: &Value) {
+        let Some(servers) = message["mcp_servers"].as_array() else {
+            return;
+        };
+        self.mcp_native_thread = message["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.session.clone());
+        let native = self.mcp_native_thread.clone().unwrap_or_default();
+        for server in servers {
+            let Some(name) = server["name"].as_str() else {
+                continue;
+            };
+            if server["status"] == "connected" {
+                self.sessions
+                    .clear_mcp_sign_in_notice(&self.app_thread_id, &native, name);
+            }
+        }
+        self.check_mcp_sign_ins = servers.iter().any(|server| {
+            let Some(name) = server["name"].as_str() else {
+                return false;
+            };
+            !name.starts_with("claude.ai ")
+                && matches!(
+                    server["status"].as_str(),
+                    Some("pending" | "needs-auth" | "failed")
+                )
+        });
     }
 
     fn stream_event(&mut self, event: &Value) {
@@ -2326,6 +2634,83 @@ fn result_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use super::*;
+    use crate::workspace::provider::{McpServer, ProviderMcpServer};
+
+    fn provider() -> ProviderTurn {
+        ProviderTurn {
+            mcp: Some(McpServer {
+                url: "https://t3.example/mcp".into(),
+                authorization: "Bearer t3-session".into(),
+                device_tools: false,
+            }),
+            mcp_servers: vec![
+                ProviderMcpServer {
+                    name: "linear".into(),
+                    transport: json!({
+                        "type": "http",
+                        "url": "https://t3.example/mcp/up/linear",
+                        "headers": [{"name": "Authorization",
+                            "value": "Bearer t3-session", "sensitive": true}],
+                    }),
+                },
+                ProviderMcpServer {
+                    name: "docs".into(),
+                    transport: json!({
+                        "type": "stdio",
+                        "command": "docs-mcp",
+                        "args": ["--stdio"],
+                        "env": [
+                            {"name": "DOCS_TOKEN", "value": "configured", "sensitive": true},
+                            {"name": "UNSET", "value": "", "valueRedacted": true},
+                        ],
+                    }),
+                },
+            ],
+            mcp_fingerprint: "fingerprint-a".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mcp_set_servers_carries_t3_and_user_servers_without_upstream_secret() {
+        let servers = claude_mcp_servers(&provider()).unwrap();
+        assert_eq!(
+            servers["t3-code"],
+            json!({"type": "http", "url": "https://t3.example/mcp",
+                "headers": {"Authorization": "Bearer t3-session"},
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS})
+        );
+        assert_eq!(
+            servers["linear"],
+            json!({"type": "http", "url": "https://t3.example/mcp/up/linear",
+                "headers": {"Authorization": "Bearer t3-session"}})
+        );
+        assert_eq!(
+            servers["docs"],
+            json!({"type": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+                "env": {"DOCS_TOKEN": "configured"}})
+        );
+    }
+
+    #[test]
+    fn a_route_change_changes_the_launch_key_but_a_same_route_does_not() {
+        let first = provider();
+        let mut same = first.clone();
+        assert_eq!(claude_mcp_launch_key(&first), claude_mcp_launch_key(&same));
+        same.mcp_fingerprint = "fingerprint-b".into();
+        assert_ne!(claude_mcp_launch_key(&first), claude_mcp_launch_key(&same));
+        let mut removed = first.clone();
+        removed.mcp_servers.pop();
+        assert_ne!(
+            claude_mcp_launch_key(&first),
+            claude_mcp_launch_key(&removed)
+        );
     }
 }
 
