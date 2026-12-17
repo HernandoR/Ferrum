@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const CODEX_MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// `DEFAULT_TEXT_GENERATION_REASONING_EFFORT`.
-const DEFAULT_REASONING_EFFORT: &str = "low";
+pub(super) const DEFAULT_REASONING_EFFORT: &str = "low";
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`.
 const FALLBACK_DRIVERS: [&str; 8] = [
     "codex",
@@ -21,8 +21,9 @@ const FALLBACK_DRIVERS: [&str; 8] = [
     "opencode",
     "antigravity",
 ];
-const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
-const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
+pub(super) const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
+pub(super) const NO_SESSION_PERSISTENCE_REJECTED: &str =
+    "error: unknown option '--no-session-persistence'";
 const MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// `defaultTextGenerationModel`: a driver's text model, else its default
@@ -104,7 +105,7 @@ fn optional_string(value: &Value, key: &str) -> Option<()> {
     (value[key].is_null() || value[key].is_string()).then_some(())
 }
 
-fn option_string(selection: &Value, id: &str) -> Option<String> {
+pub(super) fn option_string(selection: &Value, id: &str) -> Option<String> {
     selection["options"]
         .as_array()?
         .iter()
@@ -115,7 +116,7 @@ fn option_string(selection: &Value, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn option_bool(selection: &Value, id: &str) -> Option<bool> {
+pub(super) fn option_bool(selection: &Value, id: &str) -> Option<bool> {
     selection["options"]
         .as_array()?
         .iter()
@@ -131,7 +132,7 @@ fn driver_of<'a>(settings: &'a Value, instance_id: &'a str) -> &'a str {
 
 /// `exhaustedUsageWindow` for a model: a window used up that applies to it
 /// and has not reset.
-fn exhausted_usage_window(provider: Option<&Value>, now_ms: i64, model: &str) -> bool {
+pub(super) fn exhausted_usage_window(provider: Option<&Value>, now_ms: i64, model: &str) -> bool {
     let Some(windows) = provider.and_then(|p| p["usageLimits"]["windows"].as_array()) else {
         return false;
     };
@@ -239,15 +240,15 @@ pub(crate) fn choose_selection(
 }
 
 /// A CLI run's output.
-struct Output {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
+pub(super) struct Output {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+    pub(super) code: Option<i32>,
 }
 
 /// Run `program` in `cwd` with `stdin`, killing it (and what it started)
 /// at `timeout`. `None` when it timed out.
-async fn run_cli(
+pub(super) async fn run_cli(
     program: &str,
     args: &[String],
     cwd: &str,
@@ -309,7 +310,7 @@ async fn run_cli(
     }
 }
 
-fn failed(cli: &str, output: &Output) -> String {
+pub(super) fn failed(cli: &str, output: &Output) -> String {
     let stderr = output.stderr.trim();
     let stdout = output.stdout.trim();
     let detail = if stderr.is_empty() { stdout } else { stderr };
@@ -325,7 +326,7 @@ fn failed(cli: &str, output: &Output) -> String {
     }
 }
 
-fn instance_env(instance: &Value) -> Vec<(String, String)> {
+pub(super) fn instance_env(instance: &Value) -> Vec<(String, String)> {
     instance["environment"]
         .as_array()
         .into_iter()
@@ -339,7 +340,7 @@ fn instance_env(instance: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn config_text(instance: &Value, key: &str) -> String {
+pub(super) fn config_text(instance: &Value, key: &str) -> String {
     instance["config"][key]
         .as_str()
         .unwrap_or_default()
@@ -349,7 +350,7 @@ fn config_text(instance: &Value, key: &str) -> String {
 
 /// A temporary directory holding one file, as Effect's `makeTempFile`
 /// makes it; removed on drop.
-fn temp_file(
+pub(super) fn temp_file(
     prefix: &str,
     content: &str,
 ) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
@@ -458,7 +459,7 @@ pub(crate) fn codex_mcp_list_launch_args(args: &[String]) -> Vec<String> {
 }
 
 // Codex also reads the legacy connectors key for apps (#39086).
-const CODEX_NO_PLUGIN_ARGS: [&str; 6] = [
+pub(super) const CODEX_NO_PLUGIN_ARGS: [&str; 6] = [
     "--config",
     "features.connectors=false",
     "--config",
@@ -701,7 +702,7 @@ async fn run_codex(
         .ok_or_else(|| "Codex returned invalid structured output.".into())
 }
 
-fn mcp_table() -> &'static regex::Regex {
+pub(super) fn mcp_table() -> &'static regex::Regex {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     PATTERN.get_or_init(|| regex::Regex::new(r"\bmcp_servers\s*=").expect("pattern"))
 }
@@ -760,7 +761,7 @@ fn decode_title_value(value: &Value) -> Option<Value> {
 
 /// `claudeErrorResult`: the error text Claude reports on its standard
 /// output.
-fn claude_error_result(stdout: &str) -> Option<String> {
+pub(super) fn claude_error_result(stdout: &str) -> Option<String> {
     let output: Value = serde_json::from_str(stdout).ok()?;
     let messages = match output {
         Value::Array(items) => items,
@@ -799,7 +800,7 @@ fn claude_error_result(stdout: &str) -> Option<String> {
 
 /// `resolveClaudeCatalogApiModelId`: the model's slug, with the suffix an
 /// option of its profile picks.
-fn claude_api_model(manifest: &Value, selection: &Value) -> String {
+pub(super) fn claude_api_model(manifest: &Value, selection: &Value) -> String {
     let requested = selection["model"]
         .as_str()
         .unwrap_or_default()
@@ -861,7 +862,7 @@ fn claude_api_model(manifest: &Value, selection: &Value) -> String {
 
 /// The `--settings` value of Claude's launch arguments: inline JSON, or a
 /// file relative to `cwd` (`readClaudeLaunchArgSettings`).
-fn claude_launch_arg_settings(
+pub(super) fn claude_launch_arg_settings(
     launch_args: &[String],
     cwd: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
@@ -891,8 +892,8 @@ fn claude_launch_arg_settings(
         let path = std::path::Path::new(cwd).join(crate::provider_status::expand_home(trimmed));
         std::fs::read_to_string(path).map_err(|_| invalid())?
     };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => Ok(map),
+    match crate::provider_status::lenient_json(&text) {
+        Some(Value::Object(map)) => Ok(map),
         _ => Err(invalid()),
     }
 }

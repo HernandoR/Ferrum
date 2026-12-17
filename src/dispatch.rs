@@ -259,6 +259,15 @@ pub(crate) fn check(
     if let Some(defect) = checkpoint_diff_schema_defect(method, params) {
         return Err(Reply::defect(defect));
     }
+    #[cfg(feature = "native")]
+    if matches!(
+        method,
+        "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide"
+    ) {
+        if let Err(defect) = crate::pull_requests::validate_pull_request_ref(params) {
+            return Err(Reply::defect(defect));
+        }
+    }
     if method == "server.searchAcpRegistry"
         && params.get("query").is_some_and(|value| !value.is_string())
     {

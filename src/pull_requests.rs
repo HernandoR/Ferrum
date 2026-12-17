@@ -18,7 +18,7 @@ mod files;
 mod listing;
 mod rerun;
 mod review;
-mod review_guide;
+pub(crate) mod review_guide;
 pub(crate) mod viewed_files;
 pub(crate) fn handles(method: &str) -> bool {
     let Some(op) = method.strip_prefix("pullRequests.") else {
@@ -118,6 +118,8 @@ pub struct PullRequestService {
     node_ids: tokio::sync::Mutex<indexmap::IndexMap<(String, u64), String>>,
     reports: tokio::sync::Mutex<ReportedStates>,
     pub(crate) reported_syncs: crate::pull_request_links::ReportedSyncs,
+    pub(crate) guide_runs: review_guide::runs::Runs,
+    pub(crate) guide_claims: tokio::sync::Mutex<()>,
 }
 impl PullRequestService {
     /// Records the state a routed read saw; false when it repeats a report just acted on.
@@ -252,63 +254,132 @@ fn error(op: &str, detail: &str) -> Value {
 fn schema_defect(message: &str) -> Value {
     json!({"_tag":"Die","defect":message})
 }
-fn reference_path(name: &str) -> String {
-    format!("[\"reference\"][\"{name}\"]")
+const REFERENCE_PATH: &str = "[\"reference\"]";
+
+fn field_path(prefix: &str, name: &str) -> String {
+    format!("{prefix}[\"{name}\"]")
 }
-fn missing_key(path: &str) -> Value {
-    schema_defect(&format!("Missing key\n  at {path}"))
+fn missing_key(path: &str) -> String {
+    format!("Missing key\n  at {path}")
 }
-fn trimmed_string(value: &Value, path: &str) -> Result<String, Value> {
+fn trimmed_string(value: &Value, path: &str) -> Result<String, String> {
     let Some(text) = value.as_str() else {
-        return Err(schema_defect(&format!("Expected string\n  at {path}")));
+        return Err(format!("Expected string\n  at {path}"));
     };
     let trimmed = crate::settings::schema::trim(text);
     if trimmed.is_empty() {
-        return Err(schema_defect(&format!(
-            "Expected a non-blank string\n  at {path}"
-        )));
+        return Err(format!("Expected a non-blank string\n  at {path}"));
     }
     Ok(trimmed.to_owned())
 }
-fn required_reference_string(reference: &Value, name: &str) -> Result<String, Value> {
-    let path = reference_path(name);
+fn required_reference_string(
+    reference: &Value,
+    prefix: &str,
+    name: &str,
+) -> Result<String, String> {
+    let path = field_path(prefix, name);
     let Some(value) = reference.get(name) else {
         return Err(missing_key(&path));
     };
     trimmed_string(value, &path)
 }
-fn optional_reference_string(reference: &Value, name: &str) -> Result<Option<String>, Value> {
+fn optional_reference_string(
+    reference: &Value,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
     let Some(value) = reference.get(name) else {
         return Ok(None);
     };
-    trimmed_string(value, &reference_path(name)).map(Some)
+    trimmed_string(value, &field_path(prefix, name)).map(Some)
 }
-fn optional_reference_bool(reference: &Value, name: &str) -> Result<Option<bool>, Value> {
+fn optional_reference_bool(
+    reference: &Value,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<bool>, String> {
     let Some(value) = reference.get(name) else {
         return Ok(None);
     };
     value
         .as_bool()
         .map(Some)
-        .ok_or_else(|| schema_defect(&format!("Expected boolean\n  at {}", reference_path(name))))
+        .ok_or_else(|| format!("Expected boolean\n  at {}", field_path(prefix, name)))
 }
-fn reference_number(reference: &Value, name: &str) -> Result<u64, Value> {
-    let path = reference_path(name);
+fn reference_number(reference: &Value, prefix: &str, name: &str) -> Result<u64, String> {
+    let path = field_path(prefix, name);
     let Some(value) = reference.get(name) else {
         return Err(missing_key(&path));
     };
     let number = value
         .as_f64()
-        .ok_or_else(|| schema_defect(&format!("Expected number\n  at {path}")))?;
+        .ok_or_else(|| format!("Expected number\n  at {path}"))?;
     if !number.is_finite() || number.fract() != 0.0 {
-        return Err(schema_defect(&format!("Expected an integer\n  at {path}")));
+        return Err(format!("Expected an integer\n  at {path}"));
     }
     if !(1.0..=u64::MAX as f64).contains(&number) {
-        return Err(schema_defect(&format!(
+        return Err(format!(
             "Expected a value greater than or equal to 1\n  at {path}"
-        )));
+        ));
     }
     Ok(number as u64)
+}
+
+struct PullRequestRefFields {
+    project_id: String,
+    repository: String,
+    host: Option<String>,
+    number: u64,
+    expected_account_id: Option<String>,
+    allow_stale: Option<bool>,
+}
+
+fn decode_reference_fields(
+    reference: &Value,
+    prefix: &str,
+) -> Result<PullRequestRefFields, String> {
+    Ok(PullRequestRefFields {
+        project_id: required_reference_string(reference, prefix, "projectId")?,
+        repository: required_reference_string(reference, prefix, "repository")?,
+        host: optional_reference_string(reference, prefix, "host")?,
+        number: reference_number(reference, prefix, "number")?,
+        expected_account_id: optional_reference_string(reference, prefix, "expectedAccountId")?,
+        allow_stale: optional_reference_bool(reference, prefix, "allowStale")?,
+    })
+}
+
+/// Decodes a `PullRequestRef` request shape for the review-guide RPCs, whose
+/// fields sit at the top level.
+pub(crate) fn validate_pull_request_ref(input: &Value) -> Result<(), String> {
+    if !input.is_object() {
+        return Err("Expected object".to_owned());
+    }
+    decode_reference_fields(input, "").map(|_| ())
+}
+
+/// Validates a top-level `PullRequestRef` and returns it with decoded strings
+/// trimmed, as the reference schema does before handlers use it.
+pub(crate) fn normalized_pull_request_ref(input: &Value) -> Result<Value, String> {
+    if !input.is_object() {
+        return Err("Expected object".to_owned());
+    }
+    let reference = decode_reference_fields(input, "")?;
+    let mut normalized = input.clone();
+    if let Some(object) = normalized.as_object_mut() {
+        object.insert("projectId".into(), json!(reference.project_id));
+        object.insert("repository".into(), json!(reference.repository));
+        object.insert("number".into(), json!(reference.number));
+        if let Some(host) = reference.host {
+            object.insert("host".into(), json!(host));
+        }
+        if let Some(expected_account_id) = reference.expected_account_id {
+            object.insert("expectedAccountId".into(), json!(expected_account_id));
+        }
+        if let Some(allow_stale) = reference.allow_stale {
+            object.insert("allowStale".into(), json!(allow_stale));
+        }
+    }
+    Ok(normalized)
 }
 fn unavailable() -> Value {
     json!({"_tag":"PullRequestUnavailableError","reason":"provider-unsupported"})
@@ -560,13 +631,14 @@ pub(crate) async fn report_state(state: &Arc<AppState>, input: &Value) -> Reply 
     if !reference.is_object() {
         return Err(schema_defect("Expected object\n  at [\"reference\"]"));
     }
-    let project_id = required_reference_string(reference, "projectId")?;
-    let named = required_reference_string(reference, "repository")?;
-    let number = reference_number(reference, "number")?;
-    let host = optional_reference_string(reference, "host")?.map(|host| host.to_ascii_lowercase());
-    // `PullRequestRef` fields the router strips; validate them as the schema does.
-    let _ = optional_reference_string(reference, "expectedAccountId")?;
-    let _ = optional_reference_bool(reference, "allowStale")?;
+    let reference = decode_reference_fields(reference, REFERENCE_PATH)
+        .map_err(|defect| schema_defect(&defect))?;
+    let project_id = reference.project_id;
+    let named = reference.repository;
+    let number = reference.number;
+    let host = reference.host.map(|host| host.to_ascii_lowercase());
+    // `PullRequestRef` fields the router strips; decode validated them too.
+    let _ = (reference.expected_account_id, reference.allow_stale);
     let state_name = match input.get("state") {
         None => return Err(schema_defect("Missing key\n  at [\"state\"]")),
         Some(Value::String(value)) if matches!(value.as_str(), "open" | "closed" | "merged") => {

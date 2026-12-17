@@ -3,8 +3,13 @@
 //! `PullRequestReviewGuideService.get` and `PullRequestReviewGuideRepository`
 //! read them. Guides are kept in the shared database's
 //! `pull_request_review_guides` table under the pull request's host,
-//! repository and number. Reading never starts a run: runs live in memory in
-//! a server that generates guides.
+//! repository and number. Reading never starts a run: it reports the stored
+//! guide and the server's live in-memory run.
+mod checkout;
+pub(crate) mod generate;
+mod normalize;
+pub(crate) mod runs;
+
 use super::{error, read as read_pull_request};
 use crate::repository_key::{own_repository_keys, sync_key, Key};
 use crate::settings::schema::trim;
@@ -276,8 +281,8 @@ fn detail_request(input: &Value, key: &Key) -> Value {
     request
 }
 
-/// `PullRequestReviewGuideService.get`: the stored guide, no in-memory run,
-/// and the pull request's current head as the host reports it. The reference
+/// `PullRequestReviewGuideService.get`: the pull request's current head as the
+/// host reports it, the stored guide and the live in-memory run. The reference
 /// validates the project, host and pull request here regardless of whether
 /// guides are enabled.
 pub(super) async fn read(
@@ -285,6 +290,9 @@ pub(super) async fn read(
     cli: &Path,
     input: &Value,
 ) -> crate::provider_rpc::Reply {
+    let normalized = super::normalized_pull_request_ref(input)
+        .map_err(|defect| super::schema_defect(&defect))?;
+    let input = &normalized;
     let project = provider_rpc::project(state, input).await;
     let identity = project
         .as_ref()
@@ -307,8 +315,6 @@ pub(super) async fn read(
             "The change request does not belong to the selected project.",
         ));
     }
-    let guide =
-        stored(&state.paths.statev2_database(), &key).map_err(|_| error(OP, READ_FAILED))?;
     // `pullRequests.detail` validates the repository, host and number in the
     // reference's one spelling, and gives the head even when no guide is stored.
     let detail = Box::pin(read_pull_request(
@@ -318,11 +324,37 @@ pub(super) async fn read(
         &detail_request(input, &key),
     ))
     .await?;
+    // Completion removes the run while writing its guide. Reading the run
+    // before the stored guide after detail validation keeps a polling client
+    // from seeing an old guide and no run at once. The SQLite read runs on the
+    // blocking pool so it cannot stall an async worker.
+    let run = state
+        .pull_requests
+        .guide_runs
+        .run(&key)
+        .unwrap_or(Value::Null);
+    let database = state.paths.statev2_database();
+    let guide_key = key.clone();
+    let guide = tokio::task::spawn_blocking(move || stored(&database, &guide_key))
+        .await
+        .map_err(|_| error(OP, READ_FAILED))?
+        .map_err(|_| error(OP, READ_FAILED))?;
     Ok(json!({
         "guide": guide.unwrap_or(Value::Null),
-        "run": Value::Null,
+        "run": run,
         "currentHeadSha": detail.get("headSha").cloned().unwrap_or(Value::Null),
     }))
+}
+
+/// Entry point for `pullRequests.generateReviewGuide` on both native and MCP
+/// routes: decode the `PullRequestRef` before the service uses it.
+pub(crate) async fn generate_request(
+    state: &std::sync::Arc<AppState>,
+    input: &Value,
+) -> crate::provider_rpc::Reply {
+    let normalized = super::normalized_pull_request_ref(input)
+        .map_err(|defect| super::schema_defect(&defect))?;
+    generate::generate(state, &normalized).await
 }
 
 #[cfg(test)]
@@ -888,6 +920,180 @@ esac
     }
 
     #[cfg(unix)]
+    async fn pausing_fake_github(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let fake = fake_github(root).await;
+        let started = root.join("detail-started");
+        let release = root.join("release-detail");
+        let script = tokio::fs::read_to_string(&fake).await.unwrap();
+        let pausing = script.replace(
+            "  graphql)\n    cat >/dev/null\n",
+            &format!(
+                "  graphql)\n    cat >/dev/null\n    : > '{}'\n    i=0\n    while [ ! -f '{}' ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done\n    test -f '{}'\n",
+                started.display(),
+                release.display(),
+                release.display()
+            ),
+        );
+        assert_ne!(script, pausing);
+        tokio::fs::write(&fake, pausing).await.unwrap();
+        (fake, started, release)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_guide_reads_the_run_before_the_stored_guide_after_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, started, release) = pausing_fake_github(root.path()).await;
+        let state = github_state(root.path(), &fake).await;
+        let input = json!({
+            "projectId":"project-1",
+            "repository":"Example/Proj",
+            "number":7
+        });
+        let key = guide_key("github.com", "example/proj", 7);
+        let old_guide = json!({
+            "headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "generatedAt":"2026-01-01T00:00:00.000Z",
+            "modelSelection":{"instanceId":"codex","model":"gpt-6-luna"},
+            "stops":[]
+        });
+        insert_guide(
+            &state.paths.statev2_database(),
+            "github.com",
+            "example/proj",
+            7,
+            &old_guide.to_string(),
+        );
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let token = match state.pull_requests.guide_runs.claim(&key, head) {
+            super::runs::Claim::Started { token, .. } => token,
+            other => panic!("expected a started run, got {other:?}"),
+        };
+        let new_guide = json!({
+            "headSha":head,
+            "generatedAt":"2026-01-02T00:00:00.000Z",
+            "modelSelection":{"instanceId":"codex","model":"gpt-6-luna"},
+            "stops":[]
+        });
+
+        let read_state = state.clone();
+        let read_input = input.clone();
+        let read = tokio::spawn(async move {
+            crate::provider_rpc::dispatch(&read_state, "pullRequests.reviewGuide", &read_input)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let mut paused = false;
+        for _ in 0..200 {
+            if started.exists() {
+                paused = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(paused, "the detail request did not pause");
+
+        // The run completes while the host detail read is awaiting: the
+        // completed guide and removed run must be read together.
+        assert_eq!(
+            state.pull_requests.guide_runs.complete(
+                &key,
+                token,
+                &state.paths.statev2_database(),
+                &new_guide,
+            ),
+            super::runs::Completion::Stored
+        );
+        tokio::fs::write(&release, b"1").await.unwrap();
+        let result = read.await.unwrap();
+        assert_eq!(result["guide"], new_guide);
+        assert_eq!(result["guide"]["headSha"], head);
+        assert_eq!(result["run"], Value::Null);
+        assert_eq!(result["currentHeadSha"], head);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_guide_exposes_the_live_run() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = fake_github(root.path()).await;
+        let state = github_state(root.path(), &fake).await;
+        let input = json!({
+            "projectId":"project-1",
+            "repository":"Example/Proj",
+            "number":7
+        });
+        let key = guide_key("github.com", "example/proj", 7);
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let token = match state.pull_requests.guide_runs.claim(&key, head) {
+            super::runs::Claim::Started { token, .. } => token,
+            other => panic!("expected a started run, got {other:?}"),
+        };
+        let running = crate::provider_rpc::dispatch(&state, "pullRequests.reviewGuide", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running["run"]["_tag"], "Running");
+        assert_eq!(running["run"]["headSha"], head);
+        assert!(running["run"]["startedAt"].is_string());
+
+        assert!(state
+            .pull_requests
+            .guide_runs
+            .fail(&key, token, "The provider failed."));
+        let failed = crate::provider_rpc::dispatch(&state, "pullRequests.reviewGuide", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed["run"]["_tag"], "Failed");
+        assert_eq!(failed["run"]["detail"], "The provider failed.");
+        drop(state);
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[tokio::test]
+    async fn generate_review_guide_routes_through_native_rpc_and_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(root.path(), vec![]).await.unwrap();
+        assert_eq!(
+            state.settings.internal().unwrap()["reviewGuidesEnabled"],
+            false
+        );
+        let input = json!({
+            "projectId":"missing",
+            "repository":"Example/Proj",
+            "number":7
+        });
+        let detail = "Review guides are off. Turn them on in Settings → Source control & issues.";
+
+        let native = crate::rpc::dispatch(&state, "pullRequests.generateReviewGuide", &input).await;
+        let crate::rpc_protocol::Reply::Failure(failure) = native else {
+            panic!("native generateReviewGuide did not fail: {native:?}");
+        };
+        assert_eq!(failure["_tag"], "Fail");
+        assert_eq!(failure["error"]["_tag"], "PullRequestOperationError");
+        assert_eq!(failure["error"]["operation"], "generateReviewGuide");
+        assert_eq!(failure["error"]["detail"], detail);
+
+        let mcp = <crate::AppState as crate::mcp_oauth::McpHost>::provider_dispatch(
+            &state,
+            "pullRequests.generateReviewGuide".into(),
+            input,
+        )
+        .await
+        .expect("generateReviewGuide is served by the MCP host");
+        let error = mcp.expect_err("generateReviewGuide should report disabled guides");
+        assert_eq!(error["_tag"], "PullRequestOperationError");
+        assert_eq!(error["operation"], "generateReviewGuide");
+        assert_eq!(error["detail"], detail);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn review_guide_serves_an_empty_or_stored_guide_and_validates_the_request() {
         let root = tempfile::tempdir().unwrap();
@@ -992,6 +1198,139 @@ esac
                 .unwrap_err();
         assert_eq!(missing["operation"], "reviewGuide");
         assert_eq!(missing["detail"], HOST_UNKNOWN);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[tokio::test]
+    async fn review_guide_rpcs_validate_pull_request_ref_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(root.path(), vec![]).await.unwrap();
+        let methods = [
+            "pullRequests.reviewGuide",
+            "pullRequests.generateReviewGuide",
+        ];
+        let malformed = [
+            (json!({}), "Missing key\n  at [\"projectId\"]"),
+            (
+                json!({"projectId":" ","repository":"acme/app","number":7}),
+                "Expected a non-blank string\n  at [\"projectId\"]",
+            ),
+            (
+                json!({"projectId":"missing","number":7}),
+                "Missing key\n  at [\"repository\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":" ","number":7}),
+                "Expected a non-blank string\n  at [\"repository\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app"}),
+                "Missing key\n  at [\"number\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":"7"}),
+                "Expected number\n  at [\"number\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7.5}),
+                "Expected an integer\n  at [\"number\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":0}),
+                "Expected a value greater than or equal to 1\n  at [\"number\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"host":null}),
+                "Expected string\n  at [\"host\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"host":" "}),
+                "Expected a non-blank string\n  at [\"host\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"expectedAccountId":null}),
+                "Expected string\n  at [\"expectedAccountId\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"expectedAccountId":" "}),
+                "Expected a non-blank string\n  at [\"expectedAccountId\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"allowStale":null}),
+                "Expected boolean\n  at [\"allowStale\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/app","number":7,"allowStale":"true"}),
+                "Expected boolean\n  at [\"allowStale\"]",
+            ),
+        ];
+        for (input, defect) in &malformed {
+            for method in methods {
+                let crate::rpc_protocol::Reply::Failure(failure) =
+                    crate::rpc::dispatch(&state, method, input).await
+                else {
+                    panic!("{method} accepted a malformed reference: {input}");
+                };
+                assert_eq!(failure["_tag"], "Die", "{method}: {failure}");
+                assert_eq!(failure["defect"], *defect, "{method}: {failure}");
+            }
+        }
+
+        let session: crate::auth_service::Session = serde_json::from_value(json!({
+            "id": "s-guide",
+            "permissions": ["orchestration:read", "orchestration:operate"],
+            "method": "bearer",
+            "expires": i64::MAX,
+            "owner": false,
+        }))
+        .unwrap();
+        for (input, defect) in &malformed {
+            for method in methods {
+                let Err(crate::rpc_protocol::Reply::Failure(failure)) =
+                    crate::dispatch::check(&session, method, input)
+                else {
+                    panic!("{method} accepted a malformed reference: {input}");
+                };
+                assert_eq!(failure["_tag"], "Die", "{method}: {failure}");
+                assert_eq!(failure["defect"], *defect, "{method}: {failure}");
+            }
+        }
+
+        let valid = json!({
+            "projectId":" missing ",
+            "repository":" Example/Proj ",
+            "host":" GitHub.com ",
+            "number":7,
+            "expectedAccountId":" 101 ",
+            "allowStale":true
+        });
+        for method in methods {
+            assert!(crate::dispatch::check(&session, method, &valid).is_ok());
+        }
+        let normalized = super::super::normalized_pull_request_ref(&valid).unwrap();
+        assert_eq!(normalized["projectId"], "missing");
+        assert_eq!(normalized["repository"], "Example/Proj");
+        assert_eq!(normalized["host"], "GitHub.com");
+        assert_eq!(normalized["expectedAccountId"], "101");
+        assert_eq!(normalized["allowStale"], true);
+
+        let generate =
+            crate::rpc::dispatch(&state, "pullRequests.generateReviewGuide", &valid).await;
+        let crate::rpc_protocol::Reply::Failure(failure) = generate else {
+            panic!("generateReviewGuide accepted the reference without its handler error");
+        };
+        assert_eq!(failure["error"]["operation"], "generateReviewGuide");
+        assert_eq!(
+            failure["error"]["detail"],
+            "Review guides are off. Turn them on in Settings → Source control & issues."
+        );
+        let read = crate::rpc::dispatch(&state, "pullRequests.reviewGuide", &valid).await;
+        let crate::rpc_protocol::Reply::Failure(failure) = read else {
+            panic!("reviewGuide accepted the reference without its handler error");
+        };
+        assert_eq!(failure["error"]["operation"], "reviewGuide");
+        assert_eq!(failure["error"]["detail"], HOST_UNKNOWN);
         drop(state);
         let _ = std::fs::remove_dir_all(root.path());
     }
