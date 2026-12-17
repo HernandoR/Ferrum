@@ -1,23 +1,9 @@
 use super::*;
+use crate::repository_key::{reference_key, repository_key};
 use url::{Position, Url};
 
 const INVALID: &str =
     "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.";
-
-fn canonical(host: &str, repository: &str) -> (String, String) {
-    let host = host.trim().to_lowercase();
-    let repo = repository.trim().to_lowercase();
-    if let Some(org) = host.strip_suffix(".visualstudio.com") {
-        let path = repo.strip_prefix("defaultcollection/").unwrap_or(&repo);
-        if path.contains("/_git/") {
-            return ("dev.azure.com".into(), format!("{org}/{path}"));
-        }
-    }
-    if host == "ssh.bitbucket.org" {
-        return ("bitbucket.org".into(), repo);
-    }
-    (host, repo)
-}
 
 pub(super) fn parse(raw: &str) -> Option<Value> {
     let url = Url::parse(raw).ok()?;
@@ -59,7 +45,8 @@ pub(super) fn parse(raw: &str) -> Option<Value> {
     if repo.split('/').any(str::is_empty) {
         return None;
     }
-    let (host, repo) = canonical(host, &repo);
+    let key = repository_key(host, &repo);
+    let (host, repo) = (key.host, key.repository);
     let url = if matches!(host.as_str(), "git.cafe" | "staging.git.cafe") && parts[0] == "pull" {
         raw.replacen(
             &format!("/{}/pull/", path[..index].join("/")),
@@ -87,13 +74,31 @@ pub(super) fn resolve(args: &Value, identity: &Value) -> Outcome {
         .and_then(|s| s.split_once('/'))
         .map(|v| v.0)
         .filter(|_| identity["provider"].is_string());
-    let host = args["host"].as_str().or(project_host).ok_or_else(|| {
-        tagged(
-            "PullRequestHostRequiredError",
-            "This thread's project has no recognised remote. Pass host or url.",
-        )
-    })?;
-    let (host, repository) = canonical(host, repo);
+    let own = identity
+        .is_object()
+        .then(|| reference_key(args["host"].as_str(), repo, Some(identity)))
+        .flatten();
+    let (host, repository) = match own {
+        Some(key) => (key.host, key.repository),
+        None => {
+            let host = args["host"]
+                .as_str()
+                .or(project_host)
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| {
+                    tagged(
+                        "PullRequestHostRequiredError",
+                        "This thread's project has no recognised remote. Pass host or url.",
+                    )
+                })?
+                .to_lowercase();
+            let repository = repo.trim().to_lowercase();
+            (host, repository)
+        }
+    };
+    let key = repository_key(&host, &repository);
+    let (host, repository) = (key.host, key.repository);
     let kind = match host.as_str() {
         "github.com" => Some("github"),
         "bitbucket.org" => Some("bitbucket"),
@@ -129,4 +134,37 @@ pub(super) fn resolve(args: &Value, identity: &Value) -> Outcome {
     Ok(
         json!({"host":host,"repository":repository,"number":number,"url":format!("{origin}/{repository}/{marker}/{number}")}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_aliases_resolve_to_their_canonical_host() {
+        let identity = json!({"canonicalKey":"bitbucket.org/acme/app","provider":"bitbucket"});
+        assert_eq!(
+            resolve(
+                &json!({"host":"altssh.bitbucket.org","repository":"Acme/App","number":7}),
+                &identity
+            )
+            .ok()
+            .expect("the target resolves"),
+            json!({
+                "host":"bitbucket.org",
+                "repository":"acme/app",
+                "number":7,
+                "url":"https://bitbucket.org/acme/app/pull-requests/7"
+            })
+        );
+        assert_eq!(
+            parse("https://bitbucket.org/Acme/App/pull-requests/7").unwrap(),
+            json!({
+                "host":"bitbucket.org",
+                "repository":"acme/app",
+                "number":7,
+                "url":"https://bitbucket.org/Acme/App/pull-requests/7"
+            })
+        );
+    }
 }

@@ -3,7 +3,7 @@ use crate::{
     AppState,
 };
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 mod actions;
 mod activity;
@@ -18,6 +18,7 @@ mod files;
 mod listing;
 mod rerun;
 mod review;
+mod review_guide;
 pub(crate) mod viewed_files;
 pub(crate) fn handles(method: &str) -> bool {
     let Some(op) = method.strip_prefix("pullRequests.") else {
@@ -43,26 +44,140 @@ pub(crate) fn handles(method: &str) -> bool {
             | "activity"
             | "rerunChecks"
             | "checkLogs"
+            | "reviewGuide"
     ) || review::handles(op)
 }
 
 type SummaryKey = (String, String, u64, String);
 type HeldSummaries = indexmap::IndexMap<SummaryKey, (std::time::Instant, Value)>;
+type DetailKey = (String, String, u64, u64);
+type HeldDetails = indexmap::IndexMap<DetailKey, (std::time::Instant, Value)>;
+
+/// How long a detail read is reused for, as the reference's `detailCache`.
+const DETAIL_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `REPORTED_STATE_DEDUPE_MS`: the same state and draft flag reported within this window
+/// is acted on once.
+const REPORTED_STATE_DEDUPE_MS: i64 = 5 * 60 * 1_000;
+/// `REF_EPOCH_CAPACITY`: how many pull requests keep a reported state.
+const REPORTED_STATE_LIMIT: usize = 2_048;
+
+type ReportedScope = (String, String, String, u64);
+
+#[derive(Debug)]
+struct ReportedState {
+    state: String,
+    is_draft: Option<bool>,
+    at_ms: i64,
+}
+
+#[derive(Default, Debug)]
+struct ReportedStates {
+    entries: indexmap::IndexMap<ReportedScope, ReportedState>,
+}
+
+impl ReportedStates {
+    /// False when this state and draft flag repeats a report acted on inside
+    /// [`REPORTED_STATE_DEDUPE_MS`].
+    fn note(
+        &mut self,
+        scope: ReportedScope,
+        state: &str,
+        is_draft: Option<bool>,
+        now_ms: i64,
+    ) -> bool {
+        if self.entries.get(&scope).is_some_and(|reported| {
+            reported.state == state
+                && reported.is_draft == is_draft
+                && now_ms.saturating_sub(reported.at_ms) < REPORTED_STATE_DEDUPE_MS
+        }) {
+            return false;
+        }
+        self.entries.shift_remove(&scope);
+        if self.entries.len() >= REPORTED_STATE_LIMIT {
+            self.entries.shift_remove_index(0);
+        }
+        self.entries.insert(
+            scope,
+            ReportedState {
+                state: state.to_owned(),
+                is_draft,
+                at_ms: now_ms,
+            },
+        );
+        true
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct PullRequestService {
     summaries: tokio::sync::Mutex<HeldSummaries>,
+    details: tokio::sync::Mutex<HeldDetails>,
     diffs: diff_cache::DiffCache,
     activity: activity_cache::ActivityCache,
     node_ids: tokio::sync::Mutex<indexmap::IndexMap<(String, u64), String>>,
+    reports: tokio::sync::Mutex<ReportedStates>,
+    pub(crate) reported_syncs: crate::pull_request_links::ReportedSyncs,
 }
 impl PullRequestService {
+    /// Records the state a routed read saw; false when it repeats a report just acted on.
+    async fn note_report(
+        &self,
+        scope: ReportedScope,
+        state: &str,
+        is_draft: Option<bool>,
+        now_ms: i64,
+    ) -> bool {
+        self.reports
+            .lock()
+            .await
+            .note(scope, state, is_draft, now_ms)
+    }
+
     async fn clear(&self, project: &str, repository: &str, number: u64) {
         self.diffs.clear(project, repository, number).await;
         self.activity.clear(project, repository, number).await;
         self.summaries.lock().await.retain(|(p, r, n, _), _| {
             p != project || !r.eq_ignore_ascii_case(repository) || *n != number
         });
+        self.details.lock().await.retain(|(p, r, n, _), _| {
+            p != project || !r.eq_ignore_ascii_case(repository) || *n != number
+        });
+    }
+    /// Forgets the summary and detail reads a reference names, or every read
+    /// when no reference was given (as `pullRequests.invalidate` asks).
+    pub(crate) async fn forget(&self, reference: Option<&Value>) {
+        let project = reference.and_then(|r| r["projectId"].as_str());
+        let repository = reference.and_then(|r| r["repository"].as_str());
+        let number = reference.and_then(|r| r["number"].as_u64());
+        let matches = |p: &str, r: &str, n: u64| {
+            project.is_none_or(|value| value == p)
+                && repository.is_none_or(|value| value.eq_ignore_ascii_case(r))
+                && number.is_none_or(|value| value == n)
+        };
+        self.summaries
+            .lock()
+            .await
+            .retain(|(p, r, n, _), _| !matches(p, r, *n));
+        self.details
+            .lock()
+            .await
+            .retain(|(p, r, n, _), _| !matches(p, r, *n));
+    }
+    async fn detail(&self, key: &DetailKey) -> Option<Value> {
+        self.details
+            .lock()
+            .await
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < DETAIL_FRESH_FOR)
+            .map(|(_, detail)| detail.clone())
+    }
+    async fn remember_detail(&self, key: DetailKey, detail: &Value) {
+        let mut cache = self.details.lock().await;
+        if cache.len() >= 256 && !cache.contains_key(&key) {
+            cache.shift_remove_index(0);
+        }
+        cache.insert(key, (std::time::Instant::now(), detail.clone()));
     }
     async fn remember(&self, key: SummaryKey, next: &Value, from_detail: bool) {
         let mut cache = self.summaries.lock().await;
@@ -133,6 +248,67 @@ impl PullRequestService {
 
 fn error(op: &str, detail: &str) -> Value {
     json!({"_tag":"PullRequestOperationError","operation":op,"detail":detail})
+}
+fn schema_defect(message: &str) -> Value {
+    json!({"_tag":"Die","defect":message})
+}
+fn reference_path(name: &str) -> String {
+    format!("[\"reference\"][\"{name}\"]")
+}
+fn missing_key(path: &str) -> Value {
+    schema_defect(&format!("Missing key\n  at {path}"))
+}
+fn trimmed_string(value: &Value, path: &str) -> Result<String, Value> {
+    let Some(text) = value.as_str() else {
+        return Err(schema_defect(&format!("Expected string\n  at {path}")));
+    };
+    let trimmed = crate::settings::schema::trim(text);
+    if trimmed.is_empty() {
+        return Err(schema_defect(&format!(
+            "Expected a non-blank string\n  at {path}"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+fn required_reference_string(reference: &Value, name: &str) -> Result<String, Value> {
+    let path = reference_path(name);
+    let Some(value) = reference.get(name) else {
+        return Err(missing_key(&path));
+    };
+    trimmed_string(value, &path)
+}
+fn optional_reference_string(reference: &Value, name: &str) -> Result<Option<String>, Value> {
+    let Some(value) = reference.get(name) else {
+        return Ok(None);
+    };
+    trimmed_string(value, &reference_path(name)).map(Some)
+}
+fn optional_reference_bool(reference: &Value, name: &str) -> Result<Option<bool>, Value> {
+    let Some(value) = reference.get(name) else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| schema_defect(&format!("Expected boolean\n  at {}", reference_path(name))))
+}
+fn reference_number(reference: &Value, name: &str) -> Result<u64, Value> {
+    let path = reference_path(name);
+    let Some(value) = reference.get(name) else {
+        return Err(missing_key(&path));
+    };
+    let number = value
+        .as_f64()
+        .ok_or_else(|| schema_defect(&format!("Expected number\n  at {path}")))?;
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(schema_defect(&format!("Expected an integer\n  at {path}")));
+    }
+    if !(1.0..=u64::MAX as f64).contains(&number) {
+        return Err(schema_defect(&format!(
+            "Expected a value greater than or equal to 1\n  at {path}"
+        )));
+    }
+    Ok(number as u64)
 }
 fn unavailable() -> Value {
     json!({"_tag":"PullRequestUnavailableError","reason":"provider-unsupported"})
@@ -313,6 +489,138 @@ async fn bitbucket_read(
     result
 }
 
+/// The canonical host and repository a reported reference names, or the error
+/// the reference rejects it with.
+fn reported_scope(
+    host: Option<&str>,
+    named: &str,
+    bitbucket: Option<(&str, &str)>,
+    identity: Option<&Value>,
+) -> Result<(String, String), Value> {
+    let not_own = || {
+        error(
+            "resolveRepository",
+            "The change request does not belong to the selected project.",
+        )
+    };
+    if let Some((bitbucket_host, own)) = bitbucket {
+        let own_keys = crate::repository_key::own_repository_keys(identity);
+        let bitbucket_key = crate::repository_key::repository_key(bitbucket_host, own);
+        if let Some(requested) = host {
+            let requested = crate::repository_key::repository_key(requested, named);
+            if requested.host != bitbucket_key.host {
+                return Err(unavailable());
+            }
+            if !own_keys.contains(&requested) {
+                return Err(not_own());
+            }
+            return Ok((requested.host, requested.repository));
+        }
+        let key = crate::repository_key::reference_key(None, named, identity)
+            .filter(|key| own_keys.contains(key))
+            .ok_or_else(not_own)?;
+        return Ok((key.host, key.repository));
+    }
+    if host.is_some_and(|host| !host.eq_ignore_ascii_case("github.com")) {
+        return Err(unavailable());
+    }
+    if host.is_some() {
+        if !valid_repository(named) {
+            return Err(error(
+                "reportState",
+                "A repository was named that GitHub cannot address.",
+            ));
+        }
+        let key = crate::repository_key::repository_key("github.com", named);
+        return Ok((key.host, key.repository));
+    }
+    let own_keys = crate::repository_key::own_repository_keys(identity);
+    if !own_keys.iter().any(|key| key.host == "github.com") {
+        return Err(unavailable());
+    }
+    let key = crate::repository_key::reference_key(None, named, identity)
+        .filter(|key| key.host == "github.com" && own_keys.contains(key))
+        .ok_or_else(not_own)?;
+    if !valid_repository(named) {
+        return Err(error(
+            "reportState",
+            "A repository was named that GitHub cannot address.",
+        ));
+    }
+    Ok((key.host, key.repository))
+}
+
+/// `pullRequests.reportState`: a routed read in another environment saw `state` (and
+/// `isDraft`) for `reference`. The threads linked here recheck it, as the reference server's
+/// state-change stream asks `PullRequestSyncReactor.requestSync`.
+pub(crate) async fn report_state(state: &Arc<AppState>, input: &Value) -> Reply {
+    let Some(reference) = input.get("reference") else {
+        return Err(schema_defect("Missing key\n  at [\"reference\"]"));
+    };
+    if !reference.is_object() {
+        return Err(schema_defect("Expected object\n  at [\"reference\"]"));
+    }
+    let project_id = required_reference_string(reference, "projectId")?;
+    let named = required_reference_string(reference, "repository")?;
+    let number = reference_number(reference, "number")?;
+    let host = optional_reference_string(reference, "host")?.map(|host| host.to_ascii_lowercase());
+    // `PullRequestRef` fields the router strips; validate them as the schema does.
+    let _ = optional_reference_string(reference, "expectedAccountId")?;
+    let _ = optional_reference_bool(reference, "allowStale")?;
+    let state_name = match input.get("state") {
+        None => return Err(schema_defect("Missing key\n  at [\"state\"]")),
+        Some(Value::String(value)) if matches!(value.as_str(), "open" | "closed" | "merged") => {
+            value.as_str()
+        }
+        Some(_) => {
+            return Err(schema_defect(
+                "Expected \"open\" | \"closed\" | \"merged\"\n  at [\"state\"]",
+            ))
+        }
+    };
+    let is_draft = match input.get("isDraft") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(schema_defect("Expected boolean\n  at [\"isDraft\"]")),
+    };
+    let project = state
+        .store
+        .read()
+        .await
+        .projects
+        .get(&project_id)
+        .cloned()
+        .ok_or_else(unavailable)?;
+    let identity = crate::repository_identity::resolve(&project.path);
+    let bitbucket = listing::bitbucket_repository(&project);
+    let (host, repository) = reported_scope(
+        host.as_deref(),
+        &named,
+        bitbucket
+            .as_ref()
+            .map(|(host, own)| (host.as_str(), own.as_str())),
+        identity.as_ref(),
+    )?;
+    let scope = (
+        project.id.clone(),
+        host.to_ascii_lowercase(),
+        repository.to_ascii_lowercase(),
+        number,
+    );
+    if !state
+        .pull_requests
+        .note_report(scope, state_name, is_draft, crate::auth_service::now())
+        .await
+    {
+        return Ok(Value::Null);
+    }
+    crate::pull_request_links::refresh_after_report(
+        state,
+        &json!({"host": host, "repository": repository, "number": number}),
+    );
+    Ok(Value::Null)
+}
+
 pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) -> Reply {
     if op == "list" {
         return listing::list(state, cli, input).await;
@@ -342,6 +650,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
             }
         }
         return Err(unavailable());
+    }
+    if op == "reviewGuide" {
+        return review_guide::read(state, cli, input).await;
     }
     let p = project(state, input).await.ok_or_else(unavailable)?;
     if let Some((host, own)) = listing::bitbucket_repository(&p) {
@@ -419,6 +730,29 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         return metadata(&gh, op, named, &p.id, number).await;
     }
     if matches!(op, "summary" | "detail") {
+        // Detail reads are reused for a short time under the pinned credential,
+        // keeping the cache per account after the validations above. A failed
+        // pin falls back to an uncached read.
+        let detail_key = if op == "detail" {
+            if gh.pinned_token().is_none() {
+                let _ = gh.pin_credential().await;
+            }
+            gh.pinned_token().map(|_| {
+                let scope = state.pull_requests.diffs.scope(&(
+                    gh.pinned_token(),
+                    input["host"].as_str(),
+                    input["expectedAccountId"].as_str(),
+                ));
+                (p.id.clone(), named.to_ascii_lowercase(), number, scope)
+            })
+        } else {
+            None
+        };
+        if let Some(k) = &detail_key {
+            if let Some(cached) = state.pull_requests.detail(k).await {
+                return Ok(cached);
+            }
+        }
         let viewer = identity(&gh)
             .await
             .ok()
@@ -438,6 +772,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         } else {
             metadata(&gh, op, named, &p.id, number).await?
         };
+        if let Some(k) = detail_key {
+            state.pull_requests.remember_detail(k, &result).await;
+        }
         if let Some(k) = key {
             state
                 .pull_requests
@@ -998,4 +1335,467 @@ async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: 
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW_MS: i64 = 1_765_000_000_000;
+
+    fn scope(number: u64) -> ReportedScope {
+        ("p1".into(), "github.com".into(), "acme/web".into(), number)
+    }
+
+    #[test]
+    fn reported_states_deduplicate_without_dropping_draft_changes() {
+        let mut reports = ReportedStates::default();
+        let mut acted = Vec::new();
+        for is_draft in [
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(true),
+            None,
+            None,
+        ] {
+            acted.push(reports.note(scope(1), "open", is_draft, NOW_MS));
+        }
+        assert_eq!(acted, vec![true, false, true, false, true, true, false]);
+        assert!(reports.note(scope(2), "open", None, NOW_MS));
+        assert!(!reports.note(
+            scope(1),
+            "open",
+            None,
+            NOW_MS + REPORTED_STATE_DEDUPE_MS - 1
+        ));
+        assert!(reports.note(scope(1), "open", None, NOW_MS + REPORTED_STATE_DEDUPE_MS));
+        assert!(reports.note(
+            scope(1),
+            "merged",
+            None,
+            NOW_MS + REPORTED_STATE_DEDUPE_MS + 1
+        ));
+    }
+
+    #[test]
+    fn reported_states_stay_bounded() {
+        let mut reports = ReportedStates::default();
+        for number in 1..=(REPORTED_STATE_LIMIT as u64 + 1) {
+            assert!(reports.note(scope(number), "open", None, NOW_MS));
+        }
+        assert_eq!(reports.entries.len(), REPORTED_STATE_LIMIT);
+        assert!(!reports.entries.contains_key(&scope(1)));
+        assert!(reports
+            .entries
+            .contains_key(&scope(REPORTED_STATE_LIMIT as u64 + 1)));
+    }
+
+    #[tokio::test]
+    async fn report_state_validates_the_payload_before_touching_a_project() {
+        let root =
+            std::env::temp_dir().join(format!("t3-report-state-{}", crate::platform::uuid_v4()));
+        let state = AppState::new(&root, vec![]).await.unwrap();
+        let reference = json!({"projectId":"missing", "repository":"acme/web", "number":1});
+        let error = report_state(&state, &json!({"reference": reference, "state": "bogus"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error["_tag"], "Die", "{error}");
+        assert!(error["defect"].as_str().unwrap().contains("[\"state\"]"));
+        let error = report_state(&state, &json!({"state":"open"}))
+            .await
+            .unwrap_err();
+        assert!(error["defect"]
+            .as_str()
+            .unwrap()
+            .contains("[\"reference\"]"));
+        let error = report_state(
+            &state,
+            &json!({"reference": {"projectId":"missing", "repository":"acme/web", "number":0}, "state": "open"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error["defect"]
+            .as_str()
+            .unwrap()
+            .contains("[\"reference\"][\"number\"]"));
+        for (reference, defect) in [
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"host":null}),
+                "Expected string\n  at [\"reference\"][\"host\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"host":"  "}),
+                "Expected a non-blank string\n  at [\"reference\"][\"host\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"expectedAccountId":null}),
+                "Expected string\n  at [\"reference\"][\"expectedAccountId\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"expectedAccountId":" "} ),
+                "Expected a non-blank string\n  at [\"reference\"][\"expectedAccountId\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"allowStale":null}),
+                "Expected boolean\n  at [\"reference\"][\"allowStale\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1,"allowStale":"true"}),
+                "Expected boolean\n  at [\"reference\"][\"allowStale\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":1.5}),
+                "Expected an integer\n  at [\"reference\"][\"number\"]",
+            ),
+            (
+                json!({"projectId":"missing","repository":"acme/web","number":"1"}),
+                "Expected number\n  at [\"reference\"][\"number\"]",
+            ),
+        ] {
+            let error = report_state(&state, &json!({"reference": reference, "state": "open"}))
+                .await
+                .unwrap_err();
+            assert_eq!(error["defect"], defect, "{error}");
+        }
+        let error = report_state(&state, &json!({"reference": reference, "state": "open"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError", "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn report_state_records_and_dedupes_unmatched_links() {
+        let root =
+            std::env::temp_dir().join(format!("t3-report-state-{}", crate::platform::uuid_v4()));
+        let state = AppState::new(&root, vec![]).await.unwrap();
+        let id = crate::platform::uuid_v4().to_string();
+        state.store.write().await.projects.insert(
+            id.clone(),
+            crate::Project {
+                id: id.clone(),
+                name: "Example".into(),
+                path: root.join("repo").to_string_lossy().into_owned(),
+                created_at: 1,
+            },
+        );
+        let input = json!({
+            "reference": {"projectId":id,"host":"github.com","repository":"acme/web","number":7,
+                "expectedAccountId":"101","allowStale":true},
+            "state": "open",
+            "isDraft": true
+        });
+        let reply = crate::rpc::dispatch(&state, "pullRequests.reportState", &input).await;
+        assert!(
+            matches!(&reply, crate::rpc_protocol::Reply::Success(value) if value.is_null()),
+            "{reply:?}"
+        );
+        {
+            let reports = state.pull_requests.reports.lock().await;
+            assert_eq!(reports.entries.len(), 1);
+            let entry = reports
+                .entries
+                .get(&(id.clone(), "github.com".into(), "acme/web".into(), 7))
+                .unwrap();
+            assert_eq!(entry.state, "open");
+            assert_eq!(entry.is_draft, Some(true));
+        }
+        assert_eq!(report_state(&state, &input).await.unwrap(), Value::Null);
+        let mut next = input.clone();
+        next["isDraft"] = json!(false);
+        assert_eq!(report_state(&state, &next).await.unwrap(), Value::Null);
+        {
+            let reports = state.pull_requests.reports.lock().await;
+            assert_eq!(reports.entries.len(), 1);
+            let entry = reports
+                .entries
+                .get(&(id.clone(), "github.com".into(), "acme/web".into(), 7))
+                .unwrap();
+            assert_eq!(entry.is_draft, Some(false));
+        }
+        let mut unsupported = input;
+        unsupported["reference"]["host"] = json!("gitlab.com");
+        let error = report_state(&state, &unsupported).await.unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError", "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_guide_reuses_a_short_lived_detail_read_until_invalidated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("t3-guide-cache-{}", crate::platform::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::new(&root, vec![]).await.unwrap();
+        let id = crate::platform::uuid_v4().to_string();
+        state.store.write().await.projects.insert(
+            id.clone(),
+            crate::Project {
+                id: id.clone(),
+                name: "Example".into(),
+                path: root.to_string_lossy().into_owned(),
+                created_at: 1,
+            },
+        );
+        let fake = root.join("gh");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> calls
+if [ "$1" = auth ]; then printf fixture-token; exit 0; fi
+test "$1" = api && test "$2" = --hostname && test "$3" = github.com
+for endpoint do :; done
+case "$endpoint" in
+  user) printf '%s' '{"id":72,"login":"demo"}' ;;
+  graphql)
+    cat >/dev/null
+    printf '%s' '{"data":{"repository":{"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":true,"autoMergeAllowed":false,"viewerPermission":"WRITE","pullRequest":{"number":7,"title":"A pull request","url":"https://github.com/example/proj/pull/7","body":"","state":"CLOSED","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,"additions":1,"deletions":0,"changedFiles":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","mergedAt":null,"closedAt":"2026-01-02T00:00:00Z","headRefName":"feature","baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepositoryOwner":{"__typename":"User","login":"example"},"author":{"__typename":"User","login":"demo","avatarUrl":null},"baseRef":{"compare":null},"labels":{"nodes":[]},"reviewRequests":{"nodes":[]},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]},"latestReviews":{"nodes":[]}}}}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        state.issues.lock().await.gh = fake;
+        let input = json!({
+            "projectId": id,
+            "host": "github.com",
+            "repository": "example/proj",
+            "number": 7
+        });
+        let api_calls = || {
+            std::fs::read_to_string(root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("api "))
+                .count()
+        };
+
+        let first = crate::provider_rpc::dispatch(&state, "pullRequests.reviewGuide", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["guide"], Value::Null);
+        assert_eq!(
+            first["currentHeadSha"],
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let calls = api_calls();
+        assert!(calls > 0);
+
+        let again = crate::provider_rpc::dispatch(&state, "pullRequests.reviewGuide", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(api_calls(), calls);
+        let detail = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["headSha"], first["currentHeadSha"]);
+        assert_eq!(api_calls(), calls);
+
+        // Validation still runs before a cached answer is served.
+        let mut wrong_account = input.clone();
+        wrong_account["expectedAccountId"] = json!("101");
+        let error = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &wrong_account)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error["operation"], "routeIdentity");
+        let mut wrong_host = input.clone();
+        wrong_host["host"] = json!("gitlab.com");
+        let error = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &wrong_host)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError");
+        let mut missing = input.clone();
+        missing["projectId"] = json!("missing");
+        let error = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &missing)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError");
+
+        let invalidated = crate::rpc::dispatch(
+            &state,
+            "pullRequests.invalidate",
+            &json!({"reference": input}),
+        )
+        .await;
+        assert!(
+            matches!(invalidated, crate::rpc_protocol::Reply::Success(ref value) if value.is_null()),
+            "{invalidated:?}"
+        );
+        let refreshed = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed["headSha"], detail["headSha"]);
+        assert!(api_calls() > calls);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn report_state_uses_the_projects_identity_for_a_hostless_github_reference() {
+        let root =
+            std::env::temp_dir().join(format!("t3-report-state-{}", crate::platform::uuid_v4()));
+        let state = AppState::new(&root, vec![]).await.unwrap();
+        let id = crate::platform::uuid_v4().to_string();
+        let repo = root.join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["-C", repo.to_str().unwrap(), "init", "--quiet"],
+            vec![
+                "-C",
+                repo.to_str().unwrap(),
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:me/fork.git",
+            ],
+            vec![
+                "-C",
+                repo.to_str().unwrap(),
+                "remote",
+                "add",
+                "upstream",
+                "git@github.com:org/project.git",
+            ],
+        ] {
+            let output = tokio::process::Command::new("git")
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        state.store.write().await.projects.insert(
+            id.clone(),
+            crate::Project {
+                id: id.clone(),
+                name: "Example".into(),
+                path: repo.to_string_lossy().into_owned(),
+                created_at: 1,
+            },
+        );
+        let report = |repository: &str, number: u64| {
+            json!({
+                "reference":{"projectId":id,"repository":repository,"number":number},
+                "state":"open"
+            })
+        };
+        // The project identity's primary remote (upstream) and same-host origin
+        // fork are both the project's own repositories.
+        assert_eq!(
+            report_state(&state, &report("Org/Project", 7))
+                .await
+                .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            report_state(&state, &report("me/fork", 8)).await.unwrap(),
+            Value::Null
+        );
+        {
+            let reports = state.pull_requests.reports.lock().await;
+            assert!(reports.entries.contains_key(&(
+                id.clone(),
+                "github.com".into(),
+                "org/project".into(),
+                7
+            )));
+            assert!(reports.entries.contains_key(&(
+                id.clone(),
+                "github.com".into(),
+                "me/fork".into(),
+                8
+            )));
+        }
+        let error = report_state(&state, &report("other/repo", 9))
+            .await
+            .unwrap_err();
+        assert_eq!(error["operation"], "resolveRepository", "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reported_scopes_use_the_projects_own_repositories() {
+        let identity = json!({
+            "canonicalKey":"github.com/Org/Project",
+            "provider":"github",
+            "displayName":"Org/Project",
+            "origin":{
+                "canonicalKey":"github.com/Me/Fork",
+                "remoteUrl":"git@github.com:Me/Fork.git",
+                "displayName":"Me/Fork"
+            }
+        });
+        // Hostless references match the identity's primary (upstream) repository
+        // and its same-host origin fork.
+        assert_eq!(
+            reported_scope(None, "Org/Project", None, Some(&identity)),
+            Ok(("github.com".into(), "org/project".into()))
+        );
+        assert_eq!(
+            reported_scope(None, "me/fork", None, Some(&identity)),
+            Ok(("github.com".into(), "me/fork".into()))
+        );
+        let error = reported_scope(None, "other/repo", None, Some(&identity)).unwrap_err();
+        assert_eq!(error["operation"], "resolveRepository", "{error}");
+        let error = reported_scope(None, "Org/Project", None, None).unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError", "{error}");
+        // An explicit GitHub host keeps its canonical spelling.
+        assert_eq!(
+            reported_scope(Some("GitHub.com"), "Acme/Web", None, None),
+            Ok(("github.com".into(), "acme/web".into()))
+        );
+
+        let bitbucket = json!({
+            "canonicalKey":"bitbucket.org/Example-Org/Example-Repo",
+            "provider":"bitbucket",
+            "displayName":"Example-Org/Example-Repo",
+            "origin":{
+                "canonicalKey":"altssh.bitbucket.org/me/fork",
+                "remoteUrl":"git@altssh.bitbucket.org:me/fork.git"
+            }
+        });
+        let own = Some(("bitbucket.org", "Example-Org/Example-Repo"));
+        assert_eq!(
+            reported_scope(None, "Example-Org/Example-Repo", own, Some(&bitbucket)),
+            Ok(("bitbucket.org".into(), "example-org/example-repo".into()))
+        );
+        assert_eq!(
+            reported_scope(None, "Me/Fork", own, Some(&bitbucket)),
+            Ok(("bitbucket.org".into(), "me/fork".into()))
+        );
+        assert_eq!(
+            reported_scope(
+                Some("altssh.bitbucket.org"),
+                "Example-Org/Example-Repo",
+                own,
+                Some(&bitbucket)
+            ),
+            Ok(("bitbucket.org".into(), "example-org/example-repo".into()))
+        );
+        let error = reported_scope(
+            Some("github.com"),
+            "Example-Org/Example-Repo",
+            own,
+            Some(&bitbucket),
+        )
+        .unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError", "{error}");
+        let error =
+            reported_scope(Some("bitbucket.org"), "other/repo", own, Some(&bitbucket)).unwrap_err();
+        assert_eq!(error["operation"], "resolveRepository", "{error}");
+    }
 }

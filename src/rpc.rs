@@ -2649,9 +2649,19 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if method == "cloud.installRelayClient" {
         return Reply::Chunk(json!([{"type":"progress","stage":"checking"}]));
     }
+    if method == "pullRequests.reportState" {
+        return match crate::pull_requests::report_state(state, params).await {
+            Ok(value) => Reply::Success(value),
+            Err(error) if error["_tag"] == "Die" => Reply::Failure(error),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
+    }
     if method == "pullRequests.invalidate" {
         if params.get("reference").is_none() && params["filesViewedOnly"] != true {
             crate::pull_requests::bitbucket::forget_viewers();
+        }
+        if params["filesViewedOnly"] != true {
+            state.pull_requests.forget(params.get("reference")).await;
         }
         // What was read of viewed files is read again.
         crate::pull_requests::viewed_files::forget(None);
