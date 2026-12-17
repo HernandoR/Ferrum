@@ -348,15 +348,6 @@ fn decode_reference_fields(
     })
 }
 
-/// Decodes a `PullRequestRef` request shape for the review-guide RPCs, whose
-/// fields sit at the top level.
-pub(crate) fn validate_pull_request_ref(input: &Value) -> Result<(), String> {
-    if !input.is_object() {
-        return Err("Expected object".to_owned());
-    }
-    decode_reference_fields(input, "").map(|_| ())
-}
-
 /// Validates a top-level `PullRequestRef` and returns it with decoded strings
 /// trimmed, as the reference schema does before handlers use it.
 pub(crate) fn normalized_pull_request_ref(input: &Value) -> Result<Value, String> {

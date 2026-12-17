@@ -1270,30 +1270,21 @@ esac
                 let crate::rpc_protocol::Reply::Failure(failure) =
                     crate::rpc::dispatch(&state, method, input).await
                 else {
-                    panic!("{method} accepted a malformed reference: {input}");
+                    panic!("native {method} accepted a malformed reference: {input}");
                 };
-                assert_eq!(failure["_tag"], "Die", "{method}: {failure}");
-                assert_eq!(failure["defect"], *defect, "{method}: {failure}");
-            }
-        }
+                assert_eq!(failure["_tag"], "Die", "native {method}: {failure}");
+                assert_eq!(failure["defect"], *defect, "native {method}: {failure}");
 
-        let session: crate::auth_service::Session = serde_json::from_value(json!({
-            "id": "s-guide",
-            "permissions": ["orchestration:read", "orchestration:operate"],
-            "method": "bearer",
-            "expires": i64::MAX,
-            "owner": false,
-        }))
-        .unwrap();
-        for (input, defect) in &malformed {
-            for method in methods {
-                let Err(crate::rpc_protocol::Reply::Failure(failure)) =
-                    crate::dispatch::check(&session, method, input)
-                else {
-                    panic!("{method} accepted a malformed reference: {input}");
-                };
-                assert_eq!(failure["_tag"], "Die", "{method}: {failure}");
-                assert_eq!(failure["defect"], *defect, "{method}: {failure}");
+                let mcp = <crate::AppState as crate::mcp_oauth::McpHost>::provider_dispatch(
+                    &state,
+                    method.into(),
+                    input.clone(),
+                )
+                .await
+                .expect("the MCP host serves review-guide methods");
+                let failure = mcp.expect_err("the MCP route accepted a malformed reference");
+                assert_eq!(failure["_tag"], "Die", "MCP {method}: {failure}");
+                assert_eq!(failure["defect"], *defect, "MCP {method}: {failure}");
             }
         }
 
@@ -1305,9 +1296,6 @@ esac
             "expectedAccountId":" 101 ",
             "allowStale":true
         });
-        for method in methods {
-            assert!(crate::dispatch::check(&session, method, &valid).is_ok());
-        }
         let normalized = super::super::normalized_pull_request_ref(&valid).unwrap();
         assert_eq!(normalized["projectId"], "missing");
         assert_eq!(normalized["repository"], "Example/Proj");
@@ -1315,22 +1303,35 @@ esac
         assert_eq!(normalized["expectedAccountId"], "101");
         assert_eq!(normalized["allowStale"], true);
 
-        let generate =
-            crate::rpc::dispatch(&state, "pullRequests.generateReviewGuide", &valid).await;
-        let crate::rpc_protocol::Reply::Failure(failure) = generate else {
-            panic!("generateReviewGuide accepted the reference without its handler error");
-        };
-        assert_eq!(failure["error"]["operation"], "generateReviewGuide");
-        assert_eq!(
-            failure["error"]["detail"],
-            "Review guides are off. Turn them on in Settings → Source control & issues."
-        );
-        let read = crate::rpc::dispatch(&state, "pullRequests.reviewGuide", &valid).await;
-        let crate::rpc_protocol::Reply::Failure(failure) = read else {
-            panic!("reviewGuide accepted the reference without its handler error");
-        };
-        assert_eq!(failure["error"]["operation"], "reviewGuide");
-        assert_eq!(failure["error"]["detail"], HOST_UNKNOWN);
+        for method in methods {
+            let native = crate::rpc::dispatch(&state, method, &valid).await;
+            let crate::rpc_protocol::Reply::Failure(failure) = native else {
+                panic!("native {method} accepted the valid reference without its handler error");
+            };
+            let operation = if method == "pullRequests.generateReviewGuide" {
+                "generateReviewGuide"
+            } else {
+                "reviewGuide"
+            };
+            assert_eq!(failure["error"]["operation"], operation);
+            let expected = if method == "pullRequests.generateReviewGuide" {
+                "Review guides are off. Turn them on in Settings → Source control & issues."
+            } else {
+                HOST_UNKNOWN
+            };
+            assert_eq!(failure["error"]["detail"], expected);
+
+            let mcp = <crate::AppState as crate::mcp_oauth::McpHost>::provider_dispatch(
+                &state,
+                method.into(),
+                valid.clone(),
+            )
+            .await
+            .expect("the MCP host serves review-guide methods");
+            let failure = mcp.expect_err("the MCP route accepted the valid reference");
+            assert_eq!(failure["operation"], operation);
+            assert_eq!(failure["detail"], expected);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(root.path());
     }
