@@ -4,7 +4,7 @@
 //! `claude -p` with the title's JSON schema.
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const CODEX_MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -247,7 +247,8 @@ pub(super) struct Output {
 }
 
 /// Run `program` in `cwd` with `stdin`, killing it (and what it started)
-/// at `timeout`. `None` when it timed out.
+/// at `timeout`, reaping it, and without leaving pipe readers waiting after
+/// the timeout. `None` when it timed out.
 pub(super) async fn run_cli(
     program: &str,
     args: &[String],
@@ -280,34 +281,65 @@ pub(super) async fn run_cli(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    #[cfg(unix)]
-    let pid = child.id();
-    if let Some(mut input) = child.stdin.take() {
-        let text = stdin.to_owned();
-        tokio::spawn(async move {
-            let _ = input.write_all(text.as_bytes()).await;
-            let _ = input.shutdown().await;
-        });
-    }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(output) => {
-            let output = output?;
+    #[cfg(windows)]
+    let mut tree = crate::process_tree::ChildTree::attach_handle(child.raw_handle());
+    #[cfg(not(windows))]
+    let mut tree = crate::process_tree::ChildTree::attach_pid(child.id());
+    let stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let run = async {
+        let write = async move {
+            if let Some(mut input) = stdin_pipe {
+                let _ = input.write_all(stdin.as_bytes()).await;
+                let _ = input.shutdown().await;
+            }
+        };
+        let wait = child.wait();
+        let stdout = async move {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let stderr = async move {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let (_, status, stdout, stderr) = tokio::join!(write, wait, stdout, stderr);
+        Ok::<_, std::io::Error>((status?, stdout?, stderr?))
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(Ok((status, stdout, stderr))) => {
+            tree.disarm();
             Ok(Some(Output {
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                code: output.status.code(),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                code: status.code(),
             }))
         }
+        Ok(Err(error)) => {
+            terminate_child_tree(&mut child, &mut tree).await;
+            Err(error)
+        }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-                // SAFETY: kill(2) with a negative pid signals that process
-                // group; it touches no memory of ours.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
+            terminate_child_tree(&mut child, &mut tree).await;
             Ok(None)
         }
     }
+}
+
+async fn terminate_child_tree(
+    child: &mut tokio::process::Child,
+    tree: &mut crate::process_tree::ChildTree,
+) {
+    tree.terminate();
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 pub(super) fn failed(cli: &str, output: &Output) -> String {
@@ -1325,5 +1357,84 @@ mod tests {
         assert!(
             decode_json_reply(OutputKind::PullRequest, "P", r#"{"body":"missing title"}"#).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    fn wait_until_gone(pid: i32) {
+        for _ in 0..100 {
+            // SAFETY: kill(2) with signal 0 only checks whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("process {pid} survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_timeout_kills_and_reaps_the_child_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_pid = dir.path().join("parent.pid");
+        let child_pid = dir.path().join("child.pid");
+        let script = format!(
+            "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+            parent_pid.display(),
+            child_pid.display()
+        );
+        let started = std::time::Instant::now();
+        let result = run_cli(
+            "sh",
+            &["-c".to_owned(), script],
+            dir.path().to_str().unwrap(),
+            &[],
+            &[],
+            "",
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let parent: i32 = std::fs::read_to_string(&parent_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let child: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until_gone(parent);
+        wait_until_gone(child);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_timeout_bounds_pipe_reads_after_child_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_pid = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; exit 0", child_pid.display());
+        let started = std::time::Instant::now();
+        let result = run_cli(
+            "sh",
+            &["-c".to_owned(), script],
+            dir.path().to_str().unwrap(),
+            &[],
+            &[],
+            "",
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let child: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until_gone(child);
     }
 }

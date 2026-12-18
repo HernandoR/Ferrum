@@ -41,6 +41,9 @@ const DIFF_LIMITS: Limits = Limits {
     timeout: Duration::from_secs(60),
     max_output_bytes: 64 * 1024 * 1024,
 };
+/// How long a command waits for its pipe-reader threads after the child or
+/// its tree has ended; a stuck reader must not hold cleanup forever.
+const READER_JOIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Clamp a command's limits to the one shared deadline for best-effort stack
 /// resolution. `None` means the shared deadline has already passed.
@@ -819,8 +822,15 @@ fn run_command(mut command: Command, limits: Limits) -> Result<GitOutput, Checko
     let mut child = command
         .spawn()
         .map_err(|_| CheckoutError::new("Git command could not start."))?;
+    #[cfg(windows)]
+    let mut tree = {
+        use std::os::windows::io::AsRawHandle;
+        crate::process_tree::ChildTree::attach_handle(Some(child.as_raw_handle()))
+    };
+    #[cfg(not(windows))]
+    let mut tree = crate::process_tree::ChildTree::attach_pid(Some(child.id()));
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        terminate_child(&mut child);
+        terminate_child(&mut child, &mut tree);
         return Err(CheckoutError::new("Git command output could not be read."));
     };
     let capped = (limits.max_output_bytes as u64).saturating_add(1);
@@ -828,15 +838,15 @@ fn run_command(mut command: Command, limits: Limits) -> Result<GitOutput, Checko
     let stdout_reader = match spawn_reader(stdout, capped, sender.clone(), OutputChannel::Stdout) {
         Ok(reader) => reader,
         Err(()) => {
-            terminate_child(&mut child);
+            terminate_child(&mut child, &mut tree);
             return Err(CheckoutError::new("Git command output could not be read."));
         }
     };
     let stderr_reader = match spawn_reader(stderr, capped, sender, OutputChannel::Stderr) {
         Ok(reader) => reader,
         Err(()) => {
-            terminate_child(&mut child);
-            let _ = stdout_reader.join();
+            terminate_child(&mut child, &mut tree);
+            join_readers([stdout_reader]);
             return Err(CheckoutError::new("Git command output could not be read."));
         }
     };
@@ -848,15 +858,13 @@ fn run_command(mut command: Command, limits: Limits) -> Result<GitOutput, Checko
         while let Ok((channel, result)) = receiver.try_recv() {
             match result {
                 Err(()) => {
-                    terminate_child(&mut child);
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    terminate_child(&mut child, &mut tree);
+                    join_readers([stdout_reader, stderr_reader]);
                     return Err(CheckoutError::new("Git command output could not be read."));
                 }
                 Ok(bytes) if bytes.len() > limits.max_output_bytes => {
-                    terminate_child(&mut child);
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    terminate_child(&mut child, &mut tree);
+                    join_readers([stdout_reader, stderr_reader]);
                     return Err(CheckoutError::new(format!(
                         "Git output exceeded {} bytes and was truncated.",
                         limits.max_output_bytes
@@ -873,9 +881,8 @@ fn run_command(mut command: Command, limits: Limits) -> Result<GitOutput, Checko
                 Ok(Some(exit)) => status = Some(exit),
                 Ok(None) => {}
                 Err(_) => {
-                    terminate_child(&mut child);
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    terminate_child(&mut child, &mut tree);
+                    join_readers([stdout_reader, stderr_reader]);
                     return Err(CheckoutError::new("Git command could not be waited for."));
                 }
             }
@@ -884,20 +891,43 @@ fn run_command(mut command: Command, limits: Limits) -> Result<GitOutput, Checko
             break;
         }
         if Instant::now() >= deadline {
-            terminate_child(&mut child);
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            terminate_child(&mut child, &mut tree);
+            join_readers([stdout_reader, stderr_reader]);
             return Err(CheckoutError::new("Git command timed out."));
         }
         thread::sleep(Duration::from_millis(5));
     }
-    let _ = stdout_reader.join();
-    let _ = stderr_reader.join();
+    tree.disarm();
+    join_readers([stdout_reader, stderr_reader]);
     Ok(GitOutput {
         status: status.expect("exit status observed"),
         stdout: stdout.unwrap_or_default(),
         stderr: stderr.unwrap_or_default(),
     })
+}
+
+fn join_readers<const N: usize>(readers: [JoinHandle<()>; N]) {
+    let deadline = Instant::now() + READER_JOIN_GRACE;
+    let mut readers = readers.map(Some);
+    loop {
+        let mut pending = false;
+        for slot in &mut readers {
+            if let Some(reader) = slot.as_ref() {
+                if reader.is_finished() {
+                    let reader = slot.take().expect("reader exists");
+                    let _ = reader.join();
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if !pending || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Any still-running reader is detached. Its pipe is closed once the child
+    // tree is gone, and returning must not wait forever for a stuck reader.
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
@@ -923,13 +953,8 @@ fn spawn_reader<R: Read + Send + 'static>(
         .map_err(|_| ())
 }
 
-fn terminate_child(child: &mut Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: kill(2) with a negative pid signals the child's process
-        // group; it touches no memory of ours.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
+fn terminate_child(child: &mut Child, tree: &mut crate::process_tree::ChildTree) {
+    tree.terminate();
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1700,6 +1725,19 @@ mod tests {
             .parse()
             .unwrap();
         wait_until_gone(pid);
+    }
+
+    #[test]
+    fn waiting_for_stuck_pipe_readers_is_bounded() {
+        let (sender, receiver) = mpsc::channel::<()>();
+        let blocked = thread::spawn(move || {
+            let _ = receiver.recv();
+        });
+        let finished = thread::spawn(|| {});
+        let started = Instant::now();
+        join_readers([blocked, finished]);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(sender);
     }
 
     #[cfg(unix)]
