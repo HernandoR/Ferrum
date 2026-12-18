@@ -1711,6 +1711,7 @@ async fn codex_maintenance(config: &Value, env: &ProcessEnv) -> maintenance::Cap
 /// `@anthropic-ai/claude-code`, its native install updated with `claude
 /// update`, and the native release channel its settings choose.
 async fn claude_maintenance(config: &Value, env: &ProcessEnv) -> maintenance::Capabilities {
+    let env = crate::provider_install::claude::with_vendor_path(env);
     fn native(path: &str) -> bool {
         let normalized = path.replace('\\', "/").to_lowercase();
         normalized.ends_with("/.local/bin/claude.exe")
@@ -1732,7 +1733,8 @@ async fn claude_maintenance(config: &Value, env: &ProcessEnv) -> maintenance::Ca
     };
     let binary = cli_binary(config, "claude");
     let caps = maintenance::with_configured_npm(
-        maintenance::resolve_package_managed(&definition, maintenance::context(&binary, env)).await,
+        maintenance::resolve_package_managed(&definition, maintenance::context(&binary, &env))
+            .await,
         &host_env(),
     );
     if caps

@@ -151,6 +151,48 @@ impl Fixture {
         }
     }
 
+    /// A server whose Claude CLI lives only in its vendor install directory,
+    /// installed after the server captured its environment.
+    #[cfg(unix)]
+    async fn with_vendor_claude() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let fake = root.join(".local/bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let state = AppState::new(&root, Vec::new()).await.unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::env::split_paths(&path).filter(|dir| !dir.join("claude").exists()),
+        )
+        .unwrap();
+        let environment = json!([
+            {"name":"FAKE_STATE","value":fake.display().to_string(),"sensitive":false},
+            {"name":"HOME","value":root.display().to_string(),"sensitive":false},
+            {"name":"PATH","value":path.to_string_lossy(),"sensitive":false},
+        ]);
+        let claude = json!({
+            "driver":"claudeAgent",
+            "enabled":true,
+            "environment":environment,
+            "config":{
+                "binaryPath":"claude",
+                "homePath":root.join("claude-home").display().to_string()
+            }
+        });
+        state
+            .settings
+            .update(
+                &json!({"patch":{"providerInstances":{"claudeAgent":claude}}}),
+                false,
+            )
+            .unwrap();
+        Self {
+            _dir: dir,
+            state,
+            fake,
+        }
+    }
+
     async fn call(&self, owner: &str, method: &str, params: Value) -> Result<Value, Value> {
         match rpc(&self.state, owner, method, &params, |_| async {}).await {
             Some(Reply::Success(value)) => Ok(value),
@@ -257,6 +299,57 @@ fn assert_wire_state(state: &Value) {
         Some("credentials") => assert!(interaction["fields"].is_array()),
         Some(other) => panic!("unexpected interaction {other}"),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_sign_in_finds_vendor_install_dir_without_a_shell_restart() {
+    let fixture = Fixture::with_vendor_claude().await;
+    script(&fixture.fake.join("claude"), FAKE_CLAUDE);
+    let mut states = fixture.subscribe("owner", "claudeAgent");
+    next_in(&mut states, "idle").await;
+
+    let started = fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"claudeAgent"}),
+        )
+        .await
+        .unwrap();
+    let waiting = next_in(&mut states, "waiting").await;
+    fixture
+        .call(
+            "owner",
+            "provider.auth.complete",
+            json!({
+                "instanceId":"claudeAgent",
+                "flowId":started["flowId"],
+                "callbackUrl":"good-code"
+            }),
+        )
+        .await
+        .unwrap();
+    let done = next_in(&mut states, "succeeded").await;
+    assert_eq!(done["message"], "Sign-in complete.");
+    assert_eq!(
+        waiting["interaction"]["url"],
+        "https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
+    );
+    assert_eq!(
+        fixture.calls(),
+        "auth login --claudeai\nauth status --json\n"
+    );
+
+    let signed_out = fixture
+        .call(
+            "owner",
+            "provider.auth.logout",
+            json!({"instanceId":"claudeAgent"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out["message"], "Signed out of Claude Code.");
 }
 
 #[tokio::test]
