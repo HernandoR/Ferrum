@@ -89,26 +89,45 @@ pub(crate) enum RunSignal {
 }
 
 impl RunSignal {
-    fn of(event: &Event) -> Option<Self> {
+    fn of(event: &Event) -> Vec<Self> {
         match event {
             Event::RunFinished {
                 thread_id, status, ..
-            } => Some(if status == "completed" {
+            } => vec![if status == "completed" {
                 Self::Completed(thread_id.clone())
             } else {
                 Self::Changed(thread_id.clone())
-            }),
-            Event::RunUpdated(run) => Some(if run.status == "completed" {
+            }],
+            Event::RunUpdated(run) => vec![if run.status == "completed" {
                 Self::Completed(run.thread_id.clone())
             } else {
                 Self::Changed(run.thread_id.clone())
-            }),
+            }],
             Event::RunStarted(run) | Event::RunQueued { run, .. } => {
-                Some(Self::Started(run.thread_id.clone()))
+                vec![Self::Started(run.thread_id.clone())]
             }
-            Event::RunRestarted { thread_id, .. } => Some(Self::Changed(thread_id.clone())),
-            Event::ThreadDeleted { thread_id } => Some(Self::ThreadDeleted(thread_id.clone())),
-            _ => None,
+            Event::RunRestarted { thread_id, .. } => {
+                vec![Self::Changed(thread_id.clone())]
+            }
+            Event::ThreadDeleted { thread_id } => {
+                vec![Self::ThreadDeleted(thread_id.clone())]
+            }
+            Event::ProjectCommitted {
+                removed_threads, ..
+            } => removed_threads
+                .iter()
+                .cloned()
+                .map(Self::ThreadDeleted)
+                .collect(),
+            Event::ProviderRuntimeReconciled {
+                thread_id,
+                cut,
+                requeued,
+                ..
+            } if !cut.is_empty() || !requeued.is_empty() => {
+                vec![Self::Changed(thread_id.clone())]
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -757,7 +776,7 @@ impl ControlState {
         for change in shell_changes {
             let _ = self.shell_events.send(change);
         }
-        if let Some(signal) = RunSignal::of(&record.event) {
+        for signal in RunSignal::of(&record.event) {
             let _ = self.run_signals.send(signal);
         }
         let _ = self.events.send(record.clone());
@@ -1156,7 +1175,7 @@ mod tests {
                 status: "completed".into(),
                 error: None,
             }),
-            Some(RunSignal::Completed("t1".into()))
+            vec![RunSignal::Completed("t1".into())]
         );
         assert_eq!(
             RunSignal::of(&crate::Event::RunFinished {
@@ -1165,23 +1184,23 @@ mod tests {
                 status: "failed".into(),
                 error: None,
             }),
-            Some(RunSignal::Changed("t1".into()))
+            vec![RunSignal::Changed("t1".into())]
         );
         assert_eq!(
             RunSignal::of(&crate::Event::RunStarted(run.clone())),
-            Some(RunSignal::Started("t1".into()))
+            vec![RunSignal::Started("t1".into())]
         );
         let mut completed = run.clone();
         completed.status = "completed".into();
         assert_eq!(
             RunSignal::of(&crate::Event::RunUpdated(completed)),
-            Some(RunSignal::Completed("t1".into()))
+            vec![RunSignal::Completed("t1".into())]
         );
         let mut failed = run.clone();
         failed.status = "failed".into();
         assert_eq!(
             RunSignal::of(&crate::Event::RunUpdated(failed)),
-            Some(RunSignal::Changed("t1".into()))
+            vec![RunSignal::Changed("t1".into())]
         );
         assert_eq!(
             RunSignal::of(&crate::Event::RunRestarted {
@@ -1189,7 +1208,67 @@ mod tests {
                 thread_id: "t1".into(),
                 message_id: "m1".into(),
             }),
-            Some(RunSignal::Changed("t1".into()))
+            vec![RunSignal::Changed("t1".into())]
+        );
+    }
+
+    #[test]
+    fn project_removed_threads_signal_thread_deletions() {
+        let committed = |removed_threads: Vec<String>| crate::Event::ProjectCommitted {
+            project: crate::Project {
+                id: "p1".into(),
+                name: "Project".into(),
+                path: "/tmp/project".into(),
+                created_at: 1,
+            },
+            row: json!({}),
+            command_id: "c1".into(),
+            command_type: "project.delete".into(),
+            removed_threads,
+        };
+        assert_eq!(
+            RunSignal::of(&committed(vec!["t1".into(), "t2".into()])),
+            vec![
+                RunSignal::ThreadDeleted("t1".into()),
+                RunSignal::ThreadDeleted("t2".into())
+            ]
+        );
+        assert!(RunSignal::of(&committed(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn reconcile_cut_or_requeued_runs_signal_a_change() {
+        let run_id = uuid::Uuid::new_v4();
+        let reconciled = |cut: Vec<(uuid::Uuid, crate::RestartCut)>,
+                          requeued: Vec<uuid::Uuid>,
+                          held: Vec<uuid::Uuid>| {
+            crate::Event::ProviderRuntimeReconciled {
+                thread_id: "t1".into(),
+                cut,
+                held,
+                requeued,
+                resent: Vec::new(),
+                stale_items: Vec::new(),
+                background: Vec::new(),
+                continued: None,
+            }
+        };
+        let restart = crate::RestartCut {
+            trigger: "startup".into(),
+            at: 1,
+            continuation: None,
+        };
+        assert_eq!(
+            RunSignal::of(&reconciled(vec![(run_id, restart.clone())], vec![], vec![])),
+            vec![RunSignal::Changed("t1".into())]
+        );
+        assert_eq!(
+            RunSignal::of(&reconciled(vec![], vec![run_id], vec![])),
+            vec![RunSignal::Changed("t1".into())]
+        );
+        assert!(
+            RunSignal::of(&reconciled(vec![], vec![], vec![run_id])).is_empty(),
+            "held runs alone do not change active-run status"
         );
     }
 }
