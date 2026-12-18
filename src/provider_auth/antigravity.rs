@@ -1223,4 +1223,221 @@ esac
         assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
         assert!(!fake.file("calls").exists());
     }
+
+    const FAKE_NODE: &str = r#"#!/bin/sh
+if [ "$1" = "-e" ]; then
+  printf '__T3_ANTIGRAVITY_AUTH_URL__"%s"\n' "$4" >&2
+  exit 0
+fi
+exit 0
+"#;
+
+    const FAKE_AGY_RUNTIME: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+log = os.environ.get("FAKE_AGY_LOG")
+def write_log(event):
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(event) + "\n")
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+args = sys.argv[1:]
+write_log({"event": "start", "pid": os.getpid(), "args": args})
+if "--login" in args:
+    sys.stdout.write("https://accounts.google.com/o/oauth2/auth?access_type=offline&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=login-state\n")
+    sys.stdout.flush()
+    response = sys.stdin.readline().strip()
+    write_log({"event": "login-response", "response": response})
+    if response not in ("4/0Ab-code", "https://antigravity.google/oauth-callback?state=login-state&code=4%2F0Ab-c"):
+        sys.exit(1)
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    write_log({"event": "request", "method": method, "params": message.get("params")})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": 2,
+            "agentInfo": {"version": "1.5.12"},
+            "agentCapabilities": {"auth": {"logout": {}}},
+            "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}],
+        }})
+    elif method == "authenticate":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "sessionId": "11111111-1111-4111-8111-111111111111",
+            "configOptions": [{
+                "id": "model", "name": "Model", "category": "model",
+                "type": "select", "currentValue": "gemini-test",
+                "options": [
+                    {"value": "gemini-test", "name": "Gemini Test"},
+                    {"value": "gemini-pro", "name": "Gemini Pro"},
+                ],
+            }],
+        }})
+    elif method == "logout":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+"#;
+
+    async fn until_rpc_phase(
+        states: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        phase: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let next = states.recv().await.unwrap();
+                if next["phase"] == phase {
+                    return next;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {phase} state"))
+    }
+
+    #[tokio::test]
+    async fn personal_google_sign_in_works_through_real_runtime_helpers() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("node"), FAKE_NODE);
+        let agy = root.path().join("agy");
+        write_script(&agy, FAKE_AGY_RUNTIME);
+        let log = root.path().join("agy.log");
+        let state = AppState::new(root.path().join("state"), Vec::new())
+            .await
+            .unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        state
+            .settings
+            .update(
+                &json!({"patch":{"providerInstances":{"antigravity":{
+                    "driver":"antigravity","enabled":true,
+                    "config":{"binaryPath":agy.display().to_string(),"authMethod":"oauth-personal"},
+                    "environment":[
+                        {"name":"PATH","value":path,"sensitive":false},
+                        {"name":"HOME","value":root.path().join("home").display().to_string(),"sensitive":false},
+                        {"name":"FAKE_AGY_LOG","value":log.display().to_string(),"sensitive":false}
+                    ]
+                }}}}),
+                false,
+            )
+            .unwrap();
+
+        let (tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let subscribe_state = state.clone();
+        tokio::spawn(async move {
+            let params = json!({"instanceId":"antigravity"});
+            let reply = crate::provider_auth::rpc(
+                &subscribe_state,
+                "owner",
+                "provider.auth.subscribe",
+                &params,
+                |values| {
+                    let tx = tx.clone();
+                    async move {
+                        for value in values.as_array().cloned().unwrap_or_default() {
+                            let _ = tx.send(value);
+                        }
+                    }
+                },
+            )
+            .await;
+            if let Some(crate::rpc_protocol::Reply::Failure(error)) = reply {
+                let _ = tx.send(json!({"failure":error}));
+            }
+        });
+        let idle = until_rpc_phase(&mut states, "idle").await;
+        assert_eq!(idle["methods"], methods());
+
+        let started = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.start",
+            &json!({"instanceId":"antigravity"}),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        let flow_id = match &started {
+            crate::rpc_protocol::Reply::Success(value) => {
+                value["flowId"].as_str().unwrap().to_owned()
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let waiting = until_rpc_phase(&mut states, "waiting").await;
+        assert_eq!(waiting["authorizationUrl"], LOGIN_URL);
+        assert_eq!(waiting["interaction"]["type"], "credentials");
+
+        let verifying = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.respond",
+            &json!({
+                "instanceId":"antigravity","flowId":flow_id,"interactionId":flow_id,
+                "response":{"type":"credentials","values":{"code":"4/0Ab-code"}}
+            }),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            verifying,
+            crate::rpc_protocol::Reply::Success(ref value) if value["phase"] == "verifying"
+        ));
+        let succeeded = until_rpc_phase(&mut states, "succeeded").await;
+        assert_eq!(succeeded["message"], SUCCESS_MESSAGE);
+        let row = state.provider_status.latest_row("antigravity").unwrap();
+        assert_eq!(row["auth"]["status"], "authenticated");
+        assert_eq!(row["status"], "ready");
+        assert!(row["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["slug"] == "gemini-test"));
+
+        let signed_out = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.logout",
+            &json!({"instanceId":"antigravity"}),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            signed_out,
+            crate::rpc_protocol::Reply::Success(ref value)
+                if value["phase"] == "idle" && value["message"] == "Signed out of Google."
+        ));
+        let row = state.provider_status.latest_row("antigravity").unwrap();
+        assert_eq!(row["auth"]["status"], "unauthenticated");
+
+        let entries: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(entries
+            .iter()
+            .any(|entry| entry["event"] == "login-response"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry["event"] == "request" && entry["method"] == "session/new"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry["event"] == "request" && entry["method"] == "logout"));
+    }
 }
