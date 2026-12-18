@@ -93,6 +93,8 @@ pub struct AppState {
     pub(crate) provider_status: crate::provider_status::ProviderStatus,
     /// Client activity leases and host power, which gate background work.
     pub(crate) background: crate::background_policy::BackgroundPolicy,
+    /// Hold the host awake while agents work (disabled in tests).
+    pub(crate) keep_awake: crate::keep_awake::KeepAwake,
     /// Background tasks, timers and the open sockets.
     pub(crate) runtime: Arc<crate::runtime::TokioRuntime>,
     /// Set once the server starts to stop; see [`crate::turn::TurnHost::stopping`].
@@ -114,6 +116,13 @@ impl AppState {
     /// turns this on: a server a test builds never runs the host's CLIs.
     pub fn enable_provider_status_checks(&self) {
         self.provider_status.enable();
+    }
+
+    /// Hold the host awake while agents work, as the server binary does. A
+    /// server a test builds leaves this off and never starts a real sleep
+    /// inhibitor.
+    pub fn enable_keep_awake(&self) {
+        self.keep_awake.enable();
     }
 
     /// The server is stopping: record how its running turns are cut off,
@@ -554,6 +563,7 @@ impl AppState {
             project_clones: Arc::default(),
             provider_status,
             background: Default::default(),
+            keep_awake: Default::default(),
             runtime: Arc::default(),
             stopping: Default::default(),
             closing: tokio::sync::watch::Sender::new(false),
@@ -1719,6 +1729,7 @@ where
     let pull_request_links = tokio::spawn(crate::pull_request_links::run(state.clone()));
     let scheduled_tasks = crate::scheduled_tasks::spawn(state.clone());
     let idle_compaction = tokio::spawn(crate::idle_compaction::run(state.clone()));
+    let keep_awake = tokio::spawn(crate::keep_awake::run(state.clone()));
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
@@ -1874,6 +1885,8 @@ where
     pull_request_links.abort();
     scheduled_tasks.abort();
     idle_compaction.abort();
+    keep_awake.abort();
+    let _ = keep_awake.await;
     state.storage_cleanup.shutdown().await;
     // Stop what this server started on SSH device hosts, as the reference's host scopes do.
     state

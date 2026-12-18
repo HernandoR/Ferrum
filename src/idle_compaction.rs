@@ -334,6 +334,7 @@ impl<H: CommandHost + 'static> Scheduler<H> {
             RunSignal::Started(thread_id) | RunSignal::ThreadDeleted(thread_id) => {
                 self.cancel(thread_id)
             }
+            RunSignal::Changed(_) => {}
         }
     }
 
