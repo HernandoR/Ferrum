@@ -242,6 +242,7 @@ async fn serve(args: Args, bootstrap: Option<Bootstrap>) -> anyhow::Result<()> {
     )
     .await?;
     state.enable_provider_status_checks();
+    state.enable_keep_awake();
     run_server_owned(state, listen, Some(ownership)).await
 }
 

@@ -68,8 +68,8 @@ pub struct ControlState {
     pub(crate) scheduled_webhook_deliveries_path: PathBuf,
     pub(crate) scheduled_task_events: broadcast::Sender<()>,
     pub(crate) prompt_suggestion_events: broadcast::Sender<Value>,
-    /// Runs that started, queued or completed, and threads deleted: what
-    /// background work reacts to without subscribing to [`Self::events`],
+    /// Runs that started, queued, changed or completed, and threads deleted:
+    /// what background work reacts to without subscribing to [`Self::events`],
     /// whose subscribers make every commit work out its live events.
     pub(crate) run_signals: broadcast::Sender<RunSignal>,
 }
@@ -81,6 +81,10 @@ pub(crate) enum RunSignal {
     Completed(String),
     /// A run of the thread started or was queued.
     Started(String),
+    /// A run of the thread changed state without completing: a failure,
+    /// cancellation or steering restart. Watchers that hold or release host
+    /// resources recompute their state on it.
+    Changed(String),
     ThreadDeleted(String),
 }
 
@@ -89,13 +93,20 @@ impl RunSignal {
         match event {
             Event::RunFinished {
                 thread_id, status, ..
-            } if status == "completed" => Some(Self::Completed(thread_id.clone())),
-            Event::RunUpdated(run) if run.status == "completed" => {
-                Some(Self::Completed(run.thread_id.clone()))
-            }
+            } => Some(if status == "completed" {
+                Self::Completed(thread_id.clone())
+            } else {
+                Self::Changed(thread_id.clone())
+            }),
+            Event::RunUpdated(run) => Some(if run.status == "completed" {
+                Self::Completed(run.thread_id.clone())
+            } else {
+                Self::Changed(run.thread_id.clone())
+            }),
             Event::RunStarted(run) | Event::RunQueued { run, .. } => {
                 Some(Self::Started(run.thread_id.clone()))
             }
+            Event::RunRestarted { thread_id, .. } => Some(Self::Changed(thread_id.clone())),
             Event::ThreadDeleted { thread_id } => Some(Self::ThreadDeleted(thread_id.clone())),
             _ => None,
         }
@@ -1060,7 +1071,7 @@ fn read_by_id(documents: &dyn DocumentStore, path: &std::path::Path) -> IndexMap
 
 #[cfg(test)]
 mod tests {
-    use super::{coalesce, hold_or_release};
+    use super::{coalesce, hold_or_release, RunSignal};
     use serde_json::json;
 
     #[test]
@@ -1128,5 +1139,57 @@ mod tests {
     fn a_lone_snapshot_is_kept() {
         assert_eq!(coalesce(&keys(&[&["a"]])), keys(&[&[]]));
         assert_eq!(coalesce(&keys(&[])), keys(&[]));
+    }
+
+    #[test]
+    fn run_signals_keep_completed_for_compaction_and_report_other_changes() {
+        let run: crate::Run = serde_json::from_value(json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "thread_id": "t1", "provider": "codex", "status": "running",
+            "started_at": 1, "finished_at": null, "error": null
+        }))
+        .unwrap();
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunFinished {
+                run_id: run.id,
+                thread_id: "t1".into(),
+                status: "completed".into(),
+                error: None,
+            }),
+            Some(RunSignal::Completed("t1".into()))
+        );
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunFinished {
+                run_id: run.id,
+                thread_id: "t1".into(),
+                status: "failed".into(),
+                error: None,
+            }),
+            Some(RunSignal::Changed("t1".into()))
+        );
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunStarted(run.clone())),
+            Some(RunSignal::Started("t1".into()))
+        );
+        let mut completed = run.clone();
+        completed.status = "completed".into();
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunUpdated(completed)),
+            Some(RunSignal::Completed("t1".into()))
+        );
+        let mut failed = run.clone();
+        failed.status = "failed".into();
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunUpdated(failed)),
+            Some(RunSignal::Changed("t1".into()))
+        );
+        assert_eq!(
+            RunSignal::of(&crate::Event::RunRestarted {
+                run_id: run.id,
+                thread_id: "t1".into(),
+                message_id: "m1".into(),
+            }),
+            Some(RunSignal::Changed("t1".into()))
+        );
     }
 }

@@ -107,6 +107,8 @@ mod github_rate;
 #[cfg(feature = "native")]
 mod idle_compaction;
 #[cfg(feature = "native")]
+mod keep_awake;
+#[cfg(feature = "native")]
 mod preview_browser;
 #[cfg(feature = "native")]
 mod preview_browser_host;
