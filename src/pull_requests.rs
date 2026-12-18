@@ -113,6 +113,7 @@ impl ReportedStates {
 pub struct PullRequestService {
     summaries: tokio::sync::Mutex<HeldSummaries>,
     details: tokio::sync::Mutex<HeldDetails>,
+    cache_generation: std::sync::atomic::AtomicU64,
     diffs: diff_cache::DiffCache,
     activity: activity_cache::ActivityCache,
     node_ids: tokio::sync::Mutex<indexmap::IndexMap<(String, u64), String>>,
@@ -139,10 +140,16 @@ impl PullRequestService {
     async fn clear(&self, project: &str, repository: &str, number: u64) {
         self.diffs.clear(project, repository, number).await;
         self.activity.clear(project, repository, number).await;
-        self.summaries.lock().await.retain(|(p, r, n, _), _| {
+        // Lock summaries before details wherever both are held. Holding both
+        // while the generation advances keeps both caches atomic to writers.
+        let mut summaries = self.summaries.lock().await;
+        let mut details = self.details.lock().await;
+        self.cache_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        summaries.retain(|(p, r, n, _), _| {
             p != project || !r.eq_ignore_ascii_case(repository) || *n != number
         });
-        self.details.lock().await.retain(|(p, r, n, _), _| {
+        details.retain(|(p, r, n, _), _| {
             p != project || !r.eq_ignore_ascii_case(repository) || *n != number
         });
     }
@@ -157,14 +164,16 @@ impl PullRequestService {
                 && repository.is_none_or(|value| value.eq_ignore_ascii_case(r))
                 && number.is_none_or(|value| value == n)
         };
-        self.summaries
-            .lock()
-            .await
-            .retain(|(p, r, n, _), _| !matches(p, r, *n));
-        self.details
-            .lock()
-            .await
-            .retain(|(p, r, n, _), _| !matches(p, r, *n));
+        let mut summaries = self.summaries.lock().await;
+        let mut details = self.details.lock().await;
+        self.cache_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        summaries.retain(|(p, r, n, _), _| !matches(p, r, *n));
+        details.retain(|(p, r, n, _), _| !matches(p, r, *n));
+    }
+    fn read_generation(&self) -> u64 {
+        self.cache_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn detail(&self, key: &DetailKey) -> Option<Value> {
         self.details
@@ -174,15 +183,21 @@ impl PullRequestService {
             .filter(|(at, _)| at.elapsed() < DETAIL_FRESH_FOR)
             .map(|(_, detail)| detail.clone())
     }
-    async fn remember_detail(&self, key: DetailKey, detail: &Value) {
+    async fn remember_detail(&self, key: DetailKey, detail: &Value, generation: u64) {
         let mut cache = self.details.lock().await;
+        if self.read_generation() != generation {
+            return;
+        }
         if cache.len() >= 256 && !cache.contains_key(&key) {
             cache.shift_remove_index(0);
         }
         cache.insert(key, (std::time::Instant::now(), detail.clone()));
     }
-    async fn remember(&self, key: SummaryKey, next: &Value, from_detail: bool) {
+    async fn remember(&self, key: SummaryKey, next: &Value, from_detail: bool, generation: u64) {
         let mut cache = self.summaries.lock().await;
+        if self.read_generation() != generation {
+            return;
+        }
         if cache
             .get(&key)
             .is_some_and(|(_, last)| last["observedAt"].as_u64() > next["observedAt"].as_u64())
@@ -450,8 +465,70 @@ async fn listed_commit(
     Ok(Some(resolved))
 }
 
+/// True for the Bitbucket operations that read a pull request. A project's
+/// same-host `origin` fork may be read, but writes stay tied to its primary
+/// repository.
+fn bitbucket_read_only(op: &str) -> bool {
+    matches!(
+        op,
+        "detail"
+            | "summary"
+            | "preview"
+            | "checks"
+            | "activity"
+            | "reviewerCandidates"
+            | "diff"
+            | "diffFileContents"
+            | "changeBreakdown"
+            | "stack"
+            | "filesViewed"
+    )
+}
+
+/// The canonical host and repository a Bitbucket read names: the project's
+/// primary repository or, for a read, its same-host `origin` fork.
+fn bitbucket_request_repository(
+    identity: Option<&Value>,
+    host: &str,
+    own: &str,
+    op: &str,
+    input: &Value,
+) -> Result<(String, String), Value> {
+    let named = input["repository"].as_str().unwrap_or("").trim();
+    let primary = crate::repository_key::repository_key(host, own);
+    let requested = if let Some(requested_host) = input["host"].as_str() {
+        let requested = crate::repository_key::repository_key(requested_host, named);
+        if requested.host != primary.host {
+            return Err(unavailable());
+        }
+        requested
+    } else {
+        crate::repository_key::reference_key(None, named, identity)
+            .unwrap_or_else(|| crate::repository_key::repository_key(&primary.host, named))
+    };
+    let own_keys = crate::repository_key::own_repository_keys(identity);
+    let Some(matched) = own_keys
+        .iter()
+        .find(|key| **key == requested)
+        .or_else(|| (requested == primary).then_some(&primary))
+    else {
+        return Err(error(
+            "resolveRepository",
+            "The change request does not belong to the selected project.",
+        ));
+    };
+    if *matched != primary && !bitbucket_read_only(op) {
+        return Err(error(
+            "resolveRepository",
+            "The change request does not belong to the selected project.",
+        ));
+    }
+    Ok((matched.host.clone(), matched.repository.clone()))
+}
+
 /// One pull request of a Bitbucket project (`bitbucket_pr`), its cached summaries cleared
-/// after a write.
+/// after a write. Reads may name the project's same-host `origin` fork and use that
+/// repository for the host request and caches; writes stay on the primary repository.
 async fn bitbucket_read(
     state: &AppState,
     p: &crate::Project,
@@ -460,19 +537,10 @@ async fn bitbucket_read(
     op: &str,
     input: &Value,
 ) -> Reply {
-    let named = input["repository"].as_str().unwrap_or("").trim();
-    if input["host"]
-        .as_str()
-        .is_some_and(|h| !h.trim().eq_ignore_ascii_case(host))
-    {
-        return Err(unavailable());
-    }
-    if !named.eq_ignore_ascii_case(own) {
-        return Err(error(
-            "resolveRepository",
-            "The change request does not belong to the selected project.",
-        ));
-    }
+    let identity = crate::repository_identity::resolve(&p.path);
+    let (host, repository) = bitbucket_request_repository(identity.as_ref(), host, own, op, input)?;
+    let host = host.as_str();
+    let named = repository.as_str();
     let number = input["number"]
         .as_u64()
         .filter(|n| *n > 0)
@@ -531,21 +599,8 @@ async fn bitbucket_read(
         }
     }
     let result = bitbucket_pr::run(repository, op, input, number).await;
-    if !matches!(
-        op,
-        "detail"
-            | "preview"
-            | "summary"
-            | "checks"
-            | "activity"
-            | "reviewerCandidates"
-            | "diff"
-            | "diffFileContents"
-            | "changeBreakdown"
-            // Ticking a file off says nothing about the change request.
-            | "filesViewed"
-            | "setFilesViewed"
-    ) {
+    // Ticking a file off says nothing about the change request.
+    if !bitbucket_read_only(op) && op != "setFilesViewed" {
         state.pull_requests.clear(&p.id, named, number).await;
     }
     result
@@ -830,18 +885,22 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
                 }
             }
         }
+        let read_generation = state.pull_requests.read_generation();
         let result = if op == "detail" {
             detail::read(&gh, &p, op, named, number).await?
         } else {
             metadata(&gh, op, named, &p.id, number).await?
         };
         if let Some(k) = detail_key {
-            state.pull_requests.remember_detail(k, &result).await;
+            state
+                .pull_requests
+                .remember_detail(k, &result, read_generation)
+                .await;
         }
         if let Some(k) = key {
             state
                 .pull_requests
-                .remember(k, &result, op == "detail")
+                .remember(k, &result, op == "detail", read_generation)
                 .await;
         }
         return Ok(result);
@@ -1707,6 +1766,219 @@ esac
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_in_flight_detail_read_does_not_repopulate_the_cache_after_invalidation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("t3-detail-race-{}", crate::platform::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::new(&root, vec![]).await.unwrap();
+        let id = crate::platform::uuid_v4().to_string();
+        state.store.write().await.projects.insert(
+            id.clone(),
+            crate::Project {
+                id: id.clone(),
+                name: "Example".into(),
+                path: root.to_string_lossy().into_owned(),
+                created_at: 1,
+            },
+        );
+        let response = |head: &str| {
+            json!({"data":{"repository":{
+                "mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":true,
+                "autoMergeAllowed":false,"viewerPermission":"WRITE",
+                "pullRequest":{
+                    "number":7,"title":"A pull request",
+                    "url":"https://github.com/example/proj/pull/7","body":"",
+                    "state":"CLOSED","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,
+                    "additions":1,"deletions":0,"changedFiles":1,
+                    "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z",
+                    "mergedAt":null,"closedAt":"2026-01-02T00:00:00Z",
+                    "headRefName":"feature","baseRefName":"main","headRefOid":head,
+                    "isCrossRepository":false,"headRepositoryOwner":{"__typename":"User","login":"example"},
+                    "author":{"__typename":"User","login":"demo","avatarUrl":null},
+                    "baseRef":{"compare":null},"labels":{"nodes":[]},"reviewRequests":{"nodes":[]},
+                    "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]},
+                    "latestReviews":{"nodes":[]}
+                }
+            }}})
+        };
+        let stale_file = root.join("stale.json");
+        let fresh_file = root.join("fresh.json");
+        std::fs::write(
+            &stale_file,
+            response("1111111111111111111111111111111111111111").to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &fresh_file,
+            response("2222222222222222222222222222222222222222").to_string(),
+        )
+        .unwrap();
+        let fake = root.join("gh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ \"$1\" = auth ]; then printf fixture-token; exit 0; fi\ntest \"$1\" = api && test \"$2\" = --hostname && test \"$3\" = github.com\nfor endpoint do :; done\ncase \"$endpoint\" in\n  user) printf '%s' '{{\"id\":72,\"login\":\"demo\"}}' ;;\n  graphql)\n    cat >/dev/null\n    n=1\n    if [ -f count ]; then n=$(( $(cat count) + 1 )); fi\n    printf '%s' \"$n\" > count\n    if [ -f hold ]; then while [ -f hold ]; do sleep 0.01; done; fi\n    if [ \"$n\" = 1 ]; then cat \"{}\"; else cat \"{}\"; fi ;;\n  *) exit 1 ;;\nesac\n",
+                stale_file.display(),
+                fresh_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        state.issues.lock().await.gh = fake;
+        let input = json!({
+            "projectId": id,
+            "host": "github.com",
+            "repository": "example/proj",
+            "number": 7
+        });
+        let count = || {
+            std::fs::read_to_string(root.join("count"))
+                .ok()
+                .and_then(|text| text.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let read = || {
+            let state = state.clone();
+            let input = input.clone();
+            tokio::spawn(async move {
+                crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let wait_for_read_started = |count: usize| {
+            let root = root.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let started = std::fs::read_to_string(root.join("count"))
+                        .ok()
+                        .and_then(|text| text.trim().parse::<usize>().ok())
+                        .unwrap_or(0)
+                        >= count;
+                    if started {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the detail read did not start"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        // clear() while a detail read is in flight: the stale answer reaches
+        // the caller, but does not enter the cache.
+        std::fs::write(root.join("hold"), b"").unwrap();
+        let task = read();
+        wait_for_read_started(1).await;
+        state.pull_requests.clear(&id, "example/proj", 7).await;
+        std::fs::remove_file(root.join("hold")).unwrap();
+        let stale = task.await.unwrap();
+        assert_eq!(stale["headSha"], "1111111111111111111111111111111111111111");
+        assert!(state.pull_requests.details.lock().await.is_empty());
+        assert!(state.pull_requests.summaries.lock().await.is_empty());
+
+        let fresh = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh["headSha"], "2222222222222222222222222222222222222222");
+        assert_eq!(count(), 2);
+        assert!(!state.pull_requests.summaries.lock().await.is_empty());
+        assert_eq!(
+            crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+                .await
+                .unwrap()
+                .unwrap(),
+            fresh
+        );
+        assert_eq!(count(), 2);
+
+        // forget() while a detail read is in flight behaves the same way; a
+        // read started after it is cached and reused.
+        let reference = json!({"projectId":id,"repository":"example/proj","number":7});
+        state.pull_requests.forget(Some(&reference)).await;
+        std::fs::write(root.join("hold"), b"").unwrap();
+        let task = read();
+        wait_for_read_started(3).await;
+        state.pull_requests.forget(Some(&reference)).await;
+        std::fs::remove_file(root.join("hold")).unwrap();
+        let stale = task.await.unwrap();
+        assert_eq!(stale["headSha"], "2222222222222222222222222222222222222222");
+        assert!(state.pull_requests.details.lock().await.is_empty());
+        assert!(state.pull_requests.summaries.lock().await.is_empty());
+        let fresh_again = crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_again["headSha"], fresh["headSha"]);
+        assert_eq!(count(), 4);
+        assert_eq!(
+            crate::provider_rpc::dispatch(&state, "pullRequests.detail", &input)
+                .await
+                .unwrap()
+                .unwrap(),
+            fresh_again
+        );
+        assert_eq!(count(), 4);
+
+        // A summary-only read reuses the summary a detail read stored, and a
+        // summary-only read in flight across clear() does not refill either cache.
+        let summary = crate::provider_rpc::dispatch(&state, "pullRequests.summary", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary["title"], "A pull request");
+        assert_eq!(summary["state"], "closed");
+        assert_eq!(count(), 4);
+        state.pull_requests.clear(&id, "example/proj", 7).await;
+        assert!(state.pull_requests.details.lock().await.is_empty());
+        assert!(state.pull_requests.summaries.lock().await.is_empty());
+        std::fs::write(root.join("hold"), b"").unwrap();
+        let summary_state = state.clone();
+        let summary_input = input.clone();
+        let summary_task = tokio::spawn(async move {
+            crate::provider_rpc::dispatch(&summary_state, "pullRequests.summary", &summary_input)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        wait_for_read_started(5).await;
+        state.pull_requests.clear(&id, "example/proj", 7).await;
+        std::fs::remove_file(root.join("hold")).unwrap();
+        let summary_stale = summary_task.await.unwrap();
+        assert_eq!(summary_stale["title"], "A pull request");
+        assert_eq!(summary_stale["state"], "closed");
+        assert_eq!(count(), 5);
+        assert!(state.pull_requests.details.lock().await.is_empty());
+        assert!(state.pull_requests.summaries.lock().await.is_empty());
+        let summary_fresh = crate::provider_rpc::dispatch(&state, "pullRequests.summary", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary_fresh["title"], "A pull request");
+        assert_eq!(summary_fresh["state"], "closed");
+        assert_eq!(count(), 6);
+        assert!(state.pull_requests.details.lock().await.is_empty());
+        assert_eq!(
+            crate::provider_rpc::dispatch(&state, "pullRequests.summary", &input)
+                .await
+                .unwrap()
+                .unwrap(),
+            summary_fresh
+        );
+        assert_eq!(count(), 6);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn report_state_uses_the_projects_identity_for_a_hostless_github_reference() {
         let root =
@@ -1860,5 +2132,65 @@ esac
         let error =
             reported_scope(Some("bitbucket.org"), "other/repo", own, Some(&bitbucket)).unwrap_err();
         assert_eq!(error["operation"], "resolveRepository", "{error}");
+    }
+
+    #[test]
+    fn bitbucket_reads_follow_the_matching_own_repository_but_writes_stay_primary() {
+        let identity = json!({
+            "canonicalKey":"bitbucket.org/Example-Org/Example-Repo",
+            "provider":"bitbucket",
+            "displayName":"Example-Org/Example-Repo",
+            "origin":{
+                "canonicalKey":"altssh.bitbucket.org/me/fork",
+                "remoteUrl":"git@altssh.bitbucket.org:me/fork.git"
+            }
+        });
+        let request = |op: &str, host: Option<&str>, repository: &str| {
+            let mut input = json!({"repository":repository,"number":7});
+            if let Some(host) = host {
+                input["host"] = json!(host);
+            }
+            bitbucket_request_repository(
+                Some(&identity),
+                "bitbucket.org",
+                "Example-Org/Example-Repo",
+                op,
+                &input,
+            )
+        };
+        for op in ["detail", "activity", "stack"] {
+            assert_eq!(
+                request(op, Some("bitbucket.org"), "Me/Fork"),
+                Ok(("bitbucket.org".into(), "me/fork".into())),
+                "{op}"
+            );
+            assert_eq!(
+                request(op, Some("altssh.bitbucket.org"), "Example-Org/Example-Repo"),
+                Ok(("bitbucket.org".into(), "example-org/example-repo".into())),
+                "{op}"
+            );
+            assert_eq!(
+                request(op, None, "Me/Fork"),
+                Ok(("bitbucket.org".into(), "me/fork".into())),
+                "{op}"
+            );
+        }
+        // Writes keep the primary repository restriction.
+        for op in ["runAction", "comment", "setFilesViewed", "update"] {
+            let error = request(op, Some("bitbucket.org"), "Me/Fork").unwrap_err();
+            assert_eq!(error["operation"], "resolveRepository", "{op}: {error}");
+            assert_eq!(
+                request(op, Some("bitbucket.org"), "Example-Org/Example-Repo"),
+                Ok(("bitbucket.org".into(), "example-org/example-repo".into())),
+                "{op}"
+            );
+        }
+        // Foreign repositories and other hosts stay refused.
+        let error = request("detail", Some("bitbucket.org"), "other/repo").unwrap_err();
+        assert_eq!(error["operation"], "resolveRepository", "{error}");
+        let error = request("detail", None, "other/repo").unwrap_err();
+        assert_eq!(error["operation"], "resolveRepository", "{error}");
+        let error = request("detail", Some("github.com"), "Me/Fork").unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestUnavailableError", "{error}");
     }
 }
