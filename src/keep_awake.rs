@@ -57,6 +57,8 @@ struct CommandSpec {
 }
 
 const WINDOWS_HOLD_SCRIPT: &str = r#"$t = Add-Type -Name Power -Namespace T3 -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'; [void]$t::SetThreadExecutionState([uint32]2147483649); [Console]::Out.WriteLine()"#;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn windows_powershell_path(get: impl Fn(&str) -> Option<String>) -> String {
     let root = ["SystemRoot", "SYSTEMROOT", "windir"]
@@ -274,6 +276,8 @@ async fn hold_once(command: &CommandSpec) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    process.creation_flags(CREATE_NO_WINDOW);
     #[cfg(unix)]
     process.process_group(0);
     let mut child = match process.spawn() {
