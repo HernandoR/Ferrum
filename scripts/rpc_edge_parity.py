@@ -124,6 +124,7 @@ FIXTURES = [
     ("provider.auth.cancel", {"instanceId": "missing", "flowId": "flow"}),
     ("provider.install.start", {"instanceId": "missing"}),
     ("provider.install.subscribe", {"instanceId": "missing"}),
+    ("provider.install.subscribe", {"instanceId": "claudeAgent"}),
     ("provider.uploadFeedback", {"threadId": "missing"}),
     ("attachments.delete", {"attachmentId": "unknown"}),
     ("assets.persistChatAttachments", {"threadId": "thread", "messageId": "message", "attachments": []}),

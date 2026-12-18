@@ -1384,6 +1384,7 @@ async fn run_claude_review_guide(
         "CLAUDE_CONFIG_DIR".to_owned(),
         config_dir.display().to_string(),
     ));
+    runner::with_claude_vendor_path(&mut env);
     if is_plain_command_name(&binary) {
         validate_binary_path_env(&env, checkout)?;
     }
@@ -2461,6 +2462,68 @@ exit 0
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn claude_review_guide_finds_the_vendor_install_dir_without_a_shell_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let vendor = home.join(".local/bin");
+        let user_bin = root.path().join("user-bin");
+        let checkout = root.path().join("checkout");
+        let claude_home = root.path().join("claude-home");
+        let project = root.path().join("project");
+        let path_log = root.path().join("path.log");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        write_script(
+            &vendor.join("claude"),
+            "#!/bin/sh\nprintf '%s' \"$PATH\" > \"$FAKE_PATH_LOG\"\nprintf '%s' \"$FAKE_CLAUDE_OUTPUT\"\n",
+        );
+        let state = crate::AppState::new(root.path().join("state"), vec![])
+            .await
+            .unwrap();
+        add_project(&state, "project-1", &project).await;
+        let environment = json!([
+            {"name": "HOME", "value": home.display().to_string(), "sensitive": false},
+            {"name": "PATH", "value": user_bin.display().to_string(), "sensitive": false},
+            {"name": "FAKE_PATH_LOG", "value": path_log.display().to_string(), "sensitive": false},
+            {"name": "FAKE_CLAUDE_OUTPUT", "value": json!({"structured_output": guide_json()}).to_string(), "sensitive": false},
+        ]);
+        state
+            .settings
+            .update(
+                &json!({"patch": {
+                    "reviewGuideModelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+                    "providerInstances": {"claudeAgent": {
+                        "driver": "claudeAgent",
+                        "enabled": true,
+                        "environment": environment,
+                        "config": {
+                            "binaryPath": "claude",
+                            "homePath": claude_home.display().to_string(),
+                        }
+                    }}
+                }}),
+                false,
+            )
+            .unwrap();
+        let prompt_input = input(&[]);
+
+        let (raw, selection) = generate_review_guide(&state, "project-1", &checkout, &prompt_input)
+            .await
+            .unwrap();
+
+        assert_eq!(raw, guide_json());
+        assert_eq!(selection["instanceId"], "claudeAgent");
+        assert_eq!(
+            std::fs::read_to_string(path_log).unwrap(),
+            format!("{}:{}", user_bin.display(), vendor.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn unsupported_review_guide_drivers_fail_closed_without_spawning() {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
@@ -2873,6 +2936,21 @@ exit 0
         std::os::unix::fs::symlink(&checkout_dir, &path_link).unwrap();
         let env = vec![("PATH".to_owned(), path_link.display().to_string())];
         assert!(validate_binary_path_env(&env, &checkout_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_vendor_path_is_validated_with_the_rest_of_path() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let home = checkout.join("home");
+        let mut env = vec![
+            ("HOME".to_owned(), home.display().to_string()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ];
+        runner::with_claude_vendor_path(&mut env);
+        assert!(validate_binary_path_env(&env, &checkout).is_err());
     }
 
     #[test]

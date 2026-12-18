@@ -25,6 +25,17 @@ fn has_mcp(provider: &ProviderTurn) -> bool {
     provider.mcp.is_some() || !provider.mcp_servers.is_empty()
 }
 
+/// The PATH a Claude CLI starts with: the login-shell and instance
+/// environment, with Claude's vendor install directory appended so a CLI
+/// installed after the server started resolves without a shell restart.
+fn vendor_path(spec: &TurnSpec, extra_env: &[(String, String)]) -> Option<(String, String)> {
+    let mut env = crate::provider_status::base_env(&spec.env);
+    env.extend(extra_env.iter().cloned());
+    crate::provider_install::claude::with_vendor_path(&env)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+}
+
 /// What the thread's kept CLI was launched with, as far as MCP servers go: a
 /// changed route must start a new CLI, since `setMcpServers` runs once per
 /// CLI.
@@ -656,23 +667,29 @@ impl<'a> Attempt<'a> {
         });
         let cli = match running {
             Some(cli) => Ok(cli),
-            None => Cli::spawn(
-                spec,
-                Launch {
-                    program: binary.clone(),
-                    args,
-                    home_var: "CLAUDE_CONFIG_DIR",
-                    home: &provider.home_path,
-                    extra_env,
-                    // The thread's own provider session, opened by this turn.
-                    log: sink.protocol_log(
-                        Protocol::Claude {
-                            session: super::provider_session_id(spec, provider, false),
-                        },
-                        &provider.app_thread_id,
-                    ),
-                },
-            ),
+            None => {
+                let mut extra_env = extra_env;
+                if let Some(path) = vendor_path(spec, &extra_env) {
+                    extra_env.push(path);
+                }
+                Cli::spawn(
+                    spec,
+                    Launch {
+                        program: binary.clone(),
+                        args,
+                        home_var: "CLAUDE_CONFIG_DIR",
+                        home: &provider.home_path,
+                        extra_env,
+                        // The thread's own provider session, opened by this turn.
+                        log: sink.protocol_log(
+                            Protocol::Claude {
+                                session: super::provider_session_id(spec, provider, false),
+                            },
+                            &provider.app_thread_id,
+                        ),
+                    },
+                )
+            }
         };
         if let (Ok(cli), Some(open)) = (&cli, query_open) {
             if let Some(log) = cli.log() {

@@ -121,6 +121,8 @@ mod provider_auth;
 #[cfg(feature = "native")]
 pub mod provider_http;
 #[cfg(feature = "native")]
+mod provider_install;
+#[cfg(feature = "native")]
 pub mod provider_rpc;
 #[cfg(feature = "native")]
 mod provider_status;
