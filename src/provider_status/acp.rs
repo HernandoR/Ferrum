@@ -16,6 +16,7 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, Value>>>>>;
 
 pub(super) struct AcpSession {
     _child: tokio::process::Child,
+    _tree: crate::process_tree::ChildTree,
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending: Pending,
     next_id: i64,
@@ -83,6 +84,10 @@ impl AcpSession {
                 std::process::Stdio::null()
             });
         let mut child = command.spawn().map_err(|_| AcpError::Spawn)?;
+        #[cfg(windows)]
+        let tree = crate::process_tree::ChildTree::attach_handle(child.raw_handle());
+        #[cfg(not(windows))]
+        let tree = crate::process_tree::ChildTree::attach_pid(child.id());
         let stdin = child.stdin.take().ok_or(AcpError::Spawn)?;
         let stdout = child.stdout.take().ok_or(AcpError::Spawn)?;
         let pending: Pending = Arc::default();
@@ -156,6 +161,7 @@ impl AcpSession {
         });
         Ok(Self {
             _child: child,
+            _tree: tree,
             stdin,
             pending,
             next_id: 0,

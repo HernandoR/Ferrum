@@ -58,6 +58,7 @@
 //! listed here are not checked yet: their rows keep the placeholder.
 mod acp;
 mod antigravity;
+pub(crate) mod antigravity_auth;
 mod antigravity_skills;
 pub(crate) mod antigravity_text;
 pub(crate) mod claude;
