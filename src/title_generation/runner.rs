@@ -339,6 +339,51 @@ fn instance_env(instance: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+fn env_value(env: &[(String, String)], name: &str) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == name
+            }
+        })
+        .map(|(_, value)| value.clone())
+}
+
+fn process_env_value(name: &str) -> Option<String> {
+    std::env::var_os(name).and_then(|value| value.into_string().ok())
+}
+
+/// Appends Claude's vendor install directory to the PATH the Claude child
+/// receives: the instance override, then the login shell's PATH, then the
+/// process PATH. Existing entries keep their order and the directory is
+/// appended once, so a CLI installed after the server started resolves without
+/// a shell restart.
+pub(super) fn with_claude_vendor_path(env: &mut Vec<(String, String)>) {
+    let Some(path) = env_value(env, "PATH")
+        .or_else(|| crate::login_shell::path().and_then(|path| path.into_string().ok()))
+        .or_else(|| process_env_value("PATH"))
+    else {
+        return;
+    };
+    let mut process_env = crate::provider_status::ProcessEnv::new();
+    process_env.insert("PATH".to_owned(), path);
+    for name in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env_value(env, name).or_else(|| process_env_value(name)) {
+            process_env.insert(name.to_owned(), value);
+        }
+    }
+    let next = crate::provider_install::claude::with_vendor_path(&process_env);
+    let Some(next_path) = next.get("PATH") else {
+        return;
+    };
+    if next_path != &process_env["PATH"] {
+        env.push(("PATH".to_owned(), next_path.clone()));
+    }
+}
+
 fn config_text(instance: &Value, key: &str) -> String {
     instance["config"][key]
         .as_str()
@@ -953,6 +998,7 @@ async fn run_claude(
     };
     let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
     env.extend(instance_env(instance));
+    with_claude_vendor_path(&mut env);
     let home = config_text(instance, "homePath");
     if !home.is_empty() {
         env.push((
@@ -1229,6 +1275,16 @@ mod tests {
         crate::provider_state::split_args(text)
     }
 
+    #[cfg(unix)]
+    fn write_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn a_reply_s_json_object_is_found_as_the_reference_finds_it() {
         assert_eq!(
@@ -1325,6 +1381,77 @@ mod tests {
         );
         assert!(
             decode_json_reply(OutputKind::PullRequest, "P", r#"{"body":"missing title"}"#).is_err()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn claude_vendor_path_appends_the_user_install_directory_once() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let vendor = home.join(".local/bin");
+        let mut env = vec![
+            ("HOME".to_owned(), home.display().to_string()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ];
+        with_claude_vendor_path(&mut env);
+        let expected = format!("/usr/bin:/bin:{}", vendor.display());
+        assert_eq!(env.last(), Some(&("PATH".to_owned(), expected.clone())));
+        assert_eq!(env.iter().filter(|(name, _)| name == "PATH").count(), 2);
+        with_claude_vendor_path(&mut env);
+        assert_eq!(env.last(), Some(&("PATH".to_owned(), expected)));
+        assert_eq!(env.iter().filter(|(name, _)| name == "PATH").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_title_generation_finds_the_vendor_install_dir_without_a_shell_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let vendor = home.join(".local/bin");
+        let user_bin = root.path().join("user-bin");
+        let log = root.path().join("path.log");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        write_script(
+            &vendor.join("claude"),
+            r#"#!/bin/sh
+printf '%s' "$PATH" > "$FAKE_LOG"
+printf '%s' '{"structured_output":{"title":"Vendor title"}}'
+"#,
+        );
+        let instance = json!({
+            "driver": "claudeAgent",
+            "enabled": true,
+            "environment": [
+                {"name": "HOME", "value": home.display().to_string(), "sensitive": false},
+                {"name": "PATH", "value": user_bin.display().to_string(), "sensitive": false},
+                {"name": "FAKE_LOG", "value": log.display().to_string(), "sensitive": false},
+            ],
+            "config": {
+                "binaryPath": "claude",
+                "homePath": root.path().join("claude-home").display().to_string(),
+            }
+        });
+        let state = crate::AppState::new(root.path().join("state"), vec![])
+            .await
+            .unwrap();
+        let selection = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+        let request = Request {
+            cwd: root.path().to_str().unwrap(),
+            prompt: "hello",
+            attachments: &[],
+            selection: selection.clone(),
+            project_id: "project-1",
+            output: OutputKind::Title,
+        };
+
+        let output = run_claude(&state, &instance, &request, &selection)
+            .await
+            .unwrap();
+
+        assert_eq!(output["title"], "Vendor title");
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            format!("{}:{}", user_bin.display(), vendor.display())
         );
     }
 }

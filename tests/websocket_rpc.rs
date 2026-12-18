@@ -220,6 +220,81 @@ async fn numbered_requests_complete_the_clients_initial_sync() {
 }
 
 #[tokio::test]
+async fn claude_install_subscription_delivers_idle_state() {
+    let server = Server::start().await;
+    let mut socket = server.socket("").await;
+    send(
+        &mut socket,
+        json!({"_tag":"Request","id":"install-sub","tag":"provider.install.subscribe","payload":{"instanceId":"claudeAgent"},"headers":[]}),
+    )
+    .await;
+    let chunk = recv(&mut socket).await;
+    assert_eq!(
+        chunk,
+        json!({"_tag":"Chunk","requestId":"install-sub","values":[{
+            "driver":"claudeAgent","operationId":null,"phase":"idle",
+            "downloadedBytes":0,"totalBytes":null,"version":null,
+            "installedVersion":null,"canRemove":false,"message":null
+        }]})
+    );
+    // Removing a vendor-managed install is refused without ending the
+    // subscription or the socket, and never starts an installer.
+    send(
+        &mut socket,
+        json!({"_tag":"Request","id":"install-remove","tag":"provider.install.remove","payload":{"instanceId":"claudeAgent"},"headers":[]}),
+    )
+    .await;
+    let refused = recv(&mut socket).await;
+    assert_eq!(refused["requestId"], json!("install-remove"));
+    assert_eq!(
+        refused["exit"],
+        json!({"_tag":"Failure","cause":[{"_tag":"Fail","error":{
+            "_tag":"ProviderSetupError","instanceId":"claudeAgent",
+            "operation":"remove-install",
+            "detail":"T3 Code did not install this CLI, so it cannot remove it. Use the vendor's uninstall steps."
+        }}]})
+    );
+    send(
+        &mut socket,
+        json!({"_tag":"Request","id":"after","tag":"server.probe","payload":{},"headers":[]}),
+    )
+    .await;
+    let probe = recv(&mut socket).await;
+    assert_eq!(probe["requestId"], json!("after"));
+    assert_eq!(probe["exit"]["_tag"], "Success", "{probe}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn claude_install_start_refuses_custom_executable() {
+    let server = Server::start().await;
+    let mut socket = server.socket("").await;
+    send(
+        &mut socket,
+        json!({"_tag":"Request","id":"settings","tag":"server.updateSettings","payload":{"patch":{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":true,"config":{"binaryPath":"/opt/claude/bin/claude"}}}}},"headers":[]}),
+    )
+    .await;
+    let settings = recv(&mut socket).await;
+    assert_eq!(settings["exit"]["_tag"], "Success", "{settings}");
+    send(
+        &mut socket,
+        json!({"_tag":"Request","id":"install-start","tag":"provider.install.start","payload":{"instanceId":"claudeAgent"},"headers":[]}),
+    )
+    .await;
+    let refused = recv(&mut socket).await;
+    assert_eq!(refused["requestId"], json!("install-start"));
+    assert_eq!(
+        refused["exit"],
+        json!({"_tag":"Failure","cause":[{"_tag":"Fail","error":{
+            "_tag":"ProviderSetupError","instanceId":"claudeAgent",
+            "operation":"install",
+            "detail":"This instance uses a custom executable. Clear its binary path to manage installation in T3 Code."
+        }}]})
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn string_and_numeric_ids_are_distinct_requests() {
     let server = Server::start().await;
     let mut socket = server.socket("").await;

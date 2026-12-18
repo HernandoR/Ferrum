@@ -77,14 +77,16 @@ pub(crate) struct CapabilitiesCache {
 }
 
 /// The base environment of the Claude processes T3 Code runs
-/// (`mergeClaudeProcessEnvironment`).
+/// (`mergeClaudeProcessEnvironment`), including Claude's vendor CLI
+/// install directory so a CLI installed after the server started resolves
+/// without a shell restart.
 fn process_env(env: &ProcessEnv) -> ProcessEnv {
     let mut env = env.clone();
     for name in HOST_SESSION_VARIABLES {
         env.remove(name);
     }
     env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "t3-code".into());
-    env
+    crate::provider_install::claude::with_vendor_path(&env)
 }
 
 /// `resolveClaudeHomePath` for a configured `homePath`.
@@ -1424,6 +1426,185 @@ pub(super) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
+    }
+
+    #[cfg(unix)]
+    fn python3() -> PathBuf {
+        let path = std::env::var_os("PATH").expect("PATH");
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|candidate| candidate.is_file())
+            .expect("python3 on PATH")
+    }
+
+    /// A Claude CLI that answers `--version` and delegates the status probe to
+    /// the shared fake Claude fixture.
+    #[cfg(unix)]
+    fn install_claude(path: &Path, version: &str) {
+        let fake =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers/fake_cli.py");
+        write_script(
+            path,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  --version*) echo \"{version} (Claude Code)\"; exit 0;;\n  *--output-format*stream-json*) exec {} {} \"$@\";;\nesac\nexit 0\n",
+                shell_quote(&python3()),
+                shell_quote(&fake),
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    fn status_env(root: &Path, path: &Path, log: &Path) -> ProcessEnv {
+        let mut env = ProcessEnv::new();
+        env.insert("HOME".into(), root.display().to_string());
+        env.insert("PATH".into(), path.display().to_string());
+        env.insert("FAKE_PROVIDER_LOG".into(), log.display().to_string());
+        env.insert("FAKE_PROVIDER_LAUNCH_PATH".into(), "1".into());
+        env.insert(
+            "FAKE_PROVIDER_SCENARIO".into(),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/providers/status_claude_signed_in.json")
+                .display()
+                .to_string(),
+        );
+        env
+    }
+
+    #[cfg(unix)]
+    fn launched_path(log: &Path) -> String {
+        let launches = std::fs::read_to_string(format!("{}.launch", log.display()))
+            .expect("the fake CLI logged its launch");
+        let launch: Value = serde_json::from_str(launches.lines().next().unwrap()).unwrap();
+        launch["env"]["PATH"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(unix)]
+    async fn check_claude(config: &Value, env: &ProcessEnv, root: &Path) -> (Draft, PathBuf) {
+        let paths = crate::config::ServerPaths::from_base(root.join("state"));
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let service = ProviderStatus::new(&paths);
+        let draft = check(
+            &service,
+            "claudeAgent",
+            config,
+            env,
+            &paths.state_dir,
+            crate::model_manifest::BUNDLED.as_ref(),
+            false,
+        )
+        .await;
+        (draft, root.join(".local/bin"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_status_finds_the_vendor_install_dir_without_a_shell_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let user_bin = dir.path().join("user-bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        let vendor = root.join(".local/bin");
+        // The CLI is installed after the server's environment was captured,
+        // as the vendor script does, and is not on PATH yet.
+        install_claude(&vendor.join("claude"), "2.1.300");
+        let log = dir.path().join("status.log");
+        let env = status_env(&root, &user_bin, &log);
+        let config = json!({"homePath": root.join("claude-home").display().to_string()});
+
+        let (draft, vendor) = check_claude(&config, &env, &root).await;
+
+        assert!(draft.installed, "{draft:?}");
+        assert_eq!(draft.version.as_deref(), Some("2.1.300"));
+        assert_eq!(draft.status, "ready");
+        assert_eq!(draft.auth["status"], "authenticated");
+        assert_eq!(
+            launched_path(&log),
+            format!("{}:{}", user_bin.display(), vendor.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_status_keeps_path_entries_before_the_vendor_install_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let user_bin = dir.path().join("user-bin");
+        install_claude(&user_bin.join("claude"), "2.1.200");
+        let vendor = root.join(".local/bin");
+        install_claude(&vendor.join("claude"), "2.1.300");
+        let log = dir.path().join("status.log");
+        let env = status_env(&root, &user_bin, &log);
+        let config = json!({"homePath": root.join("claude-home").display().to_string()});
+
+        let (draft, vendor) = check_claude(&config, &env, &root).await;
+
+        assert_eq!(draft.version.as_deref(), Some("2.1.200"));
+        assert_eq!(
+            launched_path(&log),
+            format!("{}:{}", user_bin.display(), vendor.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_maintenance_resolves_the_vendor_install_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let user_bin = dir.path().join("user-bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        let vendor = root.join(".local/bin");
+        install_claude(&vendor.join("claude"), "2.1.300");
+        let env = status_env(&root, &user_bin, &dir.path().join("status.log"));
+
+        let capabilities = super::super::claude_maintenance(&json!({}), &env).await;
+
+        assert!(
+            capabilities
+                .install_path
+                .as_deref()
+                .is_some_and(|path| path.replace('\\', "/").ends_with("/.local/bin/claude")),
+            "{capabilities:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_status_keeps_a_custom_binary_path_over_the_vendor_install_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let user_bin = dir.path().join("user-bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        let vendor = root.join(".local/bin");
+        write_script(&vendor.join("claude"), "#!/bin/sh\nexit 1\n");
+        let custom = dir.path().join("tools/claude-custom");
+        install_claude(&custom, "2.1.310");
+        let log = dir.path().join("status.log");
+        let env = status_env(&root, &user_bin, &log);
+        let config = json!({
+            "binaryPath": custom.display().to_string(),
+            "homePath": root.join("claude-home").display().to_string()
+        });
+
+        let (draft, _) = check_claude(&config, &env, &root).await;
+
+        assert!(draft.installed, "{draft:?}");
+        assert_eq!(draft.version.as_deref(), Some("2.1.310"));
+        assert_eq!(draft.status, "ready");
+    }
 
     #[test]
     fn auth_labels_follow_the_reference() {

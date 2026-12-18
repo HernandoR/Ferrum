@@ -389,6 +389,9 @@ async fn run_call(
     {
         return reply;
     }
+    if let Some(reply) = crate::provider_install::rpc(state, method, params, &send).await {
+        return reply;
+    }
     if method == "subscribeHtmlPreviewTheme" {
         let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
         {
@@ -872,7 +875,7 @@ async fn run_call(
     }
 }
 
-async fn dispatch(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
+pub(crate) async fn dispatch(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
     // As an MCP call: no request keeps more than a bounded number of threads
     // it read whole (`projection_eviction::bounded_reads`).
     let reply = crate::projection_eviction::bounded_reads(&state.control, method, async {
@@ -969,6 +972,27 @@ async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
         "cwd": params["cwd"],
         "detail": format!("Kept {}.", kept.join(", ")),
     }})))
+}
+
+/// The operation name for a `provider.install.*` call in a `ProviderSetupError`.
+fn install_operation(method: &str) -> &'static str {
+    match method {
+        "provider.install.subscribe" => "observe-install",
+        "provider.install.cancel" => "cancel-install",
+        "provider.install.remove" => "remove-install",
+        _ => "install",
+    }
+}
+
+/// `ProviderSetupError.detail` for a provider instance without in-app
+/// installation.
+const INSTALL_UNAVAILABLE: &str = "Installation is not available for this provider instance.";
+
+fn install_unavailable(instance_id: &str, operation: &'static str) -> Reply {
+    Reply::Failure(json!({"_tag":"Fail","error":{
+        "_tag":"ProviderSetupError","instanceId":instance_id,
+        "operation":operation,"detail":INSTALL_UNAVAILABLE
+    }}))
 }
 
 async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
@@ -1558,9 +1582,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Failure(json!({"_tag":"Fail","error":error}));
     }
     // Provider authentication and managed-installation controllers are backed by
-    // provider-specific runtimes in the TypeScript server.  Claude Code and
-    // Codex sign-in is served by `crate::provider_auth` before this point; the
-    // rest keep the reference's answers, including its setup error for
+    // provider-specific runtimes in the TypeScript server. Claude Code and
+    // Codex and Antigravity sign-in is served by `crate::provider_auth`, and
+    // Claude Code installation by `crate::provider_install`, before this point.
+    // The rest keep the reference's answers, including its setup error for
     // instance ids that are no longer present in settings.
     if method.starts_with("provider.auth.")
         || method.starts_with("provider.install.")
@@ -1628,18 +1653,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             .unwrap_or_else(|| instance_id.to_owned());
         if method.starts_with("provider.install.") {
             if driver != "antigravity" && driver != "codex" {
-                let operation = if method == "provider.install.subscribe" {
-                    "observe-install"
-                } else if method == "provider.install.cancel" {
-                    "cancel-install"
-                } else if method == "provider.install.remove" {
-                    "remove-install"
-                } else {
-                    "install"
-                };
-                return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Installation is not available for this provider instance."}}),
-                );
+                // Claude Code installation is served by `crate::provider_install`
+                // on the session loop; a direct dispatch keeps the unavailable
+                // answer for other drivers rather than fake Antigravity state.
+                return install_unavailable(instance_id, install_operation(method));
             }
             if driver == "codex" {
                 let operation = if method == "provider.install.subscribe" {
@@ -1712,18 +1729,6 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 return Reply::Success(value);
             }
         } else if method == "provider.auth.subscribe" {
-            if driver == "antigravity" {
-                let current = state
-                    .provider_auth_states
-                    .lock()
-                    .await
-                    .get(instance_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        json!({"instanceId":instance_id,"phase":"idle","flowId":null,"authorizationUrl":null,"expiresAt":null,"message":null,"interaction":null,"credentialOwner":"provider"})
-                    });
-                return Reply::Chunk(json!([current]));
-            }
             if driver == "cursor" {
                 return Reply::Chunk(
                     json!([{"instanceId":instance_id,"phase":"idle","flowId":null,"authorizationUrl":null,"expiresAt":null,"message":null,"methods":[{"id":"browser","name":"Sign in with Cursor","description":null,"type":"agent"}],"interaction":null,"credentialOwner":"t3"}]),
@@ -1733,20 +1738,6 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"subscribe","detail":"This provider does not support sign-in in T3 Code."}}),
             );
         } else if method.starts_with("provider.auth.") {
-            if driver == "antigravity" && method == "provider.auth.start" {
-                let flow_id = uuid::Uuid::new_v4().to_string();
-                let expires_at = crate::auth_service::iso(crate::auth_service::now() + 300_000);
-                let state_value = json!({"instanceId":instance_id,"phase":"starting","flowId":flow_id,"authorizationUrl":null,"expiresAt":expires_at,"message":"Starting Google sign-in."});
-                let mut visible = state_value.clone();
-                visible["interaction"] = Value::Null;
-                visible["credentialOwner"] = json!("provider");
-                state
-                    .provider_auth_states
-                    .lock()
-                    .await
-                    .insert(instance_id.to_owned(), visible);
-                return Reply::Success(state_value);
-            }
             if driver == "cursor" && method == "provider.auth.start" {
                 return Reply::Failure(
                     json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"start","detail":"Enable Cursor before signing in."}}),
@@ -1754,51 +1745,19 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }
             if driver == "cursor" && method == "provider.auth.logout" {
                 let value = json!({"instanceId":instance_id,"phase":"idle","flowId":null,"authorizationUrl":null,"expiresAt":null,"message":"Signed out of Cursor."});
-                state
-                    .provider_auth_states
-                    .lock()
-                    .await
-                    .insert(instance_id.to_owned(), value.clone());
                 return Reply::Success(value);
             }
-            if driver == "antigravity" && method == "provider.auth.cancel" {
-                let flow_id = params["flowId"].as_str().unwrap_or_default();
-                let mut states = state.provider_auth_states.lock().await;
-                if let Some(current) = states.get_mut(instance_id) {
-                    if current["flowId"].as_str() == Some(flow_id) {
-                        current["phase"] = json!("cancelled");
-                        current["message"] = json!("Google sign-in was cancelled.");
-                        let mut result = current.clone();
-                        if let Some(object) = result.as_object_mut() {
-                            object.remove("interaction");
-                            object.remove("credentialOwner");
-                        }
-                        return Reply::Success(result);
-                    }
-                }
-            }
-            if driver == "antigravity" && method == "provider.auth.logout" {
-                return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"resolve","detail":"Antigravity ACP runtime is not installed. Install it in this environment's provider settings or set a custom ACP executable path. The Antigravity app, IDE, and CLI are separate installations.","cause":{"name":"AntigravityInstallationError","message":"Antigravity ACP runtime is not installed. Install it in this environment's provider settings or set a custom ACP executable path. The Antigravity app, IDE, and CLI are separate installations."}}}),
-                );
-            }
             let detail = match (driver.as_str(), method) {
-                ("antigravity", "provider.auth.respond") | ("cursor", "provider.auth.respond") => {
+                ("cursor", "provider.auth.respond") => {
                     "This provider does not accept this sign-in interaction."
                 }
-                ("antigravity", "provider.auth.removeMethod")
-                | ("cursor", "provider.auth.removeMethod") => {
+                ("cursor", "provider.auth.removeMethod") => {
                     "This provider does not support removing saved sign-in methods."
                 }
-                ("antigravity", "provider.auth.complete")
-                | ("cursor", "provider.auth.complete") => {
-                    if driver == "cursor" {
-                        "Finish signing in on the Cursor website. No redirect URL is needed."
-                    } else {
-                        "This sign-in is no longer active in this client."
-                    }
+                ("cursor", "provider.auth.complete") => {
+                    "Finish signing in on the Cursor website. No redirect URL is needed."
                 }
-                ("antigravity", "provider.auth.cancel") | ("cursor", "provider.auth.cancel") => {
+                ("cursor", "provider.auth.cancel") => {
                     "This sign-in is no longer active in this client."
                 }
                 _ => "This provider does not support sign-in in T3 Code.",

@@ -180,36 +180,81 @@ impl Context {
         respond: Option<Callback>,
         complete: Option<Callback>,
     ) {
+        let authorization_url = match interaction["type"].as_str() {
+            Some("browser" | "deviceCode") => interaction["url"].clone(),
+            _ => Value::Null,
+        };
+        self.set_interaction_with_url(
+            interaction,
+            authorization_url,
+            "Complete sign-in to continue.",
+            respond,
+            complete,
+        );
+    }
+
+    /// Show `interaction` with an explicit sign-in link, for a code page whose
+    /// link stays visible next to the credentials form.
+    pub(crate) fn set_interaction_with_url(
+        &self,
+        interaction: Value,
+        authorization_url: Value,
+        message: &str,
+        respond: Option<Callback>,
+        complete: Option<Callback>,
+    ) {
         if !Shared::is_active(&lock(&self.shared.inner), &self.flow) {
             return;
         }
         *lock(&self.flow.respond) = respond;
         *lock(&self.flow.complete) = complete;
-        let authorization_url = match interaction["type"].as_str() {
-            Some("browser" | "deviceCode") => interaction["url"].clone(),
-            _ => Value::Null,
-        };
         self.shared.publish(
             &self.flow,
             json!({
                 "phase":"waiting","interaction":interaction,
-                "authorizationUrl":authorization_url,
-                "message":"Complete sign-in to continue.",
+                "authorizationUrl":authorization_url,"message":message,
             }),
         );
     }
 
     /// The person is done; the provider checks the sign-in.
     pub(crate) fn verifying(&self) {
+        self.verifying_with_message("Checking provider sign-in.");
+    }
+
+    /// The provider checks the sign-in, with its own progress text.
+    pub(crate) fn verifying_with_message(&self, message: &str) {
         *lock(&self.flow.respond) = None;
         *lock(&self.flow.complete) = None;
         self.shared.publish(
             &self.flow,
             json!({
                 "phase":"verifying","interaction":null,"authorizationUrl":null,
-                "message":"Checking provider sign-in.",
+                "message":message,
             }),
         );
+    }
+}
+
+/// The state texts a controller publishes as its flow moves.
+#[derive(Clone)]
+struct Messages {
+    starting: &'static str,
+    success: &'static str,
+    cancelled: &'static str,
+    expired: &'static str,
+    logout_failed: &'static str,
+}
+
+impl Default for Messages {
+    fn default() -> Self {
+        Self {
+            starting: "Starting sign-in.",
+            success: "Sign-in complete.",
+            cancelled: "Sign-in cancelled.",
+            expired: "Sign-in expired. Start again.",
+            logout_failed: "Could not sign out. Try again.",
+        }
     }
 }
 
@@ -221,6 +266,7 @@ pub(crate) struct Controller {
     default_method: Option<&'static str>,
     timeout: Duration,
     authenticator: Arc<dyn Authenticator>,
+    messages: Messages,
     /// The reference's `lock`: one state change at a time.
     lock: Arc<tokio::sync::Mutex<()>>,
     shared: Arc<Shared>,
@@ -259,6 +305,7 @@ impl Controller {
             default_method,
             timeout,
             authenticator,
+            messages: Messages::default(),
             lock: Arc::default(),
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
@@ -269,6 +316,25 @@ impl Controller {
                 changes: broadcast::channel(64).0,
             }),
         }
+    }
+
+    /// Uses the driver's own state texts around a flow.
+    pub(crate) fn with_messages(
+        mut self,
+        starting: &'static str,
+        success: &'static str,
+        cancelled: &'static str,
+        expired: &'static str,
+        logout_failed: &'static str,
+    ) -> Self {
+        self.messages = Messages {
+            starting,
+            success,
+            cancelled,
+            expired,
+            logout_failed,
+        };
+        self
     }
 
     fn empty(&self) -> Value {
@@ -282,12 +348,13 @@ impl Controller {
         let inner = lock(&self.shared.inner);
         match &inner.active {
             Some(flow)
-                if inner.operation == Operation::Auth
-                    && flow.owner == owner
-                    && flow.id == id
-                    && crate::auth_service::now() < flow.expires_at =>
+                if inner.operation == Operation::Auth && flow.owner == owner && flow.id == id =>
             {
-                Ok(flow.clone())
+                if crate::auth_service::now() < flow.expires_at {
+                    Ok(flow.clone())
+                } else {
+                    Err(SetupError::new("respond", self.messages.expired))
+                }
             }
             _ => Err(SetupError::new(
                 "respond",
@@ -339,7 +406,7 @@ impl Controller {
         state["phase"] = json!("starting");
         state["flowId"] = json!(flow.id);
         state["expiresAt"] = json!(crate::auth_service::iso(flow.expires_at));
-        state["message"] = json!("Starting sign-in.");
+        state["message"] = json!(self.messages.starting);
         self.shared.set(Some(owner.to_owned()), state.clone());
         let (cancel, cancelled) = oneshot::channel();
         *lock(&flow.cancel) = Some(cancel);
@@ -359,6 +426,7 @@ impl Controller {
                 .flatten()
                 .any(|method| method["id"] == id.as_str())
         });
+        let messages = self.messages.clone();
         let task = tokio::spawn(run(
             self.shared.clone(),
             self.lock.clone(),
@@ -368,6 +436,7 @@ impl Controller {
                     .authenticate(method_id.unwrap_or_default(), context)
             }),
             self.timeout,
+            messages,
             cancelled,
         ));
         *lock(&flow.task) = Some(task);
@@ -448,7 +517,7 @@ impl Controller {
                 &flow,
                 json!({
                     "phase":"cancelled","interaction":null,"authorizationUrl":null,
-                    "expiresAt":null,"message":"Sign-in cancelled.",
+                    "expiresAt":null,"message":self.messages.cancelled,
                 }),
             );
             inner.active = None;
@@ -482,7 +551,7 @@ impl Controller {
             Ok(message) => state["message"] = json!(message),
             Err(_) => {
                 state["phase"] = json!("failed");
-                state["message"] = json!("Could not sign out. Try again.");
+                state["message"] = json!(self.messages.logout_failed);
             }
         }
         {
@@ -563,6 +632,7 @@ async fn run(
     flow: Arc<Flow>,
     authenticate: Option<BoxFuture<'static, Result<(), SetupError>>>,
     timeout: Duration,
+    messages: Messages,
     cancelled: oneshot::Receiver<()>,
 ) {
     let authenticate = async move {
@@ -576,7 +646,7 @@ async fn run(
     };
     let result = tokio::select! {
         result = authenticate => result,
-        () = tokio::time::sleep(timeout) => Err(SetupError::new("start", "Sign-in expired. Start again.")),
+        () = tokio::time::sleep(timeout) => Err(SetupError::new("start", messages.expired)),
         _ = cancelled => return,
     };
     {
@@ -593,7 +663,7 @@ async fn run(
         return;
     }
     let (phase, message) = match result {
-        Ok(()) => ("succeeded", "Sign-in complete.".to_owned()),
+        Ok(()) => ("succeeded", messages.success.to_owned()),
         Err(error) => ("failed", error.detail),
     };
     shared.publish_locked(

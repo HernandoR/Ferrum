@@ -14,6 +14,46 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers")
 }
 
+#[cfg(unix)]
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
+}
+
+#[cfg(unix)]
+fn python3() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("python3"))
+        .find(|candidate| candidate.is_file())
+        .expect("python3 on PATH")
+}
+
+/// A fake Claude CLI that plays the shared `fake_cli.py` fixtures.
+#[cfg(unix)]
+fn install_fake_claude(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        path,
+        format!(
+            "#!/bin/sh\nexec {} {} \"$@\"\n",
+            shell_quote(&python3()),
+            shell_quote(&fixtures().join("fake_cli.py")),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn turn_launch_path(log: &Path) -> String {
+    let launches = std::fs::read_to_string(format!("{}.launch", log.display())).unwrap();
+    let launch: Value = serde_json::from_str(launches.lines().next().unwrap()).unwrap();
+    launch["env"]["PATH"].as_str().unwrap().to_owned()
+}
+
 /// A turn of `driver` run by the fake CLI playing `scenario`. The fake logs
 /// what it receives to `log`.
 fn fake_spec(driver: &str, scenario: &str, log: &Path, resume: Option<&str>) -> TurnSpec {
@@ -896,6 +936,105 @@ async fn an_instance_runs_its_turns_in_one_app_server_on_its_loaded_thread() {
     assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 1);
     assert_eq!(methods.iter().filter(|m| *m == "turn/start").count(), 2);
     assert!(!methods.iter().any(|m| m == "thread/resume"), "{methods:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_turn_finds_the_vendor_install_dir_without_a_shell_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    let user_bin = dir.path().join("user-bin");
+    std::fs::create_dir_all(&user_bin).unwrap();
+    let vendor = root.join(".local/bin");
+    // Installed after the server's environment was captured, off PATH.
+    install_fake_claude(&vendor.join("claude"));
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_turn.json", &log, None);
+    spec.env.extend([
+        ("HOME".into(), root.display().to_string()),
+        ("PATH".into(), user_bin.display().to_string()),
+        ("FAKE_PROVIDER_LAUNCH_PATH".into(), "1".into()),
+    ]);
+    spec.provider.as_mut().unwrap().binary_path = "claude".into();
+
+    let (events, exit) = run(spec).await;
+
+    assert!(exit.success, "{events:#?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    assert_eq!(
+        turn_launch_path(&log),
+        format!("{}:{}", user_bin.display(), vendor.display())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_turn_keeps_user_path_entries_before_the_vendor_install_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    let user_bin = dir.path().join("user-bin");
+    install_fake_claude(&user_bin.join("claude"));
+    let vendor = root.join(".local/bin");
+    std::fs::create_dir_all(&vendor).unwrap();
+    let broken = vendor.join("claude");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_turn.json", &log, None);
+    spec.env.extend([
+        ("HOME".into(), root.display().to_string()),
+        ("PATH".into(), user_bin.display().to_string()),
+        ("FAKE_PROVIDER_LAUNCH_PATH".into(), "1".into()),
+    ]);
+    spec.provider.as_mut().unwrap().binary_path = "claude".into();
+
+    let (events, exit) = run(spec).await;
+
+    assert!(exit.success, "{events:#?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    assert_eq!(
+        turn_launch_path(&log),
+        format!("{}:{}", user_bin.display(), vendor.display())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_turn_keeps_a_custom_binary_path_over_the_vendor_install_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    let user_bin = dir.path().join("user-bin");
+    std::fs::create_dir_all(&user_bin).unwrap();
+    let vendor = root.join(".local/bin");
+    std::fs::create_dir_all(&vendor).unwrap();
+    let broken = vendor.join("claude");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let custom = dir.path().join("tools/claude-custom");
+    install_fake_claude(&custom);
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_turn.json", &log, None);
+    spec.env.extend([
+        ("HOME".into(), root.display().to_string()),
+        ("PATH".into(), user_bin.display().to_string()),
+        ("FAKE_PROVIDER_LAUNCH_PATH".into(), "1".into()),
+    ]);
+    spec.provider.as_mut().unwrap().binary_path = custom.display().to_string();
+
+    let (events, exit) = run(spec).await;
+
+    assert!(exit.success, "{events:#?}");
+    assert_eq!(terminal(&events), (TurnStatus::Completed, None));
+    assert_eq!(
+        turn_launch_path(&log),
+        format!("{}:{}", user_bin.display(), vendor.display())
+    );
 }
 
 #[tokio::test]
