@@ -1040,6 +1040,26 @@ async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
     }})))
 }
 
+/// The operation name for a `provider.install.*` call in a `ProviderSetupError`.
+fn install_operation(method: &str) -> &'static str {
+    match method {
+        "provider.install.subscribe" => "observe-install",
+        "provider.install.cancel" => "cancel-install",
+        "provider.install.remove" => "remove-install",
+        _ => "install",
+    }
+}
+
+/// `ProviderSetupError.detail` for a provider instance without in-app installation.
+const INSTALL_UNAVAILABLE: &str = "Installation is not available for this provider instance.";
+
+fn install_unavailable(instance_id: &str, operation: &'static str) -> Reply {
+    Reply::Failure(json!({"_tag":"Fail","error":{
+        "_tag":"ProviderSetupError","instanceId":instance_id,
+        "operation":operation,"detail":INSTALL_UNAVAILABLE
+    }}))
+}
+
 async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
     if !crate::rpc_known(method) {
         return Reply::defect(format!("Unknown request tag: {method}"));
@@ -1502,10 +1522,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Failure(json!({"_tag":"Fail","error":error}));
     }
     // Provider authentication and managed-installation controllers are backed by
-    // provider-specific runtimes in the TypeScript server.  Claude Code and
-    // Codex sign-in is served by `crate::provider_auth` before this point; the
-    // rest keep the reference's answers, including its setup error for
-    // instance ids that are no longer present in settings.
+    // provider-specific runtimes in the TypeScript server. Claude Code and
+    // Codex sign-in is served by `crate::provider_auth` before this point.
+    // Claude Code has sign-in but no installer here: its provider row advertises
+    // sign-in only and its `provider.install.*` calls fail closed below. The rest
+    // keep the reference's answers, including its setup error for instance ids
+    // that are no longer present in settings.
     if method.starts_with("provider.auth.")
         || method.starts_with("provider.install.")
         || matches!(
@@ -1550,7 +1572,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 _ => "unknown",
             };
             let detail = if method.starts_with("provider.install.") {
-                "Installation is not available for this provider instance."
+                INSTALL_UNAVAILABLE
             } else {
                 "This provider instance is no longer available."
             };
@@ -1572,31 +1594,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             .unwrap_or_else(|| instance_id.to_owned());
         if method.starts_with("provider.install.") {
             if driver != "antigravity" && driver != "codex" {
-                let operation = if method == "provider.install.subscribe" {
-                    "observe-install"
-                } else if method == "provider.install.cancel" {
-                    "cancel-install"
-                } else if method == "provider.install.remove" {
-                    "remove-install"
-                } else {
-                    "install"
-                };
-                return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Installation is not available for this provider instance."}}),
-                );
+                // Claude Code signs in through `provider_auth`, but Ferrum does not
+                // install its CLI; fail closed rather than answer with Antigravity state.
+                return install_unavailable(instance_id, install_operation(method));
             }
             if driver == "codex" {
-                let operation = if method == "provider.install.subscribe" {
-                    "observe-install"
-                } else if method == "provider.install.cancel" {
-                    "cancel-install"
-                } else if method == "provider.install.remove" {
-                    "remove-install"
-                } else {
-                    "install"
-                };
                 return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Choose managed setup to install Codex in T3 Code."}}),
+                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":install_operation(method),"detail":"Choose managed setup to install Codex in T3 Code."}}),
                 );
             }
             if method == "provider.install.subscribe" {
@@ -4453,5 +4457,94 @@ mod stack_tests {
                 "declined"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod provider_install_tests {
+    use super::*;
+
+    async fn fixture() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(&dir.path().join("home"), Vec::new())
+            .await
+            .unwrap();
+        state
+            .settings
+            .update(
+                &json!({"patch":{"providerInstances":{
+                    "claudeAgent": {"driver":"claudeAgent","enabled":true,"config":{}},
+                    "claudeCustom": {
+                        "driver":"claudeAgent","enabled":true,
+                        "config":{"binaryPath":"/opt/claude/bin/claude"}
+                    }
+                }}}),
+                false,
+            )
+            .unwrap();
+        (dir, state)
+    }
+
+    fn assert_unavailable(reply: Reply, instance_id: &str, operation: &str) {
+        let Reply::Failure(reason) = reply else {
+            panic!("expected a ProviderSetupError failure, got {reply:?}");
+        };
+        assert_eq!(
+            reason,
+            json!({"_tag":"Fail","error":{
+                "_tag":"ProviderSetupError","instanceId":instance_id,
+                "operation":operation,
+                "detail":"Installation is not available for this provider instance."
+            }})
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_install_subscribe_and_start_fail_closed_without_antigravity_state() {
+        let (_dir, state) = fixture().await;
+        for (instance_id, method, operation) in [
+            (
+                "claudeAgent",
+                "provider.install.subscribe",
+                "observe-install",
+            ),
+            ("claudeAgent", "provider.install.start", "install"),
+            (
+                "claudeCustom",
+                "provider.install.subscribe",
+                "observe-install",
+            ),
+            ("claudeCustom", "provider.install.start", "install"),
+        ] {
+            let reply = dispatch(&state, method, &json!({"instanceId":instance_id})).await;
+            assert_unavailable(reply, instance_id, operation);
+        }
+        assert!(state.provider_install_states.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn claude_install_cancel_and_remove_fail_closed_too() {
+        let (_dir, state) = fixture().await;
+        assert_unavailable(
+            dispatch(
+                &state,
+                "provider.install.cancel",
+                &json!({"instanceId":"claudeAgent","operationId":"op"}),
+            )
+            .await,
+            "claudeAgent",
+            "cancel-install",
+        );
+        assert_unavailable(
+            dispatch(
+                &state,
+                "provider.install.remove",
+                &json!({"instanceId":"claudeAgent"}),
+            )
+            .await,
+            "claudeAgent",
+            "remove-install",
+        );
+        assert!(state.provider_install_states.lock().await.is_empty());
     }
 }

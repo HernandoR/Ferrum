@@ -261,11 +261,10 @@ pub(crate) fn list_with(
             row["message"] = json!(message);
         }
         if driver == "claudeAgent" {
-            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
-            row["setup"] = json!({
-                "canAuthenticate": true,
-                "canInstall": matches!(binary, "" | "claude"),
-            });
+            // Ferrum serves Claude Code sign-in but has no Claude installer: the
+            // install RPCs fail closed (src/rpc.rs), so the row must not advertise
+            // automatic installation for any binary path.
+            row["setup"] = json!({"canAuthenticate": true, "canInstall": false});
         }
         if driver == "codex" {
             let binary = config["binaryPath"].as_str().unwrap_or("").trim();
@@ -320,11 +319,8 @@ pub(crate) fn list_with(
                 .as_str()
                 .is_none_or(|m| !m.ends_with("has not been checked in this session yet."))
         {
-            let can_install = matches!(
-                config["binaryPath"].as_str().unwrap_or("").trim(),
-                "" | "claude"
-            );
-            row["setup"] = json!({"canAuthenticate": true, "canInstall": can_install});
+            // The checked row keeps the same sign-in-only setup as the pending one.
+            row["setup"] = json!({"canAuthenticate": true, "canInstall": false});
         }
         if options["workspaceSnapshotsOnDemand"] == true {
             // `withoutWorkspaceSnapshots`: on-demand clients fetch a folder's snapshot.
@@ -389,4 +385,91 @@ pub(crate) fn list_with(
         )
     });
     providers.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude_row(config: Value, overlay: impl Fn(&str, Value) -> Value) -> Value {
+        let settings = json!({"providerInstances": {"claudeAgent": {
+            "driver": "claudeAgent",
+            "enabled": true,
+            "config": config,
+        }}});
+        list_with(
+            "2026-01-01T00:00:00.000Z",
+            |_| None,
+            |_| None,
+            &settings,
+            &Value::Null,
+            &crate::model_manifest::BUNDLED,
+            overlay,
+        )
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["instanceId"] == "claudeAgent")
+        .cloned()
+        .expect("the Claude Code provider row")
+    }
+
+    #[test]
+    fn claude_never_advertises_installation_for_any_binary_path() {
+        for config in [
+            json!({}),
+            json!({"binaryPath": ""}),
+            json!({"binaryPath": "claude"}),
+            json!({"binaryPath": "/opt/claude/bin/claude"}),
+            json!({"binaryPath": "~/tools/claude-custom"}),
+        ] {
+            let row = claude_row(config, |_, row| row);
+            assert_eq!(
+                row["setup"],
+                json!({"canAuthenticate": true, "canInstall": false}),
+                "{}",
+                row["instanceId"]
+            );
+        }
+    }
+
+    #[test]
+    fn checked_claude_rows_keep_sign_in_only_and_their_probe_state() {
+        for (installed, version, message) in [
+            (
+                true,
+                "2.1.300 (Claude Code)",
+                "Signed in as ada@example.test.",
+            ),
+            (
+                false,
+                "",
+                "Claude Agent CLI (`claude`) was not found on PATH.",
+            ),
+        ] {
+            let row = claude_row(json!({}), move |_, mut row| {
+                row["installed"] = json!(installed);
+                row["version"] = if installed {
+                    json!(version)
+                } else {
+                    Value::Null
+                };
+                row["status"] = json!(if installed { "ready" } else { "error" });
+                row["message"] = json!(message);
+                row
+            });
+            assert_eq!(
+                row["setup"],
+                json!({"canAuthenticate": true, "canInstall": false})
+            );
+            assert_eq!(
+                row["installed"],
+                json!(installed),
+                "the probe's installed state is preserved"
+            );
+            if installed {
+                assert_eq!(row["version"], json!(version));
+            }
+        }
+    }
 }

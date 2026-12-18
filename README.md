@@ -170,6 +170,7 @@ Based on `main` and the parity test suites:
 
 #### AI providers
 - **Cursor turns:** Cursor gets status checks, but cannot run agent turns yet.
+- **Claude Code installation:** Ferrum serves Claude Code sign-in but cannot install its CLI. The Claude Code provider row reports `canInstall: false`, and `provider.install.*` fails closed with a `ProviderSetupError`; install the `claude` CLI on the environment or set its binary path. `provider.auth.*` sign-in is unchanged.
 - **Provider updates:** A one-click update does not wait for the instance's running turns to finish before it replaces the CLI, and does not restart OpenCode's managed server after its CLI updates.
 - **Grok extras:** `ask_user_question`, plan-mode exit, background tasks/monitors, subagents, `$skill` mentions, context usage, session titles, and mid-turn restart parity are not ported yet.
 - **ACP Registry extras:** Per-agent adapter quirks (Copilot/Command Code MCP over HTTP, Devin client terminals, Claude ACP subagents/work state, Kimi prompt-outcome watch, GLM per-turn usage, Mistral Vibe extensions, Hermes post-settle continuation, Droid/omp/OpenCode elicitation forms), ACP protocol v2, URL sign-in, plan-mode session modes, custom models, pre-turn status probes, and remote-workspace installation are not ported yet.
