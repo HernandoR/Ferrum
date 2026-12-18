@@ -357,6 +357,16 @@ const NO_TEXT_GENERATION_PROVIDER: &str =
 /// The project's trusted workspace root is required for relative config files.
 const PROJECT_WORKSPACE_UNAVAILABLE: &str =
     "Could not resolve the project workspace for this review guide.";
+
+/// A CLI failure without forwarding its output: CLI errors can contain
+/// credentials or other environment details that must stay out of stored runs
+/// and logs.
+fn cli_failure(cli: &str, code: Option<i32>) -> String {
+    format!(
+        "{cli} CLI command failed with code {}.",
+        code.map_or("null".to_owned(), |code| code.to_string())
+    )
+}
 /// A machine-level Claude MCP configuration can enable servers this runner
 /// cannot disable, so managed mode is refused rather than run without the
 /// strict MCP flag.
@@ -622,7 +632,7 @@ pub(crate) async fn generate_review_guide(
     let text_generator_cannot_run = is_text_generator(&settings, &initial_instance);
     let selected_disabled = provider_snapshot(&snapshots, &initial_instance)
         .is_some_and(|provider| provider["enabled"] == false);
-    let selection = choose_review_guide_selection(
+    let mut selection = choose_review_guide_selection(
         &settings,
         &snapshots,
         project_id,
@@ -641,6 +651,11 @@ pub(crate) async fn generate_review_guide(
     }
     if selected_instance.is_empty() {
         return Err(NEEDS_CODING_AGENT.to_owned());
+    }
+    if !is_text_generator(&settings, &selected_instance)
+        && !project_provider_instance_enabled(&settings, project_id, &selected_instance)
+    {
+        return Err(NO_TEXT_GENERATION_PROVIDER.to_owned());
     }
     if !supports_review_guide(&settings, &selection) {
         if is_text_generator(&settings, &selected_instance) {
@@ -662,8 +677,11 @@ pub(crate) async fn generate_review_guide(
     let prompt = build_review_guide_prompt(input);
     let raw = match driver {
         "codex" => {
-            run_codex_review_guide(&instance, &models, snapshot, checkout, &prompt, &selection)
-                .await?
+            let (raw, effective) =
+                run_codex_review_guide(&instance, &models, snapshot, checkout, &prompt, &selection)
+                    .await?;
+            selection = effective;
+            raw
         }
         "claudeAgent" => {
             run_claude_review_guide(&instance, &project_cwd, checkout, &prompt, &selection).await?
@@ -776,7 +794,7 @@ async fn run_codex_review_guide(
     checkout: &std::path::Path,
     prompt: &str,
     selection: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     let cwd = checkout.display().to_string();
     let requested = selection["model"].as_str().unwrap_or_default();
     let (model, fell_back) = resolve_codex_model(instance, models, requested);
@@ -798,6 +816,17 @@ async fn run_codex_review_guide(
             })
         })
         .flatten();
+    // Options chosen for the requested model do not apply to a fallback. The
+    // persisted selection must name the model and options that actually ran.
+    let persisted_selection = if fell_back {
+        json!({
+            "instanceId": selection["instanceId"].clone(),
+            "model": model.clone(),
+            "options": [{"id": "reasoningEffort", "value": effort.clone()}],
+        })
+    } else {
+        selection.clone()
+    };
     let binary = provider_binary(instance, "codex", checkout)?;
     let mut env = vec![(
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
@@ -921,13 +950,14 @@ async fn run_codex_review_guide(
         Err(_) => return Err("Failed to spawn Codex CLI process".to_owned()),
         Ok(None) => return Err("Codex CLI request timed out.".to_owned()),
         Ok(Some(output)) if output.code != Some(0) => {
-            return Err(runner::failed("Codex", &output));
+            return Err(cli_failure("Codex", output.code));
         }
         Ok(Some(_)) => {}
     }
     let text = std::fs::read_to_string(&output_path)
         .map_err(|_| "Failed to read Codex output file.".to_owned())?;
-    decode_review_guide_output("Codex", &text)
+    let raw = decode_review_guide_output("Codex", &text)?;
+    Ok((raw, persisted_selection))
 }
 
 fn decode_review_guide_output(provider: &str, json: &str) -> Result<Value, String> {
@@ -1452,25 +1482,7 @@ async fn run_claude_review_guide(
         Some(first) => first,
     };
     if output.code != Some(0) {
-        let stdout = output.stdout.trim();
-        let detail = runner::claude_error_result(stdout).unwrap_or_else(|| {
-            let stderr = output.stderr.trim();
-            if stderr.is_empty() {
-                stdout.to_owned()
-            } else {
-                stderr.to_owned()
-            }
-        });
-        return Err(if detail.is_empty() {
-            format!(
-                "Claude CLI command failed with code {}.",
-                output
-                    .code
-                    .map_or("null".to_owned(), |code| code.to_string())
-            )
-        } else {
-            format!("Claude CLI command failed: {detail}")
-        });
+        return Err(cli_failure("Claude", output.code));
     }
     let parsed: Value = serde_json::from_str(output.stdout.trim())
         .map_err(|_| "Claude CLI returned unexpected output format.".to_owned())?;
@@ -2133,6 +2145,11 @@ if [ "$seen" = "1" ]; then
   printf '%s' "${FAKE_MCP_JSON:-[]}"
   exit 0
 fi
+if [ "${FAKE_CODEX_FAIL:-0}" = "1" ]; then
+  printf '%s' "${FAKE_CODEX_STDOUT:-}"
+  printf '%s' "${FAKE_CODEX_STDERR:-}" >&2
+  exit 7
+fi
 prev=""
 out=""
 for a in "$@"; do
@@ -2160,6 +2177,11 @@ done
 if [ -n "$settings" ]; then
   cp "$settings" "$dir/claude-settings.json"
   printf '%s' "$settings" > "$dir/claude-settings-path.txt"
+fi
+if [ "${FAKE_CLAUDE_FAIL:-0}" = "1" ]; then
+  printf '%s' "${FAKE_CLAUDE_STDOUT:-}"
+  printf '%s' "${FAKE_CLAUDE_STDERR:-}" >&2
+  exit 9
 fi
 printf '%s' "$FAKE_CLAUDE_OUTPUT"
 exit 0
@@ -2523,6 +2545,229 @@ exit 0
             .unwrap_err();
         assert_eq!(error, NEEDS_CODING_AGENT);
         assert!(!bin.join("spawned").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_disabled_review_guide_provider_fails_closed_without_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let codex = bin.join("codex");
+        write_script(
+            &codex,
+            "#!/bin/sh\ntouch \"$(dirname \"$0\")/spawned\"\nexit 0\n",
+        );
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let state = crate::AppState::new(root.path().join("home"), vec![])
+            .await
+            .unwrap();
+        add_project(&state, "project-1", &project).await;
+        state
+            .settings
+            .update(
+                &json!({"patch": {
+                    "reviewGuideModelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+                    "projectSettingsOverrides": {
+                        "project-1": {"providerInstances": {"codex": {"enabled": false}}}
+                    },
+                    "providerInstances": {"codex": {
+                        "driver": "codex",
+                        "enabled": true,
+                        "config": {"binaryPath": codex.display().to_string()}
+                    }}
+                }}),
+                false,
+            )
+            .unwrap();
+        let prompt_input = input(&[]);
+        let error = generate_review_guide(&state, "project-1", &checkout, &prompt_input)
+            .await
+            .unwrap_err();
+        assert_eq!(error, NO_TEXT_GENERATION_PROVIDER);
+        assert!(!bin.join("spawned").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_cli_failure_keeps_sensitive_output_out_of_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let codex = bin.join("codex");
+        write_script(&codex, FAKE_CODEX);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let state = crate::AppState::new(root.path().join("home"), vec![])
+            .await
+            .unwrap();
+        add_project(&state, "project-1", &project).await;
+        let environment = json!([
+            {"name": "FAKE_CODEX_FAIL", "value": "1", "sensitive": false},
+            {"name": "FAKE_CODEX_STDOUT", "value": "CODEX-STDOUT-SENSITIVE-6a9c", "sensitive": false},
+            {"name": "FAKE_CODEX_STDERR", "value": "CODEX-STDERR-SENSITIVE-6a9c", "sensitive": false},
+            {"name": "FAKE_CODEX_OUTPUT", "value": guide_json().to_string(), "sensitive": false},
+        ]);
+        state
+            .settings
+            .update(
+                &json!({"patch": {
+                    "reviewGuideModelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+                    "providerInstances": {"codex": {
+                        "driver": "codex",
+                        "enabled": true,
+                        "environment": environment,
+                        "config": {"binaryPath": codex.display().to_string()}
+                    }}
+                }}),
+                false,
+            )
+            .unwrap();
+        let prompt_input = input(&[]);
+        let error = generate_review_guide(&state, "project-1", &checkout, &prompt_input)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Codex CLI command failed with code 7.");
+        assert!(!error.contains("SENSITIVE"));
+        assert!(error.len() <= 128);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_cli_failure_keeps_sensitive_output_out_of_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let checkout = root.path().join("checkout");
+        let claude_home = root.path().join("claude-home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&claude_home).unwrap();
+        let claude = bin.join("claude");
+        write_script(&claude, FAKE_CLAUDE);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let state = crate::AppState::new(root.path().join("home"), vec![])
+            .await
+            .unwrap();
+        add_project(&state, "project-1", &project).await;
+        let environment = json!([
+            {"name": "FAKE_CLAUDE_FAIL", "value": "1", "sensitive": false},
+            {"name": "FAKE_CLAUDE_STDOUT", "value": json!({"is_error": true, "result": "CLAUDE-STDOUT-SENSITIVE-8d2e"}).to_string(), "sensitive": false},
+            {"name": "FAKE_CLAUDE_STDERR", "value": "CLAUDE-STDERR-SENSITIVE-8d2e", "sensitive": false},
+            {"name": "FAKE_CLAUDE_OUTPUT", "value": json!({"structured_output": guide_json()}).to_string(), "sensitive": false},
+        ]);
+        state
+            .settings
+            .update(
+                &json!({"patch": {
+                    "reviewGuideModelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+                    "providerInstances": {"claudeAgent": {
+                        "driver": "claudeAgent",
+                        "enabled": true,
+                        "environment": environment,
+                        "config": {
+                            "binaryPath": claude.display().to_string(),
+                            "homePath": claude_home.display().to_string()
+                        }
+                    }}
+                }}),
+                false,
+            )
+            .unwrap();
+        let prompt_input = input(&[]);
+        let error = generate_review_guide(&state, "project-1", &checkout, &prompt_input)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Claude CLI command failed with code 9.");
+        assert!(!error.contains("SENSITIVE"));
+        assert!(error.len() <= 128);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_fallback_persists_the_effective_model_and_options() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let codex = bin.join("codex");
+        write_script(&codex, FAKE_CODEX);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let state = crate::AppState::new(root.path().join("home"), vec![])
+            .await
+            .unwrap();
+        add_project(&state, "project-1", &project).await;
+        let environment = json!([
+            {"name": "FAKE_CODEX_OUTPUT", "value": guide_json().to_string(), "sensitive": false},
+            {"name": "FAKE_MCP_JSON", "value": "[]", "sensitive": false},
+        ]);
+        state
+            .settings
+            .update(
+                &json!({"patch": {
+                    "reviewGuideModelSelection": {
+                        "instanceId": "codex",
+                        "model": "gpt-6-missing",
+                        "options": [
+                            {"id": "reasoningEffort", "value": "high"},
+                            {"id": "serviceTier", "value": "fast"},
+                            {"id": "fastMode", "value": true}
+                        ]
+                    },
+                    "providerInstances": {"codex": {
+                        "driver": "codex",
+                        "enabled": true,
+                        "environment": environment,
+                        "config": {"binaryPath": codex.display().to_string()}
+                    }}
+                }}),
+                false,
+            )
+            .unwrap();
+        let cache = json!({
+            "instanceId": "codex",
+            "driver": "codex",
+            "enabled": true,
+            "installed": true,
+            "version": null,
+            "status": "ready",
+            "auth": {"status": "authenticated"},
+            "checkedAt": "2026-01-01T00:00:00.000Z",
+            "models": [{
+                "slug": "gpt-6-luna",
+                "name": "GPT-6 Luna",
+                "isDefault": true,
+                "supportsTextGeneration": true
+            }],
+            "slashCommands": [],
+            "skills": []
+        });
+        std::fs::create_dir_all(&state.paths.caches).unwrap();
+        std::fs::write(state.paths.caches.join("codex.json"), cache.to_string()).unwrap();
+        let prompt_input = input(&[]);
+        let (raw, selection) = generate_review_guide(&state, "project-1", &checkout, &prompt_input)
+            .await
+            .unwrap();
+        assert_eq!(raw, guide_json());
+        assert_eq!(selection["instanceId"], "codex");
+        assert_eq!(selection["model"], "gpt-6-luna");
+        assert_eq!(
+            selection["options"],
+            json!([{"id": "reasoningEffort", "value": "low"}])
+        );
+        let calls = logged_calls(&std::fs::read_to_string(bin.join("codex.log")).unwrap());
+        assert_eq!(calls.len(), 2);
+        let exec = &calls[1];
+        assert!(has_pair(exec, "--model", "gpt-6-luna"));
+        assert!(has_pair(exec, "--config", "model_reasoning_effort=\"low\""));
+        assert!(!exec.iter().any(|arg| arg.contains("service_tier=")));
     }
 
     #[test]
