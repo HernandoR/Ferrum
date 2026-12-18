@@ -4,12 +4,12 @@
 //! `claude -p` with the title's JSON schema.
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const CODEX_MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// `DEFAULT_TEXT_GENERATION_REASONING_EFFORT`.
-const DEFAULT_REASONING_EFFORT: &str = "low";
+pub(super) const DEFAULT_REASONING_EFFORT: &str = "low";
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`.
 const FALLBACK_DRIVERS: [&str; 8] = [
     "codex",
@@ -21,8 +21,9 @@ const FALLBACK_DRIVERS: [&str; 8] = [
     "opencode",
     "antigravity",
 ];
-const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
-const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
+pub(super) const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
+pub(super) const NO_SESSION_PERSISTENCE_REJECTED: &str =
+    "error: unknown option '--no-session-persistence'";
 const MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// `defaultTextGenerationModel`: a driver's text model, else its default
@@ -104,7 +105,7 @@ fn optional_string(value: &Value, key: &str) -> Option<()> {
     (value[key].is_null() || value[key].is_string()).then_some(())
 }
 
-fn option_string(selection: &Value, id: &str) -> Option<String> {
+pub(super) fn option_string(selection: &Value, id: &str) -> Option<String> {
     selection["options"]
         .as_array()?
         .iter()
@@ -115,7 +116,7 @@ fn option_string(selection: &Value, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn option_bool(selection: &Value, id: &str) -> Option<bool> {
+pub(super) fn option_bool(selection: &Value, id: &str) -> Option<bool> {
     selection["options"]
         .as_array()?
         .iter()
@@ -131,7 +132,7 @@ fn driver_of<'a>(settings: &'a Value, instance_id: &'a str) -> &'a str {
 
 /// `exhaustedUsageWindow` for a model: a window used up that applies to it
 /// and has not reset.
-fn exhausted_usage_window(provider: Option<&Value>, now_ms: i64, model: &str) -> bool {
+pub(super) fn exhausted_usage_window(provider: Option<&Value>, now_ms: i64, model: &str) -> bool {
     let Some(windows) = provider.and_then(|p| p["usageLimits"]["windows"].as_array()) else {
         return false;
     };
@@ -239,15 +240,16 @@ pub(crate) fn choose_selection(
 }
 
 /// A CLI run's output.
-struct Output {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
+pub(super) struct Output {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+    pub(super) code: Option<i32>,
 }
 
 /// Run `program` in `cwd` with `stdin`, killing it (and what it started)
-/// at `timeout`. `None` when it timed out.
-async fn run_cli(
+/// at `timeout`, reaping it, and without leaving pipe readers waiting after
+/// the timeout. `None` when it timed out.
+pub(super) async fn run_cli(
     program: &str,
     args: &[String],
     cwd: &str,
@@ -279,37 +281,68 @@ async fn run_cli(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    #[cfg(unix)]
-    let pid = child.id();
-    if let Some(mut input) = child.stdin.take() {
-        let text = stdin.to_owned();
-        tokio::spawn(async move {
-            let _ = input.write_all(text.as_bytes()).await;
-            let _ = input.shutdown().await;
-        });
-    }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(output) => {
-            let output = output?;
+    #[cfg(windows)]
+    let mut tree = crate::process_tree::ChildTree::attach_handle(child.raw_handle());
+    #[cfg(not(windows))]
+    let mut tree = crate::process_tree::ChildTree::attach_pid(child.id());
+    let stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let run = async {
+        let write = async move {
+            if let Some(mut input) = stdin_pipe {
+                let _ = input.write_all(stdin.as_bytes()).await;
+                let _ = input.shutdown().await;
+            }
+        };
+        let wait = child.wait();
+        let stdout = async move {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let stderr = async move {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let (_, status, stdout, stderr) = tokio::join!(write, wait, stdout, stderr);
+        Ok::<_, std::io::Error>((status?, stdout?, stderr?))
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(Ok((status, stdout, stderr))) => {
+            tree.disarm();
             Ok(Some(Output {
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                code: output.status.code(),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                code: status.code(),
             }))
         }
+        Ok(Err(error)) => {
+            terminate_child_tree(&mut child, &mut tree).await;
+            Err(error)
+        }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-                // SAFETY: kill(2) with a negative pid signals that process
-                // group; it touches no memory of ours.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
+            terminate_child_tree(&mut child, &mut tree).await;
             Ok(None)
         }
     }
 }
 
-fn failed(cli: &str, output: &Output) -> String {
+async fn terminate_child_tree(
+    child: &mut tokio::process::Child,
+    tree: &mut crate::process_tree::ChildTree,
+) {
+    tree.terminate();
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+pub(super) fn failed(cli: &str, output: &Output) -> String {
     let stderr = output.stderr.trim();
     let stdout = output.stdout.trim();
     let detail = if stderr.is_empty() { stdout } else { stderr };
@@ -325,7 +358,7 @@ fn failed(cli: &str, output: &Output) -> String {
     }
 }
 
-fn instance_env(instance: &Value) -> Vec<(String, String)> {
+pub(super) fn instance_env(instance: &Value) -> Vec<(String, String)> {
     instance["environment"]
         .as_array()
         .into_iter()
@@ -339,7 +372,7 @@ fn instance_env(instance: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn config_text(instance: &Value, key: &str) -> String {
+pub(super) fn config_text(instance: &Value, key: &str) -> String {
     instance["config"][key]
         .as_str()
         .unwrap_or_default()
@@ -349,7 +382,7 @@ fn config_text(instance: &Value, key: &str) -> String {
 
 /// A temporary directory holding one file, as Effect's `makeTempFile`
 /// makes it; removed on drop.
-fn temp_file(
+pub(super) fn temp_file(
     prefix: &str,
     content: &str,
 ) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
@@ -458,7 +491,7 @@ pub(crate) fn codex_mcp_list_launch_args(args: &[String]) -> Vec<String> {
 }
 
 // Codex also reads the legacy connectors key for apps (#39086).
-const CODEX_NO_PLUGIN_ARGS: [&str; 6] = [
+pub(super) const CODEX_NO_PLUGIN_ARGS: [&str; 6] = [
     "--config",
     "features.connectors=false",
     "--config",
@@ -701,7 +734,7 @@ async fn run_codex(
         .ok_or_else(|| "Codex returned invalid structured output.".into())
 }
 
-fn mcp_table() -> &'static regex::Regex {
+pub(super) fn mcp_table() -> &'static regex::Regex {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     PATTERN.get_or_init(|| regex::Regex::new(r"\bmcp_servers\s*=").expect("pattern"))
 }
@@ -760,7 +793,7 @@ fn decode_title_value(value: &Value) -> Option<Value> {
 
 /// `claudeErrorResult`: the error text Claude reports on its standard
 /// output.
-fn claude_error_result(stdout: &str) -> Option<String> {
+pub(super) fn claude_error_result(stdout: &str) -> Option<String> {
     let output: Value = serde_json::from_str(stdout).ok()?;
     let messages = match output {
         Value::Array(items) => items,
@@ -799,7 +832,7 @@ fn claude_error_result(stdout: &str) -> Option<String> {
 
 /// `resolveClaudeCatalogApiModelId`: the model's slug, with the suffix an
 /// option of its profile picks.
-fn claude_api_model(manifest: &Value, selection: &Value) -> String {
+pub(super) fn claude_api_model(manifest: &Value, selection: &Value) -> String {
     let requested = selection["model"]
         .as_str()
         .unwrap_or_default()
@@ -861,7 +894,7 @@ fn claude_api_model(manifest: &Value, selection: &Value) -> String {
 
 /// The `--settings` value of Claude's launch arguments: inline JSON, or a
 /// file relative to `cwd` (`readClaudeLaunchArgSettings`).
-fn claude_launch_arg_settings(
+pub(super) fn claude_launch_arg_settings(
     launch_args: &[String],
     cwd: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
@@ -891,8 +924,8 @@ fn claude_launch_arg_settings(
         let path = std::path::Path::new(cwd).join(crate::provider_status::expand_home(trimmed));
         std::fs::read_to_string(path).map_err(|_| invalid())?
     };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => Ok(map),
+    match crate::provider_status::lenient_json(&text) {
+        Some(Value::Object(map)) => Ok(map),
         _ => Err(invalid()),
     }
 }
@@ -1324,5 +1357,84 @@ mod tests {
         assert!(
             decode_json_reply(OutputKind::PullRequest, "P", r#"{"body":"missing title"}"#).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    fn wait_until_gone(pid: i32) {
+        for _ in 0..100 {
+            // SAFETY: kill(2) with signal 0 only checks whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("process {pid} survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_timeout_kills_and_reaps_the_child_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_pid = dir.path().join("parent.pid");
+        let child_pid = dir.path().join("child.pid");
+        let script = format!(
+            "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+            parent_pid.display(),
+            child_pid.display()
+        );
+        let started = std::time::Instant::now();
+        let result = run_cli(
+            "sh",
+            &["-c".to_owned(), script],
+            dir.path().to_str().unwrap(),
+            &[],
+            &[],
+            "",
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let parent: i32 = std::fs::read_to_string(&parent_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let child: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until_gone(parent);
+        wait_until_gone(child);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_timeout_bounds_pipe_reads_after_child_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_pid = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; exit 0", child_pid.display());
+        let started = std::time::Instant::now();
+        let result = run_cli(
+            "sh",
+            &["-c".to_owned(), script],
+            dir.path().to_str().unwrap(),
+            &[],
+            &[],
+            "",
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let child: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until_gone(child);
     }
 }

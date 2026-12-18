@@ -2656,6 +2656,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
     }
+    if method == "pullRequests.generateReviewGuide" {
+        return match crate::pull_requests::review_guide::generate_request(state, params).await {
+            Ok(value) => Reply::Success(value),
+            Err(error) if error["_tag"] == "Die" => Reply::Failure(error),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
+    }
     if method == "pullRequests.invalidate" {
         if params.get("reference").is_none() && params["filesViewedOnly"] != true {
             crate::pull_requests::bitbucket::forget_viewers();

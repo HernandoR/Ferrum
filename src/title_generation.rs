@@ -11,6 +11,8 @@ pub(crate) mod git_text;
 #[cfg(feature = "native")]
 pub(crate) mod prompt;
 #[cfg(feature = "native")]
+pub(crate) mod review_guide;
+#[cfg(feature = "native")]
 pub(crate) mod runner;
 
 use serde_json::{json, Value};
