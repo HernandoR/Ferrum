@@ -1,35 +1,65 @@
-//! Antigravity's personal Google sign-in helpers, as the reference's
-//! `AntigravityDriver` code login, catalog publish and `AntigravityAuth`
-//! logout define them. The auth controller owns the process and UI; this
-//! module prepares its launch, verifies a finished sign-in through a fresh
-//! ACP session, and signs out through ACP `logout`.
-use super::acp::{AcpSession, Requests};
-use super::antigravity::Session;
+//! Antigravity sign-in helpers, as the reference's `AntigravityDriver` and
+//! `AntigravityAuth` define them: personal Google code login, Gemini
+//! Enterprise browser sign-in, credential checks for API-key and Agent
+//! Platform methods, catalog publishing and sign-out. The auth controller owns
+//! the process and UI; this module prepares its launch, runs the ACP sign-in
+//! flow, verifies a finished sign-in through a fresh ACP session, and signs
+//! out through ACP `logout`.
+use super::acp::{AcpError, AcpSession, Requests};
+use super::antigravity::{self, Session};
 use super::antigravity_text::{self, CatalogFailure, TurnLaunch};
+use crate::provider_auth::flow::{Callback, Context, SetupError};
 use crate::server::AppState;
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use url::Url;
 
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(90);
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_URL_LENGTH: usize = 16_384;
+const AUTH_URL_LINE: &str = "Open the following link to authenticate the ACP server: ";
+const AUTH_URL_MARKER: &str = "__T3_ANTIGRAVITY_AUTH_URL__";
 const SETTINGS_UNREADABLE: &str = "Could not read the server settings.";
 const INSTANCE_UNAVAILABLE: &str = "This provider instance is no longer available.";
 const UNSUPPORTED_DRIVER: &str = "This provider does not support sign-in in T3 Code.";
 const SIGN_IN_DISABLED: &str = "Enable Antigravity before signing in.";
 const SIGN_OUT_DISABLED: &str = "Enable Antigravity before signing out.";
-const PERSONAL_ONLY: &str =
-    "Google sign-in is only available when Antigravity uses your Google account.";
 const SIGN_IN_FAILED: &str = "Google sign-in failed. Start sign-in again.";
+const CREDENTIALS_FAILED: &str =
+    "Antigravity could not authenticate with the configured credentials.";
+const CREDENTIALS_REJECTED: &str =
+    "Antigravity rejected the configured credentials. Check the provider settings.";
 const SIGN_OUT_FAILED: &str = "Antigravity sign-out failed. Try again.";
 const SIGN_OUT_TIMED_OUT: &str = "Antigravity sign-out timed out.";
 const SIGN_OUT_UNSUPPORTED: &str =
     "This Antigravity version does not support sign-out. Update the provider.";
 const SETTINGS_CHANGED: &str =
     "This Antigravity provider was changed while the operation was running. Try again.";
+const INVALID_AUTHORIZATION_URL: &str = "Antigravity returned an invalid Google sign-in URL.";
+const MORE_THAN_ONE: &str = "Antigravity started more than one Google sign-in request.";
+const WAITING_BROWSER_MESSAGE: &str =
+    "Open the Google sign-in link. If you are remote, paste the redirect URL here.";
+const WAITING_GOOGLE_MESSAGE: &str = "Waiting for Google to finish sign-in.";
+const ALREADY_SENT: &str = "The sign-in response was already sent. Wait for Google to finish.";
+const CALLBACK_TOO_LONG: &str = "The sign-in response URL is too long.";
+const CALLBACK_INVALID: &str = "Paste the complete redirect URL from the Google sign-in page.";
+const CALLBACK_MISMATCH: &str = "This redirect URL does not belong to the current sign-in.";
+const CALLBACK_RESPONSE: &str = "The redirect URL must contain one Google sign-in response.";
+const CALLBACK_ISSUER: &str = "The redirect URL is not a Google sign-in response.";
+const FORWARDING_FAILED: &str = "Could not deliver the sign-in response. Start sign-in again.";
+const FORWARDING_TIMED_OUT: &str = "The sign-in response timed out. Start sign-in again.";
+const SUBSCRIPTION_REQUIRED: &str =
+    "Google requires an eligible Antigravity subscription for this account.";
+const SIGN_IN_DENIED: &str = "Google sign-in was not approved. Start sign-in again.";
 
-/// The configured instance, after checking what personal Google sign-in
-/// requires: an enabled Antigravity instance allowed by policy and using
-/// `oauth-personal`.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The configured instance, after checking what Antigravity sign-in requires:
+/// an enabled Antigravity instance allowed by policy, with a usable method.
 fn ready_instance(
     state: &Arc<AppState>,
     id: &str,
@@ -56,12 +86,6 @@ fn ready_instance(
             SIGN_IN_DISABLED
         }
         .to_owned());
-    }
-    let method = instance.config["authMethod"]
-        .as_str()
-        .unwrap_or("oauth-personal");
-    if method != "oauth-personal" {
-        return Err(PERSONAL_ONLY.to_owned());
     }
     Ok(instance)
 }
@@ -99,9 +123,9 @@ async fn apply_session(state: &Arc<AppState>, instance: &super::Instance, sessio
     super::check_instance(state, instance, super::Reason::Apply).await;
 }
 
-/// The launch for `agy acp --login`: the base ACP launch, which the caller
-/// extends with `--login`.
-pub(crate) async fn personal_launch(state: &Arc<AppState>, id: &str) -> Result<TurnLaunch, String> {
+/// The launch for an Antigravity ACP sign-in or sign-out: the base ACP launch
+/// of the configured method.
+pub(crate) async fn launch(state: &Arc<AppState>, id: &str) -> Result<TurnLaunch, String> {
     let instance = ready_instance(state, id, false)?;
     let service = &state.provider_status;
     let manifest = crate::model_manifest::BUNDLED.clone();
@@ -119,10 +143,21 @@ pub(crate) async fn personal_launch(state: &Arc<AppState>, id: &str) -> Result<T
     Ok(launch)
 }
 
-/// Verify a finished Google sign-in with a fresh ACP session/new and publish
-/// the signed-in models and status.
-pub(crate) async fn verify_personal(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+fn failure_message(uses_browser: bool, rejected: bool) -> &'static str {
+    if uses_browser {
+        SIGN_IN_FAILED
+    } else if rejected {
+        CREDENTIALS_REJECTED
+    } else {
+        CREDENTIALS_FAILED
+    }
+}
+
+/// Verify a finished sign-in with a fresh ACP session/new and publish the
+/// signed-in models and status.
+pub(crate) async fn verify(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     let instance = ready_instance(state, id, false)?;
+    let auth = antigravity::Auth::of(&instance.config);
     let service = &state.provider_status;
     let manifest = crate::model_manifest::BUNDLED.clone();
     let env = super::base_env(&instance.environment);
@@ -149,22 +184,28 @@ pub(crate) async fn verify_personal(state: &Arc<AppState>, id: &str) -> Result<(
             apply_session(state, &current, session).await;
             Ok(())
         }
-        Err(CatalogFailure::SignIn) => {
-            let mut session = Session {
-                fingerprint: current.fingerprint.clone(),
-                ..Default::default()
-            };
-            session.sign_in_required();
-            apply_session(state, &current, session).await;
-            Err(SIGN_IN_FAILED.to_owned())
+        Err(failure) => {
+            let rejected = matches!(failure, CatalogFailure::RejectedCredentials);
+            let signed_out = matches!(
+                failure,
+                CatalogFailure::SignIn | CatalogFailure::RejectedCredentials
+            );
+            if signed_out {
+                let mut session = Session {
+                    fingerprint: current.fingerprint.clone(),
+                    ..Default::default()
+                };
+                session.sign_in_required();
+                apply_session(state, &current, session).await;
+            }
+            Err(failure_message(auth.uses_browser(), rejected).to_owned())
         }
-        Err(CatalogFailure::Detail(_)) => Err(SIGN_IN_FAILED.to_owned()),
     }
 }
 
 /// Sign out through a fresh ACP initialize and `logout` request, then clear
 /// the published account and publish the signed-out status.
-pub(crate) async fn logout_personal(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+pub(crate) async fn logout(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     let instance = ready_instance(state, id, true)?;
     let service = &state.provider_status;
     let manifest = crate::model_manifest::BUNDLED.clone();
@@ -235,6 +276,352 @@ async fn logout_session(launch: &TurnLaunch) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Browser sign-in (Gemini Enterprise and other browser methods)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrowserAuthorization {
+    authorization_url: String,
+    redirect_uri: String,
+    state: String,
+}
+
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn has_whitespace(value: &str) -> bool {
+    value.chars().any(char::is_whitespace)
+}
+
+fn single_query_value(url: &Url, key: &str) -> Option<String> {
+    let mut values = url
+        .query_pairs()
+        .filter(|(name, _)| name.as_ref() == key)
+        .map(|(_, value)| value.into_owned());
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn is_loopback_redirect_uri(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let Some(port) = url.port() else {
+        return false;
+    };
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && port >= 1024
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && format!("http://127.0.0.1:{port}/") == value
+}
+
+/// `parseAntigravityAuthorizationUrl(url, "loopback")`: Google's browser
+/// sign-in endpoint, with one non-empty state and a local loopback redirect.
+fn parse_browser_authorization_url(
+    authorization_url: &str,
+) -> Result<BrowserAuthorization, SetupError> {
+    let invalid = || SetupError::new("start", INVALID_AUTHORIZATION_URL);
+    if utf16_len(authorization_url) > MAX_URL_LENGTH || has_whitespace(authorization_url) {
+        return Err(invalid());
+    }
+    let url = Url::parse(authorization_url).map_err(|_| invalid())?;
+    let Some(state) = single_query_value(&url, "state") else {
+        return Err(invalid());
+    };
+    let Some(redirect_uri) = single_query_value(&url, "redirect_uri") else {
+        return Err(invalid());
+    };
+    if url.origin().ascii_serialization() != "https://accounts.google.com"
+        || url.path() != "/o/oauth2/v2/auth"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || single_query_value(&url, "response_type").as_deref() != Some("code")
+        || state.is_empty()
+        || utf16_len(&state) > 512
+        || has_whitespace(&state)
+        || !is_loopback_redirect_uri(&redirect_uri)
+    {
+        return Err(invalid());
+    }
+    Ok(BrowserAuthorization {
+        authorization_url: authorization_url.to_owned(),
+        redirect_uri,
+        state,
+    })
+}
+
+/// `validateAntigravityCallbackUrl`: only this sign-in's localhost redirect,
+/// with one Google code or error response.
+fn validate_browser_callback_url(
+    pending: &BrowserAuthorization,
+    callback_url: &str,
+) -> Result<Url, SetupError> {
+    let invalid = |detail: &'static str| SetupError::new("complete", detail);
+    if utf16_len(callback_url) > MAX_URL_LENGTH {
+        return Err(invalid(CALLBACK_TOO_LONG));
+    }
+    let callback = Url::parse(callback_url).map_err(|_| invalid(CALLBACK_INVALID))?;
+    let expected = Url::parse(&pending.redirect_uri).map_err(|_| invalid(CALLBACK_INVALID))?;
+    if callback.scheme() != "http"
+        || callback.host_str() != Some("127.0.0.1")
+        || callback.origin().ascii_serialization() != expected.origin().ascii_serialization()
+        || callback.path() != expected.path()
+        || !callback.username().is_empty()
+        || callback.password().is_some()
+        || callback.fragment().is_some()
+    {
+        return Err(invalid(CALLBACK_MISMATCH));
+    }
+    let mut states = Vec::new();
+    let mut codes = Vec::new();
+    let mut errors = Vec::new();
+    let mut issuers = Vec::new();
+    for (key, value) in callback.query_pairs() {
+        match key.as_ref() {
+            "state" => states.push(value.into_owned()),
+            "code" => codes.push(value.into_owned()),
+            "error" => errors.push(value.into_owned()),
+            "iss" => issuers.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    if states.len() != 1 || states[0] != pending.state {
+        return Err(invalid(CALLBACK_MISMATCH));
+    }
+    if !((codes.len() == 1 && !codes[0].is_empty() && errors.is_empty())
+        || (errors.len() == 1 && !errors[0].is_empty() && codes.is_empty()))
+    {
+        return Err(invalid(CALLBACK_RESPONSE));
+    }
+    if issuers.len() > 1 || (issuers.len() == 1 && issuers[0] != "https://accounts.google.com") {
+        return Err(invalid(CALLBACK_ISSUER));
+    }
+    Ok(callback)
+}
+
+/// `forwardAntigravityCallback`: deliver the pasted redirect to the runtime's
+/// local listener once, without a proxy.
+async fn forward_browser_callback(callback: &Url) -> Result<(), SetupError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(FORWARD_TIMEOUT)
+        .build()
+        .map_err(|_| SetupError::new("complete", FORWARDING_FAILED))?;
+    let response = client
+        .get(callback.as_str())
+        .send()
+        .await
+        .map_err(|error| {
+            let detail = if error.is_timeout() {
+                FORWARDING_TIMED_OUT
+            } else {
+                FORWARDING_FAILED
+            };
+            SetupError::new("complete", detail)
+        })?;
+    if !response.status().is_success() {
+        return Err(SetupError::new("complete", FORWARDING_FAILED));
+    }
+    Ok(())
+}
+
+fn browser_authorization_line(line: &str) -> Option<Result<String, SetupError>> {
+    if let Some(rest) = line.strip_prefix(AUTH_URL_LINE) {
+        return Some(Ok(rest.to_owned()));
+    }
+    if let Some(rest) = line.strip_prefix(AUTH_URL_MARKER) {
+        return Some(
+            serde_json::from_str::<String>(rest.trim())
+                .map_err(|_| SetupError::new("start", INVALID_AUTHORIZATION_URL)),
+        );
+    }
+    None
+}
+
+fn acp_auth_failure(error: &AcpError) -> SetupError {
+    if let AcpError::Error(value) = error {
+        let message = value["message"].as_str().unwrap_or_default();
+        let lower = message.to_ascii_lowercase();
+        if message.contains("SUBSCRIPTION_REQUIRED") {
+            return SetupError::new("start", SUBSCRIPTION_REQUIRED);
+        }
+        if lower.contains("access_denied")
+            || lower.contains("denied access")
+            || lower.contains("cancelled")
+        {
+            return SetupError::new("start", SIGN_IN_DENIED);
+        }
+    }
+    SetupError::new("start", SIGN_IN_FAILED)
+}
+
+/// `AntigravityAuth.runSignIn` for browser sign-in: authenticate with ACP,
+/// expose the Google link and accept the loopback redirect through `complete`,
+/// then verify the signed-in catalog.
+pub(crate) async fn browser_sign_in(
+    state: &Arc<AppState>,
+    id: &str,
+    context: &Context,
+) -> Result<(), SetupError> {
+    let started = |detail: String| SetupError::new("start", detail);
+    let instance = ready_instance(state, id, false)
+        .map_err(|detail| started(worker_detail(detail, SIGN_IN_FAILED)))?;
+    let auth = antigravity::Auth::of(&instance.config);
+    let service = &state.provider_status;
+    let manifest = crate::model_manifest::BUNDLED.clone();
+    let env = super::base_env(&instance.environment);
+    let launch = antigravity_text::turn_launch(
+        &service.base_dir,
+        &service.state_dir,
+        &manifest,
+        &instance.id,
+        &instance.config,
+        &env,
+    )
+    .await
+    .map_err(started)?;
+    unchanged_instance(state, &instance).map_err(started)?;
+    let cwd = tempfile::Builder::new()
+        .prefix("t3-antigravity-setup-")
+        .rand_bytes(6)
+        .tempdir()
+        .map_err(|_| started("Could not create an Antigravity setup workspace.".to_owned()))?;
+    let mut session = AcpSession::start_with(
+        &launch.program,
+        &launch.args,
+        &launch.env,
+        cwd.path(),
+        Requests::RefuseTools,
+    )
+    .map_err(|_| started(SIGN_IN_FAILED.to_owned()))?;
+    let initialized = antigravity_text::initialize_session(&mut session)
+        .await
+        .map_err(|_| started(SIGN_IN_FAILED.to_owned()))?;
+    if let Some(version) = initialized["agentInfo"]["version"].as_str() {
+        if let Some(refusal) = antigravity_text::runtime_refusal(
+            &manifest,
+            version,
+            launch.version.is_some(),
+            std::path::Path::new(&launch.program),
+        ) {
+            return Err(started(refusal));
+        }
+    }
+    let pending: Arc<Mutex<Option<BrowserAuthorization>>> = Arc::default();
+    let callback_error: Arc<Mutex<Option<SetupError>>> = Arc::default();
+    let submitted = Arc::new(AtomicBool::new(false));
+    let events_pending = pending.clone();
+    let events_error = callback_error.clone();
+    let events_context = context.clone();
+    let events_submitted = submitted.clone();
+    let result = session
+        .request_with_notifications(
+            "authenticate",
+            json!({"methodId": auth.method}),
+            |method, params| {
+                if method != "$output" {
+                    return Ok(());
+                }
+                let line = params.as_str().unwrap_or_default();
+                let Some(url) = browser_authorization_line(line) else {
+                    return Ok(());
+                };
+                let url = match url {
+                    Ok(url) => url,
+                    Err(error) => {
+                        *lock(&events_error) = Some(error);
+                        return Err(());
+                    }
+                };
+                let parsed = match parse_browser_authorization_url(&url) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        *lock(&events_error) = Some(error);
+                        return Err(());
+                    }
+                };
+                {
+                    let mut current = lock(&events_pending);
+                    if let Some(existing) = current.as_ref() {
+                        if existing.authorization_url == parsed.authorization_url {
+                            return Ok(());
+                        }
+                        *lock(&events_error) = Some(SetupError::new("start", MORE_THAN_ONE));
+                        return Err(());
+                    }
+                    *current = Some(parsed.clone());
+                }
+                let complete: Callback = {
+                    let context = events_context.clone();
+                    let pending = events_pending.clone();
+                    let submitted = events_submitted.clone();
+                    Arc::new(move |response: Value| {
+                        let context = context.clone();
+                        let pending = pending.clone();
+                        let submitted = submitted.clone();
+                        Box::pin(async move {
+                            if submitted.load(Ordering::SeqCst) {
+                                return Err(SetupError::new("complete", ALREADY_SENT));
+                            }
+                            let pending = lock(&pending)
+                                .clone()
+                                .ok_or_else(|| SetupError::new("complete", CALLBACK_MISMATCH))?;
+                            let callback = validate_browser_callback_url(
+                                &pending,
+                                response.as_str().unwrap_or_default(),
+                            )?;
+                            if submitted.swap(true, Ordering::SeqCst) {
+                                return Err(SetupError::new("complete", ALREADY_SENT));
+                            }
+                            context.verifying_with_message(WAITING_GOOGLE_MESSAGE);
+                            forward_browser_callback(&callback).await
+                        })
+                    })
+                };
+                events_context.set_interaction_with_url(
+                    json!({
+                        "type":"browser","id":events_context.flow_id,
+                        "url":parsed.authorization_url,
+                        "requiresConsent":false,"acceptsCallback":true
+                    }),
+                    json!(parsed.authorization_url),
+                    WAITING_BROWSER_MESSAGE,
+                    None,
+                    Some(complete),
+                );
+                Ok(())
+            },
+        )
+        .await;
+    if let Some(error) = lock(&callback_error).take() {
+        return Err(error);
+    }
+    if let Err(error) = result {
+        return Err(acp_auth_failure(&error));
+    }
+    drop(session);
+    verify(state, id)
+        .await
+        .map_err(|detail| SetupError::new("verify", detail))?;
+    Ok(())
+}
+
+fn worker_detail(detail: String, fallback: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        fallback.to_owned()
+    } else {
+        detail.to_owned()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -288,6 +675,8 @@ for line in sys.stdin:
     elif method == "authenticate":
         if mode == "signin_required":
             send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": "secret-auth-token"}})
+        elif mode == "rejected_credentials":
+            send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "secret-auth-token"}})
         else:
             send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "session/new":
@@ -369,6 +758,8 @@ for line in sys.stdin:
                             "binaryPath": agy.display().to_string(),
                             "authMethod": auth_method,
                             "apiKey": "test-key",
+                            "gcpProject": "project",
+                            "gcpLocation": "us-central1",
                         },
                         "environment": environment,
                     }}}}),
@@ -413,9 +804,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn personal_launch_returns_the_base_acp_launch_without_login() {
         let fixture = Fixture::new(true, "oauth-personal").await;
-        let launch = personal_launch(&fixture.state, "antigravity")
-            .await
-            .unwrap();
+        let launch = launch(&fixture.state, "antigravity").await.unwrap();
         assert_eq!(launch.program, fixture.agy.display().to_string());
         assert_eq!(launch.args[0], "acp");
         assert!(!launch.args.iter().any(|arg| arg == "--login"));
@@ -433,46 +822,94 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn personal_helpers_reject_disabled_and_non_personal_instances() {
+    async fn helpers_reject_disabled_instances_and_allow_non_personal_methods() {
         let disabled = Fixture::new(false, "oauth-personal").await;
         assert_eq!(
-            launch_error(personal_launch(&disabled.state, "antigravity").await),
+            launch_error(launch(&disabled.state, "antigravity").await),
             SIGN_IN_DISABLED
         );
         assert_eq!(
-            verify_personal(&disabled.state, "antigravity")
-                .await
-                .unwrap_err(),
+            verify(&disabled.state, "antigravity").await.unwrap_err(),
             SIGN_IN_DISABLED
         );
         assert_eq!(
-            logout_personal(&disabled.state, "antigravity")
-                .await
-                .unwrap_err(),
+            logout(&disabled.state, "antigravity").await.unwrap_err(),
             SIGN_OUT_DISABLED
         );
         assert!(disabled.log_entries().is_empty());
+
         let business = Fixture::new(true, "oauth-business").await;
-        for error in [
-            launch_error(personal_launch(&business.state, "antigravity").await),
-            verify_personal(&business.state, "antigravity")
-                .await
-                .unwrap_err(),
-            logout_personal(&business.state, "antigravity")
-                .await
-                .unwrap_err(),
+        let launch = launch(&business.state, "antigravity").await.unwrap();
+        assert_eq!(launch.auth_method, "oauth-business");
+        verify(&business.state, "antigravity").await.unwrap();
+        assert_eq!(business.row().unwrap()["auth"]["type"], "oauth-business");
+        business.set_mode("logout_ok");
+        logout(&business.state, "antigravity").await.unwrap();
+        assert_eq!(business.row().unwrap()["auth"]["status"], "unauthenticated");
+
+        let api_key = Fixture::new(true, "gemini-api-key").await;
+        verify(&api_key.state, "antigravity").await.unwrap();
+        assert_eq!(api_key.row().unwrap()["auth"]["type"], "gemini-api-key");
+
+        let rejected = Fixture::new(true, "gemini-api-key").await;
+        rejected.set_mode("rejected_credentials");
+        assert_eq!(
+            verify(&rejected.state, "antigravity").await.unwrap_err(),
+            CREDENTIALS_REJECTED
+        );
+        assert_ne!(rejected.row().unwrap()["auth"]["status"], "authenticated");
+    }
+
+    #[test]
+    fn browser_url_and_callback_validation_matches_the_reference() {
+        let pending = parse_browser_authorization_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=test-state",
+        )
+        .unwrap();
+        assert_eq!(pending.redirect_uri, "http://127.0.0.1:51234/");
+        assert_eq!(pending.state, "test-state");
+        for invalid in [
+            "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=test-state",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test-state",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2F&state=test-state",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A80%2F&state=test-state",
+            "https://accounts.google.com/o/oauth2/v2/auth?response_type=token&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=test-state",
         ] {
-            assert_eq!(error, PERSONAL_ONLY);
+            let error = parse_browser_authorization_url(invalid).err().unwrap();
+            assert_eq!(error.operation, "start");
+            assert_eq!(error.detail, INVALID_AUTHORIZATION_URL);
         }
-        assert!(business.log_entries().is_empty());
+        let callback = validate_browser_callback_url(
+            &pending,
+            "http://127.0.0.1:51234/?state=test-state&code=test-code&iss=https%3A%2F%2Faccounts.google.com",
+        )
+        .unwrap();
+        assert_eq!(callback.path(), "/");
+        for (url, detail) in [
+            (
+                "http://127.0.0.1:51234/?state=test-state&code=test-code&iss=https%3A%2F%2Fevil.example",
+                CALLBACK_ISSUER,
+            ),
+            ("http://127.0.0.1:51234/?state=wrong&code=test-code", CALLBACK_MISMATCH),
+            ("http://127.0.0.1:51234/?state=test-state", CALLBACK_RESPONSE),
+            (
+                "http://127.0.0.1:51234/?state=test-state&code=test-code&error=denied",
+                CALLBACK_RESPONSE,
+            ),
+            ("http://127.0.0.1:99999/?state=test-state&code=test-code", CALLBACK_INVALID),
+            ("http://127.0.0.1:51235/?state=test-state&code=test-code", CALLBACK_MISMATCH),
+            (&format!("http://127.0.0.1:51234/?state=test-state&code={}", "x".repeat(17_000)), CALLBACK_TOO_LONG),
+        ] {
+            let error = validate_browser_callback_url(&pending, url).err().unwrap();
+            assert_eq!(error.operation, "complete");
+            assert_eq!(error.detail, detail);
+        }
     }
 
     #[tokio::test]
     async fn verify_personal_publishes_signed_in_models_and_status() {
         let fixture = Fixture::new(true, "oauth-personal").await;
-        verify_personal(&fixture.state, "antigravity")
-            .await
-            .unwrap();
+        verify(&fixture.state, "antigravity").await.unwrap();
         let row = fixture.row().unwrap();
         assert_eq!(row["auth"]["status"], "authenticated");
         assert_eq!(row["auth"]["type"], "oauth-personal");
@@ -493,9 +930,7 @@ for line in sys.stdin:
         let fixture = Fixture::new(true, "oauth-personal").await;
         for mode in ["signin_required", "session_error"] {
             fixture.set_mode(mode);
-            let error = verify_personal(&fixture.state, "antigravity")
-                .await
-                .unwrap_err();
+            let error = verify(&fixture.state, "antigravity").await.unwrap_err();
             assert_eq!(error, SIGN_IN_FAILED);
             assert!(!error.contains("secret"));
         }
@@ -507,13 +942,9 @@ for line in sys.stdin:
     #[tokio::test]
     async fn logout_personal_clears_the_published_account() {
         let fixture = Fixture::new(true, "oauth-personal").await;
-        verify_personal(&fixture.state, "antigravity")
-            .await
-            .unwrap();
+        verify(&fixture.state, "antigravity").await.unwrap();
         fixture.set_mode("logout_ok");
-        logout_personal(&fixture.state, "antigravity")
-            .await
-            .unwrap();
+        logout(&fixture.state, "antigravity").await.unwrap();
         let row = fixture.row().unwrap();
         assert_eq!(row["auth"]["status"], "unauthenticated");
         assert_eq!(row["status"], "warning");
@@ -528,22 +959,16 @@ for line in sys.stdin:
     #[tokio::test]
     async fn logout_personal_checks_capability_and_hides_runtime_errors() {
         let fixture = Fixture::new(true, "oauth-personal").await;
-        verify_personal(&fixture.state, "antigravity")
-            .await
-            .unwrap();
+        verify(&fixture.state, "antigravity").await.unwrap();
         fixture.set_mode("unsupported_logout");
         assert_eq!(
-            logout_personal(&fixture.state, "antigravity")
-                .await
-                .unwrap_err(),
+            logout(&fixture.state, "antigravity").await.unwrap_err(),
             SIGN_OUT_UNSUPPORTED
         );
         assert!(fixture.requests("logout").is_empty());
         assert_eq!(fixture.row().unwrap()["auth"]["status"], "authenticated");
         fixture.set_mode("logout_error");
-        let error = logout_personal(&fixture.state, "antigravity")
-            .await
-            .unwrap_err();
+        let error = logout(&fixture.state, "antigravity").await.unwrap_err();
         assert_eq!(error, SIGN_OUT_FAILED);
         assert!(!error.contains("secret"));
         assert_eq!(fixture.row().unwrap()["auth"]["status"], "authenticated");
@@ -554,7 +979,7 @@ for line in sys.stdin:
         let fixture = Fixture::new(true, "oauth-personal").await;
         fixture.set_mode("hang_verify");
         let state = fixture.state.clone();
-        let task = tokio::spawn(async move { verify_personal(&state, "antigravity").await });
+        let task = tokio::spawn(async move { verify(&state, "antigravity").await });
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Some(pid) = fixture
@@ -585,7 +1010,7 @@ for line in sys.stdin:
         let fixture = Fixture::new(true, "oauth-personal").await;
         fixture.set_mode("verify_slow");
         let state = fixture.state.clone();
-        let task = tokio::spawn(async move { verify_personal(&state, "antigravity").await });
+        let task = tokio::spawn(async move { verify(&state, "antigravity").await });
         let deadline = Instant::now() + Duration::from_secs(5);
         while fixture.requests("session/new").is_empty() {
             assert!(Instant::now() < deadline, "fake ACP session did not start");
