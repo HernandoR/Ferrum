@@ -3,13 +3,16 @@
 //! (`apps/server/src/provider/VendorCliInstallation.ts` and
 //! `providerInstallation.ts`).
 //!
-//! Claude Code is wired here: one install may run per driver, shared by every
-//! Claude Code instance, and its state is published to subscribers as it moves
-//! through verifying, downloading, verifying and a terminal phase. The vendor
-//! script lives in [`claude`]. Codex and Antigravity keep their existing
-//! answers in `crate::rpc`.
+//! Claude Code, Codex (existing-CLI setup) and Antigravity use their vendors'
+//! install scripts here: one install may run per driver, shared by every
+//! instance of it, and its state is published to subscribers as it moves
+//! through verifying, downloading, verifying and a terminal phase. The fixed
+//! scripts live in [`vendor`].
 
+pub(crate) mod antigravity;
 pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod vendor;
 
 use crate::provider_auth::flow::SetupError;
 use crate::provider_status::ProcessEnv;
@@ -21,11 +24,14 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, watch};
 
 const CLAUDE: &str = "claudeAgent";
-const CLAUDE_NAME: &str = "Claude Code";
+const CODEX: &str = "codex";
+const ANTIGRAVITY: &str = "antigravity";
 const CUSTOM_EXECUTABLE: &str =
     "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.";
 const CANNOT_REMOVE: &str =
     "T3 Code did not install this CLI, so it cannot remove it. Use the vendor's uninstall steps.";
+const MANAGED_CODEX_UNSUPPORTED: &str =
+    "Managed Codex setup is not available in this build. Use the existing Codex CLI setup or install Codex manually.";
 
 /// A `verifying` transition passed to the vendor installer.
 type Verifying = Box<dyn FnOnce() + Send>;
@@ -40,9 +46,17 @@ fn claude_installer() -> Installer {
     Arc::new(|env, verifying| Box::pin(async move { claude::install(&env, verifying).await }))
 }
 
-fn claude_idle() -> Value {
+fn codex_installer() -> Installer {
+    Arc::new(|env, verifying| Box::pin(async move { codex::install(&env, verifying).await }))
+}
+
+fn antigravity_installer() -> Installer {
+    Arc::new(|env, verifying| Box::pin(async move { antigravity::install(&env, verifying).await }))
+}
+
+fn idle_state(driver: &str) -> Value {
     json!({
-        "driver":"claudeAgent","operationId":null,"phase":"idle",
+        "driver":driver,"operationId":null,"phase":"idle",
         "downloadedBytes":0,"totalBytes":null,"version":null,
         "installedVersion":null,"canRemove":false,"message":null
     })
@@ -88,6 +102,8 @@ struct Watch {
 /// One driver's shared installation state and its running operation.
 #[derive(Clone)]
 struct DriverInstall {
+    driver: &'static str,
+    display: &'static str,
     inner: Arc<Mutex<Inner>>,
     gate: Arc<tokio::sync::Mutex<()>>,
     installer: Installer,
@@ -98,11 +114,13 @@ struct DriverInstall {
 }
 
 impl DriverInstall {
-    fn new(installer: Installer) -> Self {
+    fn new(driver: &'static str, display: &'static str, installer: Installer) -> Self {
         let (changes, _) = broadcast::channel(64);
         Self {
+            driver,
+            display,
             inner: Arc::new(Mutex::new(Inner {
-                state: claude_idle(),
+                state: idle_state(driver),
                 changes,
                 running: None,
             })),
@@ -158,17 +176,18 @@ impl DriverInstall {
                         return Err(SetupError::new(
                             "install",
                             format!(
-                                "Another {CLAUDE_NAME} install is running on this computer. Try again when it finishes."
+                                "Another {} install is running on this computer. Try again when it finishes.",
+                                self.display
                             ),
                         ));
                     }
                     return Ok(inner.state.clone());
                 }
             }
-            let mut next = claude_idle();
+            let mut next = idle_state(self.driver);
             next["operationId"] = json!(operation_id);
             next["phase"] = json!("verifying");
-            next["message"] = json!(format!("Checking for {CLAUDE_NAME}."));
+            next["message"] = json!(format!("Checking for {}.", self.display));
             inner.state = next.clone();
             let _ = inner.changes.send(next.clone());
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -203,15 +222,16 @@ impl DriverInstall {
         // move to the post-script check.
         self.update(
             &operation_id,
-            json!({"phase":"downloading","message":format!("Running the {CLAUDE_NAME} installer.")}),
+            json!({"phase":"downloading","message":format!("Running the {} installer.", self.display)}),
         );
         let installer = self.active_installer();
         let driver = self.clone();
         let verifying_op = operation_id.clone();
+        let display = self.display;
         let verifying: Verifying = Box::new(move || {
             driver.update(
                 &verifying_op,
-                json!({"phase":"verifying","message":format!("Checking the new {CLAUDE_NAME} CLI.")}),
+                json!({"phase":"verifying","message":format!("Checking the new {display} CLI.")}),
             );
         });
         let outcome = {
@@ -252,7 +272,7 @@ impl DriverInstall {
             }
             Outcome::Failed(detail) => {
                 let message = if detail.is_empty() {
-                    json!(format!("Could not install {CLAUDE_NAME}."))
+                    json!(format!("Could not install {}.", self.display))
                 } else {
                     json!(detail)
                 };
@@ -277,11 +297,11 @@ impl DriverInstall {
         }
         done.send_replace(true);
         if succeeded {
-            self.refresh_claude(&app).await;
+            self.refresh_after_install(&app).await;
         }
     }
 
-    async fn refresh_claude(&self, app: &Weak<AppState>) {
+    async fn refresh_after_install(&self, app: &Weak<AppState>) {
         let Some(state) = app.upgrade() else {
             return;
         };
@@ -293,7 +313,7 @@ impl DriverInstall {
                 return;
             }
         }
-        refresh_claude_instances(&state).await;
+        refresh_driver_instances(&state, self.driver).await;
     }
 
     async fn cancel(&self, operation_id: &str) -> Result<Value, SetupError> {
@@ -354,15 +374,19 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     }
 }
 
-/// The server's Claude Code installation controller (`provider.install.*`).
+/// The server's vendor CLI installation controller (`provider.install.*`).
 pub(crate) struct ProviderInstall {
     claude: DriverInstall,
+    codex: DriverInstall,
+    antigravity: DriverInstall,
 }
 
 impl Default for ProviderInstall {
     fn default() -> Self {
         Self {
-            claude: DriverInstall::new(claude_installer()),
+            claude: DriverInstall::new(CLAUDE, "Claude Code", claude_installer()),
+            codex: DriverInstall::new(CODEX, "Codex", codex_installer()),
+            antigravity: DriverInstall::new(ANTIGRAVITY, "Antigravity", antigravity_installer()),
         }
     }
 }
@@ -377,11 +401,31 @@ impl ProviderInstall {
     pub(crate) fn set_test_refresh(&self, hook: RefreshHook) {
         *lock(&self.claude.refresh_hook) = Some(hook);
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_codex_installer(&self, installer: Installer) {
+        *lock(&self.codex.test_installer) = Some(installer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_codex_refresh(&self, hook: RefreshHook) {
+        *lock(&self.codex.refresh_hook) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_antigravity_installer(&self, installer: Installer) {
+        *lock(&self.antigravity.test_installer) = Some(installer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_antigravity_refresh(&self, hook: RefreshHook) {
+        *lock(&self.antigravity.refresh_hook) = Some(hook);
+    }
 }
 
-/// The ids of all Claude Code instances in `settings`, including the default
+/// The ids of all instances of `driver` in `settings`, including the default
 /// instance when it has no settings entry.
-pub(crate) fn claude_instance_ids(state: &AppState, settings: &Value) -> Vec<String> {
+fn driver_instance_ids(state: &AppState, driver: &str, settings: &Value) -> Vec<String> {
     let rows = crate::server_config::providers::list_with(
         &state.config_started_at,
         |driver| state.settings.policy.provider_denial(driver),
@@ -394,30 +438,38 @@ pub(crate) fn claude_instance_ids(state: &AppState, settings: &Value) -> Vec<Str
     rows.as_array()
         .into_iter()
         .flatten()
-        .filter(|row| row["driver"] == CLAUDE)
+        .filter(|row| row["driver"] == driver)
         .filter_map(|row| row["instanceId"].as_str().map(str::to_owned))
         .collect()
 }
 
-/// Refresh every Claude Code instance after a successful vendor install, as
+/// The ids of all Claude Code instances in `settings`.
+#[cfg(test)]
+pub(crate) fn claude_instance_ids(state: &AppState, settings: &Value) -> Vec<String> {
+    driver_instance_ids(state, CLAUDE, settings)
+}
+
+/// Refresh every instance of `driver` after a successful vendor install, as
 /// the reference's install watcher does for its driver.
-async fn refresh_claude_instances(state: &Arc<AppState>) {
+async fn refresh_driver_instances(state: &Arc<AppState>, driver: &str) {
     let Ok(settings) = state.settings.internal() else {
         return;
     };
-    let ids = claude_instance_ids(state, &settings);
-    for id in &ids {
-        crate::provider_status::claude::invalidate_capabilities(&state.provider_status, id);
+    let ids = driver_instance_ids(state, driver, &settings);
+    if driver == CLAUDE {
+        for id in &ids {
+            crate::provider_status::claude::invalidate_capabilities(&state.provider_status, id);
+        }
     }
     for id in ids {
         crate::provider_status::refresh(state, Some(&id)).await;
     }
 }
 
-/// Answer a `provider.install.*` call for a Claude Code instance, as the
-/// reference's `ProviderInstallation` does. `None` for every non-Claude
-/// instance, whose existing answers stay in `crate::rpc`. `send` streams a
-/// subscription's states.
+/// Answer a `provider.install.*` call for a Claude Code, Codex (existing CLI)
+/// or Antigravity instance, as the reference's `ProviderInstallation` does.
+/// `None` for every other driver, whose existing answers stay in `crate::rpc`.
+/// `send` streams a subscription's states.
 pub(crate) async fn rpc<F, Fut>(
     state: &Arc<AppState>,
     method: &str,
@@ -444,14 +496,23 @@ where
     let driver = entry
         .and_then(|entry| entry["driver"].as_str())
         .unwrap_or(instance_id);
-    if driver != CLAUDE {
-        return None;
-    }
+    let install = match driver {
+        CLAUDE => &state.provider_install.claude,
+        CODEX => &state.provider_install.codex,
+        ANTIGRAVITY => &state.provider_install.antigravity,
+        _ => return None,
+    };
     let config = entry
         .map(|entry| entry["config"].clone())
         .filter(|config| !config.is_null())
         .unwrap_or_else(|| json!({}));
-    if !valid_claude_config(&config) {
+    let valid = match driver {
+        CLAUDE => valid_claude_config(&config),
+        CODEX => valid_codex_config(&config),
+        ANTIGRAVITY => valid_antigravity_config(&config),
+        _ => false,
+    };
+    if !valid {
         return Some(Reply::Failure(
             SetupError::new(
                 route_operation,
@@ -460,31 +521,39 @@ where
             .reply(instance_id),
         ));
     }
+    if driver == CODEX && config["setupMode"] == "managed" {
+        if operation == "subscribe" {
+            return Some(subscribe(install, send).await);
+        }
+        return Some(Reply::Failure(
+            SetupError::new(route_operation, MANAGED_CODEX_UNSUPPORTED).reply(instance_id),
+        ));
+    }
     let binary_path = config["binaryPath"].as_str().unwrap_or("").trim();
-    if matches!(operation, "start" | "remove") && !binary_path.is_empty() && binary_path != "claude"
-    {
+    let custom = match driver {
+        CLAUDE => !binary_path.is_empty() && binary_path != "claude",
+        CODEX => !binary_path.is_empty() && binary_path != "codex",
+        ANTIGRAVITY => !binary_path.is_empty(),
+        _ => false,
+    };
+    if matches!(operation, "start" | "remove") && custom {
         return Some(Reply::Failure(
             SetupError::new(route_operation, CUSTOM_EXECUTABLE).reply(instance_id),
         ));
     }
     let reply = match operation {
-        "subscribe" => subscribe(&state.provider_install.claude, send).await,
+        "subscribe" => subscribe(install, send).await,
         "start" => {
             let environment = instance_environment(entry);
-            let env = claude::with_vendor_path(&crate::provider_status::base_env(&environment));
-            match state
-                .provider_install
-                .claude
-                .start(env, Arc::downgrade(state))
-                .await
-            {
+            let env = vendor::with_vendor_paths(&crate::provider_status::base_env(&environment));
+            match install.start(env, Arc::downgrade(state)).await {
                 Ok(value) => Reply::Success(value),
                 Err(error) => Reply::Failure(error.reply(instance_id)),
             }
         }
         "cancel" => {
             let operation_id = params["operationId"].as_str().unwrap_or_default();
-            match state.provider_install.claude.cancel(operation_id).await {
+            match install.cancel(operation_id).await {
                 Ok(value) => Reply::Success(value),
                 Err(error) => Reply::Failure(error.reply(instance_id)),
             }
@@ -498,31 +567,73 @@ where
 }
 
 fn valid_claude_config(config: &Value) -> bool {
+    valid_vendor_config(
+        config,
+        &[
+            "binaryPath",
+            "homePath",
+            "launchArgs",
+            "autoCompactWindow",
+            "idleCompaction",
+        ],
+        &["enabled"],
+        &["customModels"],
+    )
+}
+
+fn valid_codex_config(config: &Value) -> bool {
+    valid_vendor_config(
+        config,
+        &[
+            "binaryPath",
+            "homePath",
+            "shadowHomePath",
+            "launchArgs",
+            "setupMode",
+        ],
+        &["enabled"],
+        &["customModels"],
+    )
+}
+
+fn valid_antigravity_config(config: &Value) -> bool {
+    valid_vendor_config(
+        config,
+        &[
+            "binaryPath",
+            "authMethod",
+            "apiKey",
+            "gcpProject",
+            "gcpLocation",
+        ],
+        &["enabled"],
+        &[],
+    )
+}
+
+fn valid_vendor_config(
+    config: &Value,
+    strings: &[&str],
+    booleans: &[&str],
+    arrays: &[&str],
+) -> bool {
     let Value::Object(config) = config else {
         return false;
     };
-    for key in [
-        "binaryPath",
-        "homePath",
-        "launchArgs",
-        "autoCompactWindow",
-        "idleCompaction",
-    ] {
-        if config.get(key).is_some_and(|value| !value.is_string()) {
+    for key in strings {
+        if config.get(*key).is_some_and(|value| !value.is_string()) {
             return false;
         }
     }
-    if config
-        .get("enabled")
-        .is_some_and(|value| !value.is_boolean())
-    {
-        return false;
+    for key in booleans {
+        if config.get(*key).is_some_and(|value| !value.is_boolean()) {
+            return false;
+        }
     }
-    if config
-        .get("customModels")
-        .is_some_and(|value| !value.is_array())
-    {
-        return false;
+    for key in arrays {
+        if config.get(*key).is_some_and(|value| !value.is_array()) {
+            return false;
+        }
     }
     true
 }
@@ -592,7 +703,28 @@ mod tests {
                         "driver":"claudeAgent","enabled":true,
                         "config":{"binaryPath":123}
                     },
-                    "codex": {"driver":"codex","enabled":true,"config":{}}
+                    "codex": {"driver":"codex","enabled":true,"config":{}},
+                    "codexManaged": {
+                        "driver":"codex","enabled":true,
+                        "config":{"setupMode":"managed"}
+                    },
+                    "codexCustom": {
+                        "driver":"codex","enabled":true,
+                        "config":{"binaryPath":"/opt/codex/bin/codex"}
+                    },
+                    "codexInvalid": {
+                        "driver":"codex","enabled":true,
+                        "config":{"binaryPath":123}
+                    },
+                    "antigravity": {"driver":"antigravity","enabled":true,"config":{}},
+                    "antigravityCustom": {
+                        "driver":"antigravity","enabled":true,
+                        "config":{"binaryPath":"/opt/agy/bin/agy"}
+                    },
+                    "antigravityInvalid": {
+                        "driver":"antigravity","enabled":true,
+                        "config":{"binaryPath":123}
+                    }
                 }}}),
                 false,
             )
@@ -677,15 +809,39 @@ mod tests {
     }
 
     fn refresh_recorder() -> (Arc<Mutex<Vec<String>>>, RefreshHook) {
+        refresh_recorder_for(CLAUDE)
+    }
+
+    fn refresh_recorder_for(driver: &'static str) -> (Arc<Mutex<Vec<String>>>, RefreshHook) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let calls = seen.clone();
         (
             seen,
             Arc::new(move |state: &Arc<AppState>| {
                 let settings = state.settings.internal().unwrap();
-                *lock(&calls) = claude_instance_ids(state, &settings);
+                *lock(&calls) = driver_instance_ids(state, driver, &settings);
             }),
         )
+    }
+
+    async fn wait_driver_state(state: &Arc<AppState>, driver: &str, phase: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = match driver {
+                CLAUDE => state.provider_install.claude.current(),
+                CODEX => state.provider_install.codex.current(),
+                ANTIGRAVITY => state.provider_install.antigravity.current(),
+                _ => panic!("unknown driver {driver}"),
+            };
+            if current["phase"] == phase {
+                return current;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {driver} {phase}, last state {current}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -1048,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_and_non_claude_instances_keep_their_existing_errors() {
+    async fn unknown_instances_keep_their_existing_errors() {
         let (_dir, state) = fixture().await;
         for (method, operation) in [
             ("provider.install.start", "install"),
@@ -1072,14 +1228,155 @@ mod tests {
                 "Installation is not available for this provider instance.",
             );
         }
-        assert!(crate::provider_install::rpc(
-            &state,
-            "provider.install.start",
-            &json!({"instanceId":"codex"}),
-            |_| async {}
-        )
-        .await
-        .is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_existing_install_runs_the_vendor_path_and_refreshes_codex_only() {
+        let (_dir, state) = fixture().await;
+        state
+            .provider_install
+            .set_test_codex_installer(immediate_installer(
+                Ok(("/home/user/.local/bin/codex".into(), "0.166.0".into())),
+                true,
+            ));
+        let (refreshed, hook) = refresh_recorder_for(CODEX);
+        state.provider_install.set_test_codex_refresh(hook);
+        let started = success(
+            call(
+                &state,
+                "provider.install.start",
+                json!({"instanceId":"codex"}),
+            )
+            .await,
+        );
+        assert_eq!(started["phase"], "verifying");
+        assert_eq!(started["message"], "Checking for Codex.");
+        assert_eq!(started["driver"], "codex");
+        let done = wait_driver_state(&state, CODEX, "succeeded").await;
+        assert_eq!(done["executablePath"], "/home/user/.local/bin/codex");
+        assert_eq!(done["version"], "0.166.0");
+        assert_eq!(done["source"], "local");
+        wait_until(|| lock(&refreshed).len() >= 2).await;
+        let ids = lock(&refreshed).clone();
+        for id in ["codex", "codexManaged", "codexCustom"] {
+            assert!(
+                ids.contains(&id.to_owned()),
+                "missing refresh for {id}: {ids:?}"
+            );
+        }
+        assert!(!ids.contains(&"claudeAgent".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn codex_managed_setup_is_not_advertised_and_refuses_start() {
+        let (_dir, state) = fixture().await;
+        let settings = state.settings.internal().unwrap();
+        let rows = crate::server_config::providers::list_with(
+            &state.config_started_at,
+            |driver| state.settings.policy.provider_denial(driver),
+            |_| None,
+            &settings,
+            &Value::Null,
+            &crate::model_manifest::BUNDLED,
+            |_, row| row,
+        );
+        let row = |id: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["instanceId"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("codex")["setup"]["canInstall"], json!(true));
+        assert_eq!(row("codexManaged")["setup"]["canInstall"], json!(false));
+
+        assert_setup_error(
+            call(
+                &state,
+                "provider.install.start",
+                json!({"instanceId":"codexManaged"}),
+            )
+            .await,
+            "codexManaged",
+            "install",
+            MANAGED_CODEX_UNSUPPORTED,
+        );
+        assert_eq!(state.provider_install.codex.current()["phase"], json!(IDLE));
+    }
+
+    #[tokio::test]
+    async fn antigravity_vendor_install_refreshes_antigravity_only() {
+        let (_dir, state) = fixture().await;
+        state
+            .provider_install
+            .set_test_antigravity_installer(immediate_installer(
+                Ok(("/home/user/.local/bin/agy".into(), "1.5.22".into())),
+                true,
+            ));
+        let (refreshed, hook) = refresh_recorder_for(ANTIGRAVITY);
+        state.provider_install.set_test_antigravity_refresh(hook);
+        let started = success(
+            call(
+                &state,
+                "provider.install.start",
+                json!({"instanceId":"antigravity"}),
+            )
+            .await,
+        );
+        assert_eq!(started["phase"], "verifying");
+        assert_eq!(started["message"], "Checking for Antigravity.");
+        assert_eq!(started["driver"], "antigravity");
+        let done = wait_driver_state(&state, ANTIGRAVITY, "succeeded").await;
+        assert_eq!(done["executablePath"], "/home/user/.local/bin/agy");
+        assert_eq!(done["version"], "1.5.22");
+        wait_until(|| lock(&refreshed).len() >= 2).await;
+        let ids = lock(&refreshed).clone();
+        for id in ["antigravity", "antigravityCustom"] {
+            assert!(
+                ids.contains(&id.to_owned()),
+                "missing refresh for {id}: {ids:?}"
+            );
+        }
+        assert!(!ids.contains(&"codex".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn codex_and_antigravity_custom_or_invalid_configs_are_refused() {
+        let (_dir, state) = fixture().await;
+        for (instance, operation, detail) in [
+            ("codexCustom", "install", CUSTOM_EXECUTABLE),
+            ("codexCustom", "remove-install", CUSTOM_EXECUTABLE),
+            ("antigravityCustom", "install", CUSTOM_EXECUTABLE),
+            ("antigravityCustom", "remove-install", CUSTOM_EXECUTABLE),
+            (
+                "codexInvalid",
+                "install",
+                "The provider instance configuration is invalid.",
+            ),
+            (
+                "antigravityInvalid",
+                "install",
+                "The provider instance configuration is invalid.",
+            ),
+        ] {
+            let method = if operation == "install" {
+                "provider.install.start"
+            } else {
+                "provider.install.remove"
+            };
+            assert_setup_error(
+                call(&state, method, json!({"instanceId":instance})).await,
+                instance,
+                operation,
+                detail,
+            );
+        }
+        assert_eq!(state.provider_install.codex.current()["phase"], json!(IDLE));
+        assert_eq!(
+            state.provider_install.antigravity.current()["phase"],
+            json!(IDLE)
+        );
     }
 
     #[tokio::test]

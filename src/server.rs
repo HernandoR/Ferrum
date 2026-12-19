@@ -84,7 +84,6 @@ pub struct AppState {
     /// Fork addition: the live backup of the databases, when one is configured.
     pub(crate) live_backup: Option<Arc<crate::database_location::LiveBackup>>,
     pub(crate) pull_request_refresh: Mutex<u64>,
-    pub(crate) provider_install_states: Mutex<HashMap<String, serde_json::Value>>,
     /// The Claude Code, Codex and Antigravity sign-in controllers
     /// (`provider.auth.*`).
     pub(crate) provider_auth: crate::provider_auth::ProviderAuth,
@@ -559,7 +558,6 @@ impl AppState {
             live_backup,
             attachment_sweep_ms: Default::default(),
             pull_request_refresh: Mutex::new(0),
-            provider_install_states: Mutex::new(HashMap::new()),
             provider_auth: Default::default(),
             provider_install: Default::default(),
             project_clones: Arc::default(),

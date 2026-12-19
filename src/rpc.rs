@@ -1525,10 +1525,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         }
         return Reply::Failure(json!({"_tag":"Fail","error":error}));
     }
-    // Provider authentication and managed-installation controllers are backed by
-    // provider-specific runtimes in the TypeScript server. Claude Code and
-    // Codex and Antigravity sign-in is served by `crate::provider_auth`, and
-    // Claude Code installation by `crate::provider_install`, before this point.
+    // Provider authentication and installation controllers are backed by
+    // provider-specific runtimes in the TypeScript server. Claude Code, Codex
+    // and Antigravity sign-in is served by `crate::provider_auth`, and their
+    // vendor CLI installation by `crate::provider_install`, before this point.
     // The rest keep the reference's answers, including its setup error for
     // instance ids that are no longer present in settings.
     if method.starts_with("provider.auth.")
@@ -1596,82 +1596,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             })
             .unwrap_or_else(|| instance_id.to_owned());
         if method.starts_with("provider.install.") {
-            if driver != "antigravity" && driver != "codex" {
-                // Claude Code installation is served by `crate::provider_install`
-                // on the session loop; a direct dispatch keeps the unavailable
-                // answer for other drivers rather than fake Antigravity state.
-                return install_unavailable(instance_id, install_operation(method));
-            }
-            if driver == "codex" {
-                let operation = if method == "provider.install.subscribe" {
-                    "observe-install"
-                } else if method == "provider.install.cancel" {
-                    "cancel-install"
-                } else if method == "provider.install.remove" {
-                    "remove-install"
-                } else {
-                    "install"
-                };
-                return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":"Choose managed setup to install Codex in T3 Code."}}),
-                );
-            }
-            if method == "provider.install.subscribe" {
-                let current = state
-                    .provider_install_states
-                    .lock()
-                    .await
-                    .get(instance_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        json!({
-                            "driver":"antigravity","operationId":null,"phase":"idle",
-                            "downloadedBytes":0,"totalBytes":null,"version":"1.5.12",
-                            "installedVersion":null,"canRemove":false,"message":null
-                        })
-                    });
-                return Reply::Chunk(json!([current]));
-            }
-            if method == "provider.install.cancel" {
-                let operation_id = params["operationId"].as_str().unwrap_or_default();
-                let mut states = state.provider_install_states.lock().await;
-                if let Some(current) = states.get_mut(instance_id) {
-                    if current["operationId"].as_str() == Some(operation_id)
-                        && matches!(current["phase"].as_str(), Some("downloading" | "verifying"))
-                    {
-                        current["phase"] = json!("cancelled");
-                        current["canRemove"] = json!(true);
-                        current["message"] =
-                            json!("Installation cancelled. The previous runtime is unchanged.");
-                        return Reply::Success(current.clone());
-                    }
-                }
-                return Reply::Failure(
-                    json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"cancel","detail":"This installation is no longer current. Refresh its status before cancelling."}}),
-                );
-            }
-            if method == "provider.install.remove" {
-                let value = json!({
-                    "driver":"antigravity","operationId":null,"phase":"idle",
-                    "downloadedBytes":0,"totalBytes":null,"version":"1.5.12",
-                    "installedVersion":null,"canRemove":false,"message":null
-                });
-                state
-                    .provider_install_states
-                    .lock()
-                    .await
-                    .insert(instance_id.to_owned(), value.clone());
-                return Reply::Success(value);
-            }
-            if method == "provider.install.start" {
-                let value = json!({"driver":"antigravity","operationId":uuid::Uuid::new_v4().to_string(),"phase":"downloading","downloadedBytes":0,"totalBytes":null,"version":"1.5.12","installedVersion":null,"canRemove":false,"message":"Downloading Google's official Antigravity runtime."});
-                state
-                    .provider_install_states
-                    .lock()
-                    .await
-                    .insert(instance_id.to_owned(), value.clone());
-                return Reply::Success(value);
-            }
+            // Claude Code, Codex (existing CLI) and Antigravity are served by
+            // `crate::provider_install`; other drivers keep the unavailable
+            // answer.
+            return install_unavailable(instance_id, install_operation(method));
         } else if method == "provider.auth.subscribe" {
             if driver == "cursor" {
                 return Reply::Chunk(

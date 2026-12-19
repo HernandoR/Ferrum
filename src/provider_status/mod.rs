@@ -58,6 +58,7 @@
 //! listed here are not checked yet: their rows keep the placeholder.
 mod acp;
 mod antigravity;
+pub(crate) use antigravity::Auth as AntigravityAuth;
 pub(crate) mod antigravity_auth;
 mod antigravity_skills;
 pub(crate) mod antigravity_text;
@@ -764,6 +765,12 @@ pub(crate) async fn refresh_models(
             Err(antigravity_text::CatalogFailure::SignIn) => {
                 session.sign_in_required();
                 Some("Sign in to Antigravity in provider settings before refreshing models.".into())
+            }
+            Err(antigravity_text::CatalogFailure::RejectedCredentials) => {
+                return Err(RefreshModelsError {
+                    instance_id: instance.id,
+                    detail: antigravity_text::REFRESH_FAILED.into(),
+                })
             }
             Err(antigravity_text::CatalogFailure::Detail(detail)) => {
                 return Err(RefreshModelsError {
@@ -2082,7 +2089,7 @@ pub(crate) fn base_env(instance: &[(String, String)]) -> ProcessEnv {
     for (name, value) in instance {
         env.insert(name.clone(), value.clone());
     }
-    env
+    crate::provider_install::vendor::with_vendor_paths(&env)
 }
 
 /// `providerProbeEnvironment`: a status check must not make mise download a

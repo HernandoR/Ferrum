@@ -193,6 +193,63 @@ impl AcpSession {
         }
     }
 
+    /// Like [`Self::request`], but hands notifications to `on_notification`
+    /// while the reply is pending. A refused notification returns `Closed`,
+    /// and the caller can inspect what it recorded.
+    pub(super) async fn request_with_notifications<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_notification: F,
+    ) -> Result<Value, AcpError>
+    where
+        F: FnMut(&str, &Value) -> Result<(), ()>,
+    {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (sender, mut receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, sender);
+        let mut line =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        line.push('\n');
+        {
+            let mut stdin = self.stdin.lock().await;
+            if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                return Err(AcpError::Closed);
+            }
+        }
+        loop {
+            tokio::select! {
+                notification = self.notifications.recv() => match notification {
+                    Some((method, params)) => {
+                        if on_notification(&method, &params).is_err() {
+                            self.pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id);
+                            return Err(AcpError::Closed);
+                        }
+                    }
+                    None => return Err(AcpError::Closed),
+                },
+                reply = &mut receiver => {
+                    return match reply {
+                        Ok(Ok(result)) => Ok(result),
+                        Ok(Err(error)) => Err(AcpError::Error(error)),
+                        Err(_) => Err(AcpError::Closed),
+                    };
+                }
+            }
+        }
+    }
+
     /// The reference's `initialize` with no client capabilities beyond the
     /// runtime's defaults.
     pub(super) async fn initialize(&mut self, client_name: &str) -> Result<Value, AcpError> {

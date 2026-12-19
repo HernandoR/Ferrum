@@ -16,15 +16,15 @@ const AUTH_UNCHECKED_MESSAGE: &str =
     "Antigravity is installed. Google account access is not checked yet.";
 
 /// The instance's sign-in settings (`AntigravityAuthConfig`).
-pub(super) struct Auth {
-    pub(super) method: String,
-    pub(super) api_key: String,
-    pub(super) gcp_project: String,
-    pub(super) gcp_location: String,
+pub(crate) struct Auth {
+    pub(crate) method: String,
+    pub(crate) api_key: String,
+    pub(crate) gcp_project: String,
+    pub(crate) gcp_location: String,
 }
 
 impl Auth {
-    pub(super) fn of(config: &Value) -> Self {
+    pub(crate) fn of(config: &Value) -> Self {
         let text = |key: &str| config[key].as_str().unwrap_or("").to_owned();
         Self {
             method: config["authMethod"]
@@ -39,7 +39,7 @@ impl Auth {
     }
 
     /// `antigravityAuthLabel`.
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self.method.as_str() {
             "oauth-business" => "Gemini Enterprise",
             "gemini-api-key" => "Gemini API key",
@@ -49,7 +49,7 @@ impl Auth {
     }
 
     /// `antigravityAuthConfigIssue`.
-    pub(super) fn config_issue(&self) -> Option<&'static str> {
+    pub(crate) fn config_issue(&self) -> Option<&'static str> {
         let gcp = !self.gcp_project.is_empty() && !self.gcp_location.is_empty();
         match self.method.as_str() {
             "oauth-business" if !gcp => Some(
@@ -65,8 +65,14 @@ impl Auth {
         }
     }
 
-    fn uses_credentials(&self) -> bool {
+    pub(crate) fn uses_credentials(&self) -> bool {
         matches!(self.method.as_str(), "gemini-api-key" | "agent-platform")
+    }
+
+    /// `antigravityAuthUsesBrowser`: browser sign-in for Google account and
+    /// Gemini Enterprise, credential checks for API key and Agent Platform.
+    pub(crate) fn uses_browser(&self) -> bool {
+        !self.uses_credentials()
     }
 }
 

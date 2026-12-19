@@ -37,15 +37,13 @@ const STOPPED: &str = "Antigravity sign-in stopped unexpectedly.";
 const FINISH_FAILED: &str = "Antigravity could not finish Google sign-in. Start sign-in again.";
 const NO_LINK: &str = "Antigravity did not show a Google sign-in link. Start sign-in again.";
 const MORE_THAN_ONE: &str = "Antigravity started more than one Google sign-in request.";
-const NON_PERSONAL_SIGN_IN: &str =
-    "Antigravity sign-in in T3 Code supports only the Google account method.";
-const NON_PERSONAL_SIGN_OUT: &str =
-    "Antigravity sign-out in T3 Code supports only the Google account method.";
 const VERIFY_FAILED: &str = "Antigravity did not confirm the Google sign-in. Start sign-in again.";
 const LOGOUT_FAILED: &str = "Antigravity sign-out failed. Try again.";
 
 const STARTING_MESSAGE: &str = "Starting Google sign-in.";
+const CHECKING_CREDENTIALS_MESSAGE: &str = "Checking credentials.";
 const SUCCESS_MESSAGE: &str = "Signed in with Google.";
+const CONNECTED_MESSAGE: &str = "Connected to Antigravity.";
 const CANCELLED_MESSAGE: &str = "Google sign-in was cancelled.";
 const EXPIRED_MESSAGE: &str = "Google sign-in expired. Start sign-in again.";
 const LOGOUT_FAILED_MESSAGE: &str = "Antigravity sign-out failed. Try again.";
@@ -204,23 +202,23 @@ impl AntigravityAuth {
         let launch: LaunchFn = Arc::new(|state, id| {
             let state = Arc::clone(state);
             let id = id.to_owned();
-            Box::pin(async move {
-                crate::provider_status::antigravity_auth::personal_launch(&state, &id).await
-            })
+            Box::pin(
+                async move { crate::provider_status::antigravity_auth::launch(&state, &id).await },
+            )
         });
         let verify: PersonalCall = Arc::new(|state, id| {
             let state = Arc::clone(state);
             let id = id.to_owned();
-            Box::pin(async move {
-                crate::provider_status::antigravity_auth::verify_personal(&state, &id).await
-            })
+            Box::pin(
+                async move { crate::provider_status::antigravity_auth::verify(&state, &id).await },
+            )
         });
         let logout_personal: PersonalCall = Arc::new(|state, id| {
             let state = Arc::clone(state);
             let id = id.to_owned();
-            Box::pin(async move {
-                crate::provider_status::antigravity_auth::logout_personal(&state, &id).await
-            })
+            Box::pin(
+                async move { crate::provider_status::antigravity_auth::logout(&state, &id).await },
+            )
         });
         Self {
             state: Arc::downgrade(state),
@@ -248,27 +246,17 @@ fn worker_detail(detail: String, fallback: &str) -> String {
     }
 }
 
-fn personal_config(
+fn configured_auth(
     state: &Arc<AppState>,
     instance_id: &str,
     operation: &'static str,
-) -> Result<(), SetupError> {
+) -> Result<crate::provider_status::AntigravityAuth, SetupError> {
     let settings = state
         .settings
         .internal()
         .map_err(|_| SetupError::new(operation, "Could not read the Antigravity settings."))?;
-    let method = settings["providerInstances"][instance_id]["config"]["authMethod"]
-        .as_str()
-        .unwrap_or("oauth-personal");
-    if method != "oauth-personal" {
-        let detail = if operation == "logout" {
-            NON_PERSONAL_SIGN_OUT
-        } else {
-            NON_PERSONAL_SIGN_IN
-        };
-        return Err(SetupError::new(operation, detail));
-    }
-    Ok(())
+    let config = settings["providerInstances"][instance_id]["config"].clone();
+    Ok(crate::provider_status::AntigravityAuth::of(&config))
 }
 
 async fn read_bounded_line<R>(reader: &mut R, max: usize) -> std::io::Result<Option<String>>
@@ -546,16 +534,31 @@ impl AntigravityAuth {
                 "The provider did not advertise this sign-in method.",
             ));
         }
-        let launch = {
-            let state = self.state("start")?;
-            personal_config(&state, &self.instance_id, "start")?;
-            (self.launch)(&state, &self.instance_id)
+        let state = self.state("start")?;
+        let auth = configured_auth(&state, &self.instance_id, "start")?;
+        if auth.uses_credentials() {
+            context.verifying_with_message(CHECKING_MESSAGE);
+            (self.verify)(&state, &self.instance_id)
                 .await
-                .map_err(|detail| SetupError::new("start", worker_detail(detail, PREPARE_FAILED)))?
-        };
-        if launch.auth_method != "oauth-personal" {
-            return Err(SetupError::new("start", NON_PERSONAL_SIGN_IN));
+                .map_err(|detail| {
+                    SetupError::new("verify", worker_detail(detail, VERIFY_FAILED))
+                })?;
+            (self.on_changed)().await;
+            return Ok(());
         }
+        if auth.method != "oauth-personal" {
+            crate::provider_status::antigravity_auth::browser_sign_in(
+                &state,
+                &self.instance_id,
+                &context,
+            )
+            .await?;
+            (self.on_changed)().await;
+            return Ok(());
+        }
+        let launch = (self.launch)(&state, &self.instance_id)
+            .await
+            .map_err(|detail| SetupError::new("start", worker_detail(detail, PREPARE_FAILED)))?;
         self.login_process(&launch, &context).await?;
         context.verifying_with_message(CHECKING_MESSAGE);
         {
@@ -586,7 +589,7 @@ impl Authenticator for AntigravityAuth {
         Box::pin(async move {
             {
                 let state = this.state("logout")?;
-                personal_config(&state, &this.instance_id, "logout")?;
+                configured_auth(&state, &this.instance_id, "logout")?;
                 (this.logout_personal)(&state, &this.instance_id)
                     .await
                     .map_err(|detail| {
@@ -605,6 +608,17 @@ pub(crate) fn controller(
     state: &Arc<AppState>,
     on_changed: OnChanged,
 ) -> Controller {
+    let method = state
+        .settings
+        .internal()
+        .ok()
+        .and_then(|settings| {
+            settings["providerInstances"][instance_id]["config"]["authMethod"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "oauth-personal".to_owned());
+    let uses_browser = !matches!(method.as_str(), "gemini-api-key" | "agent-platform");
     let authenticator = AntigravityAuth::new(state, instance_id, on_changed);
     Controller::new(
         instance_id,
@@ -613,8 +627,16 @@ pub(crate) fn controller(
         Arc::new(authenticator),
     )
     .with_messages(
-        STARTING_MESSAGE,
-        SUCCESS_MESSAGE,
+        if uses_browser {
+            STARTING_MESSAGE
+        } else {
+            CHECKING_CREDENTIALS_MESSAGE
+        },
+        if uses_browser {
+            SUCCESS_MESSAGE
+        } else {
+            CONNECTED_MESSAGE
+        },
         CANCELLED_MESSAGE,
         EXPIRED_MESSAGE,
         LOGOUT_FAILED_MESSAGE,
@@ -1076,7 +1098,25 @@ esac
     }
 
     #[tokio::test]
-    async fn non_personal_methods_fail_closed_without_starting_a_process() {
+    async fn non_personal_credentials_verify_without_a_login_process() {
+        let fake = Fake::new("gemini-api-key").await;
+        let hooks = Hooks::default();
+        let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
+        let started = controller.start("owner", None, None).await.unwrap();
+        assert_eq!(started["phase"], "starting");
+        let done = until(&controller, "succeeded").await;
+        assert_eq!(done["message"], SUCCESS_MESSAGE);
+        assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
+        assert_eq!(hooks.verified.load(Ordering::SeqCst), 1);
+        assert!(!fake.file("calls").exists());
+
+        let signed_out = controller.logout().await.unwrap();
+        assert_eq!(signed_out["phase"], "idle");
+        assert_eq!(hooks.logged_out.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_sign_in_method_is_rejected_before_a_process_starts() {
         let fake = Fake::new("gemini-api-key").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
@@ -1090,20 +1130,7 @@ esac
             "The provider did not advertise this sign-in method."
         );
         assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
-
-        controller.start("owner", None, None).await.unwrap();
-        let failed = until(&controller, "failed").await;
-        assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
-        assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
-        assert!(!fake.file("calls").exists());
-
-        let error = controller.logout().await.unwrap_err();
-        assert_eq!(error.operation, "logout");
-        assert_eq!(error.detail, NON_PERSONAL_SIGN_OUT);
-        assert_eq!(hooks.logged_out.load(Ordering::SeqCst), 0);
-        let state = controller.watch().current.state;
-        assert_eq!(state["phase"], "failed");
-        assert_eq!(state["message"], LOGOUT_FAILED_MESSAGE);
+        assert_eq!(hooks.verified.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1220,7 +1247,10 @@ esac
         })
         .await
         .unwrap();
-        assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
+        assert_eq!(
+            failed["message"],
+            "Antigravity could not authenticate with the configured credentials."
+        );
         assert!(!fake.file("calls").exists());
     }
 
@@ -1301,6 +1331,56 @@ for line in sys.stdin:
         })
         .await
         .unwrap_or_else(|_| panic!("no {phase} state"))
+    }
+
+    async fn subscribe_rpc(state: &Arc<AppState>) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = state.clone();
+        tokio::spawn(async move {
+            let params = json!({"instanceId":"antigravity"});
+            let reply = crate::provider_auth::rpc(
+                &state,
+                "owner",
+                "provider.auth.subscribe",
+                &params,
+                |values| {
+                    let tx = tx.clone();
+                    async move {
+                        for value in values.as_array().cloned().unwrap_or_default() {
+                            let _ = tx.send(value);
+                        }
+                    }
+                },
+            )
+            .await;
+            if let Some(crate::rpc_protocol::Reply::Failure(error)) = reply {
+                let _ = tx.send(json!({"failure":error}));
+            }
+        });
+        rx
+    }
+
+    async fn real_runtime_state(
+        root: &Path,
+        agy: &Path,
+        config: Value,
+        environment: Vec<Value>,
+    ) -> Arc<AppState> {
+        let state = AppState::new(root.join("state"), Vec::new()).await.unwrap();
+        let mut config = config;
+        config["binaryPath"] = json!(agy.display().to_string());
+        state
+            .settings
+            .update(
+                &json!({"patch":{"providerInstances":{"antigravity":{
+                    "driver":"antigravity","enabled":true,
+                    "config": config,
+                    "environment": environment,
+                }}}}),
+                false,
+            )
+            .unwrap();
+        state
     }
 
     #[tokio::test]
@@ -1439,5 +1519,222 @@ for line in sys.stdin:
         assert!(entries
             .iter()
             .any(|entry| entry["event"] == "request" && entry["method"] == "logout"));
+    }
+
+    const FAKE_AGY_BROWSER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+log = os.environ.get("FAKE_AGY_LOG")
+def write_log(event):
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(event) + "\n")
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+args = sys.argv[1:]
+write_log({"event": "start", "pid": os.getpid(), "args": args})
+token_file = os.environ.get("FAKE_AGY_TOKEN_FILE")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    write_log({"event": "request", "method": method, "params": message.get("params")})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": 2,
+            "agentInfo": {"version": "1.5.22"},
+            "agentCapabilities": {"auth": {"logout": {}}},
+            "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}],
+        }})
+    elif method == "authenticate":
+        if token_file and not os.path.exists(token_file):
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    write_log({"event": "callback", "path": self.path})
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                def log_message(self, *a):
+                    pass
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            url = f"https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&state=browser-state"
+            sys.stdout.write("Open the following link to authenticate the ACP server: " + url + "\n")
+            sys.stdout.flush()
+            server.handle_request()
+            server.server_close()
+            with open(token_file, "w") as f:
+                f.write("signed-in")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "sessionId": "11111111-1111-4111-8111-111111111111",
+            "configOptions": [{
+                "id": "model", "name": "Model", "category": "model",
+                "type": "select", "currentValue": "gemini-test",
+                "options": [
+                    {"value": "gemini-test", "name": "Gemini Test"},
+                    {"value": "gemini-pro", "name": "Gemini Pro"},
+                ],
+            }],
+        }})
+    elif method == "logout":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+"#;
+
+    #[tokio::test]
+    async fn credential_sign_in_verifies_through_real_runtime_helpers() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("node"), FAKE_NODE);
+        let agy = root.path().join("agy");
+        write_script(&agy, FAKE_AGY_RUNTIME);
+        let log = root.path().join("agy.log");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let environment = vec![
+            json!({"name":"PATH","value":path,"sensitive":false}),
+            json!({"name":"HOME","value":root.path().join("home").display().to_string(),"sensitive":false}),
+            json!({"name":"FAKE_AGY_LOG","value":log.display().to_string(),"sensitive":false}),
+        ];
+        let state = real_runtime_state(
+            root.path(),
+            &agy,
+            json!({"authMethod":"gemini-api-key","apiKey":"test-key"}),
+            environment,
+        )
+        .await;
+        let mut states = subscribe_rpc(&state).await;
+        let _idle = until_rpc_phase(&mut states, "idle").await;
+        let started = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.start",
+            &json!({"instanceId":"antigravity"}),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            started,
+            crate::rpc_protocol::Reply::Success(ref value)
+                if value["phase"] == "starting" && value["message"] == CHECKING_CREDENTIALS_MESSAGE
+        ));
+        let succeeded = until_rpc_phase(&mut states, "succeeded").await;
+        assert_eq!(succeeded["message"], CONNECTED_MESSAGE);
+        let row = state.provider_status.latest_row("antigravity").unwrap();
+        assert_eq!(row["auth"]["status"], "authenticated");
+        assert_eq!(row["auth"]["type"], "gemini-api-key");
+        assert_eq!(row["status"], "ready");
+        assert!(row["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["slug"] == "gemini-test"));
+    }
+
+    #[tokio::test]
+    async fn browser_sign_in_accepts_the_loopback_callback_and_verifies() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("node"), FAKE_NODE);
+        let agy = root.path().join("agy");
+        write_script(&agy, FAKE_AGY_BROWSER);
+        let log = root.path().join("agy.log");
+        let token = root.path().join("token");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let environment = vec![
+            json!({"name":"PATH","value":path,"sensitive":false}),
+            json!({"name":"HOME","value":root.path().join("home").display().to_string(),"sensitive":false}),
+            json!({"name":"FAKE_AGY_LOG","value":log.display().to_string(),"sensitive":false}),
+            json!({"name":"FAKE_AGY_TOKEN_FILE","value":token.display().to_string(),"sensitive":false}),
+        ];
+        let state = real_runtime_state(
+            root.path(),
+            &agy,
+            json!({
+                "authMethod":"oauth-business",
+                "gcpProject":"project",
+                "gcpLocation":"us-central1",
+            }),
+            environment,
+        )
+        .await;
+        let mut states = subscribe_rpc(&state).await;
+        let _idle = until_rpc_phase(&mut states, "idle").await;
+        let started = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.start",
+            &json!({"instanceId":"antigravity"}),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        let flow_id = match &started {
+            crate::rpc_protocol::Reply::Success(value) => {
+                value["flowId"].as_str().unwrap().to_owned()
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let waiting = until_rpc_phase(&mut states, "waiting").await;
+        assert_eq!(waiting["interaction"]["type"], "browser");
+        assert_eq!(waiting["interaction"]["acceptsCallback"], true);
+        let authorization = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
+        let redirect = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let callback_url = format!(
+            "{redirect}?state=browser-state&code=test-code&iss=https%3A%2F%2Faccounts.google.com"
+        );
+        let verifying = crate::provider_auth::rpc(
+            &state,
+            "owner",
+            "provider.auth.complete",
+            &json!({
+                "instanceId":"antigravity",
+                "flowId":flow_id,
+                "callbackUrl":callback_url,
+            }),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            verifying,
+            crate::rpc_protocol::Reply::Success(ref value) if value["phase"] == "verifying"
+        ));
+        let succeeded = until_rpc_phase(&mut states, "succeeded").await;
+        assert_eq!(succeeded["message"], SUCCESS_MESSAGE);
+        let row = state.provider_status.latest_row("antigravity").unwrap();
+        assert_eq!(row["auth"]["status"], "authenticated");
+        assert_eq!(row["auth"]["type"], "oauth-business");
+        assert_eq!(row["status"], "ready");
+        assert!(token.exists());
+        let entries: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(entries.iter().any(|entry| entry["event"] == "callback"));
     }
 }

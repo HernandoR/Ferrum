@@ -731,16 +731,12 @@ pub(crate) fn runtime_refusal(
     ))
 }
 
-/// Initialize and check the negotiated version before authenticating and opening the session.
-async fn open_session(
-    manifest: &Value,
-    executable: &Executable,
+/// The ACP handshake the reference sends before authenticating.
+pub(super) async fn initialize_session(
     session: &mut AcpSession,
-    cwd: &Path,
-    auth: &Auth,
-) -> Result<(Value, Value), OpenError> {
+) -> Result<Value, super::acp::AcpError> {
     let client = client_info();
-    let initialized = session
+    session
         .request(
             "initialize",
             json!({
@@ -756,7 +752,18 @@ async fn open_session(
             }),
         )
         .await
-        .map_err(OpenError::Acp)?;
+}
+
+/// Initialize and check the negotiated version before authenticating and opening
+/// the session.
+async fn open_session(
+    manifest: &Value,
+    executable: &Executable,
+    session: &mut AcpSession,
+    cwd: &Path,
+    auth: &Auth,
+) -> Result<(Value, Value), OpenError> {
+    let initialized = initialize_session(session).await.map_err(OpenError::Acp)?;
     if let Some(refusal) = initialized["agentInfo"]["version"]
         .as_str()
         .and_then(|version| {
@@ -903,7 +910,7 @@ async fn prompt_session(
 
 /// How long a model refresh may take (`AntigravityDriver.refreshModels`).
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(90);
-const REFRESH_FAILED: &str =
+pub(super) const REFRESH_FAILED: &str =
     "Could not refresh Antigravity models. The previous model list is unchanged.";
 const PYTHON_SOCKS_REQUIRED: &str = "python-socks is required to use a SOCKS proxy";
 const NODE_REQUIRED_PREFIX: &str = "Antigravity sign-in requires Node.js.";
@@ -921,6 +928,8 @@ pub(super) struct Catalog {
 pub(super) enum CatalogFailure {
     /// The runtime asked to sign in (`isAntigravitySignInRequiredError`).
     SignIn,
+    /// The runtime rejected the configured credentials (`-32602`).
+    RejectedCredentials,
     /// What the refresh reports.
     Detail(String),
 }
@@ -1040,6 +1049,11 @@ async fn catalog_session(
             OpenError::Broken(detail) => CatalogFailure::Detail(detail),
             OpenError::Acp(super::acp::AcpError::Error(error)) if sign_in_required(&error) => {
                 CatalogFailure::SignIn
+            }
+            OpenError::Acp(super::acp::AcpError::Error(error))
+                if error["code"] == json!(-32602) =>
+            {
+                CatalogFailure::RejectedCredentials
             }
             OpenError::Acp(super::acp::AcpError::Error(error))
                 if error["data"]["details"]
