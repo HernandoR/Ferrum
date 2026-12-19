@@ -4399,7 +4399,8 @@ mod native {
         /// Saves one of the environment's servers for `t3_mcp_server_update` (matching `McpSignIn.saveServer`).
         pub(crate) async fn save_server(
             &self,
-            state: &AppState,
+            state: &Arc<AppState>,
+            thread_id: Option<&str>,
             name: &str,
             config: Option<&Value>,
         ) -> Result<Value, (&'static str, String)> {
@@ -4420,8 +4421,96 @@ mod native {
                 if changed {
                     state.relay.server_changed(name);
                 }
+                self.announce_requested_sign_in(state, thread_id, name, after)
+                    .await;
             }
             result
+        }
+
+        /// The reference's `serverSaved` notice: a server an agent just added
+        /// that expects OAuth but has no usable grant asks the agent's thread
+        /// to sign in.
+        pub(crate) async fn announce_requested_sign_in(
+            &self,
+            state: &Arc<AppState>,
+            thread_id: Option<&str>,
+            name: &str,
+            saved_transport: Option<&Value>,
+        ) {
+            let Some(thread_id) = thread_id else {
+                return;
+            };
+            let Some(saved_transport) =
+                saved_transport.filter(|transport| transport["type"] == "http")
+            else {
+                return;
+            };
+            let Some(saved_url) = saved_transport["url"].as_str() else {
+                return;
+            };
+            let Ok(tools) = state.settings.mcp_tools_settings() else {
+                return;
+            };
+            if tools["mcpGatewayEnabled"].as_bool() != Some(true) {
+                return;
+            }
+            state.load_whole([thread_id.to_owned()]).await;
+            let (project_id, overrides) = {
+                let store = state.store.read().await;
+                let Some(thread) = store
+                    .threads
+                    .get(thread_id)
+                    .filter(|thread| thread.stored_row()["deletedAt"].is_null())
+                else {
+                    return;
+                };
+                let row = thread.stored_row();
+                let project_id = if thread.project_id.is_empty() {
+                    row["projectId"].as_str().unwrap_or_default().to_owned()
+                } else {
+                    thread.project_id.clone()
+                };
+                let overrides = row.get("toolOverrides").filter(|v| v.is_object()).cloned();
+                (project_id, overrides)
+            };
+            let env_servers = tools.get("mcpServers").unwrap_or(&Value::Null);
+            let project_mcp_overrides = tools
+                .get("projectSettingsOverrides")
+                .and_then(|projects| projects.get(&project_id))
+                .and_then(|project| project.get("mcpServers"));
+            let project_servers = merge_project_mcp_servers(env_servers, project_mcp_overrides);
+            let (effective_servers, _) =
+                apply_thread_tool_overrides(&project_servers, &[], overrides.as_ref());
+            let Some(entry) = effective_servers.get(name) else {
+                return;
+            };
+            if entry.get("transport").and_then(|t| t["url"].as_str()) != Some(saved_url) {
+                return;
+            }
+            let lookup = |name: &str| std::env::var(name).ok();
+            let Some(transport) = gateway_still_allows(true, entry, &lookup, None) else {
+                return;
+            };
+            if transport["type"] != "http"
+                || transport["url"]
+                    .as_str()
+                    .and_then(parse_credential_destination)
+                    .is_none()
+            {
+                return;
+            }
+            if self.holds_token(name, &transport) {
+                return;
+            }
+            let status =
+                tokio::time::timeout(GATEWAY_STATUS_WAIT, self.oauth_status(name, &transport))
+                    .await
+                    .ok()
+                    .flatten();
+            if status == Some("signed-out") {
+                crate::mcp_gateway::relay::announce_gateway_sign_in(state, thread_id, name, true)
+                    .await;
+            }
         }
 
         async fn save_server_with(

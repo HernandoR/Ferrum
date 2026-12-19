@@ -303,6 +303,159 @@ fn assert_wire_state(state: &Value) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn claude_sign_in_reads_prefixed_ansi_link_from_stdout() {
+    let fixture = Fixture::new().await;
+    let url = "https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback";
+    script(
+        &fixture.fake.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+state="$FAKE_STATE"
+case "$1 $2" in
+"auth login")
+  printf '\033[36mOpen this link: %s\033[0m\n' '{url}'
+  printf 'Paste code here if prompted > '
+  read -r code || exit 1
+  printf '%s' "$code" > "$state/code"
+  [ "$code" = good-code ] || exit 1
+  touch "$state/signed-in"
+  ;;
+"auth status")
+  if [ -f "$state/signed-in" ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}'; exit 1; fi
+  ;;
+*) exit 2 ;;
+esac
+"#
+        ),
+    );
+    let mut states = fixture.subscribe("owner", "claudeAgent");
+    next_in(&mut states, "idle").await;
+    fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"claudeAgent"}),
+        )
+        .await
+        .unwrap();
+    let waiting = next_in(&mut states, "waiting").await;
+    assert_eq!(waiting["interaction"]["url"], url);
+    assert_eq!(waiting["interaction"]["acceptsCallback"], true);
+    fixture
+        .call(
+            "owner",
+            "provider.auth.complete",
+            json!({
+                "instanceId":"claudeAgent",
+                "flowId":waiting["flowId"],
+                "callbackUrl":"good-code"
+            }),
+        )
+        .await
+        .unwrap();
+    next_in(&mut states, "succeeded").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.fake.join("code")).unwrap(),
+        "good-code"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_on_this_machine_falls_back_to_printed_link_when_helper_is_skipped() {
+    let fixture = Fixture::new().await;
+    let url =
+        "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback";
+    script(
+        &fixture.fake.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+state="$FAKE_STATE"
+case "$1 $2" in
+"auth login")
+  printf '\033[33mOpen this link: %s\033[0m\n' '{url}'
+  while [ ! -f "$state/callback" ]; do sleep 0.05; done
+  touch "$state/signed-in"
+  ;;
+"auth status")
+  if [ -f "$state/signed-in" ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}'; exit 1; fi
+  ;;
+*) exit 2 ;;
+esac
+"#
+        ),
+    );
+    let mut states = fixture.subscribe("owner", "claudeAgent");
+    fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"claudeAgent","methodId":"console","callbackMode":"server"}),
+        )
+        .await
+        .unwrap();
+    let waiting = next_in(&mut states, "waiting").await;
+    assert_eq!(waiting["interaction"]["url"], url);
+    assert_eq!(waiting["interaction"]["acceptsCallback"], false);
+    std::fs::write(fixture.fake.join("callback"), "").unwrap();
+    next_in(&mut states, "succeeded").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_on_this_machine_accepts_pasted_code_when_helper_is_skipped_for_code_page() {
+    let fixture = Fixture::new().await;
+    let url = "https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback";
+    script(
+        &fixture.fake.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+state="$FAKE_STATE"
+case "$1 $2" in
+"auth login")
+  printf '\033[36mIf the browser did not open, visit: %s\033[0m\n' '{url}'
+  printf 'Paste code here if prompted > '
+  read -r code || exit 1
+  [ "$code" = good-code ] || exit 1
+  touch "$state/signed-in"
+  ;;
+"auth status")
+  if [ -f "$state/signed-in" ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}'; exit 1; fi
+  ;;
+*) exit 2 ;;
+esac
+"#
+        ),
+    );
+    let mut states = fixture.subscribe("owner", "claudeAgent");
+    fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"claudeAgent","methodId":"console","callbackMode":"server"}),
+        )
+        .await
+        .unwrap();
+    let waiting = next_in(&mut states, "waiting").await;
+    assert_eq!(waiting["interaction"]["url"], url);
+    assert_eq!(waiting["interaction"]["acceptsCallback"], true);
+    fixture
+        .call(
+            "owner",
+            "provider.auth.complete",
+            json!({
+                "instanceId":"claudeAgent",
+                "flowId":waiting["flowId"],
+                "callbackUrl":"good-code"
+            }),
+        )
+        .await
+        .unwrap();
+    next_in(&mut states, "succeeded").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn claude_sign_in_finds_vendor_install_dir_without_a_shell_restart() {
     let fixture = Fixture::with_vendor_claude().await;
     script(&fixture.fake.join("claude"), FAKE_CLAUDE);

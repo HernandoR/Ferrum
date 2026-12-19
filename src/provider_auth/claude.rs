@@ -7,10 +7,11 @@ use super::flow::{Authenticator, Callback, Context, SetupError};
 use super::OnChanged;
 use crate::provider_status::ProcessEnv;
 use futures_util::future::BoxFuture;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -23,6 +24,10 @@ const MAX_STATUS_OUTPUT: usize = 64 * 1024;
 /// How often a captured browser link is looked for.
 const CAPTURE_POLL: Duration = Duration::from_millis(100);
 
+static ANSI_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("valid regex")
+});
+
 /// `CLAUDE_AUTH_METHODS`.
 pub(crate) fn methods() -> Value {
     json!([
@@ -32,10 +37,15 @@ pub(crate) fn methods() -> Value {
     ])
 }
 
-/// `claudeSignInUrl`: a sign-in page link the CLI printed or opened;
-/// anything else is ignored.
-pub(crate) fn sign_in_url(value: &str) -> Option<String> {
-    let text = value.trim();
+fn strip_ansi(value: &str) -> String {
+    if value.contains('\x1b') {
+        ANSI_ESCAPE.replace_all(value, "").into_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+fn validated_sign_in_url(text: &str) -> Option<String> {
     if text.len() > MAX_URL_LENGTH || text.chars().any(char::is_whitespace) {
         return None;
     }
@@ -46,6 +56,42 @@ pub(crate) fn sign_in_url(value: &str) -> Option<String> {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
     (url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && allowed)
         .then(|| text.to_owned())
+}
+
+/// `claudeSignInUrl`: a sign-in page link the CLI printed or opened;
+/// anything else is ignored.
+pub(crate) fn sign_in_url(value: &str) -> Option<String> {
+    let cleaned = strip_ansi(value);
+    validated_sign_in_url(cleaned.trim())
+}
+
+/// A sign-in page link anywhere in a CLI output line, after removing ANSI
+/// styling and surrounding punctuation. The link itself is validated by
+/// [`sign_in_url`]'s rules.
+pub(crate) fn sign_in_url_from_line(line: &str) -> Option<String> {
+    let cleaned = strip_ansi(line);
+    let mut rest = cleaned.as_str();
+    let mut fallback = None;
+    while let Some(start) = rest.find("https://") {
+        let candidate = &rest[start..];
+        let end = candidate
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(candidate.len());
+        let trimmed = candidate[..end].trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ')' | ']' | '}' | '>' | ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | '`'
+            )
+        });
+        if let Some(url) = validated_sign_in_url(trimmed) {
+            if url::Url::parse(&url).is_ok_and(|parsed| parsed.path().contains("oauth")) {
+                return Some(url);
+            }
+            fallback.get_or_insert(url);
+        }
+        rest = &candidate["https://".len()..];
+    }
+    fallback
 }
 
 fn quote_shell_argument(value: &str) -> String {
@@ -241,10 +287,8 @@ impl ClaudeAuth {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if line.trim().starts_with("https://") {
-                        if let Some(url) = sign_in_url(&line) {
-                            let _ = printed_tx.send(url);
-                        }
+                    if let Some(url) = sign_in_url_from_line(&line) {
+                        let _ = printed_tx.send(url);
                     }
                 }
             });
@@ -256,47 +300,83 @@ impl ClaudeAuth {
         }
 
         let use_opened_url = same_machine && captures_browser;
-        let link = async {
-            if use_opened_url {
-                loop {
-                    if let Ok(text) = tokio::fs::read_to_string(&captured).await {
-                        if let Some(url) = sign_in_url(&text) {
-                            return url;
-                        }
+        let opened = async {
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(&captured).await {
+                    if let Some(url) = sign_in_url(&text) {
+                        return url;
                     }
-                    tokio::time::sleep(CAPTURE_POLL).await;
                 }
+                tokio::time::sleep(CAPTURE_POLL).await;
             }
+        };
+        let printed_link = async {
             match printed.recv().await {
                 Some(url) => url,
                 None => std::future::pending().await,
             }
         };
-        let url = tokio::select! {
-            url = link => url,
-            _ = child.wait() => {
-                return Err(SetupError::new(
-                    "start",
-                    "Claude Code stopped before it showed a sign-in link.",
-                ));
+        let link = async {
+            if use_opened_url {
+                // Prefer the browser helper's link, but do not hang when the
+                // CLI skips the helper and only prints its link. Give the
+                // helper a moment to write the captured link first.
+                tokio::pin!(opened);
+                tokio::select! {
+                    url = &mut opened => (url, true),
+                    url = printed_link => {
+                        match tokio::time::timeout(CAPTURE_POLL, &mut opened).await {
+                            Ok(url) => (url, true),
+                            Err(_) => (url, false),
+                        }
+                    }
+                }
+            } else {
+                (printed_link.await, false)
             }
         };
-        let complete = (!use_opened_url).then(|| paste_code(stdin_tx.clone(), context.clone()));
+        tokio::pin!(link);
+        let mut exited = None;
+        let (url, opened_link) = tokio::select! {
+            biased;
+            link = &mut link => link,
+            status = child.wait() => {
+                match tokio::time::timeout(CAPTURE_POLL, &mut link).await {
+                    Ok(link) => {
+                        exited = Some(status);
+                        link
+                    }
+                    Err(_) => {
+                        return Err(SetupError::new(
+                            "start",
+                            "Claude Code stopped before it showed a sign-in link.",
+                        ));
+                    }
+                }
+            }
+        };
+        let accepts_callback =
+            !use_opened_url || (!opened_link && !is_localhost_callback_url(&url));
+        let complete = accepts_callback.then(|| paste_code(stdin_tx.clone(), context.clone()));
         context.set_interaction(
             json!({
                 "type":"browser","id":context.flow_id,"url":url,
                 "requiresConsent":false,
                 // The localhost link needs no code. claude.ai's code page shows one to paste back.
-                "acceptsCallback":!use_opened_url,
+                "acceptsCallback":accepts_callback,
             }),
             None,
             complete,
         );
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| SetupError::new("start", "Claude Code sign-in stopped unexpectedly."))?;
+        let status = match exited {
+            Some(status) => status.map_err(|_| {
+                SetupError::new("start", "Claude Code sign-in stopped unexpectedly.")
+            })?,
+            None => child.wait().await.map_err(|_| {
+                SetupError::new("start", "Claude Code sign-in stopped unexpectedly.")
+            })?,
+        };
         context.verifying();
         // The CLI may have changed the sign-in even when a check below fails.
         running.report_change().await;
@@ -315,6 +395,21 @@ impl ClaudeAuth {
         drop(directory);
         Ok(())
     }
+}
+
+fn is_localhost_callback_url(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    url.query_pairs()
+        .find(|(key, _)| key == "redirect_uri")
+        .and_then(|(_, redirect)| url::Url::parse(&redirect).ok())
+        .is_some_and(|redirect| {
+            matches!(
+                redirect.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            )
+        })
 }
 
 /// The `complete` of the pasted-code page: the one-time code goes to the
@@ -392,6 +487,65 @@ mod tests {
             sign_in_url(&format!("https://claude.ai/{}", "a".repeat(MAX_URL_LENGTH))),
             None
         );
+    }
+
+    #[test]
+    fn sign_in_links_are_found_in_prefixed_and_ansi_output() {
+        for (line, expected) in [
+            (
+                "\x1b[36mhttps://claude.ai/oauth/authorize?code=true\x1b[0m",
+                "https://claude.ai/oauth/authorize?code=true",
+            ),
+            (
+                "Open (https://claude.ai/oauth/authorize?code=true) to continue",
+                "https://claude.ai/oauth/authorize?code=true",
+            ),
+            (
+                "\x1b[33mIf the browser didn't open, visit: \x1b[4mhttps://claude.ai/oauth/authorize?code=true\x1b[0m\x1b[0m",
+                "https://claude.ai/oauth/authorize?code=true",
+            ),
+            (
+                "See https://docs.anthropic.com/ for help: https://claude.ai/oauth/authorize",
+                "https://claude.ai/oauth/authorize",
+            ),
+            (
+                "https://claude.ai/oauth/authorize?code=true.",
+                "https://claude.ai/oauth/authorize?code=true",
+            ),
+        ] {
+            assert_eq!(sign_in_url_from_line(line).as_deref(), Some(expected), "{line:?}");
+        }
+        for bad in [
+            "Open (https://example.com/oauth/authorize) to continue",
+            "https://claude.ai.example.com/oauth",
+            "http://claude.ai/oauth",
+            "no link here",
+        ] {
+            assert_eq!(sign_in_url_from_line(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn sign_in_url_accepts_ansi_around_the_whole_link() {
+        assert_eq!(
+            sign_in_url("\x1b[36mhttps://claude.ai/oauth/authorize\x1b[0m").as_deref(),
+            Some("https://claude.ai/oauth/authorize")
+        );
+        assert_eq!(sign_in_url("Open https://claude.ai/oauth/authorize"), None);
+    }
+
+    #[test]
+    fn localhost_callbacks_are_recognized_by_redirect_uri() {
+        for url in [
+            "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback",
+            "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A54545%2Fcallback",
+            "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54545%2Fcallback",
+        ] {
+            assert!(is_localhost_callback_url(url), "{url}");
+        }
+        assert!(!is_localhost_callback_url(
+            "https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
+        ));
     }
 
     #[test]

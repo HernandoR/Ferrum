@@ -2438,6 +2438,103 @@ mod tests {
             .unwrap_or_default()
     }
 
+    async fn requested_notices(state: &Arc<AppState>, thread_id: &str) -> Vec<Value> {
+        thread_turn_items(state, thread_id)
+            .await
+            .into_iter()
+            .filter(|item| {
+                item["type"] == "system_notice"
+                    && item["mcpSignIn"]["requested"].as_bool() == Some(true)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn requested_sign_in_notice_is_raised_for_agent_added_oauth_servers() {
+        let (_dir, state, fixture, _endpoint, _token) = setup_fixture().await;
+        start_running_provider_run(&state, "t-relay", "codex", "native-relay-1").await;
+        let transport = json!({
+            "type": "http",
+            "url": format!("{}/mcp", fixture.base),
+            "headers": [],
+        });
+
+        crate::mcp_oauth::McpHost::save_mcp_server(
+            &state,
+            Some("t-relay".into()),
+            None,
+            "added".into(),
+            Some(json!({ "enabled": true, "transport": transport })),
+        )
+        .await
+        .unwrap();
+        let notices = requested_notices(&state, "t-relay").await;
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert_eq!(notices[0]["title"], "Sign in to added");
+        assert_eq!(
+            notices[0]["message"],
+            "Sign in to added to finish setting it up."
+        );
+        assert_eq!(
+            notices[0]["mcpSignIn"],
+            json!({ "server": "added", "requested": true })
+        );
+
+        crate::mcp_oauth::McpHost::save_mcp_server(
+            &state,
+            Some("t-relay".into()),
+            Some("proj-relay".into()),
+            "project-added".into(),
+            Some(json!({ "enabled": true, "transport": transport })),
+        )
+        .await
+        .unwrap();
+        let notices = requested_notices(&state, "t-relay").await;
+        assert_eq!(notices.len(), 2, "{notices:#?}");
+        assert!(notices.iter().any(|notice| {
+            notice["title"] == "Sign in to project-added"
+                && notice["mcpSignIn"]["server"] == "project-added"
+        }));
+
+        // Re-saving the same server does not repeat its notice.
+        crate::mcp_oauth::McpHost::save_mcp_server(
+            &state,
+            Some("t-relay".into()),
+            None,
+            "added".into(),
+            Some(json!({
+                "enabled": true,
+                "transport": {
+                    "type": "http",
+                    "url": format!("{}/mcp", fixture.base),
+                    "headers": [],
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requested_notices(&state, "t-relay").await.len(), 2);
+
+        // Without a caller thread there is nobody to ask.
+        crate::mcp_oauth::McpHost::save_mcp_server(
+            &state,
+            None,
+            None,
+            "unthreaded".into(),
+            Some(json!({
+                "enabled": true,
+                "transport": {
+                    "type": "http",
+                    "url": format!("{}/mcp", fixture.base),
+                    "headers": [],
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requested_notices(&state, "t-relay").await.len(), 2);
+    }
+
     #[tokio::test]
     async fn gateway_sign_in_notice_is_deduplicated_and_carries_no_payload() {
         let (_dir, state, fixture, endpoint, token) = setup_fixture().await;
