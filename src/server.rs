@@ -2450,7 +2450,7 @@ impl mcp_oauth::McpHost for AppState {
     }
     fn save_mcp_server(
         self: &Arc<Self>,
-        _thread_id: Option<String>,
+        thread_id: Option<String>,
         project_id: Option<String>,
         name: String,
         config: Option<serde_json::Value>,
@@ -2458,7 +2458,7 @@ impl mcp_oauth::McpHost for AppState {
         let state = self.clone();
         Box::pin(async move {
             if let Some(pid) = project_id {
-                state
+                let saved = state
                     .settings
                     .update_mcp_server(Some(&pid), &name, config.as_ref())
                     .map_err(|err| {
@@ -2472,11 +2472,17 @@ impl mcp_oauth::McpHost for AppState {
                             .unwrap_or("The operation could not be completed.")
                             .to_owned();
                         (code, msg)
-                    })
+                    })?;
+                let after = config.as_ref().and_then(|entry| entry.get("transport"));
+                state
+                    .mcp_gateway
+                    .announce_requested_sign_in(&state, thread_id.as_deref(), &name, after)
+                    .await;
+                Ok(saved)
             } else {
                 state
                     .mcp_gateway
-                    .save_server(&state, &name, config.as_ref())
+                    .save_server(&state, thread_id.as_deref(), &name, config.as_ref())
                     .await
             }
         })
