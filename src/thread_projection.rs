@@ -395,7 +395,7 @@ fn sent_by(fields: &mut Value, message: &crate::ConversationMessage) {
     if wire["createdBy"].is_string() {
         fields["createdBy"] = wire["createdBy"].clone();
     }
-    for key in ["senderThreadId", "linkedSender"] {
+    for key in ["senderThreadId", "linkedSender", "idleCompaction"] {
         if !wire[key].is_null() {
             fields[key] = wire[key].clone();
         }

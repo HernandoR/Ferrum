@@ -2087,6 +2087,18 @@ async fn apply_command<H: CommandHost>(
                 let fields = wire.get_or_insert_with(|| json!({}));
                 fields["attachments"] = json!(attachments);
             }
+            // An idle compaction's `/compact` says why it was sent and who
+            // sent it, on its row and turn item.
+            if let Some(reason) = command["idleCompaction"]
+                .as_str()
+                .filter(|reason| matches!(*reason, "beforeCacheExpires" | "onReturn"))
+            {
+                let fields = wire.get_or_insert_with(|| json!({}));
+                fields["idleCompaction"] = json!(reason);
+                if fields["createdBy"].is_null() && command["createdBy"].is_string() {
+                    fields["createdBy"] = command["createdBy"].clone();
+                }
+            }
             let queued = (command["dispatchMode"]["type"] == "queue_after_active" || queue_steer)
                 && state
                     .store
