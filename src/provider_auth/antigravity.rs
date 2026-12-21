@@ -932,7 +932,10 @@ esac
         std::fs::write(fake.file("no-link"), b"").unwrap();
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        controller.start("owner", None, None).await.unwrap();
+        controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let done = until(&controller, "succeeded").await;
         assert_eq!(done["message"], SUCCESS_MESSAGE);
         assert_eq!(hooks.verified.load(Ordering::SeqCst), 1);
@@ -944,7 +947,10 @@ esac
         std::fs::write(fake.file("hold"), b"").unwrap();
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        let started = controller.start("owner", None, None).await.unwrap();
+        let started = controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let flow_id = started["flowId"].as_str().unwrap().to_owned();
         wait_for_file(&fake.file("pid")).await;
 
@@ -1022,7 +1028,10 @@ esac
         let fake = Fake::new("oauth-personal").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        controller.start("owner", None, None).await.unwrap();
+        controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         until(&controller, "waiting").await;
         let mut watch = controller.watch();
         let idle = controller.logout().await.unwrap();
@@ -1046,7 +1055,10 @@ esac
         let fake = Fake::new("oauth-personal").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        let started = controller.start("owner", None, None).await.unwrap();
+        let started = controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         assert_eq!(started["phase"], "starting");
         assert_eq!(started["message"], STARTING_MESSAGE);
         let flow_id = started["flowId"].as_str().unwrap().to_owned();
@@ -1132,7 +1144,10 @@ esac
         let fake = Fake::new("oauth-personal").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        let started = controller.start("owner", None, None).await.unwrap();
+        let started = controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let flow_id = started["flowId"].as_str().unwrap().to_owned();
         until(&controller, "waiting").await;
         let pid: i32 = wait_for_file(&fake.file("pid"))
@@ -1171,7 +1186,10 @@ esac
         let fake = Fake::new("oauth-personal").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_millis(250), Ok(()));
-        let started = controller.start("owner", None, None).await.unwrap();
+        let started = controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let flow_id = started["flowId"].clone();
         let failed = until(&controller, "failed").await;
         assert_eq!(failed["message"], EXPIRED_MESSAGE);
@@ -1194,14 +1212,17 @@ esac
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
         // `AntigravityAuth.start` ignores the requested method.
         controller
-            .start("owner", Some("apiKey".into()), None)
+            .start("owner", Box::pin(async {}), Some("apiKey".into()), None)
             .await
             .unwrap();
         let failed = until(&controller, "failed").await;
         assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
         assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
 
-        controller.start("owner", None, None).await.unwrap();
+        controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let failed = until(&controller, "failed").await;
         assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
         assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
@@ -1226,7 +1247,10 @@ esac
             Duration::from_secs(5),
             Err("Antigravity did not confirm the Google sign-in.".into()),
         );
-        let started = controller.start("owner", None, None).await.unwrap();
+        let started = controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let flow_id = started["flowId"].as_str().unwrap().to_owned();
         until(&controller, "waiting").await;
         controller
@@ -1253,7 +1277,10 @@ esac
         );
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
-        controller.start("owner", None, None).await.unwrap();
+        controller
+            .start("owner", Box::pin(async {}), None, None)
+            .await
+            .unwrap();
         let failed = until(&controller, "failed").await;
         assert_eq!(failed["message"], INVALID_LINK);
         assert_eq!(failed["authorizationUrl"], Value::Null);

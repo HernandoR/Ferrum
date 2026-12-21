@@ -253,17 +253,27 @@ where
             match auth.check_shared_binding(instance_id, &credential_key, "start") {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    let started = controller
+                    // `stopSessions`: runs in the flow, once its method is
+                    // known, and not when the owner's flow is returned again.
+                    let stop_sessions = {
+                        let state = state.clone();
+                        let instance_id = instance_id.to_owned();
+                        let credential_key = credential_key.clone();
+                        Box::pin(async move {
+                            state
+                                .provider_auth
+                                .invalidate_siblings(&instance_id, &credential_key)
+                                .await;
+                        })
+                    };
+                    controller
                         .start(
                             owner,
+                            stop_sessions,
                             params["methodId"].as_str().map(str::to_owned),
                             params["callbackMode"].as_str().map(str::to_owned),
                         )
-                        .await;
-                    if started.is_ok() {
-                        auth.invalidate_siblings(instance_id, &credential_key).await;
-                    }
-                    started
+                        .await
                 }
             }
         }
