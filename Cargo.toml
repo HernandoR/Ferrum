@@ -99,6 +99,12 @@ tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.10.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

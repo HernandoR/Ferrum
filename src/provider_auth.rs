@@ -1,12 +1,14 @@
-//! In-app provider sign-in (`provider.auth.*`) for Claude Code and Codex, as
-//! the reference's `ProviderAuthService`
-//! (`apps/server/src/provider/ProviderAuthService.ts`): each instance gets a
-//! sign-in controller ([`flow::Controller`]) built from its settings, rebuilt
-//! when they change. Other drivers keep their own answers in `crate::rpc`.
+//! In-app provider sign-in (`provider.auth.*`) for Claude Code, Codex and
+//! Antigravity's personal Google account, as the reference's
+//! `ProviderAuthService` (`apps/server/src/provider/ProviderAuthService.ts`):
+//! each instance gets a sign-in controller ([`flow::Controller`]) built from
+//! its settings, rebuilt when they change. Other drivers keep their own
+//! answers in `crate::rpc`.
 //!
 //! Not ported: the reference also releases the instance's running provider
 //! sessions when its sign-in changes (`stopSessions`). Here a provider CLI
 //! reads its credentials when a turn starts it.
+pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod flow;
@@ -23,7 +25,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) type OnChanged = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The drivers whose sign-in this module runs.
-pub(crate) const DRIVERS: [&str; 2] = ["claudeAgent", "codex"];
+pub(crate) const DRIVERS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
 
 struct Entry {
     /// What the controller was built from; other settings rebuild it.
@@ -111,6 +113,11 @@ impl ProviderAuth {
                     Arc::new(authenticator),
                 ),
                 crate::server_config::providers::continuation(instance_id, driver, &config),
+            )
+        } else if driver == "antigravity" {
+            (
+                antigravity::controller(instance_id, state, on_changed),
+                format!("antigravity:{instance_id}"),
             )
         } else {
             let key = format!(
@@ -221,9 +228,9 @@ fn text(params: &Value, key: &str) -> String {
     params[key].as_str().unwrap_or_default().to_owned()
 }
 
-/// Answer a `provider.auth.*` call for a Claude Code or Codex instance, as
-/// the session `owner`; `None` for every other instance. `send` streams a
-/// subscription's states.
+/// Answer a `provider.auth.*` call for a Claude Code, Codex or Antigravity
+/// instance, as the session `owner`; `None` for every other instance. `send`
+/// streams a subscription's states.
 pub(crate) async fn rpc<F, Fut>(
     state: &Arc<AppState>,
     owner: &str,

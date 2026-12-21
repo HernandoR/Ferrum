@@ -108,9 +108,13 @@ mod preview_browser_host;
 #[cfg(feature = "native")]
 mod preview_tunnel;
 #[cfg(feature = "native")]
+mod process_tree;
+#[cfg(feature = "native")]
 mod provider_auth;
 #[cfg(feature = "native")]
 pub mod provider_http;
+#[cfg(feature = "native")]
+mod provider_install;
 #[cfg(feature = "native")]
 pub mod provider_rpc;
 #[cfg(feature = "native")]
