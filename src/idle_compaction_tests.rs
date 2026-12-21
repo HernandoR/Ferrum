@@ -172,23 +172,34 @@ fn an_instance_override_wins_over_the_global_mode() {
 }
 
 #[test]
-fn only_an_enabled_claude_instance_set_to_compact_before_expiry_compacts() {
+fn only_an_enabled_claude_instance_not_set_to_off_compacts() {
     let thread = |instance: &str| json!({"providerInstanceId": instance, "projectId": "project"});
     let before = json!({"idleCompaction": "beforeCacheExpires"});
-    assert!(compacts(&before, &thread("claudeAgent")));
-    assert!(!compacts(&before, &thread("codex")));
-    assert!(!compacts(
-        &json!({"idleCompaction": "off"}),
-        &thread("claudeAgent")
-    ));
+    let mode = compaction_mode;
+    assert_eq!(
+        mode(&before, &thread("claudeAgent")),
+        Some("beforeCacheExpires")
+    );
+    assert_eq!(mode(&before, &thread("codex")), None);
+    assert_eq!(
+        mode(&json!({"idleCompaction": "off"}), &thread("claudeAgent")),
+        None
+    );
+    assert_eq!(
+        mode(
+            &json!({"idleCompaction": "onReturn"}),
+            &thread("claudeAgent")
+        ),
+        Some("onReturn")
+    );
     let mut disabled = before.clone();
     disabled["projectSettingsOverrides"] =
         json!({"project": {"providerInstances": {"claudeAgent": {"enabled": false}}}});
-    assert!(!compacts(&disabled, &thread("claudeAgent")));
+    assert_eq!(mode(&disabled, &thread("claudeAgent")), None);
     let custom = json!({"idleCompaction": "beforeCacheExpires",
         "providerInstances": {"work": {"driver": "claudeAgent"}, "fast": {"driver": "codex"}}});
-    assert!(compacts(&custom, &thread("work")));
-    assert!(!compacts(&custom, &thread("fast")));
+    assert_eq!(mode(&custom, &thread("work")), Some("beforeCacheExpires"));
+    assert_eq!(mode(&custom, &thread("fast")), None);
 }
 
 /// A command host whose runs are recorded by the test, with the settings it
@@ -288,15 +299,25 @@ async fn dispatch(host: &Arc<Host>, command: Value) {
 /// Sends `text` and completes its run, whose request used 250K tokens and
 /// wrote a cache expiring `cache_expires_in_ms` from now.
 async fn complete_turn(host: &Arc<Host>, text: &str, cache_expires_in_ms: i64) {
+    complete_scheduled_turn(host, text, cache_expires_in_ms, None).await;
+}
+
+/// As [`complete_turn`], for a message the scheduled task `task` sent, if any.
+async fn complete_scheduled_turn(
+    host: &Arc<Host>,
+    text: &str,
+    cache_expires_in_ms: i64,
+    task: Option<&str>,
+) {
     let id = format!("message:{}", host.store_now().threads[THREAD].runs.len());
-    dispatch(
-        host,
-        json!({"type": "message.dispatch", "commandId": format!("c:{id}"), "threadId": THREAD,
-            "messageId": id, "text": text, "attachments": [],
-            "createdBy": "user", "creationSource": "web",
-            "dispatchMode": {"type": "start_immediately"}}),
-    )
-    .await;
+    let mut command = json!({"type": "message.dispatch", "commandId": format!("c:{id}"),
+        "threadId": THREAD, "messageId": id, "text": text, "attachments": [],
+        "createdBy": "user", "creationSource": "web",
+        "dispatchMode": {"type": "start_immediately"}});
+    if let Some(task) = task {
+        command["scheduledTaskId"] = json!(task);
+    }
+    dispatch(host, command).await;
     let run = host.store_now().threads[THREAD].runs.last().unwrap().id;
     let provider = |event| Event::RunProvider {
         visible_text: None,
@@ -444,7 +465,7 @@ async fn a_new_message_cancels_the_waiting_compaction() {
     complete_turn(&host, "Explain this code", 30 * 60_000).await;
     let now_ms = i128::from(crate::platform::now_ms());
     let due = due_window(&*host, THREAD, now_ms).await.unwrap();
-    assert!(due.start_ms > now_ms, "opens in about 28 minutes");
+    assert!(due.window.start_ms > now_ms, "opens in about 28 minutes");
     observe_signals(&mut scheduler, &mut signals);
     tokio::task::yield_now().await;
     let wait = scheduler.waiting[THREAD].clone();
@@ -466,15 +487,39 @@ async fn a_new_message_cancels_the_waiting_compaction() {
         .all(|message| message["text"] != "/compact"));
 }
 
+/// `compacts a scheduled run at once when its next run is ...`: in
+/// `onReturn`, a run a scheduled task sent into this thread compacts at
+/// once when the task's next run would miss the cache.
 #[tokio::test]
-async fn a_restart_schedules_the_threads_still_due() {
-    let host = host("beforeCacheExpires").await;
-    complete_turn(&host, "Explain this code", 60_000).await;
-    // No event reached the scheduler: it starts after the run completed.
-    let mut scheduler = Scheduler::new(host.clone());
-    scheduler.rescan().await;
-    settle(&mut scheduler).await;
-    assert_eq!(messages(&host).last().unwrap()["text"], "/compact");
+async fn a_scheduled_run_compacts_at_once_when_its_next_run_misses_the_cache() {
+    let hour = 60 * 60_000;
+    for (label, next_run_in_ms, thread_mode, compacts) in [
+        ("after the cache expires", 2 * hour, "continue", true),
+        ("while the cache is warm", hour / 2, "continue", false),
+        ("in a fresh session", 2 * hour, "fresh_session", false),
+    ] {
+        let host = host("onReturn").await;
+        let now = crate::platform::now_ms();
+        host.scheduled_task_upsert(json!({
+            "id": "task-1", "enabled": true, "threadId": THREAD, "threadMode": thread_mode,
+            "schedule": {"type": "interval", "everyMs": next_run_in_ms},
+            "lastRunStatus": "succeeded",
+            "nextRunAt": crate::auth_service::iso(now + next_run_in_ms),
+        }))
+        .await
+        .unwrap();
+        let mut scheduler = Scheduler::new(host.clone());
+        let mut signals = host.run_signals.subscribe();
+        complete_scheduled_turn(&host, "Check the build", hour, Some("task-1")).await;
+        observe_signals(&mut scheduler, &mut signals);
+        settle(&mut scheduler).await;
+        let sent = messages(&host);
+        assert_eq!(
+            sent.last().unwrap()["text"] == "/compact",
+            compacts,
+            "{label}: {sent:?}"
+        );
+    }
 }
 
 /// A subscriber to the committed events makes every commit work out its live

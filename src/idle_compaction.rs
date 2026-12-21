@@ -4,11 +4,11 @@
 //! `beforeCacheExpires`, the thread waits until shortly before the prompt
 //! cache of Claude's last request expires, then sends `/compact` as the
 //! server's turn (`createdBy: "agent"`, `creationSource: "server"`,
-//! `idleCompaction: "beforeCacheExpires"`).
+//! `idleCompaction: "beforeCacheExpires"`). A run sent by a scheduled task
+//! that continues the thread compacts at once, in any mode but `off`, when
+//! the task's next run would come after the cache expires.
 //!
-//! The reference keeps its timers in memory only, so a restart skips the
-//! compactions still waiting. Here a start-up looks again at the threads whose
-//! last run completed within the longest cache lifetime.
+//! The waits live in memory, so a restart skips the compactions still waiting.
 use crate::control_state::RunSignal;
 use crate::orchestration::CommandHost;
 use crate::projection_shell::millis;
@@ -27,9 +27,6 @@ const MIN_CONTEXT_TOKENS: u64 = 200_000;
 /// Start this long before the cache expires: enough for the session to
 /// resume and send the compaction while the cache is still warm.
 const LEAD_MS: i128 = 2 * 60_000;
-/// Claude's longest prompt cache (1h on subscriptions). A start-up looks at
-/// runs that completed within it.
-const LONGEST_CACHE_MS: i128 = 60 * 60_000;
 
 /// When an idle thread compacts: from `start_ms` until its cache expires at
 /// `end_ms`, after the completed run `run_id`.
@@ -56,23 +53,23 @@ pub(crate) fn mode<'a>(settings: &'a Value, instance: &str) -> &'a str {
     }
 }
 
-/// Whether the thread (its row `thread`) runs on a Claude instance set to
-/// compact before the cache expires, and enabled in its project.
-fn compacts(settings: &Value, thread: &Value) -> bool {
-    let Some(instance) = thread["providerInstanceId"].as_str() else {
-        return false;
-    };
+/// The idle compaction mode of the thread (its row `thread`), when it runs
+/// on a Claude instance enabled in its project and the mode is not `off`.
+fn compaction_mode<'a>(settings: &'a Value, thread: &Value) -> Option<&'a str> {
+    let instance = thread["providerInstanceId"].as_str()?;
     let claude = match settings["providerInstances"].get(instance) {
         Some(config) => config["driver"] == "claudeAgent",
         None => instance == "claudeAgent",
     };
-    claude
-        && mode(settings, instance) == "beforeCacheExpires"
+    let mode = mode(settings, instance);
+    (claude
+        && mode != "off"
         && crate::orchestration::provider_instance_enabled(
             settings,
             thread["projectId"].as_str().unwrap_or_default(),
             instance,
-        )
+        ))
+    .then_some(mode)
 }
 
 fn records<'a>(record: &'a Value, key: &str) -> &'a [Value] {
@@ -244,8 +241,17 @@ pub(crate) fn compaction_command(thread_id: &str, run_id: &str) -> Value {
     })
 }
 
-/// The window of `thread_id` now, when its settings ask for one.
-async fn due_window<H: CommandHost>(host: &H, thread_id: &str, now_ms: i128) -> Option<Window> {
+/// When the thread may compact: whether its mode compacts before the cache
+/// expires, its window now, and the scheduled task that sent the window's
+/// run, if any.
+struct Due {
+    before_expiry: bool,
+    window: Window,
+    scheduled_task: Option<String>,
+}
+
+/// What `thread_id`'s settings and history say now, when it may compact.
+async fn due_window<H: CommandHost>(host: &H, thread_id: &str, now_ms: i128) -> Option<Due> {
     let settings = match host.effective_settings() {
         Ok(settings) => settings,
         Err(error) => {
@@ -253,30 +259,120 @@ async fn due_window<H: CommandHost>(host: &H, thread_id: &str, now_ms: i128) -> 
             return None;
         }
     };
+    let row = host.store.read().await.threads.get(thread_id)?.stored_row();
+    // Read before the whole history, which only an eligible thread needs.
+    let before_expiry = compaction_mode(&settings, &row)? == "beforeCacheExpires";
+    // In another mode only a scheduled run compacts, and only a task that
+    // continues this thread sends one.
+    if !before_expiry {
+        let tasks = match host.scheduled_task_list().await {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                tracing::warn!(%thread_id, %error, "idle compaction skipped");
+                return None;
+            }
+        };
+        if !tasks.iter().any(|task| task["threadId"] == thread_id) {
+            return None;
+        }
+    }
     let store = host.store.read().await;
     let thread = store.threads.get(thread_id)?;
-    // Read before the whole history, which only an eligible thread needs.
-    if !compacts(&settings, &thread.stored_row()) {
-        return None;
-    }
+    // The thread may have moved to another instance meanwhile.
+    let before_expiry = compaction_mode(&settings, &thread.stored_row())? == "beforeCacheExpires";
     if let Some(stored) = &thread.stored {
         if let Err(error) = stored.try_get() {
             tracing::warn!(%thread_id, error = %format!("{error:#}"), "idle compaction skipped");
             return None;
         }
     }
-    window(&thread.full_projection(), now_ms)
+    let projection = thread.full_projection();
+    let window = window(&projection, now_ms)?;
+    let scheduled_task = records(&projection, "runs")
+        .iter()
+        .find(|run| run["id"] == window.run_id)
+        .and_then(|run| {
+            records(&projection, "messages")
+                .iter()
+                .find(|message| message["id"] == run["userMessageId"])
+        })
+        .and_then(|message| message["scheduledTaskId"].as_str())
+        .map(str::to_owned);
+    Some(Due {
+        before_expiry,
+        window,
+        scheduled_task,
+    })
 }
 
-/// Waits until the window of `thread_id` opens, then sends its `/compact`.
-/// Looks again after the wait: the thread may have moved on.
+/// `nextScheduledRunMs`: when the scheduled task `task_id` fires again in
+/// the same session of `thread_id`, or `None`. A run of the task under way
+/// is waited for (`findSettled`), since it moves the next run.
+async fn next_scheduled_run_ms<H: CommandHost>(
+    host: &H,
+    thread_id: &str,
+    task_id: &str,
+) -> anyhow::Result<Option<i128>> {
+    // Subscribe before reading so a write between the read and the wait still wakes it.
+    let mut changes = host.scheduled_task_events.subscribe();
+    let task = loop {
+        let task = host
+            .scheduled_task_list()
+            .await?
+            .into_iter()
+            .find(|task| task["id"] == task_id);
+        match task {
+            Some(task) if task["lastRunStatus"] == "running" => {}
+            Some(task) => break task,
+            None => return Ok(None),
+        }
+        if let Err(RecvError::Closed) = changes.recv().await {
+            return Ok(None);
+        }
+    };
+    // `scheduledTaskThreadMode`.
+    let thread_mode = task["threadMode"]
+        .as_str()
+        .unwrap_or(if task["threadId"].is_null() {
+            "new_thread"
+        } else {
+            "continue"
+        });
+    if task["enabled"] != true || task["threadId"] != thread_id || thread_mode != "continue" {
+        return Ok(None);
+    }
+    Ok(millis(&task["nextRunAt"]))
+}
+
+/// Waits until the window of `thread_id` opens, then sends its `/compact`;
+/// or sends it at once when the scheduled task that sent the run fires
+/// again only after the cache expires. Looks again after the wait: the
+/// thread may have moved on.
 async fn compact_when_due<H: CommandHost + 'static>(host: Arc<H>, thread_id: String) {
     loop {
         let now_ms = i128::from(crate::platform::now_ms());
-        let Some(window) = due_window(&*host, &thread_id, now_ms).await else {
+        let Some(due) = due_window(&*host, &thread_id, now_ms).await else {
             return;
         };
-        if now_ms < window.start_ms {
+        let next_run_ms = match &due.scheduled_task {
+            Some(task) => match next_scheduled_run_ms(&*host, &thread_id, task).await {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::warn!(%thread_id, %error, "idle compaction skipped");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let window = due.window;
+        // The next scheduled run would miss the cache, so compact while it is warm.
+        // (Its checkpoint is captured before the run completes, so no capture
+        // can still be under way here.)
+        let compact_now = next_run_ms.is_some_and(|next| next > window.end_ms);
+        if !compact_now && !due.before_expiry {
+            return;
+        }
+        if !compact_now && now_ms < window.start_ms {
             let wait = u64::try_from(window.start_ms - now_ms).unwrap_or(u64::MAX);
             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             continue;
@@ -336,37 +432,6 @@ impl<H: CommandHost + 'static> Scheduler<H> {
             }
         }
     }
-
-    /// Schedules each eligible thread whose latest run completed within the
-    /// longest cache lifetime: after a restart, or when events were missed.
-    async fn rescan(&mut self) {
-        let Ok(settings) = self.host.effective_settings() else {
-            return;
-        };
-        let now_ms = i128::from(crate::platform::now_ms());
-        let idle: Vec<String> = {
-            let store = self.host.store.read().await;
-            store
-                .threads
-                .iter()
-                .filter(|(_, thread)| {
-                    let row = thread.stored_row();
-                    row["deletedAt"].is_null()
-                        && row["archivedAt"].is_null()
-                        && compacts(&settings, &row)
-                        && latest_run(&thread.run_records()).is_some_and(|run| {
-                            run["status"] == "completed"
-                                && millis(&run["completedAt"])
-                                    .is_some_and(|at| now_ms - at < LONGEST_CACHE_MS)
-                        })
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        for thread_id in idle {
-            self.schedule(&thread_id);
-        }
-    }
 }
 
 /// Watches for completed runs and compacts their threads when due, until
@@ -376,11 +441,10 @@ impl<H: CommandHost + 'static> Scheduler<H> {
 pub(crate) async fn run<H: CommandHost + 'static>(host: Arc<H>) {
     let mut signals = host.run_signals.subscribe();
     let mut scheduler = Scheduler::new(host);
-    scheduler.rescan().await;
     loop {
         match signals.recv().await {
             Ok(signal) => scheduler.observe(&signal),
-            Err(RecvError::Lagged(_)) => scheduler.rescan().await,
+            Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
     }
