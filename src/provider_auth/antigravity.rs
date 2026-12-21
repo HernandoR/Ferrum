@@ -1273,7 +1273,13 @@ def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
 args = sys.argv[1:]
-write_log({"event": "start", "pid": os.getpid(), "args": args})
+write_log({"event": "start", "pid": os.getpid(), "args": args,
+           "geminiHome": os.environ.get("GEMINI_HOME"),
+           "tokenStorage": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")})
+if os.environ.get("FAKE_UNIFIED_SESSION") == "1" and os.environ.get(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") != "1":
+    sys.stderr.write("unified Google session is active; run 'agy login' to sign in again\\n")
+    sys.exit(1)
 if "--login" in args:
     sys.stdout.write("https://accounts.google.com/o/oauth2/auth?access_type=offline&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=login-state\n")
     sys.stdout.flush()
@@ -1409,7 +1415,10 @@ for line in sys.stdin:
                     "environment":[
                         {"name":"PATH","value":path,"sensitive":false},
                         {"name":"HOME","value":root.path().join("home").display().to_string(),"sensitive":false},
-                        {"name":"FAKE_AGY_LOG","value":log.display().to_string(),"sensitive":false}
+                        {"name":"FAKE_AGY_LOG","value":log.display().to_string(),"sensitive":false},
+                        {"name":"FAKE_UNIFIED_SESSION","value":"1","sensitive":false},
+                        {"name":"AGY_CLI_FORCE_FILE_TOKEN_STORAGE","value":"0","sensitive":false},
+                        {"name":"GEMINI_HOME","value":"/shared-gemini-home","sensitive":false}
                     ]
                 }}}}),
                 false,
@@ -1479,6 +1488,10 @@ for line in sys.stdin:
         ));
         let succeeded = until_rpc_phase(&mut states, "succeeded").await;
         assert_eq!(succeeded["message"], SUCCESS_MESSAGE);
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(log_text.contains("\"tokenStorage\": \"1\""), "{log_text}");
+        assert!(log_text.contains("providers/antigravity/"), "{log_text}");
+        assert!(!log_text.contains("/shared-gemini-home"), "{log_text}");
         let row = state.provider_status.latest_row("antigravity").unwrap();
         assert_eq!(row["auth"]["status"], "authenticated");
         assert_eq!(row["status"], "ready");

@@ -21,7 +21,7 @@ const AUTH_URL_LINE: &str = "Open the following link to authenticate the ACP ser
 const BROWSER_PREFLIGHT_URL: &str = "https://example.invalid/t3-antigravity-browser-preflight";
 const PREAMBLE: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.\n\n";
 /// Keys the runtime must not inherit (`removedEnvironmentKeys`).
-pub(crate) const REMOVED_ENV: [&str; 18] = [
+pub(crate) const REMOVED_ENV: [&str; 19] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -35,6 +35,7 @@ pub(crate) const REMOVED_ENV: [&str; 18] = [
     "AGY_ACP_ENABLE_OAUTH",
     "GEMINI_HOME",
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
     "BROWSER",
     "PYTHONUNBUFFERED",
@@ -137,6 +138,9 @@ fn environment(profile: &Profile, base: &ProcessEnv, auth: &Auth) -> ProcessEnv 
             .cloned()
             .unwrap_or_else(|| "127.0.0.1 0 127.0.0.1 0".into());
         env.insert("SSH_CONNECTION".into(), ssh);
+        // Newer agy versions use the OS keychain unless this explicit switch
+        // forces the token into this instance's GEMINI_HOME profile.
+        env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
     }
     env.insert(
         "GEMINI_HOME".into(),
@@ -1195,6 +1199,29 @@ mod tests {
             profile_settings(&auth("oauth-business", "p1", "us")),
             "{\"auth\":{\"type\":\"oauth-business\"},\"gcp\":{\"project\":\"p1\",\"location\":\"us\"}}\n"
         );
+    }
+
+    #[test]
+    fn personal_auth_forces_profile_scoped_file_token_storage() {
+        let profile = Profile {
+            gemini_home: PathBuf::from("/profile/antigravity"),
+            temp_directory: PathBuf::from("/tmp/antigravity"),
+            browser_command: "node -e helper -- %s".into(),
+            ca_bundle: None,
+        };
+        let mut base = ProcessEnv::new();
+        base.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into());
+        base.insert("agy_cli_force_file_token_storage".into(), "0".into());
+        base.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "0".into());
+        base.insert("GEMINI_HOME".into(), "/shared-gemini-home".into());
+
+        let personal = environment(&profile, &base, &auth("oauth-personal", "", ""));
+        assert_eq!(personal["GEMINI_HOME"], "/profile/antigravity");
+        assert_eq!(personal["AGY_ACP_FORCE_FILE_STORAGE"], "1");
+        assert_eq!(personal["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
+
+        let api_key = environment(&profile, &base, &auth("gemini-api-key", "", ""));
+        assert!(!api_key.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
     }
 
     #[test]
