@@ -245,6 +245,13 @@ impl Session {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
     }
+
+    /// Close a sign-in session as `withCodexAppServerClient`'s scope does:
+    /// SIGTERM to the server's process group, SIGKILL after
+    /// `CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER` (2 s).
+    pub(crate) async fn terminate(mut self) {
+        super::terminate_group(&mut self.child, Duration::from_secs(2)).await;
+    }
 }
 
 /// What the session found (`CodexAppServerProviderSnapshot`).
@@ -1057,7 +1064,7 @@ pub(crate) async fn sign_in_session(
         )
         .await;
     if let Err(error) = initialize {
-        session.stop().await;
+        session.terminate().await;
         return Err(error);
     }
     session.notify("initialized").await;

@@ -65,6 +65,8 @@ def complete_later(login_id):
         send({"method": "account/login/completed", "params": {"loginId": login_id, "success": True, "error": None}})
     else:
         send({"method": "account/login/completed", "params": {"loginId": login_id, "success": False, "error": text}})
+with open(path("pid"), "w") as pid:
+    pid.write(str(os.getpid()))
 for line in sys.stdin:
     message = json.loads(line)
     with open(path("calls"), "a") as calls:
@@ -468,6 +470,46 @@ async fn codex_signs_in_with_a_device_code() {
         "logout sends no parameters"
     );
     assert!(!fixture.fake.join("signed-in").exists());
+}
+
+#[tokio::test]
+async fn cancelling_codex_cancels_the_login_and_stops_the_server() {
+    let fixture = Fixture::new().await;
+    let mut states = fixture.subscribe("owner", "codex");
+    let started = fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"codex"}),
+        )
+        .await
+        .unwrap();
+    next_in(&mut states, "waiting").await;
+    let pid: i32 = std::fs::read_to_string(fixture.fake.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cancelled = fixture
+        .call(
+            "owner",
+            "provider.auth.cancel",
+            json!({"instanceId":"codex","flowId":started["flowId"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled["phase"], "cancelled");
+    // The cancel answers once the login was cancelled and the server stopped.
+    let calls = fixture.calls();
+    assert!(
+        calls.contains("account/login/cancel {\"loginId\": \"device-1\"}"),
+        "{calls}"
+    );
+    // SAFETY: signal 0 only checks that the process exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "codex app-server still runs"
+    );
 }
 
 #[tokio::test]
