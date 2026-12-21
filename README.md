@@ -140,7 +140,7 @@ Based on `main` and the parity test suites:
 
 #### Orchestration, tools, and platform
 - **Delegated & scheduled tasks:** Child tasks (wait or async delivery, progress checks, cancel, follow-ups, worktree isolation, linked machines, new threads), restart recovery, delivery into a parent's running turn, and scheduled task management and execution.
-- **Checkpoints, interrupts, usage & recovery:** Reference-compatible checkpoint naming, turn interrupts (stopping spawned child processes), token usage and model reporting, usage-limit reset times, and restart recovery for interrupted turns, retries, rewinds, and background work.
+- **Checkpoints, interrupts, usage & recovery:** Reference-compatible checkpoint naming, turn interrupts (stopping spawned child processes), token usage and model reporting, idle Claude threads compacted before their prompt cache expires (beta), usage-limit reset times, and restart recovery for interrupted turns, retries, rewinds, and background work.
 - **Thread titles:** Text generation titling via Codex, Claude, Pi, Grok, OpenCode (1.x and 2), and Antigravity.
 - **MCP server & agent tools:** Serving MCP sign-in and all 94 agent tools over `/mcp` with the original's instructions and capabilities ([checklist](docs/agent-tools.md#checklist)).
 - **T3 Connect relay & environment links:** Provisioning, running, releasing, and handing off the T3 Connect managed tunnel; incoming and outgoing environment links shared with the TypeScript server on the same home, MCP forwarding to linked machines, and in-conversation link requests (`t3_environment_link`).
