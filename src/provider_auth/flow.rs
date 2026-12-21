@@ -238,12 +238,42 @@ impl Context {
 
 /// The state texts a controller publishes as its flow moves.
 #[derive(Clone)]
-struct Messages {
-    starting: &'static str,
-    success: &'static str,
-    cancelled: &'static str,
-    expired: &'static str,
-    logout_failed: &'static str,
+pub(crate) struct Messages {
+    pub starting: &'static str,
+    pub success: &'static str,
+    pub cancelled: &'static str,
+    /// The failure when the flow's deadline passes.
+    pub timeout: &'static str,
+    pub logout_failed: &'static str,
+    pub busy_start: &'static str,
+    pub busy_logout: &'static str,
+    /// A driver's own sign-in controller texts (`AntigravityAuth`); `None`
+    /// is the generic `ProviderAuthFlow`.
+    pub own: Option<OwnTexts>,
+}
+
+/// What a driver's own controller (`AntigravityAuth`) answers where the
+/// generic flow has one text. Such a controller publishes no `methods` and
+/// ignores the requested method; its lookups fail with the operation's own
+/// name.
+#[derive(Clone)]
+pub(crate) struct OwnTexts {
+    /// `requireFlow` on an expired flow.
+    pub expired: &'static str,
+    /// The deadline passed while the flow was still starting.
+    pub timeout_starting: &'static str,
+    /// `respond` before the flow has a response to send.
+    pub respond_too_early: &'static str,
+    /// `complete` before the flow has a response to send.
+    pub complete_too_early: &'static str,
+    /// `respond` or `complete` after the response was sent.
+    pub already_sent: &'static str,
+    /// `respond` with another interaction or response type.
+    pub respond_mismatch: &'static str,
+    /// `complete` with a callback URL: the text it fails with.
+    pub complete_invalid: fn(&str) -> &'static str,
+    /// The active flow's state when a sign-out replaces it.
+    pub logout_cancelled: &'static str,
 }
 
 impl Default for Messages {
@@ -252,8 +282,11 @@ impl Default for Messages {
             starting: "Starting sign-in.",
             success: "Sign-in complete.",
             cancelled: "Sign-in cancelled.",
-            expired: "Sign-in expired. Start again.",
+            timeout: "Sign-in expired. Start again.",
             logout_failed: "Could not sign out. Try again.",
+            busy_start: "Provider setup is already in progress.",
+            busy_logout: "Provider setup is already stopping.",
+            own: None,
         }
     }
 }
@@ -319,48 +352,54 @@ impl Controller {
     }
 
     /// Uses the driver's own state texts around a flow.
-    pub(crate) fn with_messages(
-        mut self,
-        starting: &'static str,
-        success: &'static str,
-        cancelled: &'static str,
-        expired: &'static str,
-        logout_failed: &'static str,
-    ) -> Self {
-        self.messages = Messages {
-            starting,
-            success,
-            cancelled,
-            expired,
-            logout_failed,
-        };
+    pub(crate) fn with_messages(mut self, messages: Messages) -> Self {
+        if messages.own.is_some() {
+            let mut inner = lock(&self.shared.snapshot);
+            if let Some(state) = inner.state.as_object_mut() {
+                state.remove("methods");
+            }
+        }
+        self.messages = messages;
         self
     }
 
     fn empty(&self) -> Value {
         let mut state = empty(&self.instance_id, self.credential_owner);
-        state["methods"] = self.shared.state()["methods"].clone();
+        if self.messages.own.is_none() {
+            state["methods"] = self.shared.state()["methods"].clone();
+        }
         state
     }
 
-    /// `requireFlow`: the owner's active flow `id`, before it expired.
-    fn require_flow(&self, owner: &str, id: &str) -> Result<Arc<Flow>, SetupError> {
+    /// `requireFlow`: the owner's active flow `id`, before it expired. The
+    /// generic flow names every lookup `respond`; a driver's own controller
+    /// names its `operation` and says when the flow expired.
+    fn require_flow(
+        &self,
+        owner: &str,
+        id: &str,
+        operation: &'static str,
+    ) -> Result<Arc<Flow>, SetupError> {
+        let own = self.messages.own.as_ref();
+        let operation = if own.is_some() { operation } else { "respond" };
         let inner = lock(&self.shared.inner);
         match &inner.active {
             Some(flow)
                 if inner.operation == Operation::Auth && flow.owner == owner && flow.id == id =>
             {
                 if crate::auth_service::now() < flow.expires_at {
-                    Ok(flow.clone())
-                } else {
-                    Err(SetupError::new("respond", self.messages.expired))
+                    return Ok(flow.clone());
+                }
+                if let Some(own) = own {
+                    return Err(SetupError::new(operation, own.expired));
                 }
             }
-            _ => Err(SetupError::new(
-                "respond",
-                "This sign-in is no longer active in this client.",
-            )),
+            _ => {}
         }
+        Err(SetupError::new(
+            operation,
+            "This sign-in is no longer active in this client.",
+        ))
     }
 
     /// Whether a sign-in or sign-out is under way (`isChangingCredentials`).
@@ -383,10 +422,7 @@ impl Controller {
                 return Ok(self.shared.state());
             }
             if inner.operation != Operation::Idle {
-                return Err(SetupError::new(
-                    "start",
-                    "Provider setup is already in progress.",
-                ));
+                return Err(SetupError::new("start", self.messages.busy_start));
             }
             let flow = Arc::new(Flow {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -416,15 +452,19 @@ impl Controller {
             flow: flow.clone(),
             shared: self.shared.clone(),
         };
+        // A driver's own controller signs in with its one method.
         let method_id = method_id
+            .filter(|_| self.messages.own.is_none())
             .or(self.default_method.map(str::to_owned))
             .or_else(|| self.methods[0]["id"].as_str().map(str::to_owned));
         let advertised = method_id.as_ref().is_some_and(|id| {
-            self.methods
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|method| method["id"] == id.as_str())
+            self.messages.own.is_some()
+                || self
+                    .methods
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|method| method["id"] == id.as_str())
         });
         let messages = self.messages.clone();
         let task = tokio::spawn(run(
@@ -452,9 +492,18 @@ impl Controller {
     ) -> Result<Value, SetupError> {
         let (flow, callback) = {
             let _permit = self.lock.lock().await;
-            let flow = self.require_flow(owner, flow_id)?;
-            let interaction = self.shared.state()["interaction"].clone();
+            let flow = self.require_flow(owner, flow_id, "respond")?;
+            let state = self.shared.state();
+            let interaction = &state["interaction"];
             let callback = lock(&flow.respond).clone();
+            if let (Some(own), None) = (&self.messages.own, &callback) {
+                let detail = if state["phase"] == "verifying" {
+                    own.already_sent
+                } else {
+                    own.respond_too_early
+                };
+                return Err(SetupError::new("respond", detail));
+            }
             let callback = match callback {
                 Some(callback)
                     if !interaction.is_null()
@@ -464,10 +513,11 @@ impl Controller {
                     callback
                 }
                 _ => {
-                    return Err(SetupError::new(
-                        "respond",
-                        "This sign-in interaction is no longer available.",
-                    ))
+                    let detail = match &self.messages.own {
+                        Some(own) => own.respond_mismatch,
+                        None => "This sign-in interaction is no longer available.",
+                    };
+                    return Err(SetupError::new("respond", detail));
                 }
             };
             if flow.responding.swap(true, Ordering::SeqCst) {
@@ -490,8 +540,18 @@ impl Controller {
         callback_url: &str,
     ) -> Result<Value, SetupError> {
         let _permit = self.lock.lock().await;
-        let flow = self.require_flow(owner, flow_id)?;
+        let flow = self.require_flow(owner, flow_id, "complete")?;
         let state = self.shared.state();
+        if let Some(own) = &self.messages.own {
+            let detail = if state["phase"] == "verifying" {
+                own.already_sent
+            } else if lock(&flow.respond).is_none() {
+                own.complete_too_early
+            } else {
+                (own.complete_invalid)(callback_url)
+            };
+            return Err(SetupError::new("complete", detail));
+        }
         let callback = lock(&flow.complete).clone();
         let Some(callback) = callback.filter(|_| {
             state["phase"] == "waiting"
@@ -510,7 +570,7 @@ impl Controller {
     pub(crate) async fn cancel(&self, owner: &str, flow_id: &str) -> Result<Value, SetupError> {
         let flow = {
             let _permit = self.lock.lock().await;
-            let flow = self.require_flow(owner, flow_id)?;
+            let flow = self.require_flow(owner, flow_id, "cancel")?;
             let mut inner = lock(&self.shared.inner);
             self.shared.publish_locked(
                 &inner,
@@ -534,13 +594,24 @@ impl Controller {
             let _permit = self.lock.lock().await;
             let mut inner = lock(&self.shared.inner);
             if !matches!(inner.operation, Operation::Idle | Operation::Auth) {
-                return Err(SetupError::new(
-                    "logout",
-                    "Provider setup is already stopping.",
-                ));
+                return Err(SetupError::new("logout", self.messages.busy_logout));
             }
             inner.operation = Operation::Stopping;
-            inner.active.take()
+            let flow = inner.active.take();
+            if let (Some(flow), Some(own)) = (&flow, &self.messages.own) {
+                // `AntigravityAuth.logout` ends the replaced flow visibly.
+                self.shared.update(|snapshot| {
+                    snapshot.owner = Some(flow.owner.clone());
+                    merge(
+                        &mut snapshot.state,
+                        json!({
+                            "phase":"cancelled","interaction":null,"authorizationUrl":null,
+                            "expiresAt":null,"message":own.logout_cancelled,
+                        }),
+                    );
+                });
+            }
+            flow
         };
         if let Some(flow) = flow {
             flow.stop().await;
@@ -646,7 +717,13 @@ async fn run(
     };
     let result = tokio::select! {
         result = authenticate => result,
-        () = tokio::time::sleep(timeout) => Err(SetupError::new("start", messages.expired)),
+        () = tokio::time::sleep(timeout) => Err(SetupError::new(
+            "start",
+            match &messages.own {
+                Some(own) if shared.state()["phase"] == "starting" => own.timeout_starting,
+                _ => messages.timeout,
+            },
+        )),
         _ = cancelled => return,
     };
     {

@@ -4,13 +4,12 @@
 //! `antigravityAuthSupport.ts`): only the remote-friendly `agy acp --login`
 //! code sign-in runs here. The runtime module resolves the executable and
 //! profile, verifies the stored sign-in and signs out.
-use super::flow::{Authenticator, Callback, Context, Controller, SetupError};
+use super::flow::{Authenticator, Callback, Context, Controller, Messages, OwnTexts, SetupError};
 use super::OnChanged;
 use crate::provider_status::antigravity_text::TurnLaunch;
 use crate::AppState;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -35,8 +34,6 @@ const PREPARE_FAILED: &str = "Could not prepare Antigravity sign-in.";
 const WORKSPACE_FAILED: &str = "Could not create an Antigravity setup workspace.";
 const STOPPED: &str = "Antigravity sign-in stopped unexpectedly.";
 const FINISH_FAILED: &str = "Antigravity could not finish Google sign-in. Start sign-in again.";
-const NO_LINK: &str = "Antigravity did not show a Google sign-in link. Start sign-in again.";
-const MORE_THAN_ONE: &str = "Antigravity started more than one Google sign-in request.";
 const NON_PERSONAL_SIGN_IN: &str =
     "Antigravity sign-in in T3 Code supports only the Google account method.";
 const NON_PERSONAL_SIGN_OUT: &str =
@@ -136,10 +133,9 @@ fn is_login_code(value: &str) -> bool {
         })
 }
 
-/// `antigravityLoginResponse` with a strict full-page check: either the code
-/// `agy acp --login` reads from Antigravity's page, or that page's full URL
-/// when it answers this sign-in with one state and one code, no error, no
-/// fragment and no repeated query field.
+/// `antigravityLoginResponse`: either the code `agy acp --login` reads from
+/// Antigravity's page, or that page's full URL when it answers this sign-in
+/// with exactly one matching state and one non-empty code.
 ///
 /// The error is a fixed `respond` failure, never the rejected response.
 pub(crate) fn validate_login_response(
@@ -156,26 +152,17 @@ pub(crate) fn validate_login_response(
     }
     let url = Url::parse(value).map_err(|_| invalid())?;
     let page = format!("{}{}", url.origin().ascii_serialization(), url.path());
-    if page != pending.redirect_uri
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
+    if page != pending.redirect_uri || !url.username().is_empty() || url.password().is_some() {
         return Err(invalid());
     }
-    let mut seen = HashSet::new();
-    let mut states = Vec::new();
-    let mut codes = Vec::new();
-    for (key, value) in url.query_pairs() {
-        if key == "error" || !seen.insert(key.clone()) {
-            return Err(invalid());
-        }
-        if key == "state" {
-            states.push(value.into_owned());
-        } else if key == "code" {
-            codes.push(value.into_owned());
-        }
-    }
+    let values = |key: &str| -> Vec<String> {
+        url.query_pairs()
+            .filter(|(name, _)| name == key)
+            .map(|(_, value)| value.into_owned())
+            .collect()
+    };
+    let states = values("state");
+    let codes = values("code");
     if states.len() != 1 || states[0] != pending.state || codes.len() != 1 || codes[0].is_empty() {
         return Err(invalid());
     }
@@ -311,21 +298,12 @@ where
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// A later link line: the same link again is ignored. Any other one fails
+/// the output reader, which the reference reports as an invalid link.
 fn check_extra_link(url: &str, pending: &AuthorizationUrl) -> Result<(), SetupError> {
-    let parsed =
-        parse_authorization_url(url).map_err(|_| SetupError::new("start", INVALID_LINK))?;
-    if parsed.authorization_url != pending.authorization_url {
-        return Err(SetupError::new("start", MORE_THAN_ONE));
-    }
-    Ok(())
-}
-
-fn exit_error(result: std::io::Result<std::process::ExitStatus>, before_link: bool) -> SetupError {
-    match result {
-        Err(_) => SetupError::new("start", STOPPED),
-        Ok(status) if status.code() != Some(0) => SetupError::new("start", FINISH_FAILED),
-        Ok(_) if before_link => SetupError::new("start", NO_LINK),
-        Ok(_) => SetupError::new("start", STOPPED),
+    match parse_authorization_url(url) {
+        Ok(parsed) if parsed.authorization_url == pending.authorization_url => Ok(()),
+        _ => Err(SetupError::new("start", INVALID_LINK)),
     }
 }
 
@@ -354,6 +332,53 @@ impl Drop for ProcessGuard {
             self.stdout.abort();
         }
     }
+}
+
+/// Show the code form for `pending`; a valid response goes to `submit`.
+fn show_code_form(
+    context: &Context,
+    pending: &AuthorizationUrl,
+    submit: tokio::sync::mpsc::Sender<String>,
+) {
+    let submitted = Arc::new(AtomicBool::new(false));
+    let pending_for_response = pending.clone();
+    let response_context = context.clone();
+    let respond: Callback = Arc::new(move |response: Value| {
+        let submit = submit.clone();
+        let submitted = submitted.clone();
+        let pending = pending_for_response.clone();
+        let context = response_context.clone();
+        Box::pin(async move {
+            if submitted.load(Ordering::SeqCst) {
+                return Err(SetupError::new("respond", ALREADY_SENT));
+            }
+            let value = if response["type"] == "credentials" {
+                response["values"]["code"].as_str().unwrap_or_default()
+            } else {
+                ""
+            };
+            let response = validate_login_response(&pending, value)?;
+            if submitted.swap(true, Ordering::SeqCst) {
+                return Err(SetupError::new("respond", ALREADY_SENT));
+            }
+            if submit.try_send(response).is_err() {
+                submitted.store(false, Ordering::SeqCst);
+                return Err(SetupError::new("respond", STOPPED));
+            }
+            context.verifying_with_message(WAITING_GOOGLE_MESSAGE);
+            Ok(())
+        })
+    });
+    context.set_interaction_with_url(
+        json!({
+            "type":"credentials","id":context.flow_id,
+            "fields":[{"name":"code","label":"Code from the Antigravity page","secret":false}]
+        }),
+        json!(pending.authorization_url),
+        WAITING_MESSAGE,
+        Some(respond),
+        None,
+    );
 }
 
 impl AntigravityAuth {
@@ -428,104 +453,42 @@ impl AntigravityAuth {
             armed: true,
         };
 
-        let mut stdout_done = false;
-        let pending = loop {
-            tokio::select! {
-                line = lines.recv(), if !stdout_done => match line {
-                    Some(url) => {
-                        let parsed = parse_authorization_url(&url)
-                            .map_err(|_| SetupError::new("start", INVALID_LINK))?;
-                        break parsed;
-                    }
-                    None => stdout_done = true,
-                },
-                status = exit_rx.recv() => match status {
-                    Some(result) => {
-                        guard.disarm();
-                        return Err(exit_error(result, true));
-                    }
-                    None => return Err(SetupError::new("start", STOPPED)),
-                },
-            }
-        };
-
+        // As the reference's `completed`: every link line is handled until
+        // stdout closes, then the exit code decides. A response is written
+        // to stdin whenever the person sends it.
         let (submit_tx, mut submit_rx) = tokio::sync::mpsc::channel::<String>(1);
-        let submitted = Arc::new(AtomicBool::new(false));
-        let pending_for_response = pending.clone();
-        let response_context = context.clone();
-        let respond: Callback = Arc::new(move |response: Value| {
-            let submit_tx = submit_tx.clone();
-            let submitted = submitted.clone();
-            let pending = pending_for_response.clone();
-            let context = response_context.clone();
-            Box::pin(async move {
-                if submitted.load(Ordering::SeqCst) {
-                    return Err(SetupError::new("respond", ALREADY_SENT));
-                }
-                let value = if response["type"] == "credentials" {
-                    response["values"]["code"].as_str().unwrap_or_default()
-                } else {
-                    ""
-                };
-                let response = validate_login_response(&pending, value)?;
-                if submitted.swap(true, Ordering::SeqCst) {
-                    return Err(SetupError::new("respond", ALREADY_SENT));
-                }
-                if submit_tx.try_send(response).is_err() {
-                    submitted.store(false, Ordering::SeqCst);
-                    return Err(SetupError::new("respond", STOPPED));
-                }
-                context.verifying_with_message(WAITING_GOOGLE_MESSAGE);
-                Ok(())
-            })
-        });
-        context.set_interaction_with_url(
-            json!({
-                "type":"credentials","id":context.flow_id,
-                "fields":[{"name":"code","label":"Code from the Antigravity page","secret":false}]
-            }),
-            json!(pending.authorization_url),
-            WAITING_MESSAGE,
-            Some(respond),
-            None,
-        );
-
-        let code = loop {
+        let mut submit_tx = Some(submit_tx);
+        let mut pending: Option<AuthorizationUrl> = None;
+        let mut submit_open = true;
+        loop {
             tokio::select! {
-                line = lines.recv(), if !stdout_done => match line {
-                    Some(url) => check_extra_link(&url, &pending)?,
-                    None => stdout_done = true,
+                line = lines.recv() => match line {
+                    Some(url) => match &pending {
+                        Some(pending) => check_extra_link(&url, pending)?,
+                        None => {
+                            let parsed = parse_authorization_url(&url)
+                                .map_err(|_| SetupError::new("start", INVALID_LINK))?;
+                            if let Some(submit_tx) = submit_tx.take() {
+                                show_code_form(context, &parsed, submit_tx);
+                            }
+                            pending = Some(parsed);
+                        }
+                    },
+                    None => break,
                 },
-                accepted = submit_rx.recv() => match accepted {
-                    Some(code) => break code,
-                    None => return Err(SetupError::new("start", STOPPED)),
-                },
-                status = exit_rx.recv() => match status {
-                    Some(result) => {
-                        guard.disarm();
-                        return Err(exit_error(result, false));
+                accepted = submit_rx.recv(), if submit_open => match accepted {
+                    Some(code) => {
+                        submit_open = false;
+                        if let Some(mut pipe) = stdin.take() {
+                            let _ = pipe.write_all(format!("{code}\n").as_bytes()).await;
+                            let _ = pipe.shutdown().await;
+                        }
                     }
-                    None => return Err(SetupError::new("start", STOPPED)),
+                    None => submit_open = false,
                 },
             }
-        };
-        if let Some(mut pipe) = stdin.take() {
-            let _ = pipe.write_all(format!("{code}\n").as_bytes()).await;
-            let _ = pipe.shutdown().await;
         }
-        let status = loop {
-            tokio::select! {
-                line = lines.recv(), if !stdout_done => match line {
-                    Some(url) => check_extra_link(&url, &pending)?,
-                    None => stdout_done = true,
-                },
-                status = exit_rx.recv() => break status,
-            }
-        };
-        while let Ok(url) = lines.try_recv() {
-            check_extra_link(&url, &pending)?;
-        }
-        match status {
+        match exit_rx.recv().await {
             Some(result) => {
                 guard.disarm();
                 let status = result.map_err(|_| SetupError::new("start", STOPPED))?;
@@ -599,6 +562,43 @@ impl Authenticator for AntigravityAuth {
     }
 }
 
+/// `validateAntigravityCallbackUrl` against a code sign-in's pending link:
+/// its redirect is Antigravity's https page, so no loopback callback URL
+/// can belong to it.
+fn complete_invalid(callback_url: &str) -> &'static str {
+    if utf16_len(callback_url) > MAX_URL_LENGTH {
+        "The sign-in response URL is too long."
+    } else if Url::parse(callback_url).is_err() {
+        "Paste the complete redirect URL from the Google sign-in page."
+    } else {
+        "This redirect URL does not belong to the current sign-in."
+    }
+}
+
+/// `makeAntigravityAuth`'s texts for a Google account sign-in.
+fn messages() -> Messages {
+    Messages {
+        starting: STARTING_MESSAGE,
+        success: SUCCESS_MESSAGE,
+        cancelled: CANCELLED_MESSAGE,
+        timeout: EXPIRED_MESSAGE,
+        logout_failed: LOGOUT_FAILED_MESSAGE,
+        busy_start: "Antigravity setup is already in progress.",
+        busy_logout: "Antigravity setup is already stopping.",
+        own: Some(OwnTexts {
+            expired: EXPIRED_MESSAGE,
+            timeout_starting:
+                "Antigravity did not respond. Its runtime may not run on this machine.",
+            respond_too_early: "Wait for the Google sign-in link before you send a code.",
+            complete_too_early: "Wait for the Google sign-in link before you send a redirect URL.",
+            already_sent: ALREADY_SENT,
+            respond_mismatch: INVALID_LOGIN_RESPONSE,
+            complete_invalid,
+            logout_cancelled: "Google sign-in was cancelled by sign-out.",
+        }),
+    }
+}
+
 /// The instance's personal Google sign-in controller.
 pub(crate) fn controller(
     instance_id: &str,
@@ -612,13 +612,7 @@ pub(crate) fn controller(
         Some("oauth-personal"),
         Arc::new(authenticator),
     )
-    .with_messages(
-        STARTING_MESSAGE,
-        SUCCESS_MESSAGE,
-        CANCELLED_MESSAGE,
-        EXPIRED_MESSAGE,
-        LOGOUT_FAILED_MESSAGE,
-    )
+    .with_messages(messages())
 }
 
 #[cfg(test)]
@@ -675,13 +669,26 @@ mod tests {
     }
 
     #[test]
-    fn login_response_accepts_only_a_code_or_strict_owning_page_url() {
+    fn login_response_accepts_only_a_code_or_owning_page_url() {
         let pending = pending();
         assert_eq!(
             validate_login_response(&pending, " 4/0Ab-code_1.x~ ").unwrap(),
             "4/0Ab-code_1.x~"
         );
         assert_eq!(validate_login_response(&pending, PAGE).unwrap(), PAGE);
+        // As `antigravityLoginResponse`: only the page, one matching state
+        // and one non-empty code are checked.
+        for accepted in [
+            format!("{PAGE}&extra=one&extra=two"),
+            format!("{PAGE}&error=access_denied"),
+            format!("{PAGE}#fragment"),
+            format!("{PAGE}#"),
+        ] {
+            assert_eq!(
+                validate_login_response(&pending, &accepted).unwrap(),
+                accepted
+            );
+        }
 
         let invalid_responses = [
             String::new(),
@@ -692,14 +699,8 @@ mod tests {
             PAGE.replace("&code=4%2F0Ab-c", ""),
             format!("{PAGE}&code=again"),
             format!("{PAGE}&state=login-state"),
-            format!("{PAGE}&extra=one&extra=two"),
-            format!("{PAGE}&error=access_denied"),
-            "https://antigravity.google/oauth-callback?state=login-state&code=4%2F0Ab-c&error=access_denied"
-                .to_owned(),
             "https://antigravity.google/oauth-callback?state=login-state&error=access_denied"
                 .to_owned(),
-            format!("{PAGE}#fragment"),
-            format!("{PAGE}#"),
             "http://127.0.0.1:51234/?state=login-state&code=secret-code".to_owned(),
         ];
         for invalid in invalid_responses {
@@ -728,6 +729,8 @@ case " $* " in
     child=$!
     printf '%s\n' "$child" > "$state/child_pid"
     trap 'kill "$child" 2>/dev/null' EXIT
+    if [ -f "$state/no-link" ]; then touch "$state/signed-in"; exit 0; fi
+    while [ -f "$state/hold" ]; do sleep 0.05; done
     printf '%s\n' "$FAKE_LOGIN_URL"
     IFS= read -r response || exit 1
     printf '%s' "$response" > "$state/response"
@@ -869,13 +872,7 @@ esac
             Arc::new(auth),
             timeout,
         )
-        .with_messages(
-            STARTING_MESSAGE,
-            SUCCESS_MESSAGE,
-            CANCELLED_MESSAGE,
-            EXPIRED_MESSAGE,
-            LOGOUT_FAILED_MESSAGE,
-        )
+        .with_messages(messages())
     }
 
     async fn until(controller: &Controller, phase: &str) -> Value {
@@ -927,6 +924,121 @@ esac
         })
         .await
         .unwrap_or_else(|_| panic!("process {pid} stayed alive"));
+    }
+
+    #[tokio::test]
+    async fn a_login_that_exits_cleanly_without_a_link_goes_on_to_verify() {
+        let fake = Fake::new("oauth-personal").await;
+        std::fs::write(fake.file("no-link"), b"").unwrap();
+        let hooks = Hooks::default();
+        let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
+        controller.start("owner", None, None).await.unwrap();
+        let done = until(&controller, "succeeded").await;
+        assert_eq!(done["message"], SUCCESS_MESSAGE);
+        assert_eq!(hooks.verified.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn respond_and_complete_answer_as_antigravity_auth() {
+        let fake = Fake::new("oauth-personal").await;
+        std::fs::write(fake.file("hold"), b"").unwrap();
+        let hooks = Hooks::default();
+        let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
+        let started = controller.start("owner", None, None).await.unwrap();
+        let flow_id = started["flowId"].as_str().unwrap().to_owned();
+        wait_for_file(&fake.file("pid")).await;
+
+        let error = controller
+            .respond("owner", &flow_id, &flow_id, credential("4/0Ab-code"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SetupError::new(
+                "respond",
+                "Wait for the Google sign-in link before you send a code."
+            )
+        );
+        let error = controller
+            .complete("owner", &flow_id, "http://127.0.0.1:1234/?code=x")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SetupError::new(
+                "complete",
+                "Wait for the Google sign-in link before you send a redirect URL."
+            )
+        );
+        let error = controller.cancel("other", &flow_id).await.unwrap_err();
+        assert_eq!(
+            error,
+            SetupError::new("cancel", "This sign-in is no longer active in this client.")
+        );
+
+        std::fs::remove_file(fake.file("hold")).unwrap();
+        until(&controller, "waiting").await;
+        for (url, detail) in [
+            (
+                "not a url",
+                "Paste the complete redirect URL from the Google sign-in page.",
+            ),
+            (
+                "http://127.0.0.1:1234/?state=login-state&code=x",
+                "This redirect URL does not belong to the current sign-in.",
+            ),
+        ] {
+            let error = controller
+                .complete("owner", &flow_id, url)
+                .await
+                .unwrap_err();
+            assert_eq!(error, SetupError::new("complete", detail));
+        }
+        let error = controller
+            .respond("owner", &flow_id, "another", credential("4/0Ab-code"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, SetupError::new("respond", INVALID_LOGIN_RESPONSE));
+
+        controller
+            .respond("owner", &flow_id, &flow_id, credential("4/0Ab-code"))
+            .await
+            .unwrap();
+        let error = controller
+            .respond("owner", &flow_id, &flow_id, credential("4/0Ab-code"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, SetupError::new("respond", ALREADY_SENT));
+        let error = controller
+            .complete("owner", &flow_id, "http://127.0.0.1:1234/")
+            .await
+            .unwrap_err();
+        assert_eq!(error, SetupError::new("complete", ALREADY_SENT));
+        until(&controller, "succeeded").await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_cancels_the_running_sign_in_visibly() {
+        let fake = Fake::new("oauth-personal").await;
+        let hooks = Hooks::default();
+        let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
+        controller.start("owner", None, None).await.unwrap();
+        until(&controller, "waiting").await;
+        let mut watch = controller.watch();
+        let idle = controller.logout().await.unwrap();
+        assert_eq!(idle["message"], "Signed out of Google.");
+        let cancelled = loop {
+            let next = watch.changes.recv().await.unwrap().state;
+            if next["phase"] == "cancelled" {
+                break next;
+            }
+        };
+        assert_eq!(
+            cancelled["message"],
+            "Google sign-in was cancelled by sign-out."
+        );
+        assert_eq!(cancelled["interaction"], Value::Null);
+        assert_eq!(cancelled["authorizationUrl"], Value::Null);
     }
 
     #[tokio::test]
@@ -1080,15 +1192,13 @@ esac
         let fake = Fake::new("gemini-api-key").await;
         let hooks = Hooks::default();
         let controller = test_controller(&fake, &hooks, Duration::from_secs(5), Ok(()));
+        // `AntigravityAuth.start` ignores the requested method.
         controller
             .start("owner", Some("apiKey".into()), None)
             .await
             .unwrap();
         let failed = until(&controller, "failed").await;
-        assert_eq!(
-            failed["message"],
-            "The provider did not advertise this sign-in method."
-        );
+        assert_eq!(failed["message"], NON_PERSONAL_SIGN_IN);
         assert_eq!(hooks.launched.load(Ordering::SeqCst), 0);
 
         controller.start("owner", None, None).await.unwrap();
@@ -1190,7 +1300,7 @@ esac
         .unwrap();
         assert_eq!(idle["instanceId"], "antigravity");
         assert_eq!(idle["credentialOwner"], "provider");
-        assert_eq!(idle["methods"], methods());
+        assert!(idle.get("methods").is_none(), "{idle}");
 
         let started = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1360,7 +1470,7 @@ for line in sys.stdin:
             }
         });
         let idle = until_rpc_phase(&mut states, "idle").await;
-        assert_eq!(idle["methods"], methods());
+        assert!(idle.get("methods").is_none(), "{idle}");
 
         let started = crate::provider_auth::rpc(
             &state,
