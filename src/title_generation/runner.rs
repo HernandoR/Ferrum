@@ -370,7 +370,7 @@ pub(super) fn with_claude_vendor_path(env: &mut Vec<(String, String)>) {
     };
     let mut process_env = crate::provider_status::ProcessEnv::new();
     process_env.insert("PATH".to_owned(), path);
-    for name in ["HOME", "USERPROFILE"] {
+    for name in ["HOME", "USERPROFILE", "LOCALAPPDATA"] {
         if let Some(value) = env_value(env, name).or_else(|| process_env_value(name)) {
             process_env.insert(name.to_owned(), value);
         }

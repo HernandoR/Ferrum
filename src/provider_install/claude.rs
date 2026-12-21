@@ -37,79 +37,121 @@ static VERSION_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?").expect("valid pattern")
 });
 
-/// Installs Claude Code with its official vendor script when no usable `claude`
-/// is already on `env`'s PATH. `verifying` runs after the script succeeds and
-/// before the installed CLI is verified, as the reference publishes its
-/// `verifying` install state.
+/// The phases [`install`] reports, as the reference publishes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// No usable CLI was found; the vendor script runs.
+    Downloading,
+    /// The script succeeded; the new CLI is checked.
+    Verifying,
+}
+
+/// Installs Claude Code with its official vendor script when no usable
+/// `claude` is already on `env`'s PATH, reporting each [`Step`]. The script
+/// and probes run from the server's home directory (`HostProcess.HomeDirectory`).
 pub(crate) async fn install(
     env: &ProcessEnv,
-    verifying: impl FnOnce(),
+    progress: impl FnMut(Step),
 ) -> Result<(String, String), String> {
-    let home = home_directory(env).ok_or_else(|| HOME_MISSING.to_owned())?;
-    if let Ok(existing) = probe(env, &home).await {
+    let home = host_home().ok_or_else(|| HOME_MISSING.to_owned())?;
+    install_from(env, &home, progress).await
+}
+
+async fn install_from(
+    env: &ProcessEnv,
+    home: &Path,
+    mut progress: impl FnMut(Step),
+) -> Result<(String, String), String> {
+    if let Ok(existing) = probe(env, home).await {
         return Ok(existing);
     }
-    run_installer(env, &home).await?;
-    verifying();
-    probe(env, &home).await.map_err(|failure| match failure {
+    progress(Step::Downloading);
+    run_installer(env, home).await?;
+    progress(Step::Verifying);
+    probe(env, home).await.map_err(|failure| match failure {
         ProbeFailure::Missing => MISSING_AFTER_INSTALL.to_owned(),
         ProbeFailure::NotStarting => NOT_STARTING.to_owned(),
     })
 }
 
-/// The provider environment with the user-level install directory on PATH,
-/// appended as upstream `vendorCliInstallDirectories` does. Existing PATH
-/// entries keep their order and spelling; duplicates are dropped.
+/// `withVendorCliInstallPath`: the vendor install folders appended after
+/// PATH's own entries, which stay exactly as they were. Folders already on
+/// PATH (ignoring trailing separators, and case on Windows) are not added
+/// again, and an environment without PATH is returned unchanged.
 pub(crate) fn with_vendor_path(env: &ProcessEnv) -> ProcessEnv {
-    let mut next = env.clone();
-    let Some(home) = home_directory(env) else {
-        return next;
-    };
-    let directory = home.join(".local").join("bin").display().to_string();
-    let delimiter = path_delimiter();
-    let current = if cfg!(windows) {
-        env.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| value.as_str())
+    let key = if cfg!(windows) {
+        env.keys()
+            .rev()
+            .find(|name| name.eq_ignore_ascii_case("PATH"))
+            .cloned()
     } else {
-        env.get("PATH").map(String::as_str)
+        env.contains_key("PATH").then(|| "PATH".to_owned())
     };
-    let mut entries = Vec::new();
-    let mut seen = Vec::new();
-    let mut push = |raw: &str| {
-        let entry = if cfg!(windows) {
-            raw.trim().replace('"', "")
-        } else {
-            raw.to_owned()
-        };
-        if entry.is_empty() {
-            return;
-        }
-        let key = if cfg!(windows) {
-            entry.to_lowercase()
-        } else {
-            entry.clone()
-        };
-        if seen.contains(&key) {
-            return;
-        }
-        seen.push(key);
-        entries.push(entry);
+    let Some(key) = key else {
+        return env.clone();
     };
-    if let Some(current) = current {
-        for entry in current.split(delimiter) {
-            push(entry);
+    let current = env[&key].clone();
+    let delimiter = path_delimiter();
+    let normalize = |entry: &str| {
+        let trimmed = entry.trim_end_matches(['\\', '/']);
+        if cfg!(windows) {
+            trimmed.to_lowercase()
+        } else {
+            trimmed.to_owned()
         }
+    };
+    let present: Vec<String> = current.split(delimiter).map(normalize).collect();
+    let missing: Vec<String> = vendor_directories(env)
+        .into_iter()
+        .filter(|directory| !present.contains(&normalize(directory)))
+        .collect();
+    if missing.is_empty() {
+        return env.clone();
     }
-    push(&directory);
-    if entries.is_empty() {
-        return next;
-    }
-    if cfg!(windows) {
-        next.retain(|name, _| !name.eq_ignore_ascii_case("PATH"));
-    }
-    next.insert("PATH".into(), entries.join(&delimiter.to_string()));
+    let mut next = env.clone();
+    let mut entries = vec![current];
+    entries.extend(missing);
+    next.insert(key, entries.join(&delimiter.to_string()));
     next
+}
+
+/// `vendorCliInstallDirectories`: where each vendor script puts its CLI,
+/// given the environment it runs with.
+fn vendor_directories(env: &ProcessEnv) -> Vec<String> {
+    let read = |name: &str| {
+        if cfg!(windows) {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        } else {
+            env.get(name).map(String::as_str)
+        }
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    };
+    let home = || {
+        host_home()
+            .map(|home| home.display().to_string())
+            .unwrap_or_default()
+    };
+    if !cfg!(windows) {
+        return vec![format!("{}/.local/bin", read("HOME").unwrap_or_else(home))];
+    }
+    let profile = read("USERPROFILE").unwrap_or_else(home);
+    let local = read("LOCALAPPDATA").unwrap_or_else(|| format!("{profile}\\AppData\\Local"));
+    let mut directories = Vec::new();
+    for directory in [
+        format!("{profile}\\.local\\bin"),
+        format!("{local}\\Programs\\OpenAI\\Codex\\bin"),
+        format!("{local}\\agy\\bin"),
+    ] {
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+    directories
 }
 
 enum ProbeFailure {
@@ -133,27 +175,14 @@ fn path_delimiter() -> char {
     }
 }
 
-fn home_directory(env: &ProcessEnv) -> Option<PathBuf> {
-    let home = if cfg!(windows) {
-        env.iter()
-            .rev()
-            .find(|(name, _)| name.eq_ignore_ascii_case("USERPROFILE"))
-            .map(|(_, value)| value.as_str())
+/// `HostProcess.HomeDirectory` (`os.homedir()`): the server's own home.
+fn host_home() -> Option<PathBuf> {
+    let value = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
     } else {
-        env.get("HOME").map(String::as_str)
-    }
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
-    .map(PathBuf::from);
-    home.or_else(|| {
-        let value = if cfg!(windows) {
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-        } else {
-            std::env::var_os("HOME")
-        };
-        value.map(PathBuf::from)
-    })
-    .filter(|path| !path.as_os_str().is_empty())
+        std::env::var_os("HOME")
+    };
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 fn resolve_executable(command: &str, env: &ProcessEnv) -> Option<String> {
@@ -453,8 +482,18 @@ mod tests {
         assert_eq!(env, original);
         let again = with_vendor_path(&with);
         assert_eq!(again["PATH"], with["PATH"]);
+        // As `withVendorCliInstallPath`: PATH keeps its own entries as they
+        // are, an empty PATH gains a leading empty entry, a listed folder is
+        // matched without its trailing slash, and no PATH stays no PATH.
         let empty = with_vendor_path(&env_with(home, ""));
-        assert_eq!(empty["PATH"], directory);
+        assert_eq!(empty["PATH"], format!(":{directory}"));
+        let kept = with_vendor_path(&env_with(home, "/usr/bin::/usr/bin"));
+        assert_eq!(kept["PATH"], format!("/usr/bin::/usr/bin:{directory}"));
+        let listed = env_with(home, &format!("/usr/bin:{directory}/"));
+        assert_eq!(with_vendor_path(&listed), listed);
+        let mut no_path = env_with(home, "");
+        no_path.remove("PATH");
+        assert_eq!(with_vendor_path(&no_path), no_path);
     }
 
     #[cfg(unix)]
@@ -477,7 +516,9 @@ mod tests {
         let mut env = env_with(&home, &bin.display().to_string());
         env.insert("T3_TEST_MARKER".into(), marker.display().to_string());
         let mut verifying = false;
-        let (path, version) = install(&env, || verifying = true).await.unwrap();
+        let (path, version) = install_from(&env, &home, |_| verifying = true)
+            .await
+            .unwrap();
         assert_eq!(version, "2.3.4");
         assert_eq!(path, bin.join("claude").display().to_string());
         assert!(!verifying);
@@ -532,13 +573,18 @@ chmod +x "$HOME/.local/bin/claude"
         env.insert("T3_TEST_UNTRUSTED".into(), "'; touch /pwned; echo '".into());
         env = with_vendor_path(&env);
         let mut verifying = false;
-        let (path, version) = install(&env, || {
-            verifying = true;
-            std::fs::write(&callback, b"verifying").unwrap();
+        let mut steps = Vec::new();
+        let (path, version) = install_from(&env, &home, |step| {
+            steps.push(step);
+            if step == Step::Verifying {
+                verifying = true;
+                std::fs::write(&callback, b"verifying").unwrap();
+            }
         })
         .await
         .unwrap();
         assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
         assert_eq!(version, "9.8.7");
         assert_eq!(
             path,
@@ -584,14 +630,18 @@ chmod +x "$HOME/.local/bin/claude"
         let mut env = env_with(&home, &system_path(&tools));
         env = with_vendor_path(&env);
         let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let error = install_from(&env, &home, |step| verifying |= step == Step::Verifying)
+            .await
+            .unwrap_err();
         assert_eq!(error, "The Claude Code installer failed (exit code 7).");
         assert!(!error.contains("LEAKED"));
         assert!(!verifying);
 
         executable(&tools.join("bash"), "#!/bin/sh\ncat >/dev/null\nexit 0\n");
         let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let error = install_from(&env, &home, |step| verifying |= step == Step::Verifying)
+            .await
+            .unwrap_err();
         assert_eq!(
             error,
             "The Claude Code installer finished, but T3 Code cannot find the CLI."
@@ -621,7 +671,9 @@ chmod +x "$HOME/.local/bin/claude"
         let mut env = env_with(&home, &system_path(&tools));
         env = with_vendor_path(&env);
         let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let error = install_from(&env, &home, |step| verifying |= step == Step::Verifying)
+            .await
+            .unwrap_err();
         assert_eq!(
             error,
             "The Claude Code CLI was installed but does not start."

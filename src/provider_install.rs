@@ -27,17 +27,17 @@ const CUSTOM_EXECUTABLE: &str =
 const CANNOT_REMOVE: &str =
     "T3 Code did not install this CLI, so it cannot remove it. Use the vendor's uninstall steps.";
 
-/// A `verifying` transition passed to the vendor installer.
-type Verifying = Box<dyn FnOnce() + Send>;
+/// The phase changes the vendor installer publishes as it goes.
+type Progress = Box<dyn FnMut(claude::Step) + Send>;
 /// Runs one Claude vendor install with an environment that already has the
 /// vendor CLI folder on PATH.
 type InstallFuture = BoxFuture<'static, Result<(String, String), String>>;
-type Installer = Arc<dyn Fn(ProcessEnv, Verifying) -> InstallFuture + Send + Sync>;
+type Installer = Arc<dyn Fn(ProcessEnv, Progress) -> InstallFuture + Send + Sync>;
 #[cfg(test)]
 type RefreshHook = Arc<dyn Fn(&Arc<AppState>) + Send + Sync>;
 
 fn claude_installer() -> Installer {
-    Arc::new(|env, verifying| Box::pin(async move { claude::install(&env, verifying).await }))
+    Arc::new(|env, progress| Box::pin(async move { claude::install(&env, progress).await }))
 }
 
 fn claude_idle() -> Value {
@@ -198,24 +198,26 @@ impl DriverInstall {
         mut cancel: watch::Receiver<bool>,
         done: watch::Sender<bool>,
     ) {
-        // The vendor installer checks for an existing CLI before running its
-        // script; publish the installing state, then let its verifying callback
-        // move to the post-script check.
-        self.update(
-            &operation_id,
-            json!({"phase":"downloading","message":format!("Running the {CLAUDE_NAME} installer.")}),
-        );
+        // The vendor installer checks for an existing CLI first, then
+        // publishes `downloading` before its script and `verifying` after it.
         let installer = self.active_installer();
         let driver = self.clone();
-        let verifying_op = operation_id.clone();
-        let verifying: Verifying = Box::new(move || {
-            driver.update(
-                &verifying_op,
-                json!({"phase":"verifying","message":format!("Checking the new {CLAUDE_NAME} CLI.")}),
-            );
+        let progress_op = operation_id.clone();
+        let progress: Progress = Box::new(move |step| {
+            let patch = match step {
+                claude::Step::Downloading => json!({
+                    "phase":"downloading",
+                    "message":format!("Running the {CLAUDE_NAME} installer."),
+                }),
+                claude::Step::Verifying => json!({
+                    "phase":"verifying",
+                    "message":format!("Checking the new {CLAUDE_NAME} CLI."),
+                }),
+            };
+            driver.update(&progress_op, patch);
         });
         let outcome = {
-            let install = installer(env, verifying);
+            let install = installer(env, progress);
             tokio::pin!(install);
             tokio::select! {
                 biased;
@@ -601,22 +603,23 @@ mod tests {
     }
 
     fn installer(
-        f: impl Fn(ProcessEnv, Verifying) -> InstallFuture + Send + Sync + 'static,
+        f: impl Fn(ProcessEnv, Progress) -> InstallFuture + Send + Sync + 'static,
     ) -> Installer {
         Arc::new(f)
     }
 
     fn immediate_installer(
         result: Result<(String, String), String>,
-        call_verifying: bool,
+        ran_script: bool,
     ) -> Installer {
         let result = Arc::new(Mutex::new(Some(result)));
-        installer(move |_env, verifying| {
+        installer(move |_env, mut progress| {
             let result = result.clone();
             Box::pin(async move {
                 let result = lock(&result).take().expect("installer runs once");
-                if call_verifying {
-                    verifying();
+                if ran_script {
+                    progress(claude::Step::Downloading);
+                    progress(claude::Step::Verifying);
                 }
                 result
             })
@@ -847,7 +850,7 @@ mod tests {
         let dropped_for_installer = dropped.clone();
         state
             .provider_install
-            .set_test_installer(installer(move |_env, _verifying| {
+            .set_test_installer(installer(move |_env, _progress| {
                 let started = started_for_installer.clone();
                 let dropped = dropped_for_installer.clone();
                 Box::pin(async move {
@@ -921,7 +924,7 @@ mod tests {
         let installs_for_installer = installs.clone();
         state
             .provider_install
-            .set_test_installer(installer(move |_env, _verifying| {
+            .set_test_installer(installer(move |_env, _progress| {
                 installs_for_installer.fetch_add(1, Ordering::SeqCst);
                 let started = started_for_installer.clone();
                 Box::pin(async move {
@@ -988,7 +991,7 @@ mod tests {
         let installs_for_installer = installs.clone();
         state
             .provider_install
-            .set_test_installer(installer(move |_env, _verifying| {
+            .set_test_installer(installer(move |_env, _progress| {
                 installs_for_installer.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Err("must not run".into()) })
             }));
