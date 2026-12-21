@@ -384,6 +384,11 @@ async fn run_call(
             let _ = chunks.send((id.clone(), values)).await;
         }
     };
+    if let Some(reply) =
+        crate::provider_auth::rpc(state, &principal.id, method, params, &send).await
+    {
+        return reply;
+    }
     if method == "subscribeHtmlPreviewTheme" {
         let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
         {
@@ -1553,8 +1558,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Failure(json!({"_tag":"Fail","error":error}));
     }
     // Provider authentication and managed-installation controllers are backed by
-    // provider-specific runtimes in the TypeScript server.  Preserve their exact
-    // setup error for instance ids that are no longer present in settings.
+    // provider-specific runtimes in the TypeScript server.  Claude Code and
+    // Codex sign-in is served by `crate::provider_auth` before this point; the
+    // rest keep the reference's answers, including its setup error for
+    // instance ids that are no longer present in settings.
     if method.starts_with("provider.auth.")
         || method.starts_with("provider.install.")
         || matches!(

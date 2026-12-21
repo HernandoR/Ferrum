@@ -124,6 +124,12 @@ fn claude_env(config: &Value, env: &ProcessEnv) -> ProcessEnv {
     env
 }
 
+/// The environment of the instance's `claude auth` commands: the process
+/// environment with a configured home as `CLAUDE_CONFIG_DIR`.
+pub(crate) fn auth_environment(config: &Value, env: &ProcessEnv) -> ProcessEnv {
+    claude_env(config, &process_env(env))
+}
+
 /// `ANTHROPIC_BASE_URL` from Claude's user and managed settings, else the environment.
 fn base_url(config: &Value, env: &ProcessEnv, cwd: &Path) -> Option<String> {
     super::claude_skills::read_settings_env(config, Some(cwd), env)
@@ -1184,7 +1190,7 @@ pub(super) fn credit_paths(config: &Value, env: &ProcessEnv) -> (PathBuf, PathBu
 }
 
 /// Drop the cached capability probe, so the next check probes again.
-pub(super) fn invalidate_capabilities(service: &ProviderStatus, instance_id: &str) {
+pub(crate) fn invalidate_capabilities(service: &ProviderStatus, instance_id: &str) {
     invalidate(service, instance_id);
 }
 
