@@ -477,6 +477,18 @@ impl Settings {
                             .to_string(),
                     };
                     config["homePath"] = json!(home);
+                    // Turns apply instance variables after their home. Keep them
+                    // on the same account as the CLI login and status probes.
+                    if let Some(vars) = instance
+                        .get_mut("environment")
+                        .and_then(Value::as_array_mut)
+                    {
+                        vars.retain(|var| {
+                            !var["name"]
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("CODEX_HOME"))
+                        });
+                    }
                 }
             }
             settings
