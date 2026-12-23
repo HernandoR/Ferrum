@@ -39,9 +39,7 @@ fn decision(row: &Value, settings: &Value, now: i128) -> Option<i128> {
         .as_u64()
         .filter(|d| *d > 0);
     let merge = setting("sidebarAutoSettleOnMerge") == true;
-    if !merge && days.is_none() {
-        return None;
-    }
+    // A closed PR can settle even when merge and idle settlement are off.
     let created = millis(&row["createdAt"])?;
     let user = millis(&row["latestUserMessageAt"]);
     let run = [
@@ -200,6 +198,27 @@ mod tests {
         settings["projectSettingsOverrides"] = json!({"p":{"sidebarAutoSettleAfterDays":null}});
         assert_eq!(decision(&row, &settings, 20 * DAY), None);
     }
+    #[test]
+    fn closed_pr_settles_even_with_both_optional_triggers_off() {
+        let (mut row, mut settings) = fixture();
+        settings["projectSettingsOverrides"] = json!({"p":{
+            "sidebarAutoSettleAfterDays":null,"sidebarAutoSettleOnMerge":false,
+            "sidebarAutoSettleKeepPullRequests":true
+        }});
+        assert_eq!(decision(&row, &settings, 12 * DAY), None);
+        row["pullRequests"] =
+            json!([{"snapshot":{"state":"merged","mergedAt":"1970-01-03T00:00:00Z"}}]);
+        assert_eq!(decision(&row, &settings, 12 * DAY), None);
+        row["pullRequests"][0]["snapshot"] =
+            json!({"state":"closed","closedAt":"1970-01-03T00:00:00Z"});
+        assert_eq!(decision(&row, &settings, 12 * DAY), Some(DAY));
+        row["pullRequests"][0]["watch"] = json!({});
+        assert_eq!(decision(&row, &settings, 12 * DAY), None);
+        row["pullRequests"][0]["watch"] = Value::Null;
+        row["latestUserMessageAt"] = json!("1970-01-04T00:00:00Z");
+        assert_eq!(decision(&row, &settings, 12 * DAY), None);
+    }
+
     #[test]
     fn merge_requires_all_visible_links_finished_and_no_later_prompt() {
         let (mut row, mut settings) = fixture();
