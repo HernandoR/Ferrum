@@ -173,6 +173,10 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    pub(super) fn methods(&self, methods: Value) {
+        self.shared.publish(&self.flow, json!({"methods":methods}));
+    }
+
     /// Show `interaction` and wait for the person.
     pub(crate) fn set_interaction(
         &self,
@@ -363,6 +367,12 @@ impl Controller {
         }
     }
 
+    pub(super) fn replace_methods(&self, methods: Value) -> Value {
+        self.shared
+            .update(|snapshot| snapshot.state["methods"] = methods);
+        self.shared.state()
+    }
+
     /// Whether a sign-in or sign-out is under way (`isChangingCredentials`).
     pub(crate) fn is_changing_credentials(&self) -> bool {
         lock(&self.shared.inner).operation != Operation::Idle
@@ -420,7 +430,7 @@ impl Controller {
             .or(self.default_method.map(str::to_owned))
             .or_else(|| self.methods[0]["id"].as_str().map(str::to_owned));
         let advertised = method_id.as_ref().is_some_and(|id| {
-            self.methods
+            self.shared.state()["methods"]
                 .as_array()
                 .into_iter()
                 .flatten()

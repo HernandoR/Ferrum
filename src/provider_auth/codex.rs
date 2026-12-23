@@ -25,12 +25,14 @@ const DEVICE_CODE_DISABLED_DETAIL: &str = "ChatGPT refused device code sign-in. 
 pub(crate) fn methods() -> Value {
     json!([
         {"id":"chatgpt","name":"ChatGPT account","description":null,"type":"agent"},
+        {"id":"chatgpt-change-account","name":"Use a different account","description":null,"type":"agent"},
         {"id":"apiKey","name":"API key","description":null,"type":"credentials"},
     ])
 }
 
 #[derive(Clone)]
 pub(crate) struct CodexAuth {
+    pub(super) profiles: super::profiles::Profiles,
     pub config: Value,
     pub environment: ProcessEnv,
     /// Runs after Codex confirms a sign-in or sign-out.
@@ -49,7 +51,7 @@ impl Authenticator for CodexAuth {
             let result = if method_id == "apiKey" {
                 this.sign_in_with_api_key(&mut session, &context).await
             } else {
-                this.sign_in_with_chatgpt(&mut session, notifications, &context)
+                this.sign_in_with_chatgpt(&mut session, notifications, &context, &method_id)
                     .await
             };
             session.stop().await;
@@ -129,7 +131,12 @@ impl CodexAuth {
         }
     }
 
-    async fn confirm(&self, session: &mut Session, context: &Context) -> Result<(), SetupError> {
+    async fn confirm(
+        &self,
+        session: &mut Session,
+        context: &Context,
+        expected: Option<&str>,
+    ) -> Result<(), SetupError> {
         context.verifying();
         let read = session
             .request("account/read", json!({"refreshToken": false}))
@@ -137,11 +144,26 @@ impl CodexAuth {
             .map_err(|_| {
                 SetupError::new("verify", "Codex could not confirm the sign-in. Try again.")
             })?;
-        if read["account"].is_null() {
+        if read["account"].is_null() || (expected.is_some() && read["account"]["type"] != "chatgpt")
+        {
             return Err(SetupError::new(
                 "verify",
                 "Codex did not report a signed-in account. Start again.",
             ));
+        }
+        if read["account"]["type"] == "chatgpt" {
+            let email = read["account"]["email"].as_str().unwrap_or_default().trim();
+            if expected.is_some_and(|e| !e.eq_ignore_ascii_case(email)) {
+                let _ = session.request("account/logout", Value::Null).await;
+                (self.on_changed)().await;
+                return Err(SetupError::new(
+                    "verify",
+                    "Sign in with the selected ChatGPT account or choose a different account.",
+                ));
+            }
+            if !email.is_empty() && self.profiles.remember(email).is_ok() {
+                context.methods(self.profiles.methods());
+            }
         }
         (self.on_changed)().await;
         Ok(())
@@ -152,10 +174,11 @@ impl CodexAuth {
         session: &mut Session,
         mut notifications: mpsc::UnboundedReceiver<Value>,
         context: &Context,
+        method: &str,
     ) -> Result<(), SetupError> {
-        // Only a client on this machine (server mode) can reach the CLI's
-        // localhost callback.
-        let params = if context.callback_mode.as_deref() == Some("server") {
+        let selected = self.profiles.selected(method)?;
+        let relay = context.callback_mode.as_deref() == Some("handoff");
+        let params = if relay || context.callback_mode.as_deref() == Some("server") {
             json!({"type": "chatgpt"})
         } else {
             json!({"type": "chatgptDeviceCode"})
@@ -168,7 +191,7 @@ impl CodexAuth {
                 _ => login_failure(None),
             })?;
         let kind = started["type"].as_str().unwrap_or("");
-        if !matches!(kind, "chatgpt" | "chatgptDeviceCode") {
+        if (relay && kind != "chatgpt") || !matches!(kind, "chatgpt" | "chatgptDeviceCode") {
             return Err(SetupError::new(
                 "start",
                 "Codex returned an unexpected sign-in response.",
@@ -189,12 +212,16 @@ impl CodexAuth {
                 ));
             }
             if kind == "chatgpt" {
-                // The callback is a localhost port on this machine, which the
-                // client shares in server mode.
+                let mut url=url::Url::parse(url).map_err(|_|login_failure(None))?;
+                if let Some(email)=&selected{
+                    url.query_pairs_mut().append_pair("login_hint",email);
+                }
+                let url=url.as_str();
+                let callback=relay.then(||super::handoff::forward(url)).transpose()?;
                 context.set_interaction(
-                    json!({"type":"browser","id":"browser","url":url,"requiresConsent":false,"acceptsCallback":false}),
+                    json!({"type":"browser","id":"browser","url":url,"requiresConsent":false,"acceptsCallback":relay}),
                     None,
-                    None,
+                    callback,
                 );
             } else {
                 let user_code = started["userCode"].as_str().unwrap_or("").trim();
@@ -237,7 +264,7 @@ impl CodexAuth {
         if completed["success"] != true {
             return Err(login_failure(completed["error"].as_str()));
         }
-        self.confirm(session, context).await
+        self.confirm(session, context, selected.as_deref()).await
     }
 
     async fn sign_in_with_api_key(
@@ -280,7 +307,7 @@ impl CodexAuth {
             )
             .await
             .map_err(|_| SetupError::new("start", "Codex did not accept the API key."))?;
-        self.confirm(session, context).await
+        self.confirm(session, context, None).await
     }
 }
 

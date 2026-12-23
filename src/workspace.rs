@@ -554,6 +554,8 @@ pub trait Workspace: MaybeSendSync {
     ) -> WorkspaceFuture<'a, bool> {
         boxed_future(async { false })
     }
+    /// New Codex turns must read the CLI account selected by the user.
+    fn invalidate_codex_login(&self, _instance: &str) {}
     /// Unload a detached thread's native Codex `thread` from `instance`'s
     /// shared app-server once its turn ended, or close its Claude session's
     /// running CLI, as the reference does.
