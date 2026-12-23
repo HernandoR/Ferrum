@@ -82,6 +82,10 @@ impl ProviderProcesses {
             .clone()
     }
 
+    pub(crate) fn invalidate_codex_login(&self, instance: &str) {
+        self.codex.retire(instance);
+    }
+
     /// Unload a detached thread's native thread or session: its Codex thread
     /// from its instance's app-server, its Claude CLI closed.
     pub(crate) fn unload_thread(&self, instance: &str, thread: &str) {

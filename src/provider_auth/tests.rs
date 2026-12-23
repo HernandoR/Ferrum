@@ -84,7 +84,7 @@ for line in sys.stdin:
             send({"id": rid, "result": {"type": "chatgptDeviceCode", "loginId": "device-1", "verificationUrl": "https://auth.openai.com/codex/device", "userCode": " ABCD-1234 "}})
             threading.Thread(target=complete_later, args=("device-1",), daemon=True).start()
         elif kind == "chatgpt":
-            send({"id": rid, "result": {"type": "chatgpt", "loginId": "browser-1", "authUrl": "https://auth.openai.com/oauth/authorize?client_id=x"}})
+            send({"id": rid, "result": {"type": "chatgpt", "loginId": "browser-1", "authUrl": open(path("auth-url")).read() if os.path.exists(path("auth-url")) else "https://auth.openai.com/oauth/authorize?client_id=x"}})
             threading.Thread(target=complete_later, args=("browser-1",), daemon=True).start()
         elif kind == "apiKey":
             if message["params"]["apiKey"] == "sk-good":
@@ -673,6 +673,7 @@ async fn codex_signs_in_with_a_device_code() {
     let mut states = fixture.subscribe("owner", "codex");
     let idle = next_in(&mut states, "idle").await;
     assert_eq!(idle["methods"], codex::methods());
+    assert_eq!(idle["methods"].as_array().unwrap().len(), 2);
     fixture
         .call(
             "owner",
@@ -690,6 +691,7 @@ async fn codex_signs_in_with_a_device_code() {
     std::fs::write(fixture.fake.join("complete"), "ok").unwrap();
     let done = next_in(&mut states, "succeeded").await;
     assert_wire_state(&done);
+    assert_eq!(done["methods"], idle["methods"]);
     let calls = fixture.calls();
     assert!(
         calls.contains("account/login/start {\"type\": \"chatgptDeviceCode\"}"),
@@ -976,4 +978,135 @@ async fn unsupported_profile_transfer_reports_a_setup_error_for_each_step() {
             "This provider does not support ChatGPT profile transfer."
         );
     }
+}
+
+fn browser_link(port: u16) -> String {
+    format!("https://auth.openai.com/oauth/authorize?client_id=x&response_type=code&redirect_uri=http://127.0.0.1:{port}/auth/callback&state=abcdefghijklmnop&code_challenge_method=S256&code_challenge={}", "a".repeat(43))
+}
+
+#[tokio::test]
+async fn codex_handoff_delivers_only_a_bound_callback_and_saves_a_reconnect_hint() {
+    use axum::{response::Redirect, routing::get, Router};
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = browser_link(listener.local_addr().unwrap().port());
+    std::fs::write(fixture.fake.join("auth-url"), &link).unwrap();
+    let profile = fixture
+        .call(
+            "owner",
+            "provider.chatgpt.reconnect-profile",
+            json!({"instanceId":"codex","methodId":"chatgpt","codexCallback":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(profile["authorizationUrl"], link);
+    let id = &profile["flowId"];
+    let attempt = |query: &str| json!({"instanceId":"codex","profile":{"kind":"codexCallback","flowId":id,"query":query}});
+    let import = "provider.chatgpt.import-profile";
+    let valid = attempt("state=abcdefghijklmnop&code=synthetic");
+    assert!(fixture.call("other", import, valid.clone()).await.is_err());
+    assert!(fixture
+        .call("owner", import, attempt("state=wrong&code=synthetic"))
+        .await
+        .is_err());
+    let fake = fixture.fake.clone();
+    let app = Router::new()
+        .route("/auth/callback", get(|| async { Redirect::to("/success") }))
+        .route(
+            "/success",
+            get(move || async move {
+                std::fs::write(fake.join("complete"), "ok").unwrap();
+                "ok"
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let done = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture.call("owner", import, valid.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done["phase"], "succeeded");
+    assert!(!done.to_string().contains("synthetic"));
+    assert!(fixture.call("owner", import, valid).await.is_err());
+    server.abort();
+    let saved = &done["methods"][3];
+    assert_eq!(saved["accountEmail"], "a@example.com");
+    let reconnect = fixture
+        .call(
+            "owner",
+            "provider.chatgpt.reconnect-profile",
+            json!({"instanceId":"codex","methodId":saved["id"],"codexCallback":true}),
+        )
+        .await
+        .unwrap();
+    assert!(reconnect["authorizationUrl"]
+        .as_str()
+        .unwrap()
+        .contains("login_hint=a%40example.com"));
+    fixture
+        .call(
+            "owner",
+            "provider.auth.cancel",
+            json!({"instanceId":"codex","flowId":reconnect["flowId"]}),
+        )
+        .await
+        .unwrap();
+    let removed = fixture
+        .call(
+            "owner",
+            "provider.auth.removeMethod",
+            json!({"instanceId":"codex","methodId":saved["id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["methods"], codex::methods());
+}
+
+#[tokio::test]
+async fn primary_handoff_validates_state_filters_query_and_requires_no_local_instance() {
+    let fixture = Fixture::new().await;
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let params = json!({"instanceId":"remote-only","environmentId":"remote","attemptId":"attempt","returnUrl":"https://example.org","profile":{"kind":"codexCallback","flowId":"flow","authorizationUrl":browser_link(port)}});
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        rpc(
+            &fixture.state,
+            "local",
+            "provider.chatgpt.handoff.subscribe",
+            &params,
+            |v| {
+                let _ = tx.send(v);
+                async {}
+            },
+        )
+        .await
+    });
+    let first = rx.recv().await.unwrap();
+    assert_wire_state(&first[0]["state"]);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for query in [
+        "state=bad&code=x",
+        "state=abcdefghijklmnop&code=x&code=y",
+        "state=abcdefghijklmnop&code=x&error=denied",
+        "state=abcdefghijklmnop&code=x&extra=no",
+    ] {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/auth/callback?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().is_success(), query.ends_with("extra=no"));
+    }
+    assert_eq!(
+        rx.recv().await.unwrap()[0],
+        json!({"phase":"finished","profile":{"kind":"codexCallback","flowId":"flow","query":"state=abcdefghijklmnop&code=x"}})
+    );
+    assert!(matches!(server.await.unwrap(), Some(Reply::Success(_))));
 }

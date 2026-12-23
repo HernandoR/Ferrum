@@ -3,7 +3,7 @@
 //! (`apps/server/src/provider/VendorCliInstallation.ts` and
 //! `providerInstallation.ts`).
 //!
-//! Claude Code, Codex (existing-CLI setup) and Antigravity use their vendors'
+//! Claude Code, Codex and Antigravity use their vendors'
 //! install scripts here: one install may run per driver, shared by every
 //! instance of it, and its state is published to subscribers as it moves
 //! through verifying, downloading, verifying and a terminal phase. The fixed
@@ -30,8 +30,6 @@ const CUSTOM_EXECUTABLE: &str =
     "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.";
 const CANNOT_REMOVE: &str =
     "T3 Code did not install this CLI, so it cannot remove it. Use the vendor's uninstall steps.";
-const MANAGED_CODEX_UNSUPPORTED: &str =
-    "Managed Codex setup is not available in this build. Use the existing Codex CLI setup or install Codex manually.";
 
 /// A `verifying` transition passed to the vendor installer.
 type Verifying = Box<dyn FnOnce() + Send>;
@@ -519,14 +517,6 @@ where
                 "The provider instance configuration is invalid.",
             )
             .reply(instance_id),
-        ));
-    }
-    if driver == CODEX && config["setupMode"] == "managed" {
-        if operation == "subscribe" {
-            return Some(subscribe(install, send).await);
-        }
-        return Some(Reply::Failure(
-            SetupError::new(route_operation, MANAGED_CODEX_UNSUPPORTED).reply(instance_id),
         ));
     }
     let binary_path = config["binaryPath"].as_str().unwrap_or("").trim();
@@ -1268,8 +1258,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_managed_setup_is_not_advertised_and_refuses_start() {
+    async fn codex_managed_setup_uses_an_isolated_home_and_the_vendor_installer() {
         let (_dir, state) = fixture().await;
+        state
+            .settings
+            .update(
+                &json!({"patch":{"providerInstances":{
+                    "codex":{"driver":"codex","enabled":true,"config":{}},
+                    "codexManaged":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}},
+                    "codexSecond":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"},
+                        "environment":[{"name":"CODEX_HOME","value":"/another-account","sensitive":false},
+                            {"name":"KEEP","value":"1","sensitive":false}]}
+                }}}),
+                false,
+            )
+            .unwrap();
         let settings = state.settings.internal().unwrap();
         let rows = crate::server_config::providers::list_with(
             &state.config_started_at,
@@ -1289,20 +1292,56 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(row("codex")["setup"]["canInstall"], json!(true));
-        assert_eq!(row("codexManaged")["setup"]["canInstall"], json!(false));
-
-        assert_setup_error(
+        assert_eq!(row("codexManaged")["setup"]["canInstall"], json!(true));
+        assert!(
+            state.settings.client(false).unwrap()["providerInstances"]["codexManaged"]["config"]
+                ["homePath"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        let managed = &settings["providerInstances"]["codexManaged"]["config"];
+        let home = managed["homePath"].as_str().unwrap();
+        assert!(std::path::Path::new(home).starts_with(&state.data_dir));
+        let other = settings["providerInstances"]["codexSecond"]["config"]["homePath"]
+            .as_str()
+            .unwrap();
+        assert_ne!(home, other);
+        let vars = settings["providerInstances"]["codexSecond"]["environment"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0]["name"], "KEEP");
+        assert_eq!(
+            state.settings.client(false).unwrap()["providerInstances"]["codexSecond"]
+                ["environment"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_ne!(
+            managed["homePath"],
+            settings["providerInstances"]["codex"]["config"]["homePath"]
+        );
+        state
+            .provider_install
+            .set_test_codex_installer(immediate_installer(
+                Ok(("/home/user/.local/bin/codex".into(), "0.166.0".into())),
+                true,
+            ));
+        let (_, hook) = refresh_recorder_for(CODEX);
+        state.provider_install.set_test_codex_refresh(hook);
+        let started = success(
             call(
                 &state,
                 "provider.install.start",
                 json!({"instanceId":"codexManaged"}),
             )
             .await,
-            "codexManaged",
-            "install",
-            MANAGED_CODEX_UNSUPPORTED,
         );
-        assert_eq!(state.provider_install.codex.current()["phase"], json!(IDLE));
+        assert_eq!(started["phase"], "verifying");
+        wait_driver_state(&state, CODEX, "succeeded").await;
     }
 
     #[tokio::test]
