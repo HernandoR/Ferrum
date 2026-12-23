@@ -34,6 +34,21 @@ case "$shard" in
     if [ "${PARITY_REAL_TIME:-0}" = 1 ]; then
       real_time=(--real-time)
     fi
+    # Fill spare time on the lighter thread shards with independent suites.
+    # Shard 6 looks light on PRs but waits on long restart timers in real-time runs.
+    if [ "$index" = 1 ]; then
+      run python3 scripts/thread_history_parity.py "${both[@]}"
+    elif [ "$index" = 3 ]; then
+      run python3 scripts/peer_forwarding_parity.py "${both[@]}" --reference-root "$checkout"
+    elif [ "$index" = 5 ]; then
+      run python3 scripts/worktree_launch_parity.py "${both[@]}"
+    elif [ "$index" = 7 ]; then
+      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
+    elif [ "$index" = 8 ]; then
+      run python3 scripts/attachment_tools_parity.py "${both[@]}"
+    fi
+    # The first agent MCP scenarios sample host pressure. Run the independent
+    # suites first to separate those samples from the initial setup I/O.
     run python3 scripts/client_thread_parity.py "${both[@]}" --reference-root "$checkout" --shard "$index/$count" \
       --faketime-lib "$faketime" "${real_time[@]}"
     ;;
@@ -51,13 +66,11 @@ case "$shard" in
     run python3 scripts/peer_link_routes_parity.py "${both[@]}"
     run python3 scripts/peer_link_relay_parity.py "${both[@]}"
     run python3 scripts/peer_link_history_parity.py "${both[@]}"
-    run python3 scripts/thread_history_parity.py "${both[@]}"
     run python3 scripts/client_sessions_parity.py "${both[@]}"
     run python3 scripts/peer_link_outgoing_parity.py "${both[@]}"
     run python3 scripts/shared_store_parity.py "${both[@]}" --reference-root "$checkout"
     run python3 scripts/thread_launch_shutdown_parity.py "${both[@]}"
     run python3 scripts/swap_back_kill_parity.py "${both[@]}"
-    run python3 scripts/peer_forwarding_parity.py "${both[@]}" --reference-root "$checkout"
     run python3 scripts/login_shell_refresh_parity.py "${both[@]}"
     ;;
   integrations)
@@ -80,7 +93,6 @@ case "$shard" in
     run python3 scripts/workflow_parity.py "${both[@]}"
     run python3 scripts/workflow_rpc_parity.py "${both[@]}"
     run python3 scripts/secret_request_parity.py "${both[@]}"
-    run python3 scripts/attachment_tools_parity.py "${both[@]}"
     run python3 scripts/attachment_flows_parity.py "${both[@]}"
     run python3 scripts/feedback_parity.py "${both[@]}"
     run python3 scripts/preview_tunnel_parity.py "${both[@]}"
@@ -89,7 +101,6 @@ case "$shard" in
     ;;
   integrations-2)
     # Settings, storage, source control hosts and projects, then the relay and client call suites.
-    # The two long checkpoint suites (rollback, rewind: about 7 minutes) run on status-2-2.
     run python3 scripts/storage_cleanup_parity.py "${both[@]}"
     run python3 scripts/config_parity.py "${both[@]}"
     run python3 scripts/device_eas_parity.py "${both[@]}"
@@ -104,7 +115,6 @@ case "$shard" in
     run python3 scripts/project_clone_parity.py "${both[@]}"
     run python3 scripts/project_favicon_parity.py "${both[@]}"
     run python3 scripts/layout_commands_parity.py "${both[@]}"
-    run python3 scripts/worktree_launch_parity.py "${both[@]}"
     run python3 scripts/workspace_folders_parity.py "${both[@]}"
     run python3 scripts/checkpoint_scopes_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_requests_parity.py "${both[@]}"
@@ -121,14 +131,11 @@ case "$shard" in
     # out the providers' status timeouts, so the suite mostly waits on the servers' timers.
     IFS=- read -r _ index count <<<"$shard"
     run python3 scripts/provider_status_parity.py "${both[@]}" --shard "$index/$count"
-    # The status shards wait on timers more than they work, so each also takes long suites: the
-    # first the long thread windows, which spend minutes on fake turns; the second the checkpoint
-    # rollback and rewind suites (about 4 and 3 minutes), which kept integrations-2 the slowest shard.
+    # Pair each status shard with one long suite. Rewind runs on thread-7-8.
     if [ "$index" = 1 ]; then
       run python3 scripts/long_thread_parity.py "${both[@]}"
     elif [ "$index" = 2 ]; then
       run python3 scripts/checkpoint_rollback_parity.py "${both[@]}"
-      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     fi
     ;;
   *)
