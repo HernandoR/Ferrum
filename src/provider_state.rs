@@ -692,7 +692,7 @@ impl ProviderState {
                 }
             }
             // On the steer message, which the store updates.
-            ProviderEvent::SteerUpdated { .. } => {}
+            ProviderEvent::PromptSuggestion { .. } | ProviderEvent::SteerUpdated { .. } => {}
             ProviderEvent::PromptDelivered { bytes, pages } => {
                 record.prompt_delivered = true;
                 let (used_bytes, used_pages) = self.attachment_budget.unwrap_or_default();
@@ -1139,6 +1139,9 @@ pub(crate) fn provider_turn(
     let turn = ProviderTurn {
         driver: driver.to_owned(),
         report_startup_phase: driver == provider::CLAUDE_AGENT,
+        prompt_suggestions: settings["promptSuggestionsEnabled"] == true
+            && row["delegatedFrom"].is_null()
+            && matches!(driver, provider::CLAUDE_AGENT | provider::CODEX),
         instance_id: instance_id.to_owned(),
         binary_path: text("binaryPath"),
         launch_args: split_args(&text("launchArgs")),

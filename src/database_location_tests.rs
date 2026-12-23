@@ -118,21 +118,24 @@ async fn every_database_file_is_in_the_database_dir() {
         json!(home.live.display().to_string())
     );
 
-    // Nothing this process holds open below the state directory is a database.
-    let open: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-        .collect();
-    let open_in_state: Vec<_> = open
-        .iter()
-        .filter(|path| path.starts_with(&home.state_dir) && is_database_file(path))
-        .collect();
-    assert!(open_in_state.is_empty(), "{open_in_state:?}");
-    assert!(open
-        .iter()
-        .any(|path| path == &home.database_dir.join(crate::statev2::FILE_NAME)));
-    // Nor is any file there.
+    #[cfg(target_os = "linux")]
+    {
+        // Nothing this process holds open below the state directory is a database.
+        let open: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .collect();
+        let open_in_state: Vec<_> = open
+            .iter()
+            .filter(|path| path.starts_with(&home.state_dir) && is_database_file(path))
+            .collect();
+        assert!(open_in_state.is_empty(), "{open_in_state:?}");
+        assert!(open
+            .iter()
+            .any(|path| path == &home.database_dir.join(crate::statev2::FILE_NAME)));
+    }
+    // Check the files on disk on every supported platform.
     let in_state: Vec<_> = files_below(&home.state_dir)
         .into_iter()
         .filter(|path| is_database_file(path))
