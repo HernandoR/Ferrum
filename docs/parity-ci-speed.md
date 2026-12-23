@@ -261,3 +261,23 @@ Locally (one run, two shards at a time): `integrations` 171 s, `integrations-2` 
 - **Rebalance.** The two checkpoint suites move to `status-2-2`: from the same run, about 610 s for `integrations-2` and 765 s for `status-2-2`, in line with `core` (760 s) and `integrations` (770 s). Expected critical path: about 16 minutes instead of 20.
 - **Skip by changed paths.** Both workflows use `scripts/ci_changes.py`. Ordinary documentation skips all jobs. Changes to the generated agent tools document, performance checks or `agentd/` still run Rust validation. Changes confined to `workers/` run the Workers build. Unknown paths, shared scripts and incomplete file lists run everything.
 - **Workers.** The Rust cache covers both target directories and the installed worker-build binary. Only newer runs on the same pull request supersede older runs.
+
+**Step 9 (shared server build and shard balance, Dec 2026).** Over 30 days in
+HernandoR/Ferrum, 1,592 successful server builds took 46.1 runner-hours across
+111 runs. Building once per run at each run's median build time would take 3.2
+hours, before artifact transfer and job startup. This estimates runner use.
+The time a developer waits also depends on the slowest shard and runner queues.
+
+- The server job runs alongside Rust validation when the change needs parity.
+  It builds the locked debug server once, removes debug information from a copy,
+  and uploads it as `parity-server`. All 13 shards and both nightly rounds use
+  that executable. Each shard still starts its own servers with isolated state.
+- Re-running failed shards reuses the same run's artifact. A full rerun replaces
+  it. If the artifact has expired or was deleted, rerun the entire workflow.
+- To compare runs, sum the durations of the server job and all shards, including
+  transfers. Also compare elapsed time from workflow start to the final parity
+  check. Keep PR runs separate from real-time runs on main and nightly builds.
+- Five independent suites move to lighter thread shards. Thread history runs on
+  1, peer forwarding on 3, worktree launch on 5, checkpoint rewind on 7 and
+  attachment tools on 8. Shard 6 keeps room for real-time restart timers.
+  Browser suites stay on the shard that installs Chromium.

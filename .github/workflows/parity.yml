@@ -116,12 +116,39 @@ jobs:
           cargo test --locked -p t3-agentd
           cargo build --locked -p t3-agentd
 
-  shard:
-    name: parity shard
+  # All shards (both nightly rounds included) exercise the same debug executable.
+  server:
+    name: Build parity server
     needs: changes
     if: needs.changes.outputs.parity == 'true'
     runs-on: ubuntu-24.04
-    # Each shard takes about 11 minutes on main; the rest is headroom for new scenarios.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: parity-build
+      - name: Build the Rust server
+        run: |
+          cargo build --locked --bin t3code-server
+          strip --strip-debug -o "$RUNNER_TEMP/t3code-server" target/debug/t3code-server
+      # Failed shard reruns reuse this run's artifact. A full rerun replaces it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parity-server
+          path: ${{ runner.temp }}/t3code-server
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+          compression-level: 1
+
+  shard:
+    name: parity shard
+    needs: server
+    runs-on: ubuntu-24.04
+    # Leave headroom for real-time restart tests and new scenarios.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -225,13 +252,12 @@ jobs:
             > "$RUNNER_TEMP/browser.apparmor"
           sudo install -m 644 "$RUNNER_TEMP/browser.apparmor" /etc/apparmor.d/t3-chrome-headless-shell
           sudo apparmor_parser -r /etc/apparmor.d/t3-chrome-headless-shell
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          shared-key: parity-build
-          # Every shard builds the same debug server; one of them saves the cache.
-          save-if: ${{ matrix.shard == 'core' && matrix.round == 1 }}
-      - name: Build the Rust server
-        run: cargo build --locked
+          name: parity-server
+          path: target/debug
+      # Artifact downloads do not preserve executable permissions.
+      - run: chmod +x target/debug/t3code-server
       - name: Compare both servers
         env:
           # Pull requests skip the restart scenarios' fixed waits (faketime moves the reference's
@@ -252,7 +278,7 @@ jobs:
   parity:
     name: parity
     if: always()
-    needs: [changes, rust, shard]
+    needs: [changes, rust, server, shard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -262,9 +288,10 @@ jobs:
           NEED_RUST: ${{ needs.changes.outputs.rust }}
           NEED_SHARDS: ${{ needs.changes.outputs.parity }}
           RUST: ${{ needs.rust.result }}
+          SERVER: ${{ needs.server.result }}
           SHARDS: ${{ needs.shard.result }}
         run: |
-          echo "changes: $CHANGES (rust: $NEED_RUST, shards: $NEED_SHARDS), rust: $RUST, parity shards: $SHARDS"
+          echo "changes: $CHANGES (rust: $NEED_RUST, shards: $NEED_SHARDS), rust: $RUST, parity server: $SERVER, parity shards: $SHARDS"
           test "$CHANGES" = success
           test "$NEED_RUST" = false || { test "$NEED_RUST" = true && test "$RUST" = success; } || exit 1
-          test "$NEED_SHARDS" = false || { test "$NEED_SHARDS" = true && test "$SHARDS" = success; } || exit 1
+          test "$NEED_SHARDS" = false || { test "$NEED_SHARDS" = true && test "$SERVER" = success && test "$SHARDS" = success; } || exit 1
