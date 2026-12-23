@@ -1,6 +1,7 @@
 //! The native server: AppState, the axum router and the process-backed run
 //! loop. Only built with the `native` feature.
 use crate::*;
+pub(crate) mod private;
 
 use axum::{
     body::Bytes,
@@ -1666,6 +1667,12 @@ pub async fn run_server_owned(
             policy.denial("remote clients").trim_end_matches('.')
         );
     }
+    if state.runtime_config.private_hosts.is_some() {
+        anyhow::ensure!(
+            listen.ip().is_loopback(),
+            "private listeners require a loopback primary"
+        );
+    }
     policy.close_tailscale_routes(listen).await?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     serve_bound(
@@ -1694,8 +1701,20 @@ pub async fn serve_bound<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    use futures_util::FutureExt;
     use std::future::IntoFuture;
     let bound = listener.local_addr()?;
+    let mut listeners = vec![(listener, bound.ip())];
+    if let Some(hosts) = &state.runtime_config.private_hosts {
+        private::validate(bound.ip(), hosts)?;
+        if !hosts.is_empty() && !state.settings.policy.allows_client("remote") {
+            anyhow::bail!(state.settings.policy.denial("remote clients"));
+        }
+        for &host in hosts {
+            let extra = tokio::net::TcpListener::bind((host, bound.port())).await?;
+            listeners.push((extra, host.into()));
+        }
+    }
     info!(listen = %bound, "t3code server listening");
     // As the reference: an unspecified address is reached on loopback.
     let host = match bound.ip() {
@@ -1838,11 +1857,7 @@ where
     // so the two together stay inside a launcher's 10 s after SIGTERM. It waits for
     // the workflow prune sweep in flight first, so the backup includes that commit.
     let (final_backup_tx, final_backup_rx) = oneshot::channel::<tokio::task::JoinHandle<()>>();
-    let server = axum::serve(
-        listener,
-        router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let shutdown = async move {
         shutdown.await;
         info!("shutting down t3code server");
         // Stop scheduling skipped-run prune batches. A sweep already running finishes
@@ -1863,7 +1878,24 @@ where
         }
         stopping_endpoint.begin_shutdown();
         let _ = stopping_tx.send(());
-    });
+    }
+    .boxed()
+    .shared();
+    let app = router(state.clone());
+    let server = futures_util::future::try_join_all(listeners.into_iter().map(|(listener, ip)| {
+        let app = if state.runtime_config.private_hosts.is_some() {
+            private::restrict(app.clone(), ip)
+        } else {
+            app.clone()
+        };
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.clone())
+        .into_future()
+    }));
+    drop(shutdown);
     let grace = async move {
         match stopping_rx.await {
             Ok(()) => tokio::time::sleep(SHUTDOWN_GRACE).await,
@@ -1871,7 +1903,7 @@ where
         }
     };
     let result = tokio::select! {
-        result = server.into_future() => result.map_err(anyhow::Error::from),
+        result = server => result.map(|_| ()).map_err(anyhow::Error::from),
         () = grace => {
             tracing::warn!("open connections did not close within the shutdown grace period");
             Ok(())

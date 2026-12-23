@@ -139,6 +139,28 @@ pub(super) async fn direct(state: &AppState) -> Value {
     let (Some(host), Some(port)) = (state.runtime_config.host, state.runtime_config.port) else {
         return json!([]);
     };
+    if let Some(hosts) = &state.runtime_config.private_hosts {
+        // The loopback MCP endpoint has the actual shared port even for port 0.
+        let Some(port) = state
+            .mcp_endpoint
+            .get()
+            .and_then(|s| url::Url::parse(s).ok())
+            .and_then(|url| url.port_or_known_default())
+        else {
+            return json!([]);
+        };
+        return hosts
+            .iter()
+            .map(|ip| {
+                let kind = if crate::server::private::tailnet(*ip) {
+                    "tailnet"
+                } else {
+                    "lan"
+                };
+                json!({"kind":kind,"httpBaseUrl":format!("http://{ip}:{port}/")})
+            })
+            .collect();
+    }
     if host.is_loopback() {
         return json!([]);
     }
