@@ -38,6 +38,7 @@ impl Profiles {
         let emails = self.read();
         if let Some(email) = emails.first() {
             methods[0]["accountEmail"] = json!(email);
+            methods.as_array_mut().unwrap().push(json!({"id":"chatgpt-change-account","name":"Use a different account","description":null,"type":"agent"}));
         }
         for email in emails {
             methods

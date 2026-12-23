@@ -1051,6 +1051,15 @@ pub(crate) async fn sign_in_session(
         args,
         ..
     } = launch(config, env);
+    if config["setupMode"] == "managed" {
+        let home = config["homePath"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(SessionError::Spawn)?;
+        tokio::fs::create_dir_all(home)
+            .await
+            .map_err(|_| SessionError::Spawn)?;
+    }
     // Sign-in may install what the CLI needs; only status checks stay offline.
     env.remove("MISE_OFFLINE");
     let cwd = std::env::current_dir().unwrap_or_default();
