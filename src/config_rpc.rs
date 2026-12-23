@@ -224,6 +224,7 @@ pub(crate) struct Subscription {
     bindings_file: Option<(SystemTime, u64)>,
     reload_at: Option<tokio::time::Instant>,
     timer: tokio::time::Interval,
+    pressure: Option<crate::host_resources::PressureSubscription>,
     provider_event: Option<Value>,
     initial_events: std::collections::VecDeque<Value>,
     /// Provider status checks that published, and when the debounced
@@ -281,6 +282,7 @@ impl Subscription {
             settings_file,
             bindings_file,
             timer: tokio::time::interval(Duration::from_millis(50)),
+            pressure: crate::host_resources::PressureSubscription::open(options),
             reload_at: None,
             provider_event: None,
             provider_checks,
@@ -352,6 +354,15 @@ impl Subscription {
                     if !matches!(received, Err(broadcast::error::RecvError::Closed)) {
                         // `PROVIDER_STATUS_DEBOUNCE_MS`.
                         self.providers_due = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+                    }
+                    continue;
+                }
+                _=crate::host_resources::pressure_due(&self.pressure) => {
+                    if let Some(subscription) = &mut self.pressure {
+                        let sample = state.host_resources.read(state).await;
+                        if let Some(event) = subscription.update(&sample) {
+                            return Ok(event);
+                        }
                     }
                     continue;
                 }
