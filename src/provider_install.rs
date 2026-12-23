@@ -1266,7 +1266,9 @@ mod tests {
                 &json!({"patch":{"providerInstances":{
                     "codex":{"driver":"codex","enabled":true,"config":{}},
                     "codexManaged":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}},
-                    "codexSecond":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}}
+                    "codexSecond":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"},
+                        "environment":[{"name":"CODEX_HOME","value":"/another-account","sensitive":false},
+                            {"name":"KEEP","value":"1","sensitive":false}]}
                 }}}),
                 false,
             )
@@ -1305,6 +1307,19 @@ mod tests {
             .as_str()
             .unwrap();
         assert_ne!(home, other);
+        let vars = settings["providerInstances"]["codexSecond"]["environment"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0]["name"], "KEEP");
+        assert_eq!(
+            state.settings.client(false).unwrap()["providerInstances"]["codexSecond"]
+                ["environment"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_ne!(
             managed["homePath"],
             settings["providerInstances"]["codex"]["config"]["homePath"]

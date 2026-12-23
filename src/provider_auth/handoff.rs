@@ -27,6 +27,11 @@ struct Redirect {
     state: String,
 }
 
+enum BrowserResponse {
+    Authorized(Url),
+    Denied,
+}
+
 impl Redirect {
     fn parse(link: &str) -> Option<Self> {
         let url = Url::parse(link).ok()?;
@@ -56,22 +61,30 @@ impl Redirect {
             .then_some(Self { port, state })
     }
 
-    fn callback(&self, query: &str) -> Option<Url> {
+    fn callback(&self, query: &str) -> Option<BrowserResponse> {
         if query.len() > 16384 {
             return None;
         }
         // Never make a request to an address supplied by the importing client.
         let mut url = Url::parse(&format!("http://127.0.0.1:{}/auth/callback", self.port)).ok()?;
         url.set_query(Some(query));
-        if single(&url, "state")? != self.state || url.query_pairs().any(|(k, _)| k == "error") {
+        if single(&url, "state")? != self.state {
             return None;
+        }
+        if url.query_pairs().any(|(key, _)| key == "error") {
+            let mut seen = std::collections::HashSet::new();
+            return (single(&url, "error")? == "access_denied"
+                && url
+                    .query_pairs()
+                    .all(|(key, _)| key != "code" && seen.insert(key)))
+            .then_some(BrowserResponse::Denied);
         }
         let code = single(&url, "code")?;
         url.query_pairs_mut()
             .clear()
             .append_pair("state", &self.state)
             .append_pair("code", &code);
-        Some(url)
+        Some(BrowserResponse::Authorized(url))
     }
 }
 
@@ -81,7 +94,10 @@ pub(super) fn forward(link: &str) -> Result<Callback, SetupError> {
     Ok(Arc::new(move |query| {
         let url = query
             .as_str()
-            .and_then(|q| redirect.callback(q))
+            .and_then(|q| match redirect.callback(q)? {
+                BrowserResponse::Authorized(url) => Some(url),
+                BrowserResponse::Denied => None,
+            })
             .filter(|_| !used.swap(true, std::sync::atomic::Ordering::AcqRel));
         Box::pin(async move {
             let url = url.ok_or_else(invalid)?;
@@ -173,14 +189,23 @@ where
     let app = Router::new().route(
         "/auth/callback",
         get(move |RawQuery(query): RawQuery| async move {
-            let Some(url) = query.and_then(|q| redirect.callback(&q)) else {
-                return (
+            match query.and_then(|q| redirect.callback(&q)) {
+                Some(BrowserResponse::Authorized(url)) => {
+                    let _ = tx.try_send(Ok(url.query().unwrap_or_default().to_owned()));
+                    (StatusCode::OK, "Return to the app to finish signing in.")
+                }
+                Some(BrowserResponse::Denied) => {
+                    let _ = tx.try_send(Err(SetupError::new(
+                        "handoff",
+                        "ChatGPT sign-in was declined. Start again to retry.",
+                    )));
+                    (StatusCode::OK, "Sign-in declined. Return to the app.")
+                }
+                None => (
                     StatusCode::BAD_REQUEST,
                     "Invalid sign-in response. Return to the app.",
-                );
-            };
-            let _ = tx.try_send(url.query().unwrap_or_default().to_owned());
-            (StatusCode::OK, "Return to the app to finish signing in.")
+                ),
+            }
         }),
     );
     send(json!([{"phase":"auth","state":{
@@ -190,7 +215,7 @@ where
     }}])).await;
     let query = tokio::select! {
         _=axum::serve(listener,app)=>return Err(invalid()),
-        query=rx.recv()=>query.ok_or_else(invalid)?,
+        query=rx.recv()=>query.ok_or_else(invalid)??,
         ()=tokio::time::sleep(Duration::from_secs(300))=>return Err(invalid()),
     };
     send(
@@ -198,4 +223,68 @@ where
     )
     .await;
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_foreign_denials_do_not_end_the_flow() {
+        let redirect = Redirect {
+            port: 1455,
+            state: "expected".into(),
+        };
+        for query in [
+            "error=access_denied",
+            "state=foreign&error=access_denied",
+            "state=expected&state=foreign&error=access_denied",
+            "state=expected&error=access_denied&error=access_denied",
+            "state=expected&error=access_denied&code=",
+            "state=expected&error=access_denied&code=synthetic",
+            "state=expected&error=access_denied&extra=a&extra=b",
+            "state=expected&error=unexpected",
+        ] {
+            assert!(redirect.callback(query).is_none(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_denial_ends_the_listener_without_exporting_a_profile_or_provider_text() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let link = format!("https://auth.openai.com/oauth/authorize?response_type=code&redirect_uri=http://127.0.0.1:{port}/auth/callback&state=abcdefghijklmnop&code_challenge_method=S256&code_challenge={}", "a".repeat(43));
+        let params =
+            json!({"instanceId":"codex","profile":{"flowId":"flow","authorizationUrl":link}});
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::spawn(async move {
+            receive(&params, |event| {
+                tx.send(event).unwrap();
+                async {}
+            })
+            .await
+        });
+        assert_eq!(rx.recv().await.unwrap()[0]["phase"], "auth");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client.get(format!("http://127.0.0.1:{port}/auth/callback?state=abcdefghijklmnop&error=access_denied&error_description=synthetic")).send().await.unwrap();
+        assert!(response.status().is_success());
+        assert!(!response.text().await.unwrap().contains("synthetic"));
+        let error = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.operation, "handoff");
+        assert!(error.detail.contains("declined"));
+        assert!(!error.detail.contains("synthetic"));
+        assert!(rx.recv().await.is_none());
+    }
 }
