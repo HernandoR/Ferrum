@@ -1768,12 +1768,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             );
         } else if method == "provider.chatgpt.reconnect-profile"
             || method == "provider.chatgpt.import-profile"
+            || method == "provider.chatgpt.handoff.subscribe"
         {
             let detail = "This provider does not support ChatGPT profile transfer.";
-            let operation = if method.ends_with("reconnect-profile") {
-                "export"
-            } else {
-                "import"
+            let operation = match method {
+                "provider.chatgpt.reconnect-profile" => "export",
+                "provider.chatgpt.import-profile" => "import",
+                _ => "handoff",
             };
             return Reply::Failure(
                 json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":operation,"detail":detail}}),

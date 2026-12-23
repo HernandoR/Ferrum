@@ -840,3 +840,29 @@ async fn a_settings_change_rebuilds_the_controller_and_removal_ends_the_stream()
                "detail":"This provider instance is no longer available."})
     );
 }
+
+#[tokio::test]
+async fn unsupported_profile_transfer_reports_a_setup_error_for_each_step() {
+    let fixture = Fixture::new().await;
+    for (method, operation) in [
+        ("provider.chatgpt.reconnect-profile", "export"),
+        ("provider.chatgpt.import-profile", "import"),
+        ("provider.chatgpt.handoff.subscribe", "handoff"),
+    ] {
+        let Reply::Failure(failure) = crate::rpc::dispatch(
+            &fixture.state,
+            method,
+            &json!({"instanceId":"codex","methodId":"chatgpt"}),
+        )
+        .await
+        else {
+            panic!("unexpected success for {method}");
+        };
+        assert_eq!(failure["error"]["_tag"], "ProviderSetupError");
+        assert_eq!(failure["error"]["operation"], operation);
+        assert_eq!(
+            failure["error"]["detail"],
+            "This provider does not support ChatGPT profile transfer."
+        );
+    }
+}

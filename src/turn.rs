@@ -699,6 +699,11 @@ fn recorded(
             output("stdout", text)
         }
         TurnEvent::Stderr(text) => output("stderr", text),
+        TurnEvent::Provider(ProviderEvent::PromptSuggestion { run_id, text }) => {
+            Recorded::Notice(json!({
+                "threadId":run.thread_id, "runId":run_id, "text":text,
+            }))
+        }
         TurnEvent::Provider(event) => Recorded::Event(Box::new(Event::RunProvider {
             visible_text,
             run_id: run.id,
@@ -1503,8 +1508,16 @@ async fn record<H: TurnHost>(
                     }
                 }
             }
-            Recorded::Notice(notice) => {
-                let _ = host.prompt_suggestion_events.send(notice);
+            Recorded::Notice(mut notice) => {
+                if notice["threadId"] == run.thread_id
+                    && (notice["runId"] == run.id.to_string() || notice["runId"] == run.wire_id())
+                    && host
+                        .turn_settings()
+                        .is_ok_and(|s| s["promptSuggestionsEnabled"] == true)
+                {
+                    notice["runId"] = json!(run.wire_id());
+                    let _ = host.prompt_suggestion_events.send(notice);
+                }
                 done(position);
             }
             Recorded::End(status) => {

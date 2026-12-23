@@ -2512,3 +2512,58 @@ async fn fxs_failed_prompt_says_the_generic_text() {
     assert_eq!(failure.message, "Provider turn failed.");
     assert_eq!(failure.code, None);
 }
+
+#[tokio::test]
+async fn prompt_suggestions_follow_the_completed_turn() {
+    for (driver, fixture) in [
+        (CODEX, "codex_turn.json"),
+        (CLAUDE_AGENT, "claude_turn.json"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("in.jsonl");
+        let mut spec = fake_spec(driver, fixture, &log, None);
+        spec.turn_id = format!("suggest-{driver}");
+        spec.provider.as_mut().unwrap().prompt_suggestions = true;
+        let mut scenario: Value =
+            serde_json::from_slice(&std::fs::read(fixtures().join(fixture)).unwrap()).unwrap();
+        let steps = scenario["steps"].as_array_mut().unwrap();
+        if driver == CODEX {
+            steps.push(json!({"expect":"thread/sample"}));
+            steps.push(json!({"send":{"id":"$id","result":{"text":"Next step"}}}));
+        } else {
+            steps.push(json!({"send":{"type":"prompt_suggestion","suggestion":"Next step"}}));
+        }
+        let path = dir.path().join("scenario.json");
+        std::fs::write(&path, scenario.to_string()).unwrap();
+        spec.env[0].1 = path.display().to_string();
+        let processes = std::sync::Arc::new(ProviderProcesses::default());
+        let mut idle = processes.take_idle_events().unwrap();
+        let (_cancel, cancelled) = oneshot::channel();
+        let (events, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
+        assert!(exit.success, "{exit:?}");
+        let suggestion = if driver == CODEX {
+            let sent = received(&log);
+            let sample = sent
+                .iter()
+                .find(|m| m["method"] == "thread/sample")
+                .unwrap();
+            assert!(sample["params"]["expectedTurnId"].is_string());
+            events
+                .into_iter()
+                .find(|e| matches!(e, ProviderEvent::PromptSuggestion { .. }))
+                .unwrap()
+        } else {
+            assert!(received(&log)
+                .iter()
+                .any(|m| m["request"]["promptSuggestions"] == true));
+            tokio::time::timeout(std::time::Duration::from_secs(5), idle.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event
+        };
+        assert!(
+            matches!(suggestion,ProviderEvent::PromptSuggestion{run_id,text} if run_id==format!("suggest-{driver}") && text=="Next step")
+        );
+    }
+}

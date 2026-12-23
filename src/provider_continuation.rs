@@ -96,12 +96,28 @@ pub(crate) async fn record_idle<H: CommandHost + 'static>(
                     .runs
                     .iter()
                     .max_by_key(|run| run.ordinal)
-                    .map(|run| (run.id, run.driver.clone()))
+                    .map(|run| (run.id, run.driver.clone(), run.wire_id()))
             })
         };
-        let Some((run_id, driver)) = latest else {
+        let Some((run_id, driver, wire_id)) = latest else {
             continue;
         };
+        if let crate::workspace::ProviderEvent::PromptSuggestion {
+            run_id: source,
+            text,
+        } = &idle.event
+        {
+            if source == &run_id.to_string()
+                && state
+                    .effective_settings()
+                    .is_ok_and(|s| s["promptSuggestionsEnabled"] == true)
+            {
+                let _ = state.prompt_suggestion_events.send(serde_json::json!({
+                    "threadId": idle.app_thread_id, "runId":wire_id, "text":text
+                }));
+            }
+            continue;
+        }
         if let crate::workspace::ProviderEvent::TurnItem { item } = &idle.event {
             crate::native_subagents::record_child(
                 &state,

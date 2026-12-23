@@ -820,7 +820,29 @@ impl Session {
             };
             self.handle_line(&line).await;
         }
-        Ok(self.end().await)
+        let end = self.end().await;
+        if end.status == TurnStatus::Completed && !self.cancelled {
+            if let (Some(route), Some(thread), Some(turn)) = (
+                super::Suggestion::for_turn(spec),
+                &self.thread_id,
+                &self.turn_id,
+            ) {
+                // Older Codex versions do not support sampling. A failed sample must never fail a turn.
+                let params = json!({"threadId":thread, "expectedTurnId":turn, "effort":"low",
+                    "prompt":"Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing."});
+                if let Ok(Ok(response)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.request("thread/sample", params),
+                )
+                .await
+                {
+                    if let Some(event) = route.event(&response["text"]) {
+                        self.sink.send(event);
+                    }
+                }
+            }
+        }
+        Ok(end)
     }
 
     /// The reference's failStalledProviderRetry: a retry that outlasted its

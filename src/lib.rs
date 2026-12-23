@@ -139,6 +139,8 @@ mod secret_requests;
 #[cfg(feature = "native")]
 pub mod server_runtime;
 #[cfg(feature = "native")]
+mod settlement;
+#[cfg(feature = "native")]
 mod static_http;
 #[cfg(feature = "native")]
 mod storage_cleanup;

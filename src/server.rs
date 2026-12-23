@@ -1705,6 +1705,7 @@ where
     let pull_request_links = tokio::spawn(crate::pull_request_links::run(state.clone()));
     let scheduled_tasks = crate::scheduled_tasks::spawn(state.clone());
     let idle_compaction = tokio::spawn(crate::idle_compaction::run(state.clone()));
+    let settlement = tokio::spawn(crate::settlement::run(state.clone()));
     let secret_sweep = tokio::spawn(crate::secret_requests::sweep_hourly(
         state.paths.secrets.clone(),
     ));
@@ -1837,6 +1838,7 @@ where
     pull_request_links.abort();
     scheduled_tasks.abort();
     idle_compaction.abort();
+    settlement.abort();
     state.storage_cleanup.shutdown().await;
     let _ = maintenance.await;
     // Stop what this server started on SSH device hosts, as the reference's host scopes do.

@@ -458,7 +458,29 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
     }
     if op == "runAction" {
         state.pull_requests.clear(&p.id, named, number).await;
-        let result = actions::run(&state.pull_requests, &mut gh, &p.id, named, number, input).await;
+        let clean = if matches!(
+            input["action"].as_str(),
+            Some("merge" | "enable-auto-merge")
+        ) {
+            let settings = state
+                .settings
+                .internal()
+                .map_err(|_| error(op, "Could not read merge settings."))?;
+            crate::title_generation::project_setting(&settings, &p.id, "removeAgentCreditsOnMerge")
+                == true
+        } else {
+            false
+        };
+        let result = actions::run(
+            &state.pull_requests,
+            &mut gh,
+            &p.id,
+            named,
+            number,
+            input,
+            clean,
+        )
+        .await;
         state.pull_requests.clear(&p.id, named, number).await;
         return result;
     }

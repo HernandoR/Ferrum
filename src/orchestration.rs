@@ -614,7 +614,22 @@ async fn dispatch_command<H: CommandHost>(
         {
             return Err(dispatch_error(format!("Thread {id} is archived.")));
         }
-        if kind == "thread.settle" {
+        if kind == "thread.auto-settle" {
+            let row = thread.stored_row();
+            let snapshot = crate::projection_shell::millis(&command["snapshotAt"]);
+            let updated = crate::projection_shell::millis(&row["updatedAt"]);
+            if !matches!((snapshot, updated), (Some(at), Some(changed)) if changed <= at)
+                || !row["settledOverride"].is_null()
+                || !row["autoSettleDisabledAt"].is_null()
+                || thread.pinned
+                || thread.settled
+            {
+                return Err(dispatch_error(format!(
+                    "Thread {id} changed before automatic settlement."
+                )));
+            }
+        }
+        if matches!(kind, "thread.settle" | "thread.auto-settle") {
             if let Some(refusal) = settle_blocker(thread, &command) {
                 return Err(dispatch_error(refusal));
             }
@@ -2676,25 +2691,6 @@ async fn apply_command<H: CommandHost>(
                         row["archivedAt"] = Value::Null;
                     }
                     "thread.auto-settle" => {
-                        let snapshot = command["snapshotAt"].as_str().unwrap_or_default();
-                        let changed_at = state
-                            .store
-                            .read()
-                            .await
-                            .threads
-                            .get(thread_id)
-                            .map(|thread| {
-                                thread.stored_row()["updatedAt"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_owned()
-                            })
-                            .unwrap_or_default();
-                        if !snapshot.is_empty() && changed_at.as_str() > snapshot {
-                            return Err(anyhow::anyhow!(format!(
-                                "Thread {thread_id} changed before automatic settlement."
-                            )));
-                        }
                         patch.insert("settled".into(), true.into());
                         patch.insert("pinned".into(), false.into());
                         row["settledOverride"] = "settled".into();
@@ -5210,6 +5206,45 @@ mod queue_race_tests {
             .iter()
             .map(|run| run.status.clone())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn automatic_settlement_preserves_a_new_pin_and_manual_reopening() {
+        let host = host();
+        dispatch(&host, json!({"type":"thread.create","commandId":"create","projectId":"p",
+            "threadId":"t","title":"Test","modelSelection":{"instanceId":"codex","model":"fixture"},
+            "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"web"})).await;
+        let snapshot = || host.store_now().threads["t"].shell()["updatedAt"].clone();
+        let auto = |id: &str, at: Value| json!({"type":"thread.auto-settle","commandId":id,"threadId":"t","snapshotAt":at});
+        assert!(dispatch_orchestration_command(
+            host.clone(),
+            auto("old", json!("2000-01-01T00:00:00Z"))
+        )
+        .await
+        .is_err());
+        dispatch(&host, auto("first", snapshot())).await;
+        assert!(host.store_now().threads["t"].settled);
+        dispatch(
+            &host,
+            json!({"type":"thread.unsettle","commandId":"manual","threadId":"t","reason":"user"}),
+        )
+        .await;
+        assert!(
+            dispatch_orchestration_command(host.clone(), auto("again", snapshot()))
+                .await
+                .is_err()
+        );
+        dispatch(
+            &host,
+            json!({"type":"thread.pin","commandId":"pin","threadId":"t"}),
+        )
+        .await;
+        assert!(
+            dispatch_orchestration_command(host.clone(), auto("pinned", snapshot()))
+                .await
+                .is_err()
+        );
+        assert!(host.store_now().threads["t"].pinned);
     }
 
     /// A message queued behind a live run whose end came before the queued

@@ -82,6 +82,7 @@ enum Control {
 
 /// Where a session's wakes go: the app thread whose turns it runs.
 pub(super) struct WakeRoute {
+    pub(super) suggestion: Option<super::Suggestion>,
     pub app_thread_id: String,
 }
 
@@ -353,6 +354,14 @@ async fn read_idle(
                     let boundary = wake_boundary(&line);
                     let message = serde_json::from_str::<Value>(&line).ok();
                     if let Some(message) = &message {
+                        if message["type"] == "prompt_suggestion" {
+                            if reported.is_none() {
+                                if let Some(event) = reporter.route.suggestion.as_ref().and_then(|s| s.event(&message["suggestion"])) {
+                                    reporter.record(event);
+                                }
+                            }
+                            continue;
+                        }
                         cli.background.observe_idle(message);
                         // A background subagent's own message is recorded as it arrives, as
                         // the reference's adapter routes it, not kept for the wake turn.

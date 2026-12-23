@@ -909,6 +909,7 @@ fn event_times_cross_the_shared_store_with_their_milliseconds() {
 /// how much the process's RSS fell (after handing freed memory back).
 #[test]
 #[ignore]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn resident_cost_by_field() {
     let Ok(dir) = std::env::var("T3CODE_MEMORY_DIR") else {
         return;

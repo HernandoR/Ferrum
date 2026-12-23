@@ -551,11 +551,12 @@ mod tests {
         let (cancel, cancelled) = oneshot::channel();
         let mut events = start_turn(
             TurnSpec {
-                // The shell waits on a child that keeps the output open.
+                // Signal readiness from the child. A marker from the parent races
+                // the fork on macOS and can cancel before the child exists.
                 command: vec![
                     "sh".into(),
                     "-c".into(),
-                    "echo started; sleep 30; true".into(),
+                    "sh -c 'echo started; exec sleep 30'; true".into(),
                 ],
                 prompt: String::new(),
                 cwd: "/".into(),

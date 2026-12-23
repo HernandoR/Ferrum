@@ -305,6 +305,55 @@ pub(crate) async fn rollback(
     }
 }
 
+/// Keep only the originating run and any prompt whose attachments would be lost.
+#[derive(Clone, Debug)]
+struct Suggestion {
+    run_id: String,
+    attachment_prompt: Option<String>,
+}
+
+impl Suggestion {
+    fn for_turn(spec: &TurnSpec) -> Option<Self> {
+        let provider = spec.provider.as_ref()?;
+        (provider.prompt_suggestions && !provider.continuation).then(|| Self {
+            run_id: spec.turn_id.clone(),
+            attachment_prompt: (!provider.attachments.is_empty())
+                .then(|| spec.prompt.trim().to_lowercase()),
+        })
+    }
+
+    fn event(&self, value: &serde_json::Value) -> Option<ProviderEvent> {
+        let text = value.as_str()?.trim();
+        if text.is_empty()
+            || text.starts_with("Delegated task")
+            || self
+                .attachment_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt == &text.to_lowercase())
+        {
+            return None;
+        }
+        Some(ProviderEvent::PromptSuggestion {
+            run_id: self.run_id.clone(),
+            text: text.to_owned(),
+        })
+    }
+}
+
+#[test]
+fn suggestions_do_not_repeat_attachments_or_background_wakes() {
+    let route = Suggestion {
+        run_id: "r".into(),
+        attachment_prompt: Some("review this".into()),
+    };
+    for text in [" ", " Review THIS ", "Delegated task finished"] {
+        assert!(route.event(&text.into()).is_none());
+    }
+    assert!(
+        matches!(route.event(&" Commit it ".into()), Some(ProviderEvent::PromptSuggestion {run_id,text}) if run_id=="r" && text=="Commit it")
+    );
+}
+
 /// Where a turn's events go.
 #[derive(Clone)]
 pub(crate) struct Sink {

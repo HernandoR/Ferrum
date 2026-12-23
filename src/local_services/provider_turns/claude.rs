@@ -461,6 +461,7 @@ impl<'a> Attempt<'a> {
                 .collect::<Vec<_>>(),
             "env": spec.env, "extraEnv": extra_env, "home": provider.home_path,
             "mcp": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
+            "promptSuggestions": provider.prompt_suggestions,
         })
         .to_string();
         // A held CLI still has the turns a rollback dropped: never reused then.
@@ -683,6 +684,11 @@ impl<'a> Attempt<'a> {
         match session {
             Some(session) if keep && cli.alive() => {
                 let route = super::claude_sessions::WakeRoute {
+                    suggestion: if completed {
+                        super::Suggestion::for_turn(spec)
+                    } else {
+                        None
+                    },
                     app_thread_id: provider.app_thread_id.clone(),
                 };
                 sessions.keep(session, cli, launch, selection, route)
@@ -716,6 +722,9 @@ impl<'a> Attempt<'a> {
             let request_id = format!("t3-initialize-{}", self.next_control);
             self.next_control += 1;
             let mut init = json!({"subtype": "initialize", "hooks": {}});
+            if spec.provider.as_ref().is_some_and(|p| p.prompt_suggestions) {
+                init["promptSuggestions"] = json!(true);
+            }
             let (subagent, stop) = hook_ids(browser || device);
             // Native subagents start from their task, not this session's
             // system prompt, so a SubagentStart hook gives them browser/device text.
