@@ -1,3 +1,4 @@
+mod credits;
 use super::{detail::can_write, error, failure};
 use crate::provider_rpc::{Failure, Github, Reply};
 use serde_json::{json, Value};
@@ -82,6 +83,7 @@ pub(super) async fn run(
     repo: &str,
     number: u64,
     input: &Value,
+    clean_credits: bool,
 ) -> Reply {
     let (owner, name) = repo.split_once('/').unwrap();
     let vars = json!({"owner":owner, "name":name, "number":number});
@@ -215,6 +217,22 @@ pub(super) async fn run(
                     ("mergePullRequest", "$input:MergePullRequestInput!")
                 };
                 let mut merge = json!({"pullRequestId":id,"mergeMethod":strategy});
+                if clean_credits && !queue && strategy != "REBASE" {
+                    let mut lookup = vars.clone();
+                    lookup["method"] = json!(strategy);
+                    let message =
+                        query_pr(gh, include_str!("PullRequestMergeMessage.graphql"), &lookup)
+                            .await?;
+                    if message["isMergeQueueEnabled"] == false {
+                        if let Some(body) = message["viewerMergeBodyText"]
+                            .as_str()
+                            .and_then(credits::clean)
+                        {
+                            merge["commitBody"] = json!(body);
+                            merge["expectedHeadOid"] = json!(required(&message, "headRefOid")?);
+                        }
+                    }
+                }
                 if let Some(head) = pinned {
                     merge["expectedHeadOid"] = json!(head);
                 }

@@ -100,6 +100,9 @@ pub struct ProviderTurn {
     /// Older control planes omit this, so their agents emit only the original events.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_startup_phase: bool,
+    /// Opt in to a next-message suggestion for this user turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_suggestions: bool,
     /// The native thread (Codex) or session (Claude) to continue, from the
     /// last [`ProviderEvent::ProviderThread`] of the thread's previous turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +510,9 @@ pub struct SessionReport {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProviderEvent {
+    /// Ephemeral, never persisted in the thread timeline.
+    #[serde(rename = "prompt_suggestion.updated", rename_all = "camelCase")]
+    PromptSuggestion { run_id: String, text: String },
     /// The native thread or session the turn runs in. Store
     /// `native_thread_id` on the thread and pass it back as
     /// [`ProviderTurn::resume`] next turn. `resumed` is false when the CLI
