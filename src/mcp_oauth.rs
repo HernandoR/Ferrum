@@ -137,6 +137,16 @@ pub trait McpHost: AuthHost {
     }
     /// The environment descriptor (`/.well-known/t3/environment`).
     fn descriptor(&self) -> Value;
+    /// Control-plane hosts have no local hardware snapshot.
+    fn environment_machine(self: &Arc<Self>) -> HostFuture<Value> {
+        Box::pin(async {
+            json!({
+                "pressure": {"memory":"none","cpu":"none","io":"none","disk":"none"},
+                "cpuCount": 1, "cpuUsedPercent": null, "memoryAvailableGb": 0,
+                "memoryTotalGb": 0, "diskFreeGb": null
+            })
+        })
+    }
     /// The broadest runtime mode allowed by the environment's managed policy.
     fn runtime_mode_ceiling(&self) -> Option<&str> {
         None

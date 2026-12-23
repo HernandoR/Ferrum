@@ -192,6 +192,7 @@ pub(crate) struct AppServer {
     exited: watch::Receiver<Option<Option<std::process::ExitStatus>>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pid: Option<u32>,
+    _agent: Option<crate::host_resources::Agent>,
     /// Where the frames to and from the process are recorded, and the
     /// thread each belongs to.
     log: Option<(ProtocolLog, Mutex<ThreadRouter>)>,
@@ -308,6 +309,7 @@ impl AppServer {
             idle: Mutex::default(),
             exited,
             pid: child.id(),
+            _agent: log.track(child.id(), &provider.driver, None),
             // The instance's shared provider session.
             log: log
                 .protocol(

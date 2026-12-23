@@ -1143,7 +1143,7 @@ async fn call_tool<S: McpHost>(
         "t3_project_list" => project_list(&**host, args).await,
         "t3_project_read" => project_read(&**host, args).await,
         "t3_project_create" => project_create(host, caller, args).await,
-        "t3_environment_read" => Ok(environment_read(&**host)),
+        "t3_environment_read" => Ok(environment_read(&**host, host.environment_machine().await)),
         "orchestrator_capabilities" => {
             // #39247: the caller's folder is scanned first, so a provider's
             // project catalog is current when the agent picks a model.
@@ -1717,7 +1717,7 @@ async fn project_create<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -
     }
 }
 
-fn environment_read<S: McpHost>(host: &S) -> Value {
+fn environment_read<S: McpHost>(host: &S, machine: Value) -> Value {
     let descriptor = host.descriptor();
     json!({
         "environmentId": descriptor["environmentId"],
@@ -1725,120 +1725,7 @@ fn environment_read<S: McpHost>(host: &S) -> Value {
         "serverVersion": descriptor["serverVersion"],
         "platform": descriptor["platform"],
         "preferences": projects::preferences(&host.settings()),
-        "machine": environment_machine(),
-    })
-}
-
-fn environment_machine() -> Value {
-    fn gigabytes(bytes: u64) -> Value {
-        let tenths = ((bytes as f64 / 1e9) * 10.0).round();
-        if tenths.is_finite() && tenths >= 0.0 && tenths % 10.0 == 0.0 {
-            json!((tenths / 10.0) as u64)
-        } else {
-            json!(tenths / 10.0)
-        }
-    }
-
-    #[cfg(feature = "native")]
-    let cpu_count = std::thread::available_parallelism().map_or(1, usize::from);
-    #[cfg(not(feature = "native"))]
-    let cpu_count = 1usize;
-
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes) = {
-        let mut total = 0u64;
-        let mut available = 0u64;
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                let mut parts = line.split_whitespace();
-                match (
-                    parts.next(),
-                    parts.next().and_then(|v| v.parse::<u64>().ok()),
-                ) {
-                    (Some("MemTotal:"), Some(kib)) => total = kib.saturating_mul(1024),
-                    (Some("MemAvailable:"), Some(kib)) => available = kib.saturating_mul(1024),
-                    _ => {}
-                }
-            }
-        }
-        let disk_path = std::env::var_os("HOME")
-            .and_then(|v| std::ffi::CString::new(v.into_encoded_bytes()).ok())
-            .unwrap_or_else(|| std::ffi::CString::new("/").expect("slash has no nul"));
-        let disk_free = unsafe {
-            let mut stat: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(disk_path.as_ptr(), &mut stat) == 0 {
-                let block_size = if stat.f_frsize > 0 {
-                    stat.f_frsize as u64
-                } else {
-                    stat.f_bsize as u64
-                };
-                Some((stat.f_bavail as u64).saturating_mul(block_size))
-            } else {
-                None
-            }
-        };
-        (total, available, disk_free)
-    };
-    #[cfg(not(all(feature = "native", target_os = "linux")))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes): (u64, u64, Option<u64>) =
-        (0, 0, None);
-
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    let cpu_used_percent: Value = {
-        fn read_proc_stat() -> Option<(u64, u64)> {
-            let text = std::fs::read_to_string("/proc/stat").ok()?;
-            let line = text.lines().next()?;
-            let mut cols = line.split_whitespace();
-            if cols.next() != Some("cpu") {
-                return None;
-            }
-            let nums: Vec<u64> = cols.filter_map(|v| v.parse::<u64>().ok()).collect();
-            if nums.len() < 4 {
-                return None;
-            }
-            let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
-            let total: u64 = nums.iter().take(8).copied().sum();
-            Some((total.saturating_sub(idle), total))
-        }
-        static LAST_CPU: LazyLock<std::sync::Mutex<Option<(u64, u64)>>> =
-            LazyLock::new(|| std::sync::Mutex::new(read_proc_stat()));
-        let pct = match (
-            LAST_CPU.lock().ok().and_then(|mut prev| {
-                let cur = read_proc_stat()?;
-                let old = prev.replace(cur);
-                Some((old, cur))
-            }),
-            (),
-        ) {
-            (Some((Some((prev_busy, prev_total)), (cur_busy, cur_total))), ()) => {
-                let d_total = cur_total.saturating_sub(prev_total);
-                let d_busy = cur_busy.saturating_sub(prev_busy);
-                d_busy
-                    .saturating_mul(100)
-                    .saturating_add(d_total / 2)
-                    .checked_div(d_total)
-                    .unwrap_or(0)
-                    .min(100)
-            }
-            _ => 0u64,
-        };
-        json!(pct)
-    };
-    #[cfg(not(all(feature = "native", target_os = "linux")))]
-    let cpu_used_percent: Value = json!(0);
-
-    json!({
-        "pressure": {
-            "memory": "none",
-            "cpu": "none",
-            "io": "none",
-            "disk": "none",
-        },
-        "cpuCount": cpu_count,
-        "cpuUsedPercent": cpu_used_percent,
-        "memoryAvailableGb": gigabytes(memory_available_bytes),
-        "memoryTotalGb": gigabytes(memory_total_bytes),
-        "diskFreeGb": disk_free_bytes.map(gigabytes).unwrap_or(Value::Null),
+        "machine": machine,
     })
 }
 

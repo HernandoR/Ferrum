@@ -159,6 +159,7 @@ pub(crate) struct FrameSource {
 pub(crate) struct ProviderEventLog(Option<Arc<Store>>);
 
 struct Store {
+    agents: crate::host_resources::AgentRegistry,
     sender: SyncSender<Message>,
     dropped: AtomicU64,
 }
@@ -190,6 +191,22 @@ enum Frame {
 }
 
 impl ProviderEventLog {
+    pub(crate) fn provider_pids(&self) -> crate::host_resources::ProviderPids {
+        self.0
+            .as_ref()
+            .map(|store| store.agents.live())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn track(
+        &self,
+        pid: Option<u32>,
+        driver: &str,
+        thread: Option<&str>,
+    ) -> Option<crate::host_resources::Agent> {
+        Some(self.0.as_ref()?.agents.track(pid?, driver, thread))
+    }
+
     /// The store writing `<dir>/events.<thread>.log`
     /// (`providerEventLogPath`), or a no-op when it cannot start.
     pub(crate) fn open(dir: &Path) -> Self {
@@ -214,6 +231,7 @@ impl ProviderEventLog {
             Ok(_) => Self(Some(Arc::new(Store {
                 sender,
                 dropped: AtomicU64::new(0),
+                agents: Default::default(),
             }))),
             Err(error) => {
                 tracing::warn!(target: LOG_TARGET, %error, "provider event log writer did not start");
@@ -278,6 +296,14 @@ pub(crate) struct ProtocolLog {
 }
 
 impl ProtocolLog {
+    pub(crate) fn track(
+        &self,
+        pid: Option<u32>,
+        driver: &str,
+    ) -> Option<crate::host_resources::Agent> {
+        self.log.track(pid, driver, self.source.thread.as_deref())
+    }
+
     /// A line the process wrote (`incoming`) or was sent (`outgoing`).
     pub(crate) fn line(&self, direction: Direction, line: &str) {
         self.line_for(direction, line, None);

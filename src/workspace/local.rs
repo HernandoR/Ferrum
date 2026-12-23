@@ -30,6 +30,10 @@ pub struct LocalWorkspace {
 }
 
 impl LocalWorkspace {
+    pub(crate) fn provider_pids(&self) -> crate::host_resources::ProviderPids {
+        self.providers.provider_pids()
+    }
+
     pub(crate) fn new(
         data_dir: PathBuf,
         settings: std::sync::Arc<crate::settings::Settings>,

@@ -684,6 +684,17 @@ async fn run_call(
             Err(e) => Reply::Failure(json!({"_tag":"Fail","error":e})),
         };
     }
+    if method == "subscribeResourceTelemetry" {
+        let mut timer = tokio::time::interval(crate::process_telemetry::PERIOD);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            match crate::process_telemetry::Telemetry::query(state, method, params).await {
+                Ok(value) => send(json!([value])).await,
+                Err(error) => return Reply::defect(error),
+            }
+        }
+    }
     if method == "subscribeServerConfig" {
         let mut sub = match crate::config_rpc::Subscription::open(state, references, params).await {
             Ok(sub) => sub,
@@ -1263,60 +1274,20 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             json!({"_tag":"Fail","error":{"_tag":"TextGeneratorError","detail":"That text generator no longer exists."}}),
         );
     }
-    if method == "server.getProcessResourceHistory" {
-        let now = time::OffsetDateTime::now_utc();
-        let read_at = now
-            .format(time::macros::format_description!(
-                "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-            ))
-            .unwrap_or_default();
-        let window = params["windowMs"]
-            .as_u64()
-            .unwrap_or(0)
-            .clamp(1_000, 3_600_000);
-        let bucket = params["bucketMs"]
-            .as_u64()
-            .unwrap_or(0)
-            .clamp(1_000, window);
-        let start_time = now - time::Duration::milliseconds(window as i64);
-        let count = window.div_ceil(bucket).min(512) as usize;
-        let buckets = (0..count)
-            .map(|index| {
-                let started = start_time + time::Duration::milliseconds((index as u64 * bucket) as i64);
-                let ended = (started + time::Duration::milliseconds(bucket as i64)).min(now);
-                json!({"startedAt":started.format(time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z")).unwrap_or_default(),"endedAt":ended.format(time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z")).unwrap_or_default(),"avgCpuPercent":0,"maxCpuPercent":0,"maxRssBytes":0,"maxProcessCount":0})
-            })
-            .collect::<Vec<_>>();
-        return Reply::Success(
-            json!({"readAt":read_at,"windowMs":window,"bucketMs":bucket,"sampleIntervalMs":0,"retainedSampleCount":0,"totalCpuSecondsApprox":0,"buckets":buckets,"topProcesses":[],"error":{"_tag":"Some","value":{"failureTag":"ProcessDiagnosticsQueryFailedError","message":"Resource monitor binary was not found for linux/x64."}}}),
-        );
-    }
-    if method == "server.getResourceTelemetryHistory" {
-        let now = time::OffsetDateTime::now_utc();
-        let fmt = time::macros::format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-        );
-        let read_at = now.format(fmt).unwrap_or_default();
-        let window = params["windowMs"]
-            .as_u64()
-            .unwrap_or(0)
-            .clamp(1_000, 3_600_000);
-        let bucket = params["bucketMs"]
-            .as_u64()
-            .unwrap_or(0)
-            .clamp(1_000, window);
-        let start_time = now - time::Duration::milliseconds(window as i64);
-        let count = window.div_ceil(bucket).min(512) as usize;
-        let buckets = (0..count)
-            .map(|index| {
-                let started = start_time + time::Duration::milliseconds((index as u64 * bucket) as i64);
-                let ended = (started + time::Duration::milliseconds(bucket as i64)).min(now);
-                json!({"startedAt":started.format(fmt).unwrap_or_default(),"endedAt":ended.format(fmt).unwrap_or_default(),"avgCpuPercent":0,"maxCpuPercent":0,"maxRssBytes":0,"ioReadBytes":0,"ioWriteBytes":0,"maxProcessCount":0})
-            })
-            .collect::<Vec<_>>();
-        return Reply::Success(
-            json!({"readAt":read_at,"windowMs":window,"bucketMs":bucket,"sampleIntervalMs":0,"retainedSampleCount":0,"buckets":buckets,"topProcesses":[],"health":{"native":{"status":"degraded","lastSampleAt":{"_tag":"None"},"lastError":{"_tag":"Some","value":"Resource monitor binary was not found for linux/x64."}},"desktop":{"status":"unavailable","lastSampleAt":{"_tag":"None"},"lastError":{"_tag":"Some","value":"Desktop telemetry descriptor is unavailable in 'desktop' mode."}},"sidecarVersion":{"_tag":"None"},"sidecarPid":{"_tag":"None"},"restartCount":3,"collectionDurationMicros":0,"scannedProcessCount":0,"retainedProcessCount":0,"inaccessibleProcessCount":0}}),
-        );
+    if matches!(
+        method,
+        "server.getProcessResourceHistory"
+            | "server.getResourceTelemetryHistory"
+            | "server.getProcessDiagnostics"
+            | "server.signalProcess"
+            | "server.retryResourceTelemetry"
+            | "subscribeResourceTelemetry"
+    ) {
+        return match crate::process_telemetry::Telemetry::query(state, method, params).await {
+            Ok(value) if method == "subscribeResourceTelemetry" => Reply::Chunk(json!([value])),
+            Ok(value) => Reply::Success(value),
+            Err(error) => Reply::defect(error),
+        };
     }
     if method == "server.checkOtlpEndpoint" {
         let Some(url) = params["url"].as_str() else {
@@ -1341,18 +1312,6 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "server.reportClientActivity" {
         return Reply::Success(Value::Null);
-    }
-    if method == "server.signalProcess" {
-        let pid = params["pid"].as_i64().unwrap_or_default();
-        let signal = params["signal"].as_str().unwrap_or("SIGINT");
-        let message = if pid == i64::from(std::process::id()) {
-            "Refusing to signal the T3 server process.".to_owned()
-        } else {
-            format!("Could not refresh process {pid}; refusing to signal a stale identity.")
-        };
-        return Reply::Success(
-            json!({"pid":pid,"signal":signal,"signaled":false,"message":{"_tag":"Some","value":message}}),
-        );
     }
     if method == "server.prepareTriage" {
         // The TypeScript server makes the timestamp safe for use as a directory
@@ -2504,31 +2463,16 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         );
     }
     if method == "server.getTraceDiagnostics" {
-        let path = state.paths.logs.join("server.trace.ndjson");
-        let mut scanned = Vec::new();
-        for suffix in (1..=10).rev() {
-            scanned.push(PathBuf::from(format!("{}.{}", path.display(), suffix)));
-        }
-        scanned.push(path.clone());
-        return Reply::Success(
-            json!({"traceFilePath":path,"scannedFilePaths":scanned,"readAt":crate::auth_service::iso(crate::auth_service::now()),"recordCount":0,"parseErrorCount":0,"firstSpanAt":{"_tag":"None"},"lastSpanAt":{"_tag":"None"},"failureCount":0,"interruptionCount":0,"slowSpanThresholdMs":1000,"slowSpanCount":0,"logLevelCounts":{},"topSpansByCount":[],"slowestSpans":[],"commonFailures":[],"latestFailures":[],"latestWarningAndErrorLogs":[],"partialFailure":{"_tag":"None"},"error":{"_tag":"None"}}),
-        );
-    }
-    if method == "server.getProcessDiagnostics" {
-        let read_at = crate::auth_service::iso(crate::auth_service::now());
-        return Reply::Success(
-            json!({"serverPid":std::process::id(),"readAt":read_at,"processCount":0,"totalRssBytes":0,"totalCpuPercent":0,"processes":[],"error":{"_tag":"Some","value":{"message":"Resource monitor binary was not found for linux/x64."}}}),
-        );
+        let logs = state.paths.logs.clone();
+        return match tokio::task::spawn_blocking(move || crate::trace_diagnostics::read(&logs))
+            .await
+        {
+            Ok(value) => Reply::Success(value),
+            Err(error) => Reply::defect(error.to_string()),
+        };
     }
     if method == "server.getHostResources" {
-        let (available_memory, total_memory) = proc_memory();
-        return Reply::Success(
-            json!({"sampledAt":crate::now(),"cpuUtilization":0.0,"cpuCount":std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1),"availableMemoryBytes":available_memory,"totalMemoryBytes":total_memory}),
-        );
-    }
-    if method == "server.retryResourceTelemetry" {
-        let snapshot = resource_snapshot();
-        return Reply::Success(json!({"accepted":true,"snapshot":snapshot}));
+        return Reply::Success(state.host_resources.read(state).await.resources());
     }
     if method == "server.refreshUsageRates" {
         let fetched_at = crate::auth_service::iso(crate::auth_service::now());
@@ -2749,9 +2693,6 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             {"version":1,"sequence":1,"type":"welcome","payload":{"environment":environment,"cwd":cwd,"projectName":project_name}},
             {"version":1,"sequence":2,"type":"ready","payload":{"at":state.config_started_at,"environment":environment}}
         ]));
-    }
-    if method == "subscribeResourceTelemetry" {
-        return Reply::Chunk(json!([resource_snapshot()]));
     }
     if method == "shell.openInEditor" {
         let editor = params["editor"].as_str().unwrap_or_default();
@@ -3948,35 +3889,6 @@ pub(crate) fn expand_user_path(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
-}
-
-fn proc_memory() -> (u64, u64) {
-    let mut total = 0;
-    let mut available = 0;
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let mut fields = line.split_whitespace();
-            let value = fields
-                .nth(1)
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-                * 1024;
-            match line.split(':').next().unwrap_or_default() {
-                "MemTotal" => total = value,
-                "MemAvailable" => available = value,
-                _ => {}
-            }
-        }
-    }
-    (available, total)
-}
-
-fn resource_group() -> Value {
-    json!({"processCount":0,"currentCpuPercent":0,"cpuTimeMs":0,"currentRssBytes":0,"peakRssBytes":0,"ioReadBytes":0,"ioWriteBytes":0,"ioReadBytesPerSecond":0,"ioWriteBytesPerSecond":0,"processStarts":0,"processExits":0})
-}
-
-fn resource_snapshot() -> Value {
-    json!({"readAt":crate::auth_service::iso(crate::auth_service::now()),"sampleIntervalMs":0,"processes":[],"groups":{"backend":resource_group(),"electron":resource_group(),"monitor":resource_group(),"allT3":resource_group()}})
 }
 
 fn resolve_browse_path(params: &Value, partial: &str) -> PathBuf {

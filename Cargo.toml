@@ -21,6 +21,7 @@ native = [
     "dep:mime_guess",
     "dep:tokio-util",
     "dep:hostname",
+    "dep:sysinfo",
     "dep:if-addrs",
     "dep:rusqlite",
     "dep:rustix",
@@ -55,6 +56,7 @@ mime_guess = { version = "2", optional = true }
 tokio-util = { version = "0.7", features = ["io"], optional = true }
 anyhow = "1"
 base64 = "0.22"
+sysinfo = { version = "0.37.2", optional = true, default-features = false, features = ["system", "disk"] }
 hostname = { version = "0.4", optional = true }
 if-addrs = { version = "0.15", optional = true }
 hmac = "0.12"
@@ -108,4 +110,4 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }

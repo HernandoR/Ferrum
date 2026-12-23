@@ -202,6 +202,34 @@ async fn read(listen: SocketAddr) -> Result<Vec<Route>> {
 }
 
 impl Policy {
+    /// A desktop wrapper never owns the user's proxy routes. Check the real
+    /// bound port before serving any requests, even when port zero was requested.
+    pub(crate) async fn check_desktop_routes(&self, listen: SocketAddr) -> Result<()> {
+        self.check_desktop_routes_with(listen, read).await
+    }
+
+    async fn check_desktop_routes_with<F>(
+        &self,
+        listen: SocketAddr,
+        inspect: impl FnOnce(SocketAddr) -> F,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Result<Vec<Route>>>,
+    {
+        if self.allows_client("remote") {
+            return Ok(());
+        }
+        let refusal = self.denial("remote clients");
+        let conflicts = inspect(listen).await.with_context(|| format!(
+            "{refusal} Cannot verify Tailscale Serve routes for {listen}. Check Tailscale status before restarting."
+        ))?;
+        if let Some(route) = conflicts.first() {
+            let port = route.port;
+            anyhow::bail!("{refusal} Tailscale Serve port {port} may forward to {listen}. Remove the conflicting route or choose another local port before restarting.");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn close_tailscale_routes(&self, listen: SocketAddr) -> Result<()> {
         if self.allows_client("remote") {
             return Ok(());
@@ -283,6 +311,43 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_policy_only_inspects_routes_and_rejects_uncertain_exposure() {
+        let listen = "127.0.0.1:3773".parse().unwrap();
+        let denied = Policy {
+            summary: Some(json!({"limits":{"clients":["desktop"]}})),
+            ..Default::default()
+        };
+        Policy::default()
+            .check_desktop_routes_with(listen, |_| async {
+                panic!("unmanaged desktop should not invoke Tailscale")
+            })
+            .await
+            .unwrap();
+        for (target, allowed) in [
+            ("127.0.0.1:3773", false),
+            ("localhost:3773", false),
+            ("app:3773", false),
+            ("127.0.0.1:4000", true),
+        ] {
+            let result = denied
+                .check_desktop_routes_with(listen, |addr| async move {
+                    routes(
+                        &json!({"Web":{"machine:443":{"Handlers":{"/":{"Proxy":target}}}}}),
+                        addr,
+                    )
+                })
+                .await;
+            assert_eq!(result.is_ok(), allowed, "{target}");
+        }
+        let error = denied
+            .check_desktop_routes_with(listen, |_| async { anyhow::bail!("status unavailable") })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Cannot verify"));
+    }
+
     #[test]
     fn serve_status_identifies_foreground_ambiguous_and_exact_routes() {
         let routes=routes(&json!({"TCP":{"8030":{"TCPForward":"[::ffff:127.0.0.1]:3773"},"8031":{"TCPForward":"127.0.0.1:1000"}},"Foreground":{"session":{"Web":{"host:443":{"Handlers":{"/t":{"Proxy":"http://app:3773/"},"/else":{"Proxy":"unix:/tmp/app.sock"}}}}}}}),"127.0.0.1:3773".parse().unwrap()).unwrap();
