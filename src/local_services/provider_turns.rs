@@ -45,6 +45,10 @@ pub(crate) struct ProviderProcesses {
 }
 
 impl ProviderProcesses {
+    pub(crate) fn provider_pids(&self) -> crate::host_resources::ProviderPids {
+        self.events.provider_pids()
+    }
+
     /// Processes whose protocol frames go to `events`' per-thread logs.
     pub(crate) fn with_event_log(events: ProviderEventLog) -> Self {
         Self {
@@ -636,6 +640,7 @@ fn detached_failure() -> ProviderFailure {
 
 /// The CLI of one provider turn: its process and protocol streams.
 pub(crate) struct Cli {
+    _agent: Option<crate::host_resources::Agent>,
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Lines<BufReader<ChildStdout>>,
@@ -713,6 +718,10 @@ impl Cli {
             ))
         });
         Ok(Self {
+            _agent: launch
+                .log
+                .as_ref()
+                .and_then(|log| log.track(child.id(), &spec.provider.as_ref()?.driver)),
             child,
             stdin,
             lines: BufReader::new(stdout).lines(),

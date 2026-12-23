@@ -50,6 +50,8 @@ mod feedback;
 #[cfg(feature = "native")]
 pub mod guest_service;
 #[cfg(feature = "native")]
+mod host_resources;
+#[cfg(feature = "native")]
 pub mod host_rpc;
 #[cfg(feature = "native")]
 mod html_render;
@@ -211,6 +213,8 @@ mod peer_thread_relay;
 #[cfg(feature = "native")]
 pub mod private_store;
 #[cfg(feature = "native")]
+mod process_telemetry;
+#[cfg(feature = "native")]
 mod project_clone;
 #[cfg(feature = "native")]
 mod project_favicon;
@@ -228,6 +232,8 @@ mod startup_trace;
 pub mod statev2;
 #[cfg(feature = "native")]
 mod task_folders;
+#[cfg(feature = "native")]
+mod trace_diagnostics;
 #[cfg(feature = "native")]
 mod workflows;
 pub use access_http::{auth_error, trace_id};

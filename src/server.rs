@@ -35,6 +35,8 @@ pub struct AppState {
     /// targets, whether the base directory is in a git work tree), kept as
     /// the reference keeps it.
     pub(crate) config_discovery: crate::config_rpc::Discovery,
+    pub(crate) process_telemetry: crate::process_telemetry::Telemetry,
+    pub(crate) host_resources: crate::host_resources::HostResources,
     /// What the startup's provider runtime recovery did, for the
     /// `server.startup` trace span ([`crate::startup_trace`]).
     pub(crate) startup_recovery: crate::startup_trace::RecoverySummary,
@@ -525,6 +527,8 @@ impl AppState {
             scheduled_database,
             config_started_at: auth_service::iso(auth_service::now()),
             config_discovery: Default::default(),
+            process_telemetry: Default::default(),
+            host_resources: Default::default(),
             startup_recovery,
             environment_id: environment_http::identity(&dir)?,
             oauth,
@@ -1673,7 +1677,9 @@ pub async fn run_server_owned(
             "private listeners require a loopback primary"
         );
     }
-    policy.close_tailscale_routes(listen).await?;
+    if !state.auth.desktop() && state.runtime_config.private_hosts.is_none() {
+        policy.close_tailscale_routes(listen).await?;
+    }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     serve_bound(
         state,
@@ -1704,6 +1710,9 @@ where
     use futures_util::FutureExt;
     use std::future::IntoFuture;
     let bound = listener.local_addr()?;
+    if state.auth.desktop() || state.runtime_config.private_hosts.is_some() {
+        state.settings.policy.check_desktop_routes(bound).await?;
+    }
     let mut listeners = vec![(listener, bound.ip())];
     if let Some(hosts) = &state.runtime_config.private_hosts {
         private::validate(bound.ip(), hosts)?;
@@ -1739,6 +1748,9 @@ where
             );
         }
     }
+    let sampler = tokio::spawn(crate::process_telemetry::Telemetry::run(Arc::downgrade(
+        &state,
+    )));
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
     let live_backup = state
         .live_backup
@@ -1913,6 +1925,7 @@ where
     // the loop, which drains an active blocking sweep, before the last backup and
     // releasing ownership.
     workflow_prune_stop.send_replace(true);
+    sampler.abort();
     cleanup.abort();
     eviction.abort();
     pull_request_links.abort();
@@ -1969,6 +1982,11 @@ pub fn ensure_path(path: &str) -> anyhow::Result<()> {
 }
 
 impl mcp_oauth::McpHost for AppState {
+    fn environment_machine(self: &Arc<Self>) -> mcp_oauth::HostFuture<Value> {
+        let state = self.clone();
+        Box::pin(async move { state.host_resources.read(&state).await.machine() })
+    }
+
     fn syncs_linked_pull_requests(&self) -> bool {
         true
     }
