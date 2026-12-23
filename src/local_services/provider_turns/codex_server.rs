@@ -42,6 +42,16 @@ pub(crate) struct Registry(
 );
 
 impl Registry {
+    /// Let existing turns finish on their own connection. A subsequent
+    /// acquire must start a new process with the current CLI account.
+    pub(super) fn retire(&self, instance: &str) {
+        if let Some(server) = self.with(|all| all.remove(instance)) {
+            if server.lock_routes().sessions.is_empty() {
+                server.kill();
+            }
+        }
+    }
+
     /// The channel wakes go to (the workspace's provider wakes).
     pub(crate) fn share_wakes(
         &self,

@@ -5,13 +5,14 @@
 //! its settings, rebuilt when they change. Other drivers keep their own
 //! answers in `crate::rpc`.
 //!
-//! Not ported: the reference also releases the instance's running provider
-//! sessions when its sign-in changes (`stopSessions`). Here a provider CLI
-//! reads its credentials when a turn starts it.
+//! Cached Codex processes retire on sign-in changes so new turns use the
+//! current CLI login. Other provider sessions retain their existing lifecycle.
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod flow;
+mod handoff;
+mod profiles;
 
 use crate::rpc_protocol::Reply;
 use crate::server::AppState;
@@ -124,7 +125,9 @@ impl ProviderAuth {
                 "codex:{}",
                 crate::provider_status::codex::account_key(&config, &env)
             );
+            let profiles = profiles::Profiles::new(&state.data_dir, instance_id, &key);
             let authenticator = codex::CodexAuth {
+                profiles: profiles.clone(),
                 config,
                 environment: env,
                 on_changed,
@@ -132,7 +135,7 @@ impl ProviderAuth {
             (
                 Controller::new(
                     instance_id,
-                    codex::methods(),
+                    profiles.methods(),
                     Some("chatgpt"),
                     Arc::new(authenticator),
                 ),
@@ -197,6 +200,7 @@ impl ProviderAuth {
 fn on_changed(state: &Arc<AppState>, instance_id: &str, driver: &str) -> OnChanged {
     let state = Arc::downgrade(state);
     let instance_id = instance_id.to_owned();
+    let codex = driver == "codex";
     let claude = driver == "claudeAgent";
     Arc::new(move || {
         let state = state.clone();
@@ -205,6 +209,9 @@ fn on_changed(state: &Arc<AppState>, instance_id: &str, driver: &str) -> OnChang
             let Some(state) = state.upgrade() else {
                 return;
             };
+            if codex {
+                state.workspace.invalidate_codex_login(&instance_id);
+            }
             if claude {
                 crate::provider_status::claude::invalidate_capabilities(
                     &state.provider_status,
@@ -242,34 +249,90 @@ where
     F: Fn(Value) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let operation = method.strip_prefix("provider.auth.")?;
+    let operation = match method {
+        "provider.chatgpt.reconnect-profile" if params["codexCallback"] == true => "export",
+        "provider.chatgpt.import-profile" if params["profile"]["kind"] == "codexCallback" => {
+            "import"
+        }
+        "provider.chatgpt.handoff.subscribe" if params["profile"]["kind"] == "codexCallback" => {
+            "handoff"
+        }
+        _ => method.strip_prefix("provider.auth.")?,
+    };
     let instance_id = params["instanceId"].as_str()?;
+    if operation == "handoff" {
+        return Some(match handoff::receive(params, send).await {
+            Ok(value) => Reply::Success(value),
+            Err(error) => Reply::Failure(error.reply(instance_id)),
+        });
+    }
     let auth = &state.provider_auth;
     let (controller, credential_key) = auth.controller(state, instance_id).ok()?;
+    let codex = credential_key.starts_with("codex:");
+    if matches!(operation, "export" | "import") && !codex {
+        return None;
+    }
+    // `stopSessions`: runs in the flow, once its method is
+    // known, and not when the owner's flow is returned again.
+    let stop_sessions = || {
+        let state = state.clone();
+        let instance_id = instance_id.to_owned();
+        let credential_key = credential_key.clone();
+        Box::pin(async move {
+            state
+                .provider_auth
+                .invalidate_siblings(&instance_id, &credential_key)
+                .await;
+        })
+    };
     let result = match operation {
+        "import" => {
+            let profile = &params["profile"];
+            let id = text(profile, "flowId");
+            match controller
+                .complete(owner, &id, &text(profile, "query"))
+                .await
+            {
+                Ok(_) => handoff::ready(&controller, owner, &id, "succeeded").await,
+                Err(err) => Err(err),
+            }
+        }
+        "export" => {
+            let run = async {
+                let changing = auth.credential_changes.lock().await;
+                auth.check_shared_binding(instance_id, &credential_key, "export")?;
+                let method = text(params, "methodId");
+                if controller.is_changing_credentials()
+                    || !(matches!(method.as_str(), "chatgpt" | "chatgpt-change-account")
+                        || method.starts_with("chatgpt-profile:"))
+                {
+                    return Err(SetupError::new(
+                        "export",
+                        "Finish or cancel the current ChatGPT sign-in before starting another.",
+                    ));
+                }
+                let started = controller
+                    .start(owner, stop_sessions(), Some(method), Some("handoff".into()))
+                    .await?;
+                drop(changing);
+                let id = text(&started, "flowId");
+                let waiting = handoff::ready(&controller, owner, &id, "waiting").await?;
+                Ok(
+                    json!({"kind":"codexCallback","flowId":id,"authorizationUrl":waiting["authorizationUrl"]}),
+                )
+            };
+            run.await
+        }
         "subscribe" => return Some(subscribe(state, owner, instance_id, controller, send).await),
         "start" => {
             let _changing = auth.credential_changes.lock().await;
             match auth.check_shared_binding(instance_id, &credential_key, "start") {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    // `stopSessions`: runs in the flow, once its method is
-                    // known, and not when the owner's flow is returned again.
-                    let stop_sessions = {
-                        let state = state.clone();
-                        let instance_id = instance_id.to_owned();
-                        let credential_key = credential_key.clone();
-                        Box::pin(async move {
-                            state
-                                .provider_auth
-                                .invalidate_siblings(&instance_id, &credential_key)
-                                .await;
-                        })
-                    };
                     controller
                         .start(
                             owner,
-                            stop_sessions,
+                            stop_sessions(),
                             params["methodId"].as_str().map(str::to_owned),
                             params["callbackMode"].as_str().map(str::to_owned),
                         )
@@ -293,6 +356,20 @@ where
                 .await
         }
         "cancel" => controller.cancel(owner, &text(params, "flowId")).await,
+        "removeMethod" if codex && text(params, "methodId").starts_with("chatgpt-profile:") => {
+            let _changing = auth.credential_changes.lock().await;
+            auth.check_shared_binding(instance_id, &credential_key, "removeMethod")
+                .and_then(|()| {
+                    if controller.is_changing_credentials() {
+                        return Err(SetupError::new("removeMethod", "Finish sign-in first."));
+                    }
+                    let profiles =
+                        profiles::Profiles::new(&state.data_dir, instance_id, &credential_key);
+                    profiles
+                        .remove(&text(params, "methodId"))
+                        .map(|methods| controller.replace_methods(methods))
+                })
+        }
         "removeMethod" => {
             let _changing = auth.credential_changes.lock().await;
             auth.check_shared_binding(instance_id, &credential_key, "removeMethod")

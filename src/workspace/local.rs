@@ -280,6 +280,9 @@ impl Workspace for LocalWorkspace {
     ) -> WorkspaceFuture<'a, bool> {
         async move { crate::local_services::provider_turns::respond(turn_id, response) }.boxed()
     }
+    fn invalidate_codex_login(&self, instance: &str) {
+        self.providers.invalidate_codex_login(instance);
+    }
     fn unload_provider_thread(&self, instance: &str, thread: &str) {
         self.providers.unload_thread(instance, thread);
     }

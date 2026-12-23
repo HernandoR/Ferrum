@@ -43,6 +43,8 @@ pub type Reply = Result<Value, Value>;
 /// runtime, so their futures are `Send`; the WebAssembly build's are not.
 #[cfg(feature = "native")]
 pub type WorkspaceFuture<'a, T> = futures_util::future::BoxFuture<'a, T>;
+#[cfg(not(feature = "native"))]
+pub type WorkspaceFuture<'a, T> = futures_util::future::LocalBoxFuture<'a, T>;
 
 /// What a provider rollback undoes (`rollbackThread`'s target).
 #[derive(Clone, Debug, Default)]
@@ -81,15 +83,13 @@ pub struct CheckpointRepository {
     /// The repository it stands for (`repositoryPath`).
     pub repository_path: String,
 }
-#[cfg(not(feature = "native"))]
-pub type WorkspaceFuture<'a, T> = futures_util::future::LocalBoxFuture<'a, T>;
 
 #[cfg(feature = "native")]
 pub trait MaybeSendSync: Send + Sync {}
-#[cfg(feature = "native")]
-impl<T: Send + Sync> MaybeSendSync for T {}
 #[cfg(not(feature = "native"))]
 pub trait MaybeSendSync {}
+#[cfg(feature = "native")]
+impl<T: Send + Sync> MaybeSendSync for T {}
 #[cfg(not(feature = "native"))]
 impl<T> MaybeSendSync for T {}
 
@@ -475,6 +475,8 @@ pub trait Workspace: MaybeSendSync {
     ) -> WorkspaceFuture<'a, bool> {
         boxed_future(async { false })
     }
+    /// New Codex turns must read the CLI account selected by the user.
+    fn invalidate_codex_login(&self, _instance: &str) {}
     /// Unload a detached thread's native Codex `thread` from `instance`'s
     /// shared app-server once its turn ended, or close its Claude session's
     /// running CLI, as the reference does.
