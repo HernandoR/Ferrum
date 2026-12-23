@@ -34,8 +34,6 @@ case "$shard" in
     if [ "${PARITY_REAL_TIME:-0}" = 1 ]; then
       real_time=(--real-time)
     fi
-    run python3 scripts/client_thread_parity.py "${both[@]}" --reference-root "$checkout" --shard "$index/$count" \
-      --faketime-lib "$faketime" "${real_time[@]}"
     # Fill spare time on the lighter thread shards with independent suites.
     # Shard 6 looks light on PRs but waits on long restart timers in real-time runs.
     if [ "$index" = 1 ]; then
@@ -49,6 +47,10 @@ case "$shard" in
     elif [ "$index" = 8 ]; then
       run python3 scripts/attachment_tools_parity.py "${both[@]}"
     fi
+    # The first agent MCP scenarios sample host pressure. Run the independent
+    # suites first to separate those samples from the initial setup I/O.
+    run python3 scripts/client_thread_parity.py "${both[@]}" --reference-root "$checkout" --shard "$index/$count" \
+      --faketime-lib "$faketime" "${real_time[@]}"
     ;;
   core)
     run python3 scripts/client_initial_sync_parity.py "${both[@]}" --reference-root "$checkout"
