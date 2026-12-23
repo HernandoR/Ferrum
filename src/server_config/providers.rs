@@ -87,9 +87,17 @@ pub(crate) fn list(state: &crate::AppState, settings: &Value, options: &Value) -
         &state.model_manifest.current(),
         |id, row| {
             let driver = row["driver"].as_str().unwrap_or("").to_owned();
-            state
-                .provider_status
-                .overlay(id, &fingerprint(effective, id, denial(&driver)), row)
+            let mut row = state.provider_status.overlay(
+                id,
+                &fingerprint(effective, id, denial(&driver)),
+                row,
+            );
+            // A CLI sign-in alone cannot prove a new account has its own home.
+            // Only native servers support isolation. Preserve older clients' snapshots.
+            if driver == "codex" && options["isolatedCodexHomes"] == true {
+                row["setup"]["isolatedCodexHomes"] = json!(true);
+            }
+            row
         },
     )
 }
@@ -389,4 +397,29 @@ pub(crate) fn list_with(
         )
     });
     providers.into()
+}
+
+#[cfg(all(test, feature = "native"))]
+mod isolation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_opted_in_clients_receive_codex_home_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let settings = state.settings.internal().unwrap();
+        for options in [
+            Value::Null,
+            json!({"isolatedCodexHomes": true,"workspaceSnapshotsOnDemand":true,"providerCatalogsOnDemand":true}),
+        ] {
+            let providers = list(&state, &settings, &options);
+            let rows = providers.as_array().unwrap();
+            assert!(rows.iter().any(|row| row["driver"] == "codex"));
+            for row in rows {
+                let expected = (row["driver"] == "codex" && options["isolatedCodexHomes"] == true)
+                    .then_some(json!(true));
+                assert_eq!(row["setup"].get("isolatedCodexHomes"), expected.as_ref());
+            }
+        }
+    }
 }
