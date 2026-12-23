@@ -673,6 +673,7 @@ async fn codex_signs_in_with_a_device_code() {
     let mut states = fixture.subscribe("owner", "codex");
     let idle = next_in(&mut states, "idle").await;
     assert_eq!(idle["methods"], codex::methods());
+    assert_eq!(idle["methods"].as_array().unwrap().len(), 2);
     fixture
         .call(
             "owner",
@@ -690,6 +691,7 @@ async fn codex_signs_in_with_a_device_code() {
     std::fs::write(fixture.fake.join("complete"), "ok").unwrap();
     let done = next_in(&mut states, "succeeded").await;
     assert_wire_state(&done);
+    assert_eq!(done["methods"], idle["methods"]);
     let calls = fixture.calls();
     assert!(
         calls.contains("account/login/start {\"type\": \"chatgptDeviceCode\"}"),

@@ -25,7 +25,6 @@ const DEVICE_CODE_DISABLED_DETAIL: &str = "ChatGPT refused device code sign-in. 
 pub(crate) fn methods() -> Value {
     json!([
         {"id":"chatgpt","name":"ChatGPT account","description":null,"type":"agent"},
-        {"id":"chatgpt-change-account","name":"Use a different account","description":null,"type":"agent"},
         {"id":"apiKey","name":"API key","description":null,"type":"credentials"},
     ])
 }
@@ -161,7 +160,9 @@ impl CodexAuth {
                     "Sign in with the selected ChatGPT account or choose a different account.",
                 ));
             }
-            if !email.is_empty() && self.profiles.remember(email).is_ok() {
+            let remember = self.config["setupMode"] == "managed"
+                || context.callback_mode.as_deref() == Some("handoff");
+            if remember && !email.is_empty() && self.profiles.remember(email).is_ok() {
                 context.methods(self.profiles.methods());
             }
         }

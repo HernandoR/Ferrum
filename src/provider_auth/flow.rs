@@ -430,6 +430,9 @@ impl Controller {
             .or(self.default_method.map(str::to_owned))
             .or_else(|| self.methods[0]["id"].as_str().map(str::to_owned));
         let advertised = method_id.as_ref().is_some_and(|id| {
+            if id == "chatgpt-change-account" && self.default_method == Some("chatgpt") {
+                return true;
+            }
             self.shared.state()["methods"]
                 .as_array()
                 .into_iter()

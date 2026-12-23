@@ -494,6 +494,44 @@ impl Settings {
         sources
     }
     pub(crate) fn internal(&self) -> anyhow::Result<Value> {
+        let settings = self.read_effective()?;
+        #[cfg(feature = "native")]
+        let settings = {
+            use sha2::{Digest, Sha256};
+            let mut settings = settings;
+            if let Some(instances) = settings["providerInstances"].as_object_mut() {
+                for (id, instance) in instances {
+                    if instance["driver"] != "codex" || instance["config"]["setupMode"] != "managed"
+                    {
+                        continue;
+                    }
+                    // A new managed account must never inherit the user's CLI login.
+                    // Resolve once for status, sign-in and turns without editing settings.json.
+                    let config = &mut instance["config"];
+                    let explicit = ["shadowHomePath", "homePath"].into_iter().find_map(|key| {
+                        config[key]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                    let home = match explicit {
+                        Some(path) => crate::provider_status::expand_home(path),
+                        None => self
+                            .settings_path
+                            .with_file_name("providers")
+                            .join("codex")
+                            .join(hex::encode(Sha256::digest(id)))
+                            .display()
+                            .to_string(),
+                    };
+                    config["homePath"] = json!(home);
+                }
+            }
+            settings
+        };
+        Ok(settings)
+    }
+    fn read_effective(&self) -> anyhow::Result<Value> {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // The upstream watcher debounces a writer's own filesystem events for 100 ms.
         if let Some(written) = guard.as_ref() {
@@ -507,7 +545,7 @@ impl Settings {
         self.effective(&self.load()?.settings)
     }
     pub(crate) fn client(&self, references: bool) -> Result<Value, Value> {
-        self.internal()
+        self.read_effective()
             .map(|v| secrets::redact(&v, references))
             .map_err(|e| self.io_failure(&e, "read-file"))
     }

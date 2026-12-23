@@ -271,11 +271,7 @@ pub(crate) fn list_with(
             let binary = config["binaryPath"].as_str().unwrap_or("").trim();
             row["setup"] = json!({
                 "canAuthenticate": true,
-                // Existing-CLI setup installs the vendor CLI. Managed Codex
-                // setup is not implemented in this build, so do not advertise
-                // an install that would be refused.
-                "canInstall": config["setupMode"] != "managed"
-                    && matches!(binary, "" | "codex"),
+                "canInstall": matches!(binary, "" | "codex"),
             });
             if enabled && denied.is_none() {
                 row["slashCommands"] = json!([
