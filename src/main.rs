@@ -12,6 +12,7 @@ use t3code_server::config;
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     host: IpAddr,
+    private_hosts: Option<Vec<std::net::Ipv4Addr>>,
     port: u16,
     t3_home: Option<PathBuf>,
     desktop_bootstrap_token: String,
@@ -183,6 +184,7 @@ async fn serve(args: Args, bootstrap: Option<Bootstrap>) -> anyhow::Result<()> {
         .or(args.host)
         .or_else(|| bootstrap.as_ref().map(|b| b.host));
     config.host = Some(listen.ip());
+    config.private_hosts = bootstrap.as_ref().and_then(|b| b.private_hosts.clone());
     config.port = Some(listen.port());
     config.no_browser = args.no_browser.or(config.no_browser);
     config.tailscale_serve = args

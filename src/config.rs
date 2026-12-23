@@ -120,6 +120,8 @@ pub struct RuntimeConfig {
     /// the reference's unset `config.host`; it decides the runtime record's
     /// `host` and `origin`.
     pub requested_host: Option<IpAddr>,
+    /// Explicit desktop listeners alongside loopback. None preserves standalone binding.
+    pub private_hosts: Option<Vec<std::net::Ipv4Addr>>,
     pub port: Option<u16>,
     pub no_browser: Option<bool>,
     pub auto_bootstrap_project_from_cwd: Option<bool>,
@@ -155,6 +157,7 @@ impl RuntimeConfig {
             mode: env::var("T3CODE_MODE").unwrap_or_else(|_| "web".into()),
             host,
             requested_host: host,
+            private_hosts: None,
             port: env::var("T3CODE_PORT").ok().and_then(|v| v.parse().ok()),
             no_browser: bool_env("T3CODE_NO_BROWSER"),
             auto_bootstrap_project_from_cwd: bool_env("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD"),
