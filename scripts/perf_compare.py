@@ -438,6 +438,13 @@ def terminal_runs(value):
     return {run.get("id"): run.get("status") for run in runs if run.get("status") in TERMINAL_RUN}
 
 
+def open_message(pad):
+    """The reference limits dispatched text to 120,000 characters after quote expansion."""
+    size = min(pad, 120_000)
+    line = "Please read this log and fix what fails.\n"
+    return (line * (size // len(line) + 1))[:size]
+
+
 def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write notes.txt", require=("completed",)):
     """Send `turns` messages to the thread one after another, each once the previous run settled;
     the seconds each took from dispatch to its run settling."""
@@ -446,9 +453,12 @@ def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write
         request = client.send("orchestration.subscribeThread", {"threadId": thread_id, **THREAD_INPUT})
         settled = {}
 
-        def read(until):
+        def read(until, dispatch=None):
             while True:
                 frame = client.frame(timeout)
+                if (dispatch is not None and frame.get("requestId") == dispatch and frame.get("_tag") == "Exit"
+                        and frame["exit"]["_tag"] != "Success"):
+                    raise RuntimeError(f"message.dispatch failed on {thread_id}: {json.dumps(frame)[:800]}")
                 if frame.get("requestId") != request:
                     continue
                 if frame.get("_tag") == "Exit":
@@ -465,12 +475,12 @@ def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write
         for n in range(turns):
             before = set(settled)
             started = time.monotonic()
-            client.send("orchestration.dispatchCommand", {
+            dispatch = client.send("orchestration.dispatchCommand", {
                 "type": "message.dispatch", "commandId": f"{thread_id}-message-{n}-{uuid.uuid4()}",
                 "threadId": thread_id, "messageId": f"message:{uuid.uuid4()}",
                 "text": text, "attachments": [], "createdBy": "user",
                 "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
-            read(lambda value: bool(set(settled) - before))
+            read(lambda value: bool(set(settled) - before), dispatch)
             took.append(time.monotonic() - started)
             new = {settled[run] for run in set(settled) - before}
             if require and not new <= set(require):
@@ -541,18 +551,16 @@ class Bench:
     def open_long(self):
         """Peak memory, and GET / latency, while three clients open long threads at once.
 
-        Each side runs `--open-turns` Codex turns on each of `--open-threads` threads, each message
-        (and each command's output) `--open-pad-kb` KiB long, then restarts on that database. Three clients then each
+        Each side runs `--open-turns` Codex turns on each of `--open-threads` threads, each command
+        printing `--open-pad-kb` KiB and each prompt capped at 120,000 characters. After restart, three clients each
         subscribe to every thread at once, as desktop windows opening them do, while a sampler
         reads the server's RSS and times GET / every 100 ms.
         """
         result = {side: {"open_peak_rss_kb": [], "open_get_p99_ms": [], "open_get_max_ms": [], "open_s": []}
                   for side in SIDES}
         count, turns = self.args.open_threads, self.args.open_turns
-        # Each turn's message is long, so every thread grows whatever its provider replies; each
-        # command also prints as much where the fake replays it.
         pad = self.args.open_pad_kb * 1024
-        message = ("Please read this log and fix what fails.\n" * (pad // 41 + 1))[:pad]
+        message = open_message(pad)
         scenario = self.fake_bin / "perf_open_scenario.json"
         scenario.write_text(json.dumps(perf_scenario(turns, pad=pad)))
         for order in self.orders(self.args.open_runs):
