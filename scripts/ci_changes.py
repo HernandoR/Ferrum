@@ -39,6 +39,7 @@ ONLY = {
     # Checked by the inventory, shard coverage, and performance gate steps.
     "docs/agent-tools.md": {"rust"},
     "scripts/perf_compare.py": {"rust"},
+    "scripts/perf_compare_test.py": {"rust"},
     "scripts/perf_gate.sh": {"rust"},
     "scripts/perf_gate_test.sh": {"rust"},
     ".github/workflows/parity.yml": {"rust", "parity"},
