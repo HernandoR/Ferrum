@@ -42,6 +42,7 @@ NO_JOB = (
     ".gitattributes",
     ".github/workflows/perf.yml",
     "scripts/perf_compare.py",
+    "scripts/perf_compare_test.py",
 )
 
 # Paths that only some jobs read. Anything else (src/, contracts/, tests/, Cargo.*, ...) needs all.
