@@ -1011,6 +1011,121 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn slow_write_keeps_the_last_committed_snapshot_readable() {
+        struct SlowWriter(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+        struct Writer(Option<SlowWriter>);
+        impl SharedStore for Writer {
+            fn write(&mut self, _: &SharedCommit) -> anyhow::Result<()> {
+                if let Some(SlowWriter(started, release)) = self.0.take() {
+                    started.send(()).unwrap();
+                    release.recv_timeout(std::time::Duration::from_secs(5))?;
+                }
+                Ok(())
+            }
+        }
+
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut state = control(&Recorded::default(), 40);
+        state.attach_shared_store(Box::new(Writer(Some(SlowWriter(started, wait)))), 40);
+        let state = Arc::new(state);
+        let mut events = state.events.subscribe();
+        let writer = state.clone();
+        let first = tokio::spawn(async move { writer.commit(thread()).await });
+        writing.await.unwrap();
+        assert!(!first.is_finished(), "disk write blocked the runtime");
+        assert!(state.store.try_read().unwrap().threads.is_empty());
+        assert_eq!(state.sequence_now(), 40);
+        assert!(events.try_recv().is_err());
+        let mut cursor = Value::Null;
+        crate::shell_stream::resync(&state, &mut cursor).await;
+        assert_eq!(cursor["sequence"], 40);
+        // Cancelling the caller must not abandon a write already in progress.
+        first.abort();
+        let writer = state.clone();
+        let second = tokio::spawn(async move {
+            writer
+                .commit(Event::ThreadDeleted {
+                    thread_id: "t1".into(),
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+        release.send(()).unwrap();
+        let deleted = second.await.unwrap().unwrap();
+        let created = events.recv().await.unwrap();
+        assert!(matches!(created.event, Event::ThreadCreated(_)));
+        assert!(created.id > 40 && created.id < deleted.id);
+        assert_eq!(events.recv().await.unwrap().id, deleted.id);
+        assert!(state.store_now().threads.is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn failed_write_stops_batch_without_consuming_sequence_or_broadcasting() {
+        struct FailSecond(usize);
+        impl SharedStore for FailSecond {
+            fn write(&mut self, _: &SharedCommit) -> anyhow::Result<()> {
+                self.0 += 1;
+                anyhow::ensure!(self.0 != 2, "injected database failure");
+                Ok(())
+            }
+        }
+        let mut state = control(&Recorded::default(), 40);
+        state.attach_shared_store(Box::new(FailSecond(0)), 40);
+        let mut live = state.events.subscribe();
+        let delete = Event::ThreadDeleted {
+            thread_id: "t1".into(),
+        };
+        let results = state
+            .commit_batch(vec![
+                (thread(), vec![]),
+                (delete.clone(), vec![]),
+                (thread(), vec![]),
+            ])
+            .await;
+        assert_eq!(results.len(), 2);
+        let head = results[0].as_ref().unwrap().id;
+        assert!(results[1].is_err());
+        assert_eq!(state.sequence_now(), head);
+        assert!(state.store_now().threads.contains_key("t1"));
+        assert_eq!(live.try_recv().unwrap().id, head);
+        assert!(live.try_recv().is_err());
+        let retried = state.commit(delete).await.unwrap();
+        assert_eq!(retried.id, head + 1);
+        assert_eq!(live.try_recv().unwrap().id, retried.id);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn log_failure_after_database_success_prevents_sequence_reuse() {
+        struct BrokenLog;
+        impl crate::event_log::EventLog for BrokenLog {
+            fn load(&mut self) -> anyhow::Result<Vec<ServerEvent>> {
+                Ok(vec![])
+            }
+            fn append(&mut self, _: &ServerEvent) -> anyhow::Result<()> {
+                anyhow::bail!("injected log failure")
+            }
+        }
+        let recorded = Recorded::default();
+        let mut state = control(&recorded, 40);
+        *state.log.get_mut() = Box::new(BrokenLog);
+        let mut live = state.events.subscribe();
+        assert!(state.commit(thread()).await.is_err());
+        assert!(state.commit(thread()).await.is_err());
+        assert_eq!(recorded.0.lock().unwrap().len(), 1);
+        assert_eq!(state.sequence_now(), 40);
+        assert!(state.store_now().threads.is_empty());
+        assert!(live.try_recv().is_err());
+    }
+
     #[test]
     fn each_commit_is_written_first_with_its_events_numbered_after_the_database() {
         let recorded = Recorded::default();
