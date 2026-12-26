@@ -593,9 +593,15 @@ legacy (version 1) history.
 ### 2.7 The databases in a directory of their own (Not3 fork addition)
 
 `statev2.sqlite` and `ferrum-private.sqlite` can live apart from the state directory, for
-example on local disk while the home stays on a network file system: a commit is written
-while the store lock is held, so one stalled write there holds every request
-(`src/database_location.rs`).
+example on local disk while the home stays on a network file system
+(`src/database_location.rs`). Slow writes still delay later commits. The native
+server queues writers in order and runs each commit or provider batch on a
+blocking thread. Readers can use the last published snapshot while SQLite or
+the event log is busy. Each successful record is applied with its sequence
+and broadcast before the next write starts. A failed transaction stops the
+batch at its successful prefix. If a custom log fails after SQLite succeeds,
+further writes require a restart to avoid reusing the sequence. The native
+private store queues its updates after application as before.
 
 | Flag | Environment | Default |
 | --- | --- | --- |

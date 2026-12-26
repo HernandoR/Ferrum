@@ -873,9 +873,9 @@ const SNAPSHOT_WINDOW: Duration = Duration::from_millis(20);
 const ACP_READ_WINDOW: Duration = Duration::from_millis(20);
 /// The most snapshots one batch takes (`MAX_EVENTS`).
 const SNAPSHOT_BATCH: usize = 64;
-/// The most snapshots committed under one hold of the store
+/// The most snapshots committed under one hold of the writer
 /// ([`crate::control_state::ControlState::commit_batch`]): about what one read
-/// of a provider's output holds, so readers of the store never wait long.
+/// of a provider's output holds, so other writers get a turn.
 pub(crate) const ATOMIC_BATCH: usize = 4;
 
 /// A turn's item and plan snapshots as the reference's `ProviderCommitBatch`
