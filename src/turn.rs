@@ -903,6 +903,7 @@ struct Snapshots {
     /// An idle worker is taking what was read with its first snapshot
     /// (`push`), to commit as one batch.
     taking: bool,
+    taking_tool: bool,
     /// A subagent's own turn was reported while taking it.
     child_turn_taken: bool,
     /// What a subagent's own turn reported while taking: recorded on its
@@ -1006,6 +1007,28 @@ fn sent_live(record: &crate::ServerEvent) -> bool {
         .as_ref()
         .and_then(|events| events.items.as_ref())
         .is_some_and(|items| !items.is_empty())
+}
+
+/// Claude reports a tool call with its usage and sometimes its result in
+/// one read. A client can interrupt or steer as soon as it sees the call,
+/// or answer a request before the call following it has been recorded.
+/// Keep those already waiting reports under one writer hold, in wire order.
+fn claude_tool_batch(event: &TurnEvent, taking: bool) -> bool {
+    match event {
+        TurnEvent::Provider(ProviderEvent::RuntimeRequestOpened { .. }) => true,
+        TurnEvent::Provider(ProviderEvent::TurnItem { item }) => {
+            item.kind == "command_execution" && (taking || item.status == "running")
+        }
+        TurnEvent::Provider(
+            ProviderEvent::Usage { .. }
+            | ProviderEvent::ProviderTurn {
+                model: Some(_),
+                history_injected: false,
+                ..
+            },
+        ) => taking,
+        _ => false,
+    }
 }
 
 impl Snapshots {
@@ -1115,6 +1138,7 @@ impl Snapshots {
         // What was taken with a snapshot is not coalesced: the reference's
         // idle worker commits that snapshot alone, and the next batch follows
         // before anything else commits.
+        self.taking_tool = false;
         let coalesce = !std::mem::take(&mut self.taking);
         let sent = self.commit_queued(host, run, coalesce).await;
         for item in std::mem::take(&mut self.child_frames) {
@@ -1322,6 +1346,14 @@ async fn record<H: TurnHost>(
         if host.stopping() {
             return Ok(());
         }
+        let tool = run.driver.as_deref() == Some(crate::workspace::provider::CLAUDE_AGENT)
+            && !snapshots.terminal_seen
+            && pending_handoff.is_none()
+            && claude_tool_batch(&event, snapshots.taking_tool);
+        if snapshots.taking_tool && !tool {
+            snapshots.flush(host, run).await;
+        }
+        let take_tool = tool && (snapshots.taking_tool || turn.has_waiting());
         // A session's start goes to the instance's provider status; the
         // thread's records keep none of it.
         if let TurnEvent::Provider(ProviderEvent::ProviderThread {
@@ -1369,7 +1401,7 @@ async fn record<H: TurnHost>(
             }
             _ => None,
         };
-        let snapshot = snapshots.is_snapshot(&event);
+        let snapshot = take_tool || snapshots.is_snapshot(&event);
         // While the worker is busy, an event that sends nothing live takes
         // no part in the batch: it is recorded at once.
         let provider_thread = matches!(
@@ -1486,6 +1518,17 @@ async fn record<H: TurnHost>(
             snapshots.terminal_seen = true;
         }
         match recorded(run, event, position, visible_text) {
+            Recorded::Event(event) if take_tool => {
+                if !snapshots.taking_tool {
+                    snapshots.flush(host, run).await;
+                    snapshots.taking_tool = true;
+                    snapshots.taking = true;
+                }
+                snapshots.queued.push((*event, position));
+                if !turn.has_waiting() || snapshots.queued.len() >= ATOMIC_BATCH {
+                    snapshots.flush(host, run).await;
+                }
+            }
             Recorded::Event(event) if snapshot => {
                 snapshots
                     .push(host, run, *event, position, turn.has_waiting())
@@ -1772,6 +1815,28 @@ mod snapshot_tests {
             },
             position: None,
         }
+    }
+
+    #[test]
+    fn a_claude_command_keeps_its_waiting_usage_and_result_in_order() {
+        let item = |status| {
+            TurnEvent::Provider(ProviderEvent::TurnItem {
+                item: crate::workspace::provider::ProviderItem::new(
+                    "tool",
+                    "command_execution",
+                    status,
+                ),
+            })
+        };
+        let usage = TurnEvent::Provider(ProviderEvent::Usage {
+            usage: Default::default(),
+        });
+        assert!(claude_tool_batch(&item("running"), false));
+        assert!(claude_tool_batch(&usage, true));
+        assert!(claude_tool_batch(&item("completed"), true));
+        assert!(!claude_tool_batch(&usage, false));
+        assert!(!claude_tool_batch(&item("completed"), false));
+        assert!(!claude_tool_batch(&TurnEvent::Stdout(String::new()), true));
     }
 
     #[test]
