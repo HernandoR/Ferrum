@@ -877,6 +877,9 @@ const SNAPSHOT_BATCH: usize = 64;
 /// ([`crate::control_state::ControlState::commit_batch`]): about what one read
 /// of a provider's output holds, so other writers get a turn.
 pub(crate) const ATOMIC_BATCH: usize = 4;
+/// A Claude control callback can precede an already buffered reasoning
+/// block and two model reports before the tool itself.
+const TOOL_BATCH: usize = 2 * ATOMIC_BATCH;
 
 /// A turn's item and plan snapshots as the reference's `ProviderCommitBatch`
 /// commits a provider stream's: an idle worker takes a snapshot at once
@@ -1017,7 +1020,10 @@ fn claude_tool_batch(event: &TurnEvent, taking: bool) -> bool {
     match event {
         TurnEvent::Provider(ProviderEvent::RuntimeRequestOpened { .. }) => true,
         TurnEvent::Provider(ProviderEvent::TurnItem { item }) => {
-            item.kind == "command_execution" && (taking || item.status == "running")
+            (item.kind == "command_execution" && (taking || item.status == "running"))
+                || (taking
+                    && item.kind == "reasoning"
+                    && item.fields.get("text").and_then(Value::as_str) == Some(""))
         }
         TurnEvent::Provider(
             ProviderEvent::Usage { .. }
@@ -1138,9 +1144,9 @@ impl Snapshots {
         // What was taken with a snapshot is not coalesced: the reference's
         // idle worker commits that snapshot alone, and the next batch follows
         // before anything else commits.
-        self.taking_tool = false;
         let coalesce = !std::mem::take(&mut self.taking);
         let sent = self.commit_queued(host, run, coalesce).await;
+        self.taking_tool = false;
         for item in std::mem::take(&mut self.child_frames) {
             crate::native_subagents::record_child(
                 host,
@@ -1173,7 +1179,12 @@ impl Snapshots {
             }
             // In order, a few at a time, each batch with no other commit
             // between its events (`commit_batch`).
-            let chunk: Vec<_> = queued.by_ref().take(ATOMIC_BATCH).collect();
+            let limit = if self.taking_tool {
+                TOOL_BATCH
+            } else {
+                ATOMIC_BATCH
+            };
+            let chunk: Vec<_> = queued.by_ref().take(limit).collect();
             let (events, positions): (Vec<_>, Vec<_>) = chunk
                 .into_iter()
                 .map(|((event, position), suppress)| ((event, suppress), position))
@@ -1345,6 +1356,29 @@ async fn record<H: TurnHost>(
         };
         if host.stopping() {
             return Ok(());
+        }
+        // Empty thinking deltas carry no text. Do not acknowledge a later
+        // stream position before the queued tool reports are durable.
+        if snapshots.taking_tool
+            && matches!(&event, TurnEvent::Provider(
+            ProviderEvent::TurnItemDelta { delta, .. }) if delta.is_empty())
+        {
+            if let Some((
+                Event::RunProvider {
+                    position: recorded, ..
+                },
+                ack,
+            )) = snapshots.queued.last_mut()
+            {
+                if position.is_some() {
+                    *recorded = position;
+                    *ack = position;
+                }
+            }
+            if !turn.has_waiting() {
+                snapshots.flush(host, run).await;
+            }
+            continue;
         }
         let tool = run.driver.as_deref() == Some(crate::workspace::provider::CLAUDE_AGENT)
             && !snapshots.terminal_seen
@@ -1525,7 +1559,7 @@ async fn record<H: TurnHost>(
                     snapshots.taking = true;
                 }
                 snapshots.queued.push((*event, position));
-                if !turn.has_waiting() || snapshots.queued.len() >= ATOMIC_BATCH {
+                if !turn.has_waiting() || snapshots.queued.len() >= TOOL_BATCH {
                     snapshots.flush(host, run).await;
                 }
             }
@@ -1832,6 +1866,12 @@ mod snapshot_tests {
             usage: Default::default(),
         });
         assert!(claude_tool_batch(&item("running"), false));
+        let thinking = TurnEvent::Provider(ProviderEvent::TurnItem {
+            item: crate::workspace::provider::ProviderItem::new("thought", "reasoning", "running")
+                .with("text", ""),
+        });
+        assert!(claude_tool_batch(&thinking, true));
+        assert!(!claude_tool_batch(&thinking, false));
         assert!(claude_tool_batch(&usage, true));
         assert!(claude_tool_batch(&item("completed"), true));
         assert!(!claude_tool_batch(&usage, false));
