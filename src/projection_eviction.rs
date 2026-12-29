@@ -248,6 +248,10 @@ async fn sweep_where(
         }
     }
     let mut released = Released::default();
+    // Never evict a projection between planning a write and installing it.
+    let Ok(_guard) = control.commit_gate.try_lock() else {
+        return released;
+    };
     let mut store = control.store.write().await;
     for id in read {
         let Some(thread) = store.threads.get(&id) else {

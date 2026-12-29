@@ -1300,10 +1300,9 @@ async fn dry_run_cost_on_a_long_thread() {
     store_matches_database(&host, &conn, &id);
 }
 
-/// How long a turn's snapshots hold the store on a long thread (about 5 MB),
-/// committed one at a time and as the snapshot worker's atomic batches
-/// (`commit_batch`, at most `turn::ATOMIC_BATCH` at once): every reader of
-/// the store (`thread_list`, a snapshot) waits up to that long. Run with
+/// How long a turn's snapshots occupy the writer on a long thread (about 5 MB),
+/// committed one at a time and as the snapshot worker's batches
+/// (`commit_batch`, at most `turn::ATOMIC_BATCH` at once). Run with
 /// `cargo test --release --lib batch_lock_hold -- --ignored --nocapture`.
 #[tokio::test(flavor = "current_thread")]
 #[ignore]

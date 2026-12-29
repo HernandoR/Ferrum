@@ -27,7 +27,34 @@ pub(crate) struct SteeringRestart {
     pub text: String,
 }
 
-pub struct ControlState {
+pub struct ControlState(Arc<ControlInner>);
+
+impl std::ops::Deref for ControlState {
+    type Target = ControlInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ControlState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::get_mut(&mut self.0).expect("configure control state before starting commits")
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CommitWriter {
+    // If a second sink fails after SQLite committed, the next write must
+    // not reuse the sequence or plan against an obsolete projection.
+    needs_restart: bool,
+    /// The turn item updates an idle provider CLI's events made, by thread, held for the
+    /// thread's next provider event (the reference's provider commit batch keeps an idle
+    /// stream's snapshots until the stream next reports).
+    idle_snapshots: HashMap<String, Vec<Value>>,
+}
+
+pub struct ControlInner {
+    pub(crate) commit_gate: Arc<Mutex<CommitWriter>>,
     pub auth: AuthService,
     pub store: RwLock<Store>,
     /// Serializes desktop launches while they provision a folder and record its thread.
@@ -37,10 +64,6 @@ pub struct ControlState {
     /// Child results become visible before their checkpoint is captured. The next
     /// message to that child queues behind the checkpoint, as on the reference.
     pub(crate) checkpoint_pending: StdMutex<HashMap<String, Instant>>,
-    /// The turn item updates an idle provider CLI's events made, by thread, held for the
-    /// thread's next provider event (the reference's provider commit batch keeps an idle
-    /// stream's snapshots until the stream next reports).
-    idle_snapshots: StdMutex<HashMap<String, Vec<Value>>>,
     /// Runs a steering restart is starting over in place, with what their
     /// next attempt runs: their turn's end starts it instead of ending the
     /// run.
@@ -151,13 +174,13 @@ impl ControlState {
         let scheduled_webhook_deliveries_path = dir.join("scheduled-webhook-deliveries.json");
         let scheduled_webhook_deliveries =
             read_by_id(&*documents, &scheduled_webhook_deliveries_path);
-        Ok(Self {
+        Ok(Self(Arc::new(ControlInner {
+            commit_gate: Default::default(),
             auth,
             store: RwLock::new(store),
             thread_launch: Mutex::new(()),
             thread_import_locks: StdMutex::new(HashMap::new()),
             checkpoint_pending: StdMutex::new(HashMap::new()),
-            idle_snapshots: StdMutex::new(HashMap::new()),
             steering_restarts: Mutex::new(HashMap::new()),
             #[cfg(feature = "native")]
             thread_deleted: Default::default(),
@@ -178,7 +201,7 @@ impl ControlState {
             scheduled_task_events: broadcast::channel(64).0,
             prompt_suggestion_events: broadcast::channel(64).0,
             run_signals: broadcast::channel(256).0,
-        })
+        })))
     }
 
     /// Writes every later commit to `shared` first. `sequence` is the
@@ -353,8 +376,11 @@ impl ControlState {
     /// await, such as a host handling one message at a time: the
     /// locks are free, so the commit completes without suspending.
     pub fn commit_now(&self, event: Event) -> anyhow::Result<ServerEvent> {
-        futures_util::FutureExt::now_or_never(self.commit(event))
-            .ok_or_else(|| anyhow::anyhow!("the control state is busy"))?
+        futures_util::FutureExt::now_or_never(async {
+            let mut writer = self.commit_gate.lock().await;
+            self.commit_one(&mut writer, event, None, &[], true).await
+        })
+        .ok_or_else(|| anyhow::anyhow!("the control state is busy"))?
     }
 
     /// The last committed event's id, for hosts as `commit_now` describes.
@@ -529,7 +555,10 @@ impl ControlState {
                     crate::thread_projection::wire_projection_of(&id, records)
                 }
             };
-            Some(projection)
+            // A writer hydrates this same lazy projection before touching
+            // SQLite. If it raced the detached read, the database may be
+            // ahead of the published revision. Use the in-memory copy.
+            stored.needs_read().then_some(projection)
         })
         .await
         .ok()
@@ -544,96 +573,59 @@ impl ControlState {
         receipt: Option<CommandReceipt>,
         suppress: &[String],
     ) -> anyhow::Result<ServerEvent> {
-        // Boxed: every command's future embeds its commits, and in a debug
-        // build a commit's frames are large (see `rpc::stack_tests`).
-        Box::pin(self.commit_unboxed(event, receipt, suppress)).await
+        Box::pin(self.submit(vec![(event, suppress.to_vec())], receipt))
+            .await
+            .pop()
+            .expect("one commit")
     }
 
-    async fn commit_unboxed(
-        &self,
-        event: Event,
-        receipt: Option<CommandReceipt>,
-        suppress: &[String],
-    ) -> anyhow::Result<ServerEvent> {
-        let _commit = crate::commit_timing::phase("commit");
-        // Read the threads this commit plans from before taking the store
-        // for writing, which every reader would wait for meanwhile.
-        let phase = crate::commit_timing::phase("load whole");
-        let touched = crate::shared_store::touched_threads(&*self.store.read().await, &event);
-        self.load_whole(touched).await;
-        drop(phase);
-        let mut store = self.store.write().await;
-        let mut next_event_id = self.next_event_id.lock().await;
-        let mut shared = self.shared.lock().await;
-        let record = self
-            .commit_locked(
-                &mut store,
-                &mut next_event_id,
-                &mut shared,
-                event,
-                receipt,
-                suppress,
-            )
-            .await?;
-        drop(shared);
-        let record = self
-            .commit_applied(&mut store, &mut next_event_id, record)
-            .await?;
-        Ok(record)
-    }
-
-    /// Commits `events` in order as one batch: no other commit lands between
-    /// them, as the reference's provider commit batch writes a batch in one
-    /// transaction. A snapshot read together with others is published with
-    /// them, before anything a client does on seeing the first (a stop's
-    /// card). Each event's `suppress` names the live events (`type:id` keys
-    /// of snapshots a later snapshot of the same batch replaces) left out of
-    /// what subscribers get, as the reference's batch drops them. Stops at
-    /// the first event that fails, whose error is the last result.
+    /// No other writer can interleave with a provider batch. Stop at the
+    /// first error, returning the durable prefix followed by that error.
     pub(crate) async fn commit_batch(
         &self,
         events: Vec<(Event, Vec<String>)>,
     ) -> Vec<anyhow::Result<ServerEvent>> {
-        Box::pin(self.commit_batch_unboxed(events)).await
+        Box::pin(self.submit(events, None)).await
     }
 
-    async fn commit_batch_unboxed(
+    async fn submit(
         &self,
         events: Vec<(Event, Vec<String>)>,
+        receipt: Option<CommandReceipt>,
     ) -> Vec<anyhow::Result<ServerEvent>> {
-        let _commit = crate::commit_timing::phase("commit batch");
-        let touched: Vec<String> = {
-            let store = self.store.read().await;
-            events
-                .iter()
-                .flat_map(|(event, _)| crate::shared_store::touched_threads(&store, event))
-                .collect()
-        };
-        self.load_whole(touched).await;
-        let mut store = self.store.write().await;
-        let mut next_event_id = self.next_event_id.lock().await;
-        let mut shared = self.shared.lock().await;
+        // Queue on the runtime, so waiting writers consume no blocking threads.
+        // Once started the job owns publication too: dropping the RPC future
+        // must never leave a committed SQLite transaction unapplied.
+        let mut writer = self.commit_gate.clone().lock_owned().await;
+        #[cfg(feature = "native")]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = ControlState(self.0.clone());
+            let platform = crate::platform::current();
+            return tokio::task::spawn_blocking(move || {
+                crate::platform::scoped(platform, || {
+                    runtime.block_on(state.commit_serial(&mut writer, events, receipt, false))
+                })
+            })
+            .await
+            .unwrap_or_else(|error| vec![Err(error.into())]);
+        }
+        self.commit_serial(&mut writer, events, receipt, true).await
+    }
+
+    async fn commit_serial(
+        &self,
+        writer: &mut CommitWriter,
+        events: Vec<(Event, Vec<String>)>,
+        mut receipt: Option<CommandReceipt>,
+        inline: bool,
+    ) -> Vec<anyhow::Result<ServerEvent>> {
         let mut results = Vec::with_capacity(events.len());
         for (event, suppress) in events {
-            let committed = match self
-                .commit_locked(
-                    &mut store,
-                    &mut next_event_id,
-                    &mut shared,
-                    event,
-                    None,
-                    &suppress,
-                )
-                .await
-            {
-                Ok(record) => {
-                    self.commit_applied(&mut store, &mut next_event_id, record)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            let failed = committed.is_err();
-            results.push(committed);
+            let result = self
+                .commit_one(writer, event, receipt.take(), &suppress, inline)
+                .await;
+            let failed = result.is_err();
+            results.push(result);
             if failed {
                 break;
             }
@@ -641,26 +633,97 @@ impl ControlState {
         results
     }
 
-    /// The part of a commit made with the store, the event counter and the
-    /// shared database held: plans `event`, writes it to the shared database,
-    /// and gives the record to append and apply ([`ControlState::commit_applied`]).
-    async fn commit_locked(
+    async fn commit_one(
         &self,
-        store: &mut Store,
-        next_event_id: &mut u64,
-        shared: &mut Option<Box<dyn crate::shared_store::SharedStore + Send>>,
+        writer: &mut CommitWriter,
         event: Event,
         receipt: Option<CommandReceipt>,
         suppress: &[String],
-    ) -> anyhow::Result<Pending> {
-        let store = &*store;
+        inline: bool,
+    ) -> anyhow::Result<ServerEvent> {
+        anyhow::ensure!(
+            !writer.needs_restart,
+            "commit interrupted after persistence began; restart required"
+        );
+        let _commit = crate::commit_timing::phase("commit");
+        // Eviction takes the same gate, so these projections stay resident
+        // from hydration through publication. No store guard spans the read.
+        let pending: Vec<_> = {
+            let store = self.store.read().await;
+            crate::shared_store::touched_threads(&store, &event)
+                .into_iter()
+                .filter_map(|id| store.threads.get(&id)?.stored.clone())
+                .filter(crate::stored_projection::Stored::needs_read)
+                .collect()
+        };
+        for stored in pending {
+            stored.try_get()?;
+        }
+
+        let mut shared = self.shared.lock().await;
+        let mut log = self.log.lock().await;
+        let has_shared = shared.is_some();
+        let plan = |store: &Store, head| {
+            self.plan_commit(store, head, has_shared, (event, receipt), suppress, writer)
+        };
+        // Synchronous hosts poll just once. Acquire their publication locks
+        // up front so a busy store cannot suspend them after persistence.
+        let (planned, locks) = if inline {
+            let store = self.store.write().await;
+            let head = self.next_event_id.lock().await;
+            (plan(&store, *head)?, Some((store, head)))
+        } else {
+            let store = self.store.read().await;
+            let head = *self.next_event_id.lock().await;
+            (plan(&store, head)?, None)
+        };
+        let (mut pending, commit) = planned;
+        writer.needs_restart = true;
+        if let (Some(db), Some(commit)) = (shared.as_mut(), commit) {
+            let _phase = crate::commit_timing::phase("database write");
+            db.write(&commit).inspect_err(|error| {
+                writer.needs_restart = false;
+                tracing::error!(error = %format!("{error:#}"), "could not write a commit to the shared orchestration database");
+            })?;
+        }
+        log.append(&pending.record).inspect_err(|_| {
+            writer.needs_restart = shared.is_some();
+        })?;
+        drop(shared);
+        let (mut store, mut next) = match locks {
+            Some(locks) => locks,
+            None => (self.store.write().await, self.next_event_id.lock().await),
+        };
+        if let Some((id, items)) = pending.idle.take() {
+            if items.is_empty() {
+                writer.idle_snapshots.remove(&id);
+            } else {
+                writer.idle_snapshots.insert(id, items);
+            }
+        }
+        let record = self
+            .commit_applied(&mut store, &mut next, pending, &mut **log)
+            .await;
+        writer.needs_restart = false;
+        Ok(record)
+    }
+
+    fn plan_commit(
+        &self,
+        store: &Store,
+        next_event_id: u64,
+        shared: bool,
+        (event, receipt): (Event, Option<CommandReceipt>),
+        suppress: &[String],
+        writer: &CommitWriter,
+    ) -> anyhow::Result<(Pending, Option<crate::shared_store::SharedCommit>)> {
         // A thread whose slim records alone are loaded is read whole first:
         // the plan below diffs whole projections only.
         let phase = crate::commit_timing::phase("hydrate check");
         crate::shared_store::hydrate_touched(store, &event)?;
         drop(phase);
         let mut record = ServerEvent {
-            id: *next_event_id + 1,
+            id: next_event_id + 1,
             at: crate::now(),
             event,
             receipt,
@@ -671,24 +734,30 @@ impl ControlState {
         let mut stored_after = Vec::new();
         let mut commit = None;
         let shell_listening = self.shell_events.receiver_count() > 0;
-        if shared.is_some() || shell_listening {
+        if shared || shell_listening {
             let _phase = crate::commit_timing::phase("plan (shared_commit)");
-            let (planned_commit, stored) = shared_commit(store, &record, *next_event_id);
+            let (planned_commit, stored) = shared_commit(store, &record, next_event_id);
             stored_after = stored;
             commit = Some(planned_commit);
         }
         let stored_events = commit.as_ref().map_or(0, |c| c.events.len()) as u64;
         // Live subscribers get what the commit changed in its thread as
         // domain events, one sequence number each.
+        let mut idle = None;
         let mut live_events = 0;
         if self.events.receiver_count() > 0 {
             let _phase = crate::commit_timing::phase("live events (thread_events)");
             if let Some(mut events) = thread_events(store, &record, &stored_after, suppress) {
                 if let Some(items) = events.items.as_mut() {
-                    self.hold_idle_snapshots(&events.thread_id, &record.event, suppress, items);
+                    idle = writer.plan_idle_snapshots(
+                        &events.thread_id,
+                        &record.event,
+                        suppress,
+                        items,
+                    );
                 }
                 live_events = events.items.as_ref().map_or(0, Vec::len) as u64;
-                record.id = *next_event_id + live_events.max(stored_events).max(1);
+                record.id = next_event_id + live_events.max(stored_events).max(1);
                 if let Some(items) = events.items.take() {
                     events.items = Some(crate::thread_events::sequence(
                         &events.thread_id,
@@ -699,7 +768,7 @@ impl ControlState {
                 record.thread_events = Some(Arc::new(events));
             }
         }
-        record.id = *next_event_id + live_events.max(stored_events).max(1);
+        record.id = next_event_id + live_events.max(stored_events).max(1);
         let shell_phase = crate::commit_timing::phase("shell changes");
         let shell_changes: Vec<_> = commit
             .iter()
@@ -708,26 +777,26 @@ impl ControlState {
             .filter_map(|event| crate::shell_stream::Change::from_event(event, store))
             .collect();
         drop(shell_phase);
-        if let (Some(writer), Some(mut commit)) = (shared.as_mut(), commit) {
-            let _phase = crate::commit_timing::phase("database write");
+        if let Some(commit) = &mut commit {
             commit.sequence = record.id;
-            if let Err(error) = writer.write(&commit) {
-                // Nothing is logged or applied: the commit fails as a whole.
-                tracing::error!(error = %format!("{error:#}"), "could not write a commit to the shared orchestration database");
-                return Err(error);
-            }
         }
-        Ok(Pending {
-            record,
-            stored_after,
-            shell_changes,
-        })
+        Ok((
+            Pending {
+                record,
+                stored_after,
+                shell_changes,
+                idle,
+            },
+            commit,
+        ))
     }
 
     /// Waits until the log holds every commit so far on disk, and reports
     /// a write that failed since the last flush.
     pub async fn flush_log(&self) -> anyhow::Result<()> {
+        let _guard = self.commit_gate.lock().await;
         let wait = self.log.lock().await.flush();
+        drop(_guard);
         #[cfg(feature = "native")]
         return tokio::task::spawn_blocking(wait).await?;
         #[cfg(not(feature = "native"))]
@@ -735,20 +804,20 @@ impl ControlState {
     }
 
     /// The rest of a commit, with the store and the event counter held:
-    /// appends the record to the log, applies it, and broadcasts it.
+    /// applies the persisted record, and broadcasts it.
     async fn commit_applied(
         &self,
         store: &mut Store,
         next_event_id: &mut u64,
         pending: Pending,
-    ) -> anyhow::Result<ServerEvent> {
+        log: &mut (dyn EventLog + Send),
+    ) -> ServerEvent {
         let Pending {
             record,
             stored_after,
             shell_changes,
+            ..
         } = pending;
-        let mut log = self.log.lock().await;
-        log.append(&record)?;
         *next_event_id = record.id;
         #[cfg(feature = "native")]
         let thread_count = store.threads.len();
@@ -765,7 +834,7 @@ impl ControlState {
             }
         }
         log.applied(&record, store);
-        drop(log);
+
         if let Event::ThreadPatched { ref patch, .. } = record.event {
             if patch["row"].get("pullRequests").is_some() || patch["row"].get("issues").is_some() {
                 let mut revision = self.pull_request_linked_refresh.lock().await;
@@ -780,12 +849,13 @@ impl ControlState {
             let _ = self.run_signals.send(signal);
         }
         let _ = self.events.send(record.clone());
-        Ok(record)
+        record
     }
 }
 
 /// A commit planned and written to the shared database, to append and apply.
 struct Pending {
+    idle: Option<(String, Vec<Value>)>,
     record: ServerEvent,
     stored_after: Vec<(String, crate::shared_store::StoredAfter)>,
     shell_changes: Vec<crate::shell_stream::Change>,
@@ -926,31 +996,28 @@ pub(crate) fn coalesce(batch: &[Vec<String>]) -> Vec<Vec<String>> {
 /// Marks a commit of what a provider CLI reported while no turn ran ([`ControlState::commit_idle`]).
 const HOLD_IDLE_SNAPSHOTS: &str = "hold-idle-snapshots";
 
-impl ControlState {
+impl CommitWriter {
     /// An idle provider event's turn item updates wait for the thread's next provider event,
     /// which streams them first.
-    fn hold_idle_snapshots(
+    fn plan_idle_snapshots(
         &self,
         thread_id: &str,
         event: &Event,
         suppress: &[String],
         items: &mut Vec<Value>,
-    ) {
-        let mut held = self
-            .idle_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    ) -> Option<(String, Vec<Value>)> {
         let idle = suppress.iter().any(|key| key == HOLD_IDLE_SNAPSHOTS);
         let provider = matches!(event, Event::RunProvider { .. });
-        hold_or_release(
-            held.entry(thread_id.to_owned()).or_default(),
-            idle,
-            provider,
-            items,
-        );
-        if held.get(thread_id).is_some_and(Vec::is_empty) {
-            held.remove(thread_id);
+        if !(idle || provider && self.idle_snapshots.contains_key(thread_id)) {
+            return None;
         }
+        let mut held = self
+            .idle_snapshots
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
+        hold_or_release(&mut held, idle, provider, items);
+        Some((thread_id.to_owned(), held))
     }
 }
 

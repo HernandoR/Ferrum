@@ -72,7 +72,12 @@ pub(crate) async fn replay(
     match after {
         Some(after) if after == head => Ok(Some(Vec::new())),
         Some(after) if head.checked_sub(after).is_some_and(|gap| gap <= 1000) => {
-            match control.shared.lock().await.as_mut() {
+            // The caller holds the store for reading. Fall back to its
+            // snapshot if the database writer is busy.
+            let Ok(mut shared) = control.shared.try_lock() else {
+                return Ok(None);
+            };
+            match shared.as_mut() {
                 Some(db) => db.shell_replay(after, head, store),
                 None => Ok(None),
             }

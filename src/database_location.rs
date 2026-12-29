@@ -3,7 +3,7 @@
 //!
 //! `statev2.sqlite` and `ferrum-private.sqlite` can live apart from the state directory, for
 //! example on local disk while the home stays on a network file system, where one stalled
-//! write would hold every request. At start-up, before the database is opened or its ledger
+//! write delays later commits. At start-up, before the database is opened or its ledger
 //! checked, [`prepare`] fills a database directory that has no `statev2.sqlite`: it moves the
 //! state directory's databases there, or restores the live backup's, or leaves it for a new
 //! one. While the server runs, [`LiveBackup`] copies the databases to the live backup
