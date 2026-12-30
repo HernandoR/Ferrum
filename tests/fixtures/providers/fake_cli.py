@@ -775,13 +775,14 @@ while index < len(steps) or resumes:
     elif "stderr" in step:
         sys.stderr.write(step["stderr"] + "\n")
         sys.stderr.flush()
-    elif "waitForCheckpoint" in step:
-        ordinal = str(step["waitForCheckpoint"])
+    elif "waitForCheckpoint" in step or "waitForProviderTurn" in step:
+        ordinal = (f"turn-{step['waitForProviderTurn']}" if "waitForProviderTurn" in step
+                   else str(step["waitForCheckpoint"]))
         marker = os.path.join(os.environ["FAKE_CHECKPOINT_MARKERS"], ordinal)
         deadline = time.monotonic() + 30
         while not os.path.exists(marker):
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Target checkpoint {ordinal} did not arrive")
+                raise TimeoutError(f"Target marker {ordinal} did not arrive")
             time.sleep(0.05)
     elif "sleep" in step:
         time.sleep(step["sleep"])

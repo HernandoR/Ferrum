@@ -56,7 +56,11 @@ def wait_settled(server, counts, seconds=60, checkpoint_markers=None):
     while True:
         views = {thread: projection(server, thread) for thread in counts}
         if checkpoint_markers is not None:
+            active_attempts = {turn.get("runAttemptId") for turn in views[TARGET].get("providerTurns", [])
+                               if turn.get("status") == "running" and turn.get("runAttemptId")}
             for run in views[TARGET].get("runs", []):
+                if run.get("status") == "running" and run.get("activeAttemptId") in active_attempts:
+                    (checkpoint_markers / f"turn-{run['ordinal']}").touch()
                 if run.get("checkpointId") is not None:
                     (checkpoint_markers / str(run["ordinal"])).touch()
         done = all(len(views[thread].get("runs", [])) >= count

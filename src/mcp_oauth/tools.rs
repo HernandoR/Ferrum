@@ -3124,16 +3124,13 @@ async fn thread_send<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -> O
     // automatic send unless the sender's own earlier message still waits in
     // the queue (`latestSteerableRun`, `resolveMessageDispatch`).
     let explicit = matches!(mode, "steer" | "restart");
-    if explicit && steerable.is_none() && !already {
-        let verb = if mode == "steer" {
-            "steered"
-        } else {
-            "restarted"
-        };
+    // A steer without a live provider turn starts or queues a new turn.
+    // Only restart requires one, except when replaying a recorded command.
+    if mode == "restart" && steerable.is_none() && !already {
         return Err(failure(
             "thread_not_sendable",
             format!(
-                "Thread {id} has no running turn that can be {verb}. Send with mode: \"auto\" or \"queue\" to start a new turn there."
+                "Thread {id} has no running turn that can be restarted. Send with mode: \"auto\" or \"queue\" to start a new turn there."
             ),
         ));
     }
@@ -4829,6 +4826,8 @@ mod send_mode_tests {
         assert_eq!(delivery("restart", false, &queued), "restarted");
         assert_eq!(delivery("queue", false, &queued), "queued");
         assert_eq!(delivery("auto", false, &running), "started");
+        assert_eq!(delivery("steer", false, &running), "started");
+        assert_eq!(delivery("steer", false, &queued), "queued");
     }
 }
 
