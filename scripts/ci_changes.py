@@ -9,7 +9,7 @@ Prints, and appends to $GITHUB_OUTPUT when set, three lines:
 
 A job is skipped only when every changed file is known not to affect it; an unknown path runs
 everything. The nightly run, manual runs, a push that is not a fast-forward of main, and a compare
-that lists its 300-file maximum run everything.
+that lists its 300-file maximum run everything. A pull request at the 3,000-file cap also runs everything.
 
 Usage in CI: scripts/ci_changes.py (reads EVENT, PULL_REQUEST, BEFORE, AFTER and REPOSITORY, and
 calls `gh api`). Locally: scripts/ci_changes.py --files < list-of-paths
@@ -18,6 +18,7 @@ calls `gh api`). Locally: scripts/ci_changes.py --files < list-of-paths
 import argparse
 import ast
 from fnmatch import fnmatch
+import json
 import os
 from pathlib import Path
 import re
@@ -111,32 +112,30 @@ def classify(paths):
     return {job: job in needed for job in JOBS}
 
 
-def gh_lines(*args):
-    out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
-    return [line for line in out.splitlines() if line]
-
-
 def changed_files():
-    """The changed paths (both sides of a rename), or None to run everything."""
+    """Count both sides of renames. A truncated or unavailable list must run every job."""
     event = os.environ.get("EVENT")
     repo = os.environ.get("REPOSITORY")
-    files = ".filename, (.previous_filename // empty)"
-    if event == "pull_request":
-        return gh_lines(f"repos/{repo}/pulls/{os.environ['PULL_REQUEST']}/files", "--paginate", "--jq", f".[] | {files}")
-    if event == "push":
-        compare = f"repos/{repo}/compare/{os.environ['BEFORE']}...{os.environ['AFTER']}"
-        try:
-            status = gh_lines(compare, "--jq", ".status")
-        except subprocess.CalledProcessError:
-            status = []
-        # A new branch (an all-zero `before`) or a force push is not "ahead".
-        if status != ["ahead"]:
-            print(f"Push not comparable to its previous commit ({status or 'no answer'}): running everything.")
+    try:
+        if event == "pull_request":
+            endpoint = f"repos/{repo}/pulls/{os.environ['PULL_REQUEST']}/files?per_page=100"
+            pages = json.loads(subprocess.check_output(["gh", "api", endpoint, "--paginate", "--slurp"]))
+            files = [file for page in pages for file in page]
+            if len(files) >= 3000:
+                return None
+        elif event == "push":
+            endpoint = f"repos/{repo}/compare/{os.environ['BEFORE']}...{os.environ['AFTER']}"
+            # Compare paginates commits, not files. Only the first page includes
+            # files, capped at 300 for the entire comparison.
+            comparison = json.loads(subprocess.check_output(["gh", "api", endpoint]))
+            files = comparison["files"]
+            if comparison["status"] != "ahead" or len(files) >= 300:
+                return None
+        else:
             return None
-        paths = gh_lines(compare, "--paginate", "--jq", f".files[] | {files}")
-        return None if len(paths) >= 300 else paths
-    print(f"Event {event!r}: running everything.")
-    return None
+        return [name for file in files for name in (file["filename"], file.get("previous_filename")) if name]
+    except (subprocess.CalledProcessError, KeyError, ValueError, TypeError):
+        return None
 
 
 def main():
