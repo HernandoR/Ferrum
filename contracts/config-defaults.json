@@ -1630,6 +1630,34 @@
         "canInstall": false
       }
     },
+    "githubCopilot": {
+      "displayName": "GitHub Copilot",
+      "showInteractionModeToggle": true,
+      "reportsContextWindow": true,
+      "supportedRuntimeModes": [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access"
+      ],
+      "models": [
+        {
+          "slug": "auto",
+          "name": "Auto",
+          "isCustom": false,
+          "isDefault": true,
+          "capabilities": {
+            "optionDescriptors": []
+          }
+        }
+      ],
+      "slashCommands": [],
+      "skills": [],
+      "setup": {
+        "canAuthenticate": true,
+        "canInstall": false
+      }
+    },
     "antigravity": {
       "displayName": "Antigravity",
       "showInteractionModeToggle": false,

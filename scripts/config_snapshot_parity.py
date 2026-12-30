@@ -66,7 +66,7 @@ def snapshot_pair(frames, stream):
     select(label+".observability", [a["observability"],b["observability"]],
            ("localTracingEnabled","otlpTracesEnabled","otlpMetricsEnabled","otlpLogsEnabled"))
     rows = [parts(obj["providers"]) for obj in (a,b)]
-    assert len(rows[0]) == len(rows[1]) == 9
+    assert len(rows[0]) == len(rows[1]) == 10
     for pair in zip(*rows):
         provider = json.loads(pair[0])
         keys = ["instanceId","driver","displayName","showInteractionModeToggle","setup","enabled",
@@ -105,12 +105,13 @@ import fs from "node:fs";
 const root=process.argv[1];
 const require=createRequire(path.join(root,"apps/server/package.json"));
 const schema=await import(pathToFileURL(require.resolve("effect/Schema")));
-const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/index.ts")));
+const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/server.ts")));
 for(const [type,data] of JSON.parse(fs.readFileSync(0,"utf8"))){
   const value=schema.decodeUnknownSync(contracts[type])(data);
   // Provider arrays are forward-compatible. A silently dropped entry is not success.
   const config=type==="ServerConfig"?value:value.config;
-  if(config && config.providers.length!==9) throw new Error("schema dropped a provider");
+  const sent=type==="ServerConfig"?data:data.config;
+  if(config && config.providers.length!==sent.providers.length) throw new Error("schema dropped a provider");
 }
 """
     # parity-env: Node reading the reference's config, not a T3 server

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 
-pub(super) const DRIVERS: [(&str, &str, &[&str]); 10] = [
+pub(super) const DRIVERS: [(&str, &str, &[&str]); 11] = [
     (
         "codex",
         "Codex",
@@ -13,6 +13,7 @@ pub(super) const DRIVERS: [(&str, &str, &[&str]); 10] = [
         &["binaryPath", "launchArgs", "homePath"],
     ),
     ("antigravity", "Antigravity", &["binaryPath"]),
+    ("githubCopilot", "GitHub Copilot", &["binaryPath"]),
     ("cursor", "Grok Build", &["binaryPath"]),
     ("fx", "fx", &["binaryPath"]),
     ("kiro", "Kiro", &["binaryPath"]),
@@ -44,7 +45,15 @@ fn enabled(v: &Value) -> bool {
             !matches!(
                 v["driver"].as_str(),
                 Some(
-                    "cursor" | "grok" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity"
+                    "cursor"
+                        | "grok"
+                        | "fx"
+                        | "githubCopilot"
+                        | "kiro"
+                        | "muse"
+                        | "pi"
+                        | "opencode"
+                        | "antigravity"
                 )
             )
         })

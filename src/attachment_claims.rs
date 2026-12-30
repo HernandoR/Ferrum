@@ -241,6 +241,10 @@ fn claim_one(
     let size = std::fs::metadata(&current)
         .map_err(|_| cannot("attachment not found"))?
         .len();
+    if attachment["type"] == "image" && size > crate::workspace::attachment_prompt::MAX_IMAGE_BYTES
+    {
+        return Err(cannot("image exceeds the 10 MiB limit"));
+    }
     let expected_size = if attachment["type"] == "file" {
         attachment["fullSizeBytes"]
             .as_u64()
@@ -295,6 +299,27 @@ fn claim_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_file_cannot_be_claimed_as_an_inline_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = "pending-0b9c2c7e-6a2b-4b8f-9f1e-2f5b7c3a1d00-png";
+        let size = crate::workspace::attachment_prompt::MAX_IMAGE_BYTES + 1;
+        std::fs::File::create(dir.path().join(format!("{pending}.png")))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let image = json!({
+            "type": "image", "id": pending, "name": "a.png", "mimeType": "image/png",
+            "sizeBytes": size
+        });
+        let reason = claim(dir.path(), "thread", &[image]).err().unwrap();
+        assert!(
+            reason.contains("image exceeds the 10 MiB limit"),
+            "{reason}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_pending_upload_is_copied_to_the_thread_once_checked() {

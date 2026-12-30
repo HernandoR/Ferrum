@@ -1253,14 +1253,35 @@ pub(super) async fn check(
             ..Default::default()
         };
     let version_timeout = probe_timeout("claude", VERSION_TIMEOUT_MS, &resolved);
-    let result = run_collect(
+    let version_env = probe_env(&claude);
+    let version_args = ["--version".into()];
+    let version_check = run_collect(
         &binary,
-        &["--version".into()],
-        &probe_env(&claude),
+        &version_args,
+        &version_env,
         state_dir,
         version_timeout,
-    )
-    .await;
+    );
+    let caps_timeout = probe_timeout("claude", CAPABILITIES_TIMEOUT_MS, &resolved);
+    let key = json!({"config": config, "binary": binary, "usageAccess": usage_access});
+    let probe = capabilities(
+        service,
+        instance_id,
+        key,
+        config,
+        &binary,
+        &claude,
+        state_dir,
+        caps_timeout,
+        usage_access,
+    );
+    // Match the two scoped probes. Dropping the capabilities future on an
+    // early version error stops its child, even when the account check hangs.
+    tokio::pin!(version_check, probe);
+    let (result, probed) = tokio::select! {
+        result = &mut version_check => (result, None),
+        caps = &mut probe => (version_check.await, Some(caps)),
+    };
     let output =
         match result {
             Err(RunError::NotFound) => {
@@ -1298,20 +1319,10 @@ pub(super) async fn check(
     let version = parse_generic_version(&format!("{}\n{}", output.stdout, output.stderr));
     let update_required_models = update_required(&catalog, version.as_deref());
     let upgrade = upgrade_message(&catalog, version.as_deref(), None);
-    let caps_timeout = probe_timeout("claude", CAPABILITIES_TIMEOUT_MS, &resolved);
-    let key = json!({"config": config, "binary": binary, "usageAccess": usage_access});
-    let probed = capabilities(
-        service,
-        instance_id,
-        key,
-        config,
-        &binary,
-        &claude,
-        state_dir,
-        caps_timeout,
-        usage_access,
-    )
-    .await;
+    let probed = match probed {
+        Some(caps) => caps,
+        None => probe.await,
+    };
     let caps = probed.as_ref().ok();
     let supported: Vec<Value> = catalog
         .iter()

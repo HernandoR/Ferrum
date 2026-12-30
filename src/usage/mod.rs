@@ -16,6 +16,7 @@ mod rates;
 mod reader;
 mod record;
 mod scan;
+pub(crate) mod wrapped;
 
 use aggregate::{format_day, parse_day, resolve_model_aliases, ModelFilter, Window};
 use record::{days_from_civil, parse_iso_ms, Provider};

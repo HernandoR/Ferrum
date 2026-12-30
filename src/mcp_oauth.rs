@@ -523,6 +523,18 @@ pub trait McpHost: AuthHost {
     fn checkout_branch(self: &Arc<Self>, _root: String) -> HostFuture<Option<String>> {
         Box::pin(async { None })
     }
+    /// Unpacks a pending No project upload into a fresh private folder. The
+    /// import keeps this directory only after its thread has been committed.
+    fn apply_scratch_handoff(
+        self: &Arc<Self>,
+        _thread_id: String,
+        _title: String,
+        _attachment_id: String,
+    ) -> HostFuture<Result<tempfile::TempDir, String>> {
+        Box::pin(async {
+            Err("Importing No project folders is not available on this host.".into())
+        })
+    }
     /// Applies a pending git bundle upload into a new worktree of `repo_root`
     /// (`HandoffImport.applyBundle`).
     fn apply_handoff_bundle(

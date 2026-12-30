@@ -105,6 +105,7 @@ pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Op
         "secrets.storePasted" if p.get("reference").is_some() => vec![OPERATE, PROVIDERS],
         "secrets.answerRequest" if p["answer"]["type"] == "reference" => vec![OPERATE, PROVIDERS],
         "server.updateSettings" => settings_scopes(p),
+        "server.getWrappedHistory" => vec!["diagnostics:read", READ],
         "server.retryResourceTelemetry" => vec!["environment:maintain", "diagnostics:read"],
         "assets.createUrl"
             if matches!(
@@ -209,6 +210,25 @@ mod release_tests {
         );
         session.permissions.push(PROVIDERS.into());
         assert_eq!(missing(&session, "secrets.storePasted", paste), None);
+    }
+
+    #[test]
+    fn recap_requires_both_usage_and_thread_read_access() {
+        let rpc = crate::RPC_CONTRACTS
+            .iter()
+            .find(|rpc| rpc.tag == "server.getWrappedHistory")
+            .unwrap();
+        for (permissions, expected) in [
+            (vec![READ], Some("diagnostics:read")),
+            (vec!["diagnostics:read"], Some(READ)),
+            (vec![READ, "diagnostics:read"], None),
+        ] {
+            let session: Session = serde_json::from_value(json!({
+                "id":"s","method":"test","permissions":permissions,"expires":100,"owner":false
+            }))
+            .unwrap();
+            assert_eq!(missing_rpc(&session, rpc, &json!({})), expected);
+        }
     }
 
     #[test]

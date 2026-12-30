@@ -121,7 +121,7 @@ impl Subscription {
                 subscription.cursor = cursor;
                 let mut first = vec![snapshot];
                 if params["requestCompletionMarker"] == true {
-                    first.push(json!({"kind":"synchronized"}));
+                    first.push(control.event_run.marker(params));
                 }
                 (source, vec![Value::Array(first)])
             }
@@ -474,7 +474,10 @@ mod tests {
         assert!(opened.source.is_none());
         assert_eq!(opened.first.len(), 1);
         assert_eq!(opened.first[0][0]["kind"], "snapshot");
-        assert_eq!(opened.first[0][1], json!({"kind":"synchronized"}));
+        assert_eq!(
+            opened.first[0][1],
+            json!({"kind":"synchronized","eventLogId":control.event_run.id})
+        );
 
         // Stored and read back, as a host that suspends between messages would.
         let stored = serde_json::to_string(&opened.subscription).unwrap();

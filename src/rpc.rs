@@ -399,6 +399,34 @@ async fn run_call(
     if let Some(reply) = crate::provider_install::rpc(state, method, params, &send).await {
         return reply;
     }
+    if method == "homeWidgets.subscribe" {
+        let mut changes = state.widget_changes.subscribe();
+        loop {
+            let result = state
+                .scheduled_database
+                .lock()
+                .await
+                .widgets("list", params, None);
+            match result {
+                Ok(list) => send(json!([list])).await,
+                Err(error) => return Reply::Failure(json!({"_tag":"Fail","error":error})),
+            }
+            if changes.changed().await.is_err() {
+                return Reply::Success(Value::Null);
+            }
+        }
+    }
+    if matches!(method, "homeWidgets.delete" | "homeWidgets.applyEdits") {
+        let operation = if method == "homeWidgets.delete" {
+            "delete"
+        } else {
+            "edit"
+        };
+        return match state.widget_operation(operation, params, None).await {
+            Ok(value) => Reply::Success(value),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
+    }
     if method == "subscribeHtmlPreviewTheme" {
         let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
         {
@@ -1187,15 +1215,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         };
     }
     if method == "projects.createFromThread" {
-        let id = params["threadId"].as_str().unwrap_or_default();
-        if !state.store.read().await.threads.contains_key(id) {
-            return Reply::Failure(
-                json!({"_tag":"Fail","error":{"_tag":"OrchestrationDispatchCommandError","message":"Thread not found.","cause":{"name":"ScratchThreadPromotionError","message":"Thread not found."}}}),
-            );
-        }
-        return Reply::Failure(
-            json!({"_tag":"Fail","error":{"_tag":"OrchestrationDispatchCommandError","message":"Thread promotion is unavailable."}}),
-        );
+        return Box::pin(crate::thread_handoff::create_project_from_thread(
+            state, params,
+        ))
+        .await;
     }
     if method == "threads.moveWorkspace" {
         return crate::thread_handoff::move_workspace(state, params).await;
@@ -1522,6 +1545,14 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         return Reply::Success(
             json!({"prompt":format!("Read [triage-playbook.md]({path}) and follow it. ")}),
         );
+    }
+    if method == "server.getWrappedHistory" {
+        return match crate::usage::wrapped::history(state).await {
+            Ok(history) => Reply::Success(history),
+            Err(()) => Reply::Failure(
+                json!({"_tag":"Fail","error":{"_tag":"WrappedReadError","cause":"Failed to read this year's history."}}),
+            ),
+        };
     }
     if method == "server.getUsageSummary" {
         return match crate::usage::summary(state, params).await {

@@ -2106,7 +2106,15 @@ fn prompt_parts(text: &str, attachments: &[Value]) -> Vec<Value> {
         let Some(path) = attachment["path"].as_str() else {
             continue;
         };
-        let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 20 * 1024 * 1024);
+        let limit = if mime.starts_with("image/") {
+            if !crate::workspace::attachment_prompt::is_native_image(attachment) {
+                continue;
+            }
+            crate::workspace::attachment_prompt::MAX_IMAGE_BYTES
+        } else {
+            20 * 1024 * 1024
+        };
+        let small = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= limit);
         let Ok(url) = url::Url::from_file_path(path) else {
             continue;
         };

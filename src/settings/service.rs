@@ -464,6 +464,8 @@ impl Settings {
                 safe["sidebarAutoSettleAfterDays"] = Value::Null;
                 safe["sidebarAutoSettleOnMerge"] = json!(false);
                 safe["promptSuggestionsEnabled"] = json!(false);
+                safe["deleteOldToolCalls"] = json!(false);
+                safe["telemetryTier"] = json!("off");
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,

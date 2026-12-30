@@ -214,6 +214,7 @@ fn github_settled_threads(nodes: &[Value]) -> Vec<Value> {
 /// the rest of the activity: the account is pinned and checked when the
 /// reference names one, and hidden (minimized) comments are skipped.
 async fn github_settled_review(
+    settings: &crate::settings::Settings,
     cli: &Path,
     workspace_root: &str,
     request: &Value,
@@ -226,7 +227,9 @@ async fn github_settled_review(
         .as_u64()
         .filter(|number| *number > 0)
         .ok_or_else(|| super::super::failure("activity", Failure::Invalid))?;
-    let mut gh = Github::new(cli, workspace_root);
+    let mut gh = Github::new(cli, workspace_root)
+        .routed(Some(settings), repository)
+        .await;
     if let Some(account) = request["expectedAccountId"].as_str() {
         let rejected = || {
             super::error(
@@ -374,7 +377,7 @@ impl Background {
         let github = locator.provider == "github";
         let settled = async {
             if github {
-                github_settled_review(&cli, &workspace_root, &request).await
+                github_settled_review(&state.settings, &cli, &workspace_root, &request).await
             } else {
                 let activity =
                     read_pull_request(state.as_ref(), &cli, "activity", &request).await?;
@@ -1089,6 +1092,53 @@ exit 0
             "notes":[],
             "questions":[]
         }]})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settled_review_uses_the_same_github_settings_as_the_other_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let cli = root.path().join("gh");
+        write_script(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+test "$1" = api
+test "$GH_TOKEN" = fixture-review
+cat >/dev/null
+printf '%s' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'
+"#,
+        );
+        let settings = crate::settings::Settings::open_plane(
+            root.path(),
+            std::sync::Arc::new(crate::persistence::MemoryStore::new()),
+            None,
+        )
+        .unwrap();
+        let request = json!({"repository":"acme/web","number":7});
+        let cwd = root.path().to_str().unwrap();
+        settings
+            .update(
+                &json!({"patch":{"sourceControlHosts":{
+                    "github":{"tokens":{"github.com":"fixture-review"}}
+                }}}),
+                false,
+            )
+            .unwrap();
+        github_settled_review(&settings, &cli, cwd, &request)
+            .await
+            .unwrap();
+        settings
+            .update(
+                &json!({"patch":{"sourceControlHosts":{
+                    "github":{"hosts":{"github.com":{"enabled":false}}}
+                }}}),
+                false,
+            )
+            .unwrap();
+        assert!(github_settled_review(&settings, &cli, cwd, &request)
+            .await
+            .is_err());
     }
 
     #[cfg(unix)]

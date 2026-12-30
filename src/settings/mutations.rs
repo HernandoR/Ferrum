@@ -137,7 +137,15 @@ fn enabled(instance: &Value, driver: &str) -> bool {
         .or(embedded)
         .unwrap_or(!matches!(
             driver,
-            "cursor" | "grok" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity"
+            "cursor"
+                | "grok"
+                | "fx"
+                | "githubCopilot"
+                | "kiro"
+                | "muse"
+                | "pi"
+                | "opencode"
+                | "antigravity"
         ))
 }
 pub(super) fn effective_selection(s: &mut Value, allowed: impl Fn(&str) -> bool) {

@@ -1583,27 +1583,17 @@ fn apply_delta(item: &mut Value, field: &str, delta: &str) -> bool {
 /// The turn's input parts after its runtime notes: the text, then each
 /// image attachment's bytes.
 fn prompt_parts(text: &str, attachments: &[Value]) -> Vec<Value> {
-    use base64::Engine;
+    let text = crate::workspace::attachment_prompt::text_with_paths(text, attachments);
     let mut parts = Vec::new();
     if !text.is_empty() {
         parts.push(json!({"type": "text", "text": text}));
     }
     for attachment in attachments {
-        let Some(mime) = attachment["mimeType"].as_str() else {
-            continue;
-        };
-        if !mime.starts_with("image/") {
-            continue;
+        if let Ok(data) = crate::workspace::attachment_prompt::image_base64(attachment) {
+            parts.push(
+                json!({"type": "image", "base64Data": data, "mediaType": attachment["mimeType"]}),
+            );
         }
-        let Some(bytes) = attachment["path"]
-            .as_str()
-            .and_then(|path| std::fs::read(path).ok())
-        else {
-            continue;
-        };
-        parts.push(json!({"type": "image",
-            "base64Data": base64::engine::general_purpose::STANDARD.encode(bytes),
-            "mediaType": mime}));
     }
     parts
 }
@@ -1943,6 +1933,23 @@ mod tests {
                 {"choiceId": "allow_local_prefix", "label": "Always allow in this workspace: touch ...",
                  "decision": "approvedPolicyAmendment", "scope": "localPersistent"},
                 {"choiceId": "abort", "label": "Reject", "decision": "abort", "scope": "once"}]})
+    }
+
+    #[test]
+    fn ordinary_files_are_paths_even_if_their_mime_type_looks_like_an_image() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abc").unwrap();
+        let mut attachment = json!({
+            "id": "one", "type": "file", "name": "report.tiff",
+            "mimeType": "image/tiff", "path": file.path()
+        });
+        let parts = prompt_parts("", std::slice::from_ref(&attachment));
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0]["text"].as_str().unwrap().contains("report.tiff"));
+        attachment["type"] = json!("image");
+        attachment["mimeType"] = json!("image/png");
+        let parts = prompt_parts("", &[attachment]);
+        assert_eq!(parts[1]["base64Data"], "YWJj");
     }
 
     #[test]

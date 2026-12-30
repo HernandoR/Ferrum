@@ -1155,7 +1155,7 @@ pub(super) async fn consume_reset_credit(
                 Some(_) => Err(Some(json!({
                     "name": "CodexAppServerRequestError",
                     "message": format!("Invalid payload for method '{METHOD}' during 'decode-payload'"),
-                    "cause": {"name": "SchemaError", "message": "Expected V2ConsumeAccountRateLimitResetCreditResponse__ConsumeAccountRateLimitResetCreditOutcome\n  at [\"outcome\"]"},
+                    "cause": {"name": "SchemaError", "message": "Expected V2ConsumeAccountRateLimitResetCreditOutcome\n  at [\"outcome\"]"},
                 }))),
                 None => Err(None),
             }
@@ -1340,7 +1340,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
                 false,
                 None,
                 format!(
-                    "Could not start Codex CLI (`{binary_setting}`). Check Settings → Providers → Codex → Binary path on the server.{hint}"
+                    "Could not start Codex CLI (`{binary_setting}`). Check Settings → Providers → Codex → Command.{hint}"
                 ),
             );
         }

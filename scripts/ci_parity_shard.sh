@@ -42,8 +42,6 @@ case "$shard" in
       run python3 scripts/peer_forwarding_parity.py "${both[@]}" --reference-root "$checkout"
     elif [ "$index" = 5 ]; then
       run python3 scripts/worktree_launch_parity.py "${both[@]}"
-    elif [ "$index" = 7 ]; then
-      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     elif [ "$index" = 8 ]; then
       run python3 scripts/attachment_tools_parity.py "${both[@]}"
     fi

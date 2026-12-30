@@ -1369,6 +1369,7 @@ const DEFAULT_DISABLED_DRIVERS: &[&str] = &[
     "cursor",
     "grok",
     "fx",
+    "githubCopilot",
     "kiro",
     "muse",
     "pi",
@@ -2707,14 +2708,24 @@ async fn apply_command<H: CommandHost>(
                 .threads
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
-            if thread
-                .runs
-                .iter()
-                .any(|run| matches!(run.status.as_str(), "preparing" | "starting" | "running"))
+            let mut row = thread.stored_row();
+            if !row["deletedAt"].is_null() {
+                anyhow::bail!("Thread {id} is deleted.");
+            }
+            if row["lineage"]["sideChat"] == true {
+                anyhow::bail!("Thread {id} is a side chat and cannot change projects.");
+            }
+            if thread.runs.iter().any(handoff::is_active_or_queued_run)
+                || handoff::has_pending_runtime_request(thread)
             {
-                return Err(anyhow::anyhow!(format!(
-                    "Thread {id} still has work in progress. Finish or stop it first."
-                )));
+                anyhow::bail!("Thread {id} still has work in progress. Finish or stop it first.");
+            }
+            if store
+                .project_rows
+                .get(project_id)
+                .is_some_and(|p| !p["deletedAt"].is_null())
+            {
+                anyhow::bail!("Thread {id} cannot move to missing project {project_id}.");
             }
             if thread.cwd != project.path {
                 return Err(anyhow::anyhow!(format!(
@@ -2722,7 +2733,7 @@ async fn apply_command<H: CommandHost>(
                     project.path
                 )));
             }
-            let mut row = thread.stored_row();
+            row["updatedAt"] = json!(crate::thread_projection::iso(crate::now()));
             row["projectId"] = json!(project_id);
             row["worktreePath"] = Value::Null;
             drop(store);
@@ -2730,7 +2741,7 @@ async fn apply_command<H: CommandHost>(
                 .commit_receipted(
                     Event::ThreadPatched {
                         thread_id: id.to_owned(),
-                        patch: json!({"row":row}),
+                        patch: json!({"row":row,"project_id":project_id}),
                     },
                     Some(receipt.clone()),
                 )

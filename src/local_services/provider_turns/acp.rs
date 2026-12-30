@@ -2793,24 +2793,15 @@ impl<'a> Turn<'a> {
                 self.flavor.deferred_proxy(),
             )
         };
-        // Antigravity's prompt (`buildAttachmentPrompt`): its text trimmed,
-        // with each attachment's path, and only the images it takes.
+        let text = crate::workspace::attachment_prompt::text_with_paths(&text, &self.attachments);
         let text = if self.flavor == Flavor::Antigravity {
-            crate::workspace::attachment_prompt::text_with_paths(&text, &self.attachments)
-                .trim()
-                .to_owned()
+            text.trim().to_owned()
         } else {
             text
         };
         let mut blocks = vec![json!({"type": "text", "text": text})];
         for attachment in &self.attachments {
             let mime = attachment["mimeType"].as_str().unwrap_or_default();
-            let Some(path) = attachment["path"].as_str() else {
-                continue;
-            };
-            if !mime.starts_with("image/") {
-                continue;
-            }
             if self.flavor == Flavor::Antigravity
                 && !matches!(
                     mime,
@@ -2819,11 +2810,8 @@ impl<'a> Turn<'a> {
             {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(path) {
-                use base64::Engine;
-                blocks.push(json!({"type": "image",
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                    "mimeType": mime}));
+            if let Ok(data) = crate::workspace::attachment_prompt::image_base64(attachment) {
+                blocks.push(json!({"type": "image", "data": data, "mimeType": mime}));
             }
         }
         // The selection's model ("default", the agent's own, says none).

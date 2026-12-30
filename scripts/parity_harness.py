@@ -412,6 +412,8 @@ def managed_server(stack, prefix, root, secret, signing_key, env=None, stderr_pa
 _VOLATILE = [
     # A server's clock (server.probe, getConfig), read a few milliseconds apart on each server.
     (re.compile(r'("serverTime"\s*:\s*")[^"]*(")'), r"\1<time>\2"),
+    # The startup marker for this database's event log, random per process.
+    (re.compile(r'("eventLogId"\s*:\s*")[0-9a-f]{16}(")'), r"\1<event-log>\2"),
     # The terminal manager's random id, new each process.
     (re.compile(r'("managerId"\s*:\s*")[0-9a-f-]{36}(")'), r"\1<uuid>\2"),
 ]

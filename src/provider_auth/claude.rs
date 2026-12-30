@@ -361,7 +361,7 @@ impl ClaudeAuth {
         context.set_interaction(
             json!({
                 "type":"browser","id":context.flow_id,"url":url,
-                "requiresConsent":false,
+                "requiresConsent":false,"callbackKind":"code",
                 // The localhost link needs no code. claude.ai's code page shows one to paste back.
                 "acceptsCallback":accepts_callback,
             }),

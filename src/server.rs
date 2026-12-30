@@ -462,6 +462,8 @@ impl AppState {
                 let store = control.store.read().await;
                 crate::statev2::missing_from_database(&shared_store, &store).map_err(read_error)?
             };
+            control.event_run =
+                crate::event_log_run::EventLogRun::start(&mut shared_store).map_err(read_error)?;
             // Every later commit is written to the shared database first.
             control.attach_shared_store(
                 Box::new(crate::statev2::write::Writer::new(shared_store)),
@@ -1778,7 +1780,17 @@ pub(crate) fn is_direct_route_request(peer: Option<std::net::IpAddr>, headers: &
     let Some(resolved) = resolve_client_ip(peer, headers) else {
         return false;
     };
-    resolved.is_loopback() || is_tailscale_ip(resolved)
+    // A local proxy can be carrying public traffic. Only a Tailscale peer, including the
+    // last hop reported by a loopback Tailscale Serve proxy, may use the larger limit then.
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
+        return is_tailscale_ip(resolved);
+    }
+    resolved.is_loopback()
+        || is_tailscale_ip(resolved)
+        || match resolved {
+            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        }
 }
 
 fn direct_file_attachments_capability(
@@ -2384,6 +2396,17 @@ impl mcp_oauth::McpHost for AppState {
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
     }
+    fn apply_scratch_handoff(
+        self: &Arc<Self>,
+        thread_id: String,
+        title: String,
+        attachment_id: String,
+    ) -> mcp_oauth::HostFuture<Result<tempfile::TempDir, String>> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::apply_scratch(&state, thread_id, title, attachment_id).await
+        })
+    }
     fn apply_handoff_bundle(
         self: &Arc<Self>,
         repo_root: String,
@@ -2918,6 +2941,51 @@ mod direct_route_tests {
     }
 
     #[test]
+    fn large_uploads_need_a_direct_socket_or_tailnet_peer() {
+        let empty = HeaderMap::new();
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "10.1.2.3",
+            "172.31.1.2",
+            "192.168.1.2",
+            "::ffff:192.168.1.2",
+            "169.254.1.2",
+            "fd12::1",
+            "fe80::2",
+        ] {
+            let peer = Some(address.parse().unwrap());
+            let capability = direct_file_attachments_capability(peer, &empty).unwrap();
+            assert_eq!(
+                capability["maxUploadBytes"],
+                crate::asset_http::grants::MAX_DIRECT_FILE_BYTES,
+                "{address}"
+            );
+            assert!(capability.get("tailscalePeer").is_none(), "{address}");
+            for proxy in [
+                headers(&[("cf-ray", "test")]),
+                headers(&[("x-forwarded-for", "192.168.1.1")]),
+                headers(&[("forwarded", "for=127.0.0.1")]),
+                headers(&[("x-forwarded-for", "unknown")]),
+            ] {
+                assert!(!is_direct_route_request(peer, &proxy), "{address}");
+            }
+        }
+        for address in ["100.64.1.2", "fd7a:115c:a1e0::1"] {
+            let peer = Some(address.parse().unwrap());
+            let capability = direct_file_attachments_capability(peer, &empty).unwrap();
+            assert_eq!(capability["tailscalePeer"], true);
+        }
+        for address in ["203.0.113.12", "2001:db8::1", "172.32.0.1", "100.128.0.1"] {
+            let peer = Some(address.parse().unwrap());
+            assert!(direct_file_attachments_capability(peer, &empty).is_none());
+            let spoofed = headers(&[("x-forwarded-for", "100.64.0.1")]);
+            assert!(!is_direct_route_request(peer, &spoofed));
+        }
+        assert!(!is_direct_route_request(None, &empty));
+    }
+
+    #[test]
     fn xff_trusts_last_entry_and_forwarded_parses_ipv6_case_insensitively() {
         let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         // Spoofed leading loopback + public proxy-appended IP is NOT direct.
@@ -2930,8 +2998,8 @@ mod direct_route_tests {
             loopback,
             &headers(&[("x-forwarded-for", "203.0.113.9, 100.64.0.1")])
         ));
-        // Mixed-case RFC 7239 Forwarded with bracketed IPv6 + port.
-        assert!(is_direct_route_request(
+        // A reverse proxy forwarding a loopback address cannot authorize a direct upload.
+        assert!(!is_direct_route_request(
             loopback,
             &headers(&[("forwarded", "For=\"[::1]:443\"")])
         ));

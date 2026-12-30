@@ -218,6 +218,7 @@ jobs:
           # pnpm 12 completes the workspace install on the first `exec`; the reference does not
           # run without it (Cannot find package 'effect').
           pnpm --dir reference --filter t3 exec node --version
+          node scripts/stamp_reference_version.mjs reference 0.1.18
           if [ "$PYTHON_CACHED" != true ]; then
             python3 -m venv "$RUNNER_TEMP/parity-python"
             "$RUNNER_TEMP/parity-python/bin/pip" install -r scripts/parity-requirements.txt

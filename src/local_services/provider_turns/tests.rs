@@ -1990,12 +1990,20 @@ async fn opencode2_turn_prompts_its_session_and_ends_with_the_execution() {
         e,
         ProviderEvent::ProviderThread { opencode2: Some(server), .. } if server.version == "2.2.6"
     )));
-    // Named by its prompt's id, never more strongly.
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ProviderEvent::ProviderTurn { native_turn_ref: Some(reference), .. }
-            if reference["nativeId"] == "msg_t3_turn_ses_1:attempt-1" && reference["strength"] == "weak"
-    )));
+    // The weak rewind reference must be exactly the timestamped id sent on the wire.
+    let prompt_id = events
+        .iter()
+        .find_map(|e| match e {
+            ProviderEvent::ProviderTurn {
+                native_turn_ref: Some(reference),
+                ..
+            } if reference["strength"] == "weak" => reference["nativeId"].as_str(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(prompt_id
+        .strip_prefix("msg_t3_turn_ses_1:attempt-1:")
+        .is_some_and(|stamp| stamp.parse::<u64>().is_ok()));
     let command = items(&events, "command_execution");
     let done = command.last().expect("the shell call");
     assert_eq!(
@@ -2030,7 +2038,7 @@ async fn opencode2_turn_prompts_its_session_and_ends_with_the_execution() {
     assert_eq!(requests[0]["body"]["title"], Value::Null);
     assert_eq!(
         requests[2]["body"],
-        json!({"id": "msg_t3_turn_ses_1:attempt-1", "text": "Say hello", "delivery": null, "resume": null})
+        json!({"id": prompt_id, "text": "Say hello", "delivery": null, "resume": null})
     );
 }
 

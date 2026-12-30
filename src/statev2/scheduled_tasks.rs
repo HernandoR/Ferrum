@@ -480,22 +480,23 @@ impl Database {
         &mut self,
         thread_ids: &[&str],
         project_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if thread_ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated_at = crate::auth_service::iso(crate::auth_service::now());
+        let mut changed = 0;
         for thread_id in thread_ids {
-            tx.execute(
-                "UPDATE scheduled_tasks SET project_id=?1, updated_at=?2 WHERE thread_id=?3",
+            changed += tx.execute(
+                "UPDATE scheduled_tasks SET project_id=?1, updated_at=?2 WHERE thread_id=?3 AND project_id<>?1",
                 params![project_id, updated_at, thread_id],
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed != 0)
     }
 }
 

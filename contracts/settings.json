@@ -74,7 +74,7 @@
 {"kind":"Union","members":[70,5],"optional":true},
 {"kind":"Literal","value":"minimal","errors":{"string":"Expected \"minimal\"","number":"Expected \"minimal\"","boolean":"Expected \"minimal\"","null":"Expected \"minimal\"","object":"Expected \"minimal\"","array":"Expected \"minimal\""}},
 {"kind":"Literal","value":"full","errors":{"string":"Expected \"full\"","number":"Expected \"full\"","boolean":"Expected \"full\"","null":"Expected \"full\"","object":"Expected \"full\"","array":"Expected \"full\""}},
-{"kind":"Union","source":71,"nullValue":"off","members":[22,72,73],"default":"minimal"},
+{"kind":"Union","source":71,"nullValue":"off","members":[22,72,73],"default":"minimal","fallbackValue":"off"},
 {"kind":"String","optional":true,"errors":{"number":"Expected string","boolean":"Expected string","null":"Expected string","object":"Expected string","array":"Expected string"}},
 {"kind":"Boolean","source":48,"default":true,"errors":{"string":"Expected boolean | undefined","number":"Expected boolean | undefined","null":"Expected boolean | undefined","object":"Expected boolean | undefined","array":"Expected boolean | undefined"}},
 {"kind":"Objects","fields":[["provider",0],["reference",0]],"errors":{"string":"Expected object","number":"Expected object","boolean":"Expected object","null":"Expected object","array":"Expected object"}},

@@ -240,7 +240,7 @@ fn folder_words(text: &str) -> String {
     joined
 }
 
-fn thread_folder_name(date: &str, text: &str, thread_id: &str, full_id: bool) -> String {
+pub(crate) fn thread_folder_name(date: &str, text: &str, thread_id: &str, full_id: bool) -> String {
     let words = folder_words(text);
     let id: String = thread_id
         .to_ascii_lowercase()

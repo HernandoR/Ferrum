@@ -44,6 +44,8 @@ struct Node {
     #[serde(default, deserialize_with = "present")]
     default: Option<Value>,
     fallback: Option<String>,
+    #[serde(rename = "fallbackValue")]
+    fallback_value: Option<Value>,
     #[serde(default)]
     transforms: Vec<String>,
     #[serde(default)]
@@ -146,6 +148,7 @@ impl Node {
         }
         match self.decode_value(v, path) {
             Ok(v) => Ok(Some(v)),
+            Err(_) if self.fallback_value.is_some() => Ok(self.fallback_value.clone()),
             Err(_) if self.fallback.is_some() => {
                 Ok((self.fallback.as_deref() == Some("null")).then_some(Value::Null))
             }
@@ -613,6 +616,15 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn unrecognized_saved_telemetry_never_resets_to_opt_in() {
+        for value in [json!("future"), Value::Null, json!({}), json!(false)] {
+            let saved = normalize(&json!({"telemetryTier":value})).unwrap();
+            assert_eq!(saved["telemetryTier"], "off");
+        }
+        assert_eq!(normalize(&json!({})).unwrap()["telemetryTier"], "minimal");
     }
 
     #[test]

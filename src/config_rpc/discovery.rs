@@ -53,11 +53,28 @@ async fn editors() -> (Value, Option<&'static str>) {
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let zed_bundle = env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join("Applications"))
+        .into_iter()
+        .chain([std::path::PathBuf::from("/Applications")])
+        .any(|root| {
+            ["Zed", "Zed Preview", "Zed Nightly", "Zed Dev"]
+                .into_iter()
+                .any(|name| {
+                    root.join(format!("{name}.app/Contents/MacOS/cli"))
+                        .is_file()
+                })
+        });
     let available = DEFAULTS["editors"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|v| {
+            #[cfg(target_os = "macos")]
+            if v["id"] == "zed" && zed_bundle {
+                return true;
+            }
             if v["id"] == "file-manager" {
                 return reveal.is_some();
             }

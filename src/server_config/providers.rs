@@ -108,6 +108,7 @@ pub(crate) fn list(state: &crate::AppState, settings: &Value, options: &Value) -
 fn initial_status(driver: &str) -> Option<(bool, &'static str)> {
     match driver {
         "fx" => Some((true, "Checking fx CLI availability...")),
+        "githubCopilot" => Some((false, "Checking GitHub Copilot CLI availability...")),
         "kiro" => Some((true, "Checking Kiro CLI availability...")),
         "pi" => Some((true, "Checking Pi CLI availability...")),
         "cursor" => Some((true, "Checking Cursor SDK availability...")),

@@ -325,7 +325,7 @@ import fs from "node:fs";
 const root=process.argv[1];
 const require=createRequire(path.join(root,"apps/server/package.json"));
 const Schema=await import(pathToFileURL(require.resolve("effect/Schema")));
-const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/index.ts")));
+const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/providerSetup.ts")));
 const SetupError=Schema.Struct({_tag:Schema.Literal("ProviderSetupError"),instanceId:Schema.String,
   operation:Schema.String,detail:Schema.String});
 let failures=0;

@@ -51,7 +51,7 @@ pub(super) fn refuse_moved_thread(row: &Value) -> Result<(), ThreadMovedError> {
     })
 }
 
-fn is_active_or_queued_run(run: &crate::Run) -> bool {
+pub(super) fn is_active_or_queued_run(run: &crate::Run) -> bool {
     matches!(
         run.status.as_str(),
         "preparing" | "queued" | "starting" | "running" | "waiting"
@@ -440,6 +440,9 @@ pub(super) async fn move_workspace<H: CommandHost>(
             anyhow::bail!("Thread is unavailable.");
         }
         refuse_moved_thread(&row)?;
+        if row["lineage"]["sideChat"] == true && thread.project_id != project_id {
+            anyhow::bail!("Side chats cannot change projects.");
+        }
         let current_worktree = row["worktreePath"].as_str();
         if thread.project_id != expected_project_id || current_worktree != expected_worktree_path {
             anyhow::bail!("The thread's workspace changed. Try again.");

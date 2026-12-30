@@ -79,6 +79,7 @@ pub struct ControlInner {
     /// The orchestration database shared with the reference, when this host
     /// has one: each commit is written there first (docs/shared-store.md).
     pub(crate) shared: Mutex<Option<Box<dyn crate::shared_store::SharedStore + Send>>>,
+    pub(crate) event_run: crate::event_log_run::EventLogRun,
     pub(crate) next_event_id: Mutex<u64>,
     pub(crate) pull_request_linked_refresh: Mutex<u64>,
     pub(crate) pull_request_linked_events: broadcast::Sender<u64>,
@@ -189,6 +190,7 @@ impl ControlState {
             shell_events: broadcast::channel(2048).0,
             log: Mutex::new(log),
             shared: Mutex::new(None),
+            event_run: Default::default(),
             next_event_id: Mutex::new(next_event_id),
             pull_request_linked_refresh: Mutex::new(0),
             pull_request_linked_events: broadcast::channel(64).0,

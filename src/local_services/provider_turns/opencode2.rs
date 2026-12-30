@@ -15,7 +15,7 @@
 //! (`PUT /api/experimental/mcp/t3-code-<thread>`) and T3's instructions are
 //! written to the session (`PUT .../instructions/entries/t3-code`); the turn
 //! sends `POST /api/session/<id>/prompt` with the id
-//! `msg_t3_turn_<session>:<attempt>`, and ends with
+//! `msg_t3_turn_<session>:<attempt>:<sent-ms>`, and ends with
 //! `session.execution.succeeded`, `.failed` or `.interrupted`. Stop asks
 //! OpenCode to interrupt (`POST /api/session/<id>/interrupt`); the server keeps
 //! running. A lost event stream fails every running turn (`failAll`): the
@@ -1046,15 +1046,11 @@ fn prompt_files(attachments: &[Value], external: bool) -> Vec<Value> {
     }
     attachments
         .iter()
-        .filter(|attachment| {
-            matches!(
-                attachment["mimeType"].as_str().unwrap_or_default(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            )
-        })
+        .filter(|attachment| crate::workspace::attachment_prompt::is_native_image(attachment))
         .filter_map(|attachment| {
             let path = attachment["path"].as_str()?;
-            if !std::path::Path::new(path).exists() {
+            let metadata = std::fs::metadata(path).ok()?;
+            if !metadata.is_file() || metadata.len() > crate::workspace::attachment_prompt::MAX_IMAGE_BYTES {
                 return None;
             }
             let url = url::Url::from_file_path(path).ok()?;
@@ -1316,7 +1312,7 @@ struct Turn<'a> {
     state: ThreadState,
     /// `<session>:attempt:<attempt>`.
     native_turn: String,
-    /// `msg_t3_turn_<session>:<attempt>`, the prompt's inbox id.
+    /// `msg_t3_turn_<session>:<attempt>:<sent-ms>`, the prompt's inbox id.
     prompt_id: String,
     /// Events wait for this turn's execution to start (after a turn that
     /// ended locally).
@@ -1801,7 +1797,8 @@ impl Turn<'_> {
             .unwrap_or(&provider.native_turn)
             .to_owned();
         self.native_turn = format!("{}:attempt:{attempt}", self.state.session);
-        self.prompt_id = format!("msg_t3_turn_{}:{attempt}", self.state.session);
+        let sent_at = crate::platform::now_ms();
+        self.prompt_id = format!("msg_t3_turn_{}:{attempt}:{sent_at}", self.state.session);
         self.shared
             .routes
             .lock()

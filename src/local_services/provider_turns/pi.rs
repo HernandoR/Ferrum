@@ -829,8 +829,12 @@ impl<'a> Turn<'a> {
         }
         self.prompt_id = format!("t3-prompt-{}", pi.next_prompt);
         pi.next_prompt += 1;
+        let message = crate::workspace::attachment_prompt::text_with_paths(
+            &spec.prompt,
+            &provider.attachments,
+        );
         let mut prompt =
-            json!({"type": "prompt", "message": spec.prompt, "streamingBehavior": "steer"});
+            json!({"type": "prompt", "message": message, "streamingBehavior": "steer"});
         let images = images(&provider.attachments);
         if !images.is_empty() {
             prompt["images"] = Value::Array(images);
@@ -1461,18 +1465,11 @@ impl<'a> Turn<'a> {
 
 /// The prompt's images: each image attachment's bytes.
 fn images(attachments: &[Value]) -> Vec<Value> {
-    use base64::Engine;
     attachments
         .iter()
         .filter_map(|attachment| {
-            let mime = attachment["mimeType"].as_str()?;
-            if !mime.starts_with("image/") {
-                return None;
-            }
-            let bytes = std::fs::read(attachment["path"].as_str()?).ok()?;
-            Some(json!({"type": "image",
-                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                "mimeType": mime}))
+            let data = crate::workspace::attachment_prompt::image_base64(attachment).ok()?;
+            Some(json!({"type": "image", "data": data, "mimeType": attachment["mimeType"]}))
         })
         .collect()
 }

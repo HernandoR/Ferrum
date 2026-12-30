@@ -2122,10 +2122,20 @@ async fn shell_snapshot(
     }
     let sequence = plane.sequence_now();
     let store = plane.store_now();
-    if query.get("resumeFrom").and_then(|v| v.parse::<u64>().ok()) == Some(sequence) {
+    if query.get("resumeFrom").and_then(|v| v.parse::<u64>().ok()) == Some(sequence)
+        && plane
+            .event_run
+            .holds(query.get("eventLogId").map(String::as_str), sequence)
+    {
         return Json(json!({"resumable":true})).into_response();
     }
-    Json(environment::shell_snapshot(&store, sequence, &query)).into_response()
+    Json(environment::shell_snapshot(
+        &store,
+        sequence,
+        &query,
+        &plane.event_run.id,
+    ))
+    .into_response()
 }
 
 async fn unavailable(uri: Uri) -> Response {
@@ -2645,7 +2655,10 @@ mod tests {
             json!({"_tag":"Request","id":1,"tag":"orchestration.subscribeThread","payload":{"threadId":"t1","requestCompletionMarker":true},"headers":[]}),
         );
         assert_eq!(first[0]["values"][0]["kind"], "snapshot");
-        assert_eq!(first[0]["values"][1], json!({"kind":"synchronized"}));
+        assert_eq!(
+            first[0]["values"][1],
+            json!({"kind":"synchronized","eventLogId":plane.event_run.id})
+        );
 
         plane
             .commit(Event::ThreadPatched {
@@ -2703,7 +2716,10 @@ mod tests {
             &mut connection,
             json!({"_tag":"Request","id":1,"tag":"orchestration.subscribeShell","payload":{"requestCompletionMarker":true},"headers":[]}),
         );
-        assert_eq!(shell[0]["values"][1], json!({"kind":"synchronized"}));
+        assert_eq!(
+            shell[0]["values"][1],
+            json!({"kind":"synchronized","eventLogId":plane.event_run.id})
+        );
         let interrupted = send(
             &plane,
             &mut connection,
@@ -2960,7 +2976,10 @@ mod tests {
             thread[0]["values"][0]["projection"]["thread"]["title"],
             "Draft"
         );
-        assert_eq!(thread[0]["values"][1], json!({"kind":"synchronized"}));
+        assert_eq!(
+            thread[0]["values"][1],
+            json!({"kind":"synchronized","eventLogId":plane.event_run.id})
+        );
     }
 
     /// A desktop client's DPoP key (a fixed P-256 test key).

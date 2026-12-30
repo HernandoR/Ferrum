@@ -329,7 +329,9 @@ async fn a_thread_with_a_turn_decodes_with_the_reference_schemas() {
     assert_eq!(first["_tag"], "Chunk", "{first}");
     let values = first["values"].as_array().unwrap();
     assert_eq!(values.len(), 2);
-    assert_eq!(values[1], json!({"kind":"synchronized"}));
+    let id = values[1]["eventLogId"].as_str().unwrap();
+    assert_eq!(id.len(), 16);
+    assert_eq!(values[1], json!({"kind":"synchronized","eventLogId":id}));
     let mut snapshot = values[0].clone();
     assert_eq!(
         keys(&snapshot),

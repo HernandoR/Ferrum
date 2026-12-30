@@ -1440,7 +1440,9 @@ def run_server(args, command, root, scenario, temporary):
         outcome["requests"] += sorted({r for r in proxy.requests if r.split("/")[2] in hosts})
     outcome["launches"] = sorted({strip(line, temporary) for line in launches.read_text().splitlines()
                                   if line != "app-server --help"}) if launches.exists() else []
-    return outcome
+    # Auth now reports the configured endpoint. The two fixture servers bind
+    # separate ephemeral ports. Match only this scenario's own origin.
+    return json.loads(json.dumps(outcome).replace(api.url + '"', '<api>"'))
 
 
 def differences(left, right, path="$"):
@@ -1466,7 +1468,7 @@ def differences(left, right, path="$"):
     return []
 
 
-def compare(outcomes):
+def compare(outcomes, scenario):
     problems = {}
     original, rust = outcomes["original"], outcomes["rust"]
     for check in ("row", "refresh", "afterRefresh", "event", "interval", "redeem", "afterRedeem", "folder", "folderAgain"):
@@ -1486,7 +1488,15 @@ def compare(outcomes):
                     "GET /api/event ", "GET /api/info ", 1) in rust["requests"]:
                 check = "catalog event subscription"
         problems[check] = [f"original {original['requests']}", f"rust     {rust['requests']}"]
-    if original["launches"] != rust["launches"]:
+    # Claude starts both probes concurrently. An immediate --version error
+    # can cancel the scoped capability probe before its CLI logs the launch.
+    # Only its exact read-only invocation is optional in that error case.
+    probe = ('--output-format stream-json --verbose --input-format stream-json '
+             '--setting-sources=user,project,local --strict-mcp-config '
+             '--no-session-persistence --settings {"disableAllHooks":true}')
+    cancelled = scenario == "claude version fails" and all(
+        side["launches"] in ([], [probe]) for side in (original, rust))
+    if original["launches"] != rust["launches"] and not cancelled:
         problems["cli launches"] = [f"original {original['launches']}", f"rust     {rust['launches']}"]
     return problems
 
@@ -1536,7 +1546,7 @@ def main():
             args.dump.mkdir(parents=True, exist_ok=True)
             (args.dump / (scenario["name"].replace(" ", "-") + ".json")).write_text(
                 json.dumps(outcomes, indent=1, sort_keys=True))
-        problems = compare(outcomes)
+        problems = compare(outcomes, scenario["name"])
         expected = xfail.get(scenario["name"], {})
         for check, lines in problems.items():
             if check in expected:

@@ -131,6 +131,26 @@ async fn bounded_read(
     }
 }
 
+/// Host, owner and repository keys are case-insensitive. Settings read
+/// from disk can predate client-side normalization or have been hand-edited.
+fn github_setting<'a>(entries: &'a Value, key: &str) -> &'a Value {
+    if key.is_empty() {
+        return &Value::Null;
+    }
+    entries
+        .get(key)
+        .or_else(|| {
+            entries
+                .as_object()?
+                .iter()
+                .rev()
+                .find_map(|(candidate, value)| {
+                    candidate.trim().eq_ignore_ascii_case(key).then_some(value)
+                })
+        })
+        .unwrap_or(&Value::Null)
+}
+
 pub(crate) struct Github<'a> {
     pub cli: &'a Path,
     pub cwd: &'a str,
@@ -174,12 +194,12 @@ impl<'a> Github<'a> {
             return self;
         };
         let github = &settings["sourceControlHosts"]["github"];
-        let choice = &github["hosts"][self.host];
+        let choice = github_setting(&github["hosts"], self.host);
         if choice["enabled"] == false {
             self.disabled = true;
             return self;
         }
-        if let Some(saved) = github["tokens"][self.host]
+        if let Some(saved) = github_setting(&github["tokens"], self.host)
             .as_str()
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -195,15 +215,19 @@ impl<'a> Github<'a> {
             return self;
         }
         let key = repository.trim().to_ascii_lowercase();
-        let owner = key.split('/').next().unwrap_or_default();
+        let (owner, repository) = key
+            .split_once('/')
+            .map_or((key.as_str(), ""), |(owner, _)| (owner, key.as_str()));
         let mut seen = std::collections::HashSet::new();
         for login in [
-            &choice["repositories"][&key],
-            &choice["owners"][owner],
+            github_setting(&choice["repositories"], repository),
+            github_setting(&choice["owners"], owner),
             &choice["account"],
         ]
         .into_iter()
         .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
         {
             if seen.insert(login) && self.select(Some(login)).await.is_ok() {
                 break;
@@ -457,6 +481,62 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::fs;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn github_account_rules_normalize_keys_and_try_the_most_specific_login_first() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let cli = root.path().join("gh");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+test "$1 $2 $3 $4 $5" = 'auth token --hostname git.example --user'
+printf '%s\n' "$6" >> calls
+test "$6" != stale
+printf 'fixture-%s' "$6"
+"#,
+        )
+        .await
+        .unwrap();
+        fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+        let settings = crate::settings::Settings::open_plane(
+            root.path(),
+            std::sync::Arc::new(crate::persistence::MemoryStore::new()),
+            None,
+        )
+        .unwrap();
+        settings
+            .update(
+                &json!({"patch":{"sourceControlHosts":{"github":{"hosts":{
+                    "git.example":{
+                        "enabled":true, "account":"personal",
+                        "owners":{" Acme ":"work","other":"stale"},
+                        "repositories":{"ACME/Web":"docs","acme/legacy":"stale","other/app":"stale"}
+                    }
+                }}}}}),
+                true,
+            )
+            .unwrap();
+        for (repository, expected) in [
+            ("Acme/WEB", "fixture-docs"),
+            ("acme/service", "fixture-work"),
+            ("acme/legacy", "fixture-work"),
+            ("other/app", "fixture-personal"),
+            ("outside/app", "fixture-personal"),
+        ] {
+            let gh = Github::at_host(&cli, cwd, "git.example")
+                .routed(Some(&settings), repository)
+                .await;
+            assert_eq!(gh.pinned_token(), Some(expected), "{repository}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.path().join("calls")).await.unwrap(),
+            "docs\nwork\nstale\nwork\nstale\npersonal\npersonal\n"
+        );
+    }
 
     #[tokio::test]
     async fn provider_calls_use_registered_checkout_and_server_credentials() {

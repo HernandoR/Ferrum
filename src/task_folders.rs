@@ -44,6 +44,8 @@ pub(crate) struct TaskFolder {
     pub anchor: String,
     pub project_path: String,
     pub project_is_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
     pub repositories: Vec<Repository>,
 }
 
@@ -907,6 +909,10 @@ pub(crate) async fn create(
         anchor: anchor.display().to_string(),
         project_path: root.display().to_string(),
         project_is_worktree: plan.project_is_repository,
+        base_branch: match base_ref.trim_ascii() {
+            "" | "HEAD" => None,
+            name => Some(name.to_owned()),
+        },
         repositories: Vec::new(),
     };
     let made = async {

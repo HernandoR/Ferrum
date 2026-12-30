@@ -160,6 +160,11 @@ pub(super) async fn serve_file(
 ) -> io::Result<Response> {
     let mut file = tokio::fs::File::open(path).await?;
     let metadata = file.metadata().await?;
+    if let Some(identity) = claims["fileIdentity"].as_str() {
+        if !metadata.is_file() || super::grants::download_identity(&metadata) != identity {
+            return Ok(super::not_found().await);
+        }
+    }
     let size = metadata.len();
     let mut headers = response_headers(path, claims);
     if claims["renderIntent"] == "mcp-app"

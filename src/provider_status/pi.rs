@@ -109,12 +109,13 @@ pub(crate) fn models(config: &Value, discovered: Vec<Value>) -> Vec<Value> {
 }
 
 pub(super) fn binary(config: &Value) -> String {
-    config["binaryPath"]
-        .as_str()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .unwrap_or("pi")
-        .to_owned()
+    super::expand_home(
+        config["binaryPath"]
+            .as_str()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or("pi"),
+    )
 }
 
 /// `resolvePiLaunchArgs`.

@@ -529,7 +529,7 @@ async fn claude_signs_in_with_a_pasted_code_and_signs_out() {
         waiting["interaction"],
         json!({"type":"browser","id":flow_id,
                "url":"https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback",
-               "requiresConsent":false,"acceptsCallback":true})
+               "requiresConsent":false,"callbackKind":"code","acceptsCallback":true})
     );
     assert_eq!(waiting["authorizationUrl"], waiting["interaction"]["url"]);
     // The CLI never opens a browser on this machine.

@@ -320,9 +320,15 @@ fn v1_models(custom: &Value, providers: &Value, agents: &[Value]) -> Option<Vec<
 
 /// `openCode2ProviderModels`.
 fn v2_models(custom: &Value, catalog: &[Value]) -> Vec<Value> {
+    // OpenCode uses its own list order when no explicit default is available.
+    let default = catalog
+        .iter()
+        .position(|entry| entry["isDefault"] == true)
+        .unwrap_or(0);
     let entries = catalog
         .iter()
-        .map(|model| {
+        .enumerate()
+        .map(|(index, model)| {
             let provider = model["providerID"].as_str().unwrap_or("");
             let label = trim_optional(&model["providerName"]).unwrap_or_else(|| provider.to_owned());
             let mut entry = json!({"slug": format!("{provider}/{}", model["id"].as_str().unwrap_or("")),
@@ -331,6 +337,9 @@ fn v2_models(custom: &Value, catalog: &[Value]) -> Vec<Value> {
                 entry["subProvider"] = json!(label);
             }
             entry["isCustom"] = json!(false);
+            if index == default {
+                entry["isDefault"] = json!(true);
+            }
             let variants: Vec<String> = model["variants"]
                 .as_array()
                 .into_iter()
@@ -1491,7 +1500,14 @@ async fn read_v2_catalog_with(
             _ => None,
         }
     };
-    let (models, providers) = tokio::join!(v2_get(server, "/api/model", directory), providers);
+    // The optional default must not stall discovery on older or busy servers.
+    let default = tokio::time::timeout(
+        Duration::from_secs(1),
+        v2_get(server, "/api/model/default", directory),
+    );
+    let (models, providers, default) =
+        tokio::join!(v2_get(server, "/api/model", directory), providers, default);
+    let default = default.ok().and_then(Result::ok).flatten();
     let providers = match providers {
         Some(providers) => providers,
         None if names_required => {
@@ -1525,6 +1541,11 @@ async fn read_v2_catalog_with(
                         .iter().map(|v| json!({"id": v["id"]})).collect::<Vec<_>>(),
                     "released": model["time"]["released"], "deprecated": model["status"] == "deprecated",
                 });
+                if default.as_ref().is_some_and(|body|
+                    body["data"]["providerID"] == model["providerID"] && body["data"]["id"] == model["id"]
+                ) {
+                    entry["isDefault"] = json!(true);
+                }
                 if let Some(name) = names.get(provider).filter(|n| !n.is_empty()) {
                     entry["providerName"] = json!(name);
                 }
@@ -1554,6 +1575,7 @@ fn fingerprint(models: &[Value]) -> String {
                 m["id"],
                 m["name"],
                 m.get("providerName"),
+                m.get("isDefault"),
                 variants
             ])
             .to_string()
@@ -3429,6 +3451,26 @@ async fn generate_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_default_precedes_alphabetical_sort_and_respects_explicit_selection() {
+        let mut catalog = [
+            json!({"providerID":"p","name":"Z","id":"first"}),
+            json!({"providerID":"p","name":"A","id":"second"}),
+        ];
+        let selected = |catalog: &[Value]| {
+            let models = v2_models(&json!([]), catalog);
+            assert_eq!(models[0]["slug"], "p/second");
+            models
+                .into_iter()
+                .filter(|m| m["isDefault"] == true)
+                .map(|m| m["slug"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&catalog), [json!("p/first")]);
+        catalog[1]["isDefault"] = json!(true);
+        assert_eq!(selected(&catalog), [json!("p/second")]);
+    }
 
     /// An OpenCode 2 server for the catalog watch: `/api/model` lists what
     /// `models` holds, `/api/event` streams what `events` sends, and each

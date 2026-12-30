@@ -231,9 +231,11 @@ pub(crate) fn shell_snapshot(
     store: &Store,
     sequence: u64,
     query: &HashMap<String, String>,
+    event_log_id: &str,
 ) -> Value {
     let seq = sequence;
     let mut snapshot = shell(store, seq);
+    snapshot["eventLogId"] = json!(event_log_id);
     let identities = project_identities(&snapshot["projects"]);
     if query.get("omitOlderSettled").is_some_and(|v| v == "1") {
         snapshot["olderSettled"] = json!({"before":crate::auth_service::iso(crate::auth_service::now()),"asOfSequence":seq,"counts":[]});

@@ -179,6 +179,7 @@ mod commit_timing;
 mod compact_ids;
 mod deferred_work;
 pub mod event_log;
+mod event_log_run;
 pub mod persistence;
 pub mod platform;
 mod projection_eviction;
