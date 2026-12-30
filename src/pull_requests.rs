@@ -1403,10 +1403,16 @@ async fn contents(gh: &Github<'_>, input: &Value, repo: &str, target: &str, file
 }
 
 async fn identity(gh: &Github<'_>) -> Reply {
-    let value = gh
-        .json("GET", "user", None)
-        .await
-        .map_err(|e| failure("routeIdentity", e))?;
+    let value = gh.json("GET", "user", None).await.map_err(|e| {
+        let mut err = failure("routeIdentity", e);
+        if e == Failure::Auth {
+            let host = gh.host();
+            err["requirement"] = json!(format!(
+                "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
+            ));
+        }
+        err
+    })?;
     let invalid = || {
         error(
             "routeIdentity",

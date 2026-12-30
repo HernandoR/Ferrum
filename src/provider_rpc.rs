@@ -175,6 +175,9 @@ impl<'a> Github<'a> {
             ..Self::new(cli, cwd)
         }
     }
+    pub(crate) fn host(&self) -> &str {
+        self.host
+    }
     pub(crate) fn pinned_token(&self) -> Option<&str> {
         self.token.as_deref()
     }

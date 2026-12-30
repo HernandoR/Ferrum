@@ -8,6 +8,9 @@ use serde_json::Value;
 /// reference's `toJsonSchemaObject` writes it.
 pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"needsRefinement":{"type":"boolean"}},"required":["title","needsRefinement"],"additionalProperties":false}"#;
 
+/// Regeneration can decline without replacing the previous thread title.
+pub const REGENERATE_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"needsRefinement":{"type":"boolean"},"declined":{"type":"boolean"}},"required":["title","needsRefinement","declined"],"additionalProperties":false}"#;
+
 /// JSON Schema of the branch name output (`{branch}`).
 pub const BRANCH_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#;
 /// `generateCommitMessage`'s output. Every field is required, as strict structured output wants.
@@ -356,7 +359,8 @@ fn regenerate_prompt(
     format!(
         r#"Regenerate the title for an existing T3 Code thread so the user can recognize it weeks later.
 The previous title was {}.
-Return JSON with keys title and needsRefinement. Set needsRefinement to false.
+Return JSON with keys title, needsRefinement, and declined. Set needsRefinement to false.
+Set declined to true only if you will not name the thread's subject, such as when the user asked to keep it out of the title. The thread then keeps its previous title. Never answer with a refusal or a stand-in such as "Private thread" as the title. Otherwise set declined to false.
 
 Determine the title in this order:
 1. Read all USER messages first, from first to last, and find the durable subject they share. When the user explicitly switches to a new goal, the new goal is the subject. When the requests grew past the opening one into a broader body of work, such as many changes across one product, that broader work is the subject; the opening and latest requests are each only part of it. Weigh how many requests touch a topic, not how much text, assistant output, or linked context one request has.

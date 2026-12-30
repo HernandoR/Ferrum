@@ -340,15 +340,28 @@ pub(super) async fn delegate<S: McpHost>(
             "Pass target.model from orchestrator_capabilities with this environmentId.",
         ));
     };
-    let options = target
-        .get("options")
-        .filter(|o| !o.is_null())
-        .cloned()
-        .or_else(|| {
-            (instance == inherited_instance && inherited["model"] == model.as_str())
-                .then(|| inherited.get("options").cloned())
-                .flatten()
-        });
+    let options = requested_options(target).or_else(|| {
+        (instance == inherited_instance && inherited["model"] == model.as_str()).then(|| {
+            // Absent means use the peer's defaults. Send [] to preserve an
+            // empty selection. Only a full-access link can inherit agent modes.
+            let mut options = records(inherited, "options");
+            if parent["runtimeMode"] != "full-access"
+                || !host
+                    .peer_link(environment)
+                    .is_some_and(|link| link.access == "full-access" && !link.expired)
+            {
+                let providers = host.providers();
+                let provider = providers
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| entry["instanceId"] == instance.as_str())
+                    .unwrap_or(&Value::Null);
+                options.retain(|option| !agent_mode(provider, option));
+            }
+            options
+        })
+    });
     // Modes asked for are checked against this thread; omitted ones are left to the other side.
     let runtime = match arg_str(a, "runtimeMode")? {
         None | Some("inherit") => None,
@@ -379,7 +392,7 @@ pub(super) async fn delegate<S: McpHost>(
         .unwrap_or_else(|| parent["title"].as_str().unwrap_or_default().to_owned());
     let mut selection = json!({"instanceId": instance, "model": model});
     if let Some(options) = options {
-        selection["options"] = options;
+        selection["options"] = Value::Array(options);
     }
     let mut launch = json!({
         "projectId": project_id,
@@ -403,6 +416,9 @@ pub(super) async fn delegate<S: McpHost>(
     if isolated {
         // A local commit may not exist there. Let the peer choose its base.
         launch["workspaceStrategy"] = json!({"type":"worktree","startFromOrigin":true});
+    } else {
+        // Shared must override any automatic worktree default on the peer.
+        launch["workspaceStrategy"] = json!({"type":"root"});
     }
     let launched = match forward(host, caller, "t3_thread_launch", &launch, environment).await {
         Err(Refusal::Failure("invalid_request", message))
