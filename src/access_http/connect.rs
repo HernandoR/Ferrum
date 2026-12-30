@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{
     cloud_link::{
-        CLOUD_LINKED_USER_ID, CLOUD_LINK_KEY_PAIR, CLOUD_MINT_PUBLIC_KEY,
+        mint, CLOUD_LINKED_USER_ID, CLOUD_LINK_KEY_PAIR, CLOUD_MINT_PUBLIC_KEY,
         RELAY_ENVIRONMENT_CREDENTIAL_SECRET, RELAY_ISSUER_SECRET, RELAY_URL_SECRET,
     },
     managed_endpoint::read_secret_string,
@@ -27,7 +27,6 @@ use ed25519_dalek::{
     pkcs8::{DecodePrivateKey, EncodePrivateKey},
     Signer, SigningKey as Ed25519KeyPair,
 };
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -117,7 +116,7 @@ impl Service {
                         environment_credential: self
                             .secret(RELAY_ENVIRONMENT_CREDENTIAL_SECRET)
                             .unwrap_or_default(),
-                        cloud_mint_public_key: mint.replace("\\n", "\n"),
+                        cloud_mint_public_key: mint,
                         endpoint_runtime: Value::Null,
                     },
                     stored: true,
@@ -448,10 +447,10 @@ async fn configure(state: &AppState, input: Value) -> Response {
         return err(StatusCode::CONFLICT,"This environment is already linked to a different cloud account. Unlink it before switching accounts.");
     }
     c.cloud_mint_public_key = c.cloud_mint_public_key.replace("\\n", "\n");
-    if DecodingKey::from_ed_pem(c.cloud_mint_public_key.as_bytes()).is_err() {
+    if mint::Key::parse(&c.cloud_mint_public_key).is_none() {
         return err(
             StatusCode::BAD_REQUEST,
-            "Cloud mint public key must be a valid Ed25519 public key.",
+            "Cloud mint public key must be a valid Ed25519 or ML-DSA-65 public key.",
         );
     }
     if !c.endpoint_runtime.is_null() {
@@ -564,7 +563,7 @@ async fn link_proof(state: &Arc<AppState>, input: &Value) -> Response {
     let proof = sign(
         &key,
         "t3-env-link+jwt",
-        json!({"iss":format!("t3-env:{id}"),"aud":issuer.trim().trim_end_matches('/'),"sub":id,"jti":crate::platform::uuid_v4(),"iat":issued,"exp":issued+300,"challenge":challenge,"descriptor":descriptor,"environmentId":id,"environmentPublicKey":pem,"mintKeyAlgorithms":["EdDSA"],"endpoint":endpoint,"origin":&origin,"scopes":scopes}),
+        json!({"iss":format!("t3-env:{id}"),"aud":issuer.trim().trim_end_matches('/'),"sub":id,"jti":crate::platform::uuid_v4(),"iat":issued,"exp":issued+300,"challenge":challenge,"descriptor":descriptor,"environmentId":id,"environmentPublicKey":pem,"mintKeyAlgorithms":mint::ALGORITHMS,"endpoint":endpoint,"origin":&origin,"scopes":scopes}),
     );
     (SECRET_HEADERS, Json(proof)).into_response()
 }
@@ -587,25 +586,22 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
             &format!("Invalid cloud {kind} request."),
         )
     };
-    if !decode_header(proof).is_ok_and(|h| {
-        h.typ.as_deref() == Some(&format!("t3-cloud-{kind}+jwt")) && h.alg == Algorithm::EdDSA
-    }) {
-        return invalid();
-    }
     let aud = format!("t3-env:{}", state.environment_id);
-    let mut val = Validation::new(Algorithm::EdDSA);
-    val.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
-    val.set_issuer(&[c.issuer()]);
-    val.set_audience(&[&aud]);
-    val.validate_nbf = true;
-    val.leeway = 0;
-    let Ok(key) = DecodingKey::from_ed_pem(c.cloud_mint_public_key.as_bytes()) else {
-        return internal();
-    };
-    let Ok(token) = decode::<Value>(proof, &key, &val) else {
+    let Some(v) = mint::verify(
+        &c.cloud_mint_public_key,
+        if stored {
+            service.secrets.as_deref()
+        } else {
+            None
+        },
+        proof,
+        &format!("t3-cloud-{kind}+jwt"),
+        c.issuer(),
+        &aud,
+        0,
+    ) else {
         return invalid();
     };
-    let v = token.claims;
     let (Some(iat), Some(exp), Some(nonce), Some(jti)) = (
         v["iat"].as_i64(),
         v["exp"].as_i64(),
@@ -721,6 +717,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePublicKey};
+    use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
     use tower::ServiceExt;
 
     fn jwt(key: &Ed25519KeyPair, typ: &str, claims: Value) -> String {

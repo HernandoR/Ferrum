@@ -24,6 +24,8 @@
 //! Not ported: `watchManagedTunnelOrigin` (re-registering when cloudflared's ingress names
 //! another origin), relay request tracing, and the agent awareness catch-up after a relink.
 
+pub(crate) mod mint;
+
 use crate::managed_endpoint::{
     read_secret, read_secret_string, remove_secret, write_secret, LocalOrigin,
     ManagedEndpointRuntime, RuntimeConfig,
@@ -33,8 +35,8 @@ use base64::{
     Engine,
 };
 use ed25519_dalek::{
-    pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey},
-    Signer, SigningKey, VerifyingKey,
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey},
+    Signer, SigningKey,
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -391,7 +393,7 @@ const RELAY_HOOK_DELIVERY_TYP: &str = "t3-relay-hook-delivery+jwt";
 const MAX_DELIVERY_PROOF_AGE_SECONDS: i64 = 25 * 60 * 60;
 
 /// `RelayDeliveryProof.verify`: the relay's delivery id and receive time of a
-/// webhook request, only when it carries the relay's proof (an EdDSA JWT from
+/// webhook request, only when it carries the relay's proof (a JWT from
 /// the cloud mint key, for this environment, naming exactly this delivery and
 /// hook). Without one the request is a direct one: its relay headers count for
 /// nothing.
@@ -403,25 +405,22 @@ pub(crate) fn relay_delivery(
     received_at: Option<&str>,
     hook_id: &str,
 ) -> Option<(String, String)> {
-    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
     let (proof, delivery_id, received_at) = (proof?, delivery_id?, received_at?);
     let public_key = read_secret_string(secrets, CLOUD_MINT_PUBLIC_KEY)?;
     let issuer = read_secret_string(secrets, RELAY_ISSUER_SECRET)
         .or_else(|| read_secret_string(secrets, RELAY_URL_SECRET))?;
-    let key = DecodingKey::from_ed_pem(public_key.replace("\\n", "\n").as_bytes()).ok()?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-    validation.set_issuer(&[normalize_relay_issuer(&issuer)]);
-    validation.set_audience(&[format!("t3-env:{environment_id}")]);
-    validation.leeway = 60;
-    let token = decode::<Value>(proof, &key, &validation).ok()?;
-    if token.header.typ.as_deref() != Some(RELAY_HOOK_DELIVERY_TYP) {
-        return None;
-    }
-    let claims = token.claims;
+    let claims = mint::verify(
+        &public_key,
+        Some(secrets),
+        proof,
+        RELAY_HOOK_DELIVERY_TYP,
+        &normalize_relay_issuer(&issuer),
+        &format!("t3-env:{environment_id}"),
+        60,
+    )?;
     let now = crate::platform::now_ms() / 1000;
     let issued = claims["iat"].as_i64()?;
-    if issued > now + 60 || now - issued > MAX_DELIVERY_PROOF_AGE_SECONDS + 60 {
+    if issued > now + 60 || now.saturating_sub(issued) > MAX_DELIVERY_PROOF_AGE_SECONDS + 60 {
         return None;
     }
     let named = |key: &str| {
@@ -1169,10 +1168,7 @@ impl CloudLink {
                 return Err(Error::AccountMismatch);
             }
         }
-        if pem_body(&mint_key)
-            .and_then(|der| VerifyingKey::from_public_key_der(&der).ok())
-            .is_none()
-        {
+        if mint::Key::parse(&mint_key).is_none() {
             return Err(Error::RelayConfigInvalid("cloudMintPublicKey"));
         }
         if let Some(config) = &endpoint_runtime {
@@ -1301,7 +1297,7 @@ impl CloudLink {
             "descriptor": descriptor,
             "environmentId": id,
             "environmentPublicKey": public_pem.trim(),
-            "mintKeyAlgorithms": ["EdDSA"],
+            "mintKeyAlgorithms": mint::ALGORITHMS,
             "endpoint": {
                 "httpBaseUrl": http_base_url,
                 "wsBaseUrl": ws_base_url,
@@ -1602,6 +1598,7 @@ fn id_token_identity(id_token: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{pkcs8::DecodePublicKey, VerifyingKey};
 
     #[test]
     fn relay_headers_count_only_with_the_relays_proof() {

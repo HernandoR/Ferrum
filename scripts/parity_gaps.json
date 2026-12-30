@@ -1,6 +1,6 @@
 {
   "peer_link_parity": {
-    "descriptor capability cloudMintKeyManifests": "T3 0.1.18 adds multi-key relay manifests. The fork pins an EdDSA key and only negotiates that supported algorithm.",
+    "descriptor capability cloudMintKeyManifests": "The fork pins Ed25519 or ML-DSA-65 and reads an existing local key manifest. It does not advertise automatic key rotation or fetch manifests.",
     "descriptor capability createWorktreeAhead": "T3 0.1.18 advertises pre-created worktrees outside macOS. The fork does not build unrequested checkout caches.",
     "descriptor capability deleteOldToolCalls": "T3 0.1.18 offers automatic deletion of old tool calls. The fork retains this history and does not advertise cleanup.",
     "descriptor capability fastWorktreeCheckout": "T3 0.1.18 optionally builds a worktree from the checkout index. The fork uses Git or its colocated jj workspace implementation.",

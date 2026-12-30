@@ -110,6 +110,32 @@ def exercise_cli_pairing(url, cli, root):
     return observations
 
 
+def ml_dsa_proofs(claims, thumbprint):
+    """Sign fixture proofs in the pinned Node runtime, keeping the private key in memory."""
+    script = r"""
+const { createHash, generateKeyPairSync, sign } = require("node:crypto");
+const { publicKey, privateKey } = generateKeyPairSync("ml-dsa-65");
+const { alg, kty, pub } = publicKey.export({ format: "jwk" });
+const kid = createHash("sha256").update(JSON.stringify({ alg, kty, pub })).digest("base64url");
+const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+const claims = JSON.parse(process.argv[1]);
+function token(kind, fields) {
+  const header = { alg, kid, typ: "t3-cloud-" + kind + "+jwt" };
+  const payload = { ...claims, nonce: "ml-" + kind, jti: "ml-jti-" + kind, ...fields };
+  const body = encode(header) + "." + encode(payload);
+  return body + "." + sign(null, Buffer.from(body), privateKey).toString("base64url");
+}
+console.log(JSON.stringify({
+  pem: publicKey.export({ format: "pem", type: "spki" }),
+  health: token("health", { scope: ["environment:status"] }),
+  mint: token("mint", { scope: ["environment:connect"], clientProofKeyThumbprint: process.argv[2],
+                        cnf: { jkt: process.argv[2] } }),
+}));
+"""
+    return json.loads(subprocess.check_output(
+        ["node", "-e", script, json.dumps(claims), thumbprint], timeout=15))
+
+
 def exercise(stack, url, owner_cookie, relay_key):
     observations = {}
 
@@ -308,6 +334,33 @@ def exercise(stack, url, owner_cookie, relay_key):
     record("refuse replay of DPoP renewal",exchange(access,access_type,renew_proof))
 
     record("unlink manual environment", post("/api/connect/unlink",{}))
+
+    # A new pin can select a different algorithm. Replies are still signed by
+    # the environment's Ed25519 key, independently of the relay's mint key.
+    status, _, data = post("/api/connect/link-proof", proof_input)
+    assert status == 200, status
+    linked, message, signature = jwt_parts(json.loads(data))
+    environment_key = serialization.load_pem_public_key(linked["environmentPublicKey"].encode())
+    environment_key.verify(signature, message)
+    assert linked["mintKeyAlgorithms"] == ["EdDSA", "ML-DSA-65"]
+    now = int(time.time())
+    proofs = ml_dsa_proofs({"iss":relay, "aud":"t3-env:" + env_id, "sub":"parity-user",
+                            "iat":now, "exp":now + 90, "environmentId":env_id}, thumb)
+    status, _, _ = post("/api/connect/relay-config", {**config, "cloudMintPublicKey":proofs["pem"]})
+    assert status == 200, status
+    for kind, route in (("health", "health"), ("mint", "mint-credential")):
+        request = {"proof": proofs[kind]}
+        path = "/api/t3-connect/" + route
+        status, _, data = post(path, request, "")
+        assert status == 200, (kind, status)
+        reply = json.loads(data)
+        result, message, signature = jwt_parts(reply["proof"])
+        environment_key.verify(signature, message)
+        assert result["requestNonce"] == "ml-" + kind
+        if kind == "mint":
+            assert reply["credential"]
+        observations["ML-DSA-65 " + kind + " then replay"] = status, post(path, request, "")[0]
+    record("unlink ML-DSA-65 relay", post("/api/connect/unlink", {}))
 
     # #37823: setting up T3 Connect needs relay:configure, which only the owner's session holds.
     # A session granted the standard relay scopes is refused link proofs and relay configuration,
