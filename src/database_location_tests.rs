@@ -111,6 +111,17 @@ async fn every_database_file_is_in_the_database_dir() {
         panic!("server.getDatabaseStorage did not answer with a chunk");
     };
     assert_eq!(
+        reply[0]["canReclaimIncremental"],
+        reply[0]["incrementalVacuumEnabled"]
+    );
+    assert_eq!(reply[0]["canReclaim"], true);
+    let mode = if reply[0]["incrementalVacuumEnabled"] == true {
+        "online"
+    } else {
+        "next-start"
+    };
+    assert_eq!(reply[0]["reclaimMode"], mode);
+    assert_eq!(
         reply[0]["databaseDir"],
         json!(home.database_dir.display().to_string())
     );

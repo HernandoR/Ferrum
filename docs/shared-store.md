@@ -653,7 +653,10 @@ private store queues its updates after application as before.
 - **`server.getDatabaseStorage`** adds `databaseDir` and `liveBackup` (`null` without one,
   otherwise `directory`, `intervalSeconds`, `writtenAt`, `lastEventSequence`,
   `migrationHead`, `lastError`). Until this process writes a copy, it reports the
-  `live.json` it found.
+  `live.json` it found. The optional `reclaimMode` tells clients what a confirmed
+  request will do. With `online`, incremental vacuum runs in the existing process.
+  With `next-start`, a conversion is requested and the user must restart the server.
+  A fully auto-vacuumed or unreadable file offers no manual operation.
 
 ## 3. Pull requests
 

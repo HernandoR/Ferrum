@@ -366,6 +366,16 @@ impl Storage {
     pub fn incremental(&self) -> bool {
         self.auto_vacuum == 2
     }
+
+    /// How reclaimDatabaseSpace acts on the current file. Full auto-vacuum
+    /// already runs on commit, so it needs no manual operation.
+    pub(crate) fn reclaim_mode(&self) -> Option<&'static str> {
+        match self.auto_vacuum {
+            0 => Some("next-start"),
+            2 => Some("online"),
+            _ => None,
+        }
+    }
 }
 
 fn pragma(conn: &Connection, name: &str) -> rusqlite::Result<i64> {

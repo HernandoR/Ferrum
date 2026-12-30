@@ -2180,13 +2180,18 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         })
         .await
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .flatten();
+        let mode = storage.as_ref().and_then(maintenance::Storage::reclaim_mode);
+        let storage = storage.unwrap_or_default();
         let mut status = json!({"databaseBytes":storage.database_bytes,
             "reclaimableBytes":storage.reclaimable_bytes,
             "incrementalVacuumEnabled":storage.incremental(),
             "compactCommand":format!("t3 doctor --base-dir {}",state.paths.base_dir.display()),
-            "canReclaim":true});
+            "canReclaim":mode.is_some(),
+            "canReclaimIncremental":mode == Some("online")});
+        if let Some(mode) = mode {
+            status["reclaimMode"] = json!(mode);
+        }
         if let Some(failure) = maintenance::conversion_failure(&database) {
             status["reclaimFailure"] = json!(failure);
         }

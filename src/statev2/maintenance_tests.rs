@@ -4,6 +4,17 @@ use serde_json::json;
 
 const T0: time::OffsetDateTime = time::macros::datetime!(2026-12-01 00:00 UTC);
 
+#[test]
+fn reclaim_mode_follows_the_actual_sqlite_vacuum_policy() {
+    for (mode, expected) in [(0, Some("next-start")), (1, None), (2, Some("online"))] {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "auto_vacuum", mode).unwrap();
+        let info = storage(&conn).unwrap();
+        assert_eq!(info.reclaim_mode(), expected);
+        assert_eq!(info.incremental(), mode == 2);
+    }
+}
+
 fn home() -> (tempfile::TempDir, Connection) {
     let home = tempfile::tempdir().unwrap();
     let conn = crate::statev2::open(home.path()).unwrap();
