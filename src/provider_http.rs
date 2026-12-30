@@ -130,7 +130,7 @@ fn parse_json(body: Result<Json<Value>, JsonRejection>) -> Result<Value, SpeechE
 }
 
 async fn local_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> Response {
-    response(&h, s.voice.local_status())
+    response(&h, s.voice.local_status().await)
 }
 
 #[derive(Deserialize)]
@@ -242,7 +242,7 @@ async fn update_acceleration(
     Json(input): Json<Value>,
 ) -> Response {
     match s.voice.local_update("acceleration", &input) {
-        Ok(_) => response(&h, s.voice.local_status()),
+        Ok(_) => response(&h, s.voice.local_status().await),
         Err(error) => response(&h, Err(error)),
     }
 }
@@ -253,7 +253,7 @@ async fn update_timeout(
     Json(input): Json<Value>,
 ) -> Response {
     match s.voice.local_update("timeout", &input) {
-        Ok(_) => response(&h, s.voice.local_status()),
+        Ok(_) => response(&h, s.voice.local_status().await),
         Err(error) => response(&h, Err(error)),
     }
 }

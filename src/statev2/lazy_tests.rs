@@ -907,6 +907,7 @@ fn event_times_cross_the_shared_store_with_their_milliseconds() {
 /// resident_cost_by_field -- --ignored --nocapture`. Loads every thread as
 /// start-up does, then clears one part of every thread at a time and prints
 /// how much the process's RSS fell (after handing freed memory back).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 #[ignore]
 fn resident_cost_by_field() {

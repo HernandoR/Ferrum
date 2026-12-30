@@ -703,7 +703,7 @@ async fn local_synthesis_catalog_lifecycle_scopes_and_host_path_stripping() {
     assert_eq!(kokoro["install"]["state"], "installed");
     assert_eq!(
         kokoro["install"]["linkedFrom"],
-        model_file.to_str().unwrap()
+        model_file.canonicalize().unwrap().to_str().unwrap()
     );
 
     // Caller WITHOUT filesystem:read does NOT see linkedFrom!
