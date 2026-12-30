@@ -45,6 +45,8 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts
+      - name: Test job selection for pushes and pull requests
+        run: python3 scripts/ci_changes_test.py
       - name: Decide which jobs the changed files need
         id: files
         env:
