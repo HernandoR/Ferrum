@@ -306,6 +306,35 @@ fn updated_before(boundary: &str) -> String {
     }
 }
 
+/// Bitbucket can narrow the search to the signed-in account. Other authors
+/// are matched against the returned rows by `matches_filters`.
+fn viewer_role(input: &Value, viewer: &str) -> Option<&'static str> {
+    match input["involvement"].as_str() {
+        Some("reviewing") => Some("reviewers"),
+        Some("authored") => Some("author"),
+        _ if input["filters"]["author"]
+            .as_str()
+            .is_some_and(|a| a == "@me" || a.eq_ignore_ascii_case(viewer)) =>
+        {
+            Some("author")
+        }
+        _ => None,
+    }
+}
+
+fn viewer_filter(role: &str, user: &Value) -> Option<String> {
+    if !optional_strings(user, &["account_id", "uuid", "nickname", "display_name"]) {
+        return None;
+    }
+    let account = trimmed(&user["account_id"]).or_else(|| trimmed(&user["uuid"]))?;
+    let field = if account.starts_with('{') {
+        "uuid"
+    } else {
+        "account_id"
+    };
+    Some(format!("{role}.{field} = \"{}\"", literal(&account)))
+}
+
 /// `listPullRequests`: a repository's pull requests in `state`, newest first, from `cursor`.
 async fn list_page(
     repository: &str,
@@ -334,6 +363,11 @@ async fn list_page(
         _ => &["OPEN", "MERGED", "DECLINED", "SUPERSEDED"],
     };
     let mut predicates = Vec::new();
+    if let Some(role) = viewer_role(input, viewer) {
+        let body = get("/user").await.map_err(|_| ())?;
+        let raw: Value = serde_json::from_str(&body).map_err(|_| ())?;
+        predicates.push(viewer_filter(role, &raw).ok_or(())?);
+    }
     if let Some(search) = input["query"]
         .as_str()
         .map(str::trim)
@@ -341,12 +375,6 @@ async fn list_page(
     {
         let l = literal(search);
         predicates.push(format!("(title ~ \"{l}\" OR description ~ \"{l}\")"));
-    }
-    if let Some(author) = input["filters"]["author"].as_str() {
-        let l = literal(if author == "@me" { viewer } else { author });
-        predicates.push(format!(
-            "(author.nickname = \"{l}\" OR author.display_name = \"{l}\")"
-        ));
     }
     if let Some(draft) = input["filters"]["draft"].as_str() {
         predicates.push(format!("draft = {}", draft == "only"));
