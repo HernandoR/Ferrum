@@ -500,11 +500,9 @@ impl Settings {
         })
     }
     fn effective(&self, disk: &Value) -> anyhow::Result<Value> {
-        let mut value = self.policy.effective(&secrets::materialize(
-            &*self.documents,
-            disk,
-            &self.secrets_dir,
-        )?);
+        let materialized = secrets::materialize(&*self.documents, disk, &self.secrets_dir)?;
+        let mut value = self.policy.effective(&materialized);
+        secrets::clear_moved_data_center_token(&materialized, &mut value);
         mutations::effective_selection(&mut value, |driver| {
             self.policy.provider_denial(driver).is_none()
         });

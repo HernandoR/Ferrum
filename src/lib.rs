@@ -200,6 +200,7 @@ mod acp_install;
 mod acp_registry;
 #[cfg(feature = "native")]
 mod bitbucket_credential;
+mod bitbucket_data_center;
 #[cfg(feature = "native")]
 mod checkpoint_rollback;
 #[cfg(feature = "native")]

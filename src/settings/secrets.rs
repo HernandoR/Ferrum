@@ -178,15 +178,19 @@ fn map(settings: &mut Value, mut visit: impl FnMut(Slot) -> Mapped) {
             let keys: &[&str] = match kind.as_str() {
                 "github" => &["tokens", "signIns"],
                 "bitbucket" => &["accessToken", "apiToken"],
+                crate::bitbucket_data_center::KIND => &["accessToken"],
                 "gitcafe" => &["token"],
                 _ => &[],
             };
-            map_fields(
-                config,
-                keys,
-                &format!("source-control-{}", encoded(kind)),
-                &mut visit,
-            );
+            let mut prefix = format!("source-control-{}", encoded(kind));
+            if kind == crate::bitbucket_data_center::KIND {
+                // A stale redaction marker (including an edit made directly in
+                // settings.json) cannot select a different deployment's token.
+                use sha2::{Digest, Sha256};
+                let endpoint = data_center_endpoint(config).unwrap_or_default();
+                prefix.push_str(&format!("-{}", hex::encode(Sha256::digest(endpoint))));
+            }
+            map_fields(config, keys, &prefix, &mut visit);
         }
     }
     for (group, field, prefix) in [
@@ -520,6 +524,27 @@ fn origin(url: &Value) -> String {
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| s.to_owned())
 }
+fn data_center_endpoint(host: &Value) -> Option<String> {
+    crate::bitbucket_data_center::server_url(host["serverUrl"].as_str()?)
+}
+
+/// A settings patch or a managed URL override cannot move an existing token
+/// (including a reference) across endpoints.
+pub(super) fn clear_moved_data_center_token(current: &Value, next: &mut Value) {
+    let prior = &current["sourceControlHosts"][crate::bitbucket_data_center::KIND];
+    if let Some(host) = next
+        .get_mut("sourceControlHosts")
+        .and_then(|hosts| hosts.get_mut(crate::bitbucket_data_center::KIND))
+    {
+        if host.get("accessToken").is_some()
+            && data_center_endpoint(prior) != data_center_endpoint(host)
+            && (host["accessToken"] == REDACTED || host["accessToken"] == prior["accessToken"])
+        {
+            host["accessToken"] = json!("");
+        }
+    }
+}
+
 pub(super) fn restore_references(current: &Value, mut next: Value) -> Value {
     let mut refs = HashMap::new();
     map(&mut current.clone(), |s| {
@@ -541,6 +566,7 @@ pub(super) fn restore_references(current: &Value, mut next: Value) -> Value {
             s.keep()
         });
     }
+    clear_moved_data_center_token(current, &mut next);
     for host in next
         .get_mut("simlockDeviceHosts")
         .and_then(Value::as_array_mut)

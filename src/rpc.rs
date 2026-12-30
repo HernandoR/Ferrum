@@ -2181,7 +2181,9 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         .await
         .ok()
         .flatten();
-        let mode = storage.as_ref().and_then(maintenance::Storage::reclaim_mode);
+        let mode = storage
+            .as_ref()
+            .and_then(maintenance::Storage::reclaim_mode);
         let storage = storage.unwrap_or_default();
         let mut status = json!({"databaseBytes":storage.database_bytes,
             "reclaimableBytes":storage.reclaimable_bytes,
@@ -2268,7 +2270,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             "Install Jujutsu with `brew install jj` or from https://github.com/jj-vcs/jj.",
         ));
         // Bitbucket has no CLI: its sign-in is what its API says (`probeAuth`).
-        let bitbucket_auth = crate::bitbucket_credential::probe_auth().await;
+        let (bitbucket_auth, data_center_auth) = tokio::join!(
+            crate::bitbucket_credential::probe_auth(),
+            crate::bitbucket_data_center::probe_auth(&state.settings)
+        );
         let provider = |kind: &str,
                         label: &str,
                         executable: Option<&str>,
@@ -2294,6 +2299,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 ("azure-devops", Some(executable), true) => azure_devops_auth(executable, &cwd),
                 ("github", Some(executable), true) => github_auth(executable, &cwd),
                 ("bitbucket", _, _) => bitbucket_auth.clone(),
+                (crate::bitbucket_data_center::KIND, _, _) => data_center_auth.clone(),
                 _ => auth("unknown", None, host, auth_detail),
             };
             let mut row = json!({"kind":kind,"label":label,"status":status,"version":version.as_ref().map_or(json!({"_tag":"None"}),|v|json!({"_tag":"Some","value":v})),"installHint":install,"detail":detail,"auth":auth});
@@ -2311,6 +2317,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             provider("tanstack-source", "TanStack Source", Some("src"), TANSTACK_INSTALL, TANSTACK_INSTALL, None),
             provider("forgejo", "Forgejo / Gitea", Some("gt"), "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", None),
             provider("bitbucket", "Bitbucket", None, "Add a Bitbucket token in Settings → Source control & issues.", "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.", Some("bitbucket.org")),
+            provider(crate::bitbucket_data_center::KIND, "Bitbucket Data Center", None, "Add your Bitbucket server URL and an HTTP access token in Settings → Source control & issues.", "", None),
             provider("azure-devops", "Azure DevOps", Some("az"), "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", None),
         ];
         return Reply::Success(

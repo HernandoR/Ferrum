@@ -22,6 +22,7 @@ pub(in crate::local_services) fn provider(url: &str) -> Option<Value> {
             "Bitbucket"
         }
         "bitbucket" => "Bitbucket Self-Hosted",
+        crate::bitbucket_data_center::KIND => "Bitbucket Data Center",
         "forgejo" => "Forgejo",
         "azure-devops" => "Azure DevOps",
         "cursor-origin" => "Cursor Origin",
@@ -31,6 +32,9 @@ pub(in crate::local_services) fn provider(url: &str) -> Option<Value> {
     let base = match kind {
         "cursor-origin" => "https://cursor.com/codebase".into(),
         "bitbucket" if name == "Bitbucket" => "https://bitbucket.org".into(),
+        crate::bitbucket_data_center::KIND => {
+            crate::bitbucket_data_center::remote_base(url, &host, &hostname)?
+        }
         "forgejo" if url.starts_with("http://") => format!("http://{host}"),
         _ => format!("https://{host}"),
     };

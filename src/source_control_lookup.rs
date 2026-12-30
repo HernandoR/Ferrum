@@ -73,7 +73,7 @@ impl LookupFailure {
 }
 
 /// `repositoryNotFoundDetail` (#31239).
-fn repository_not_found(repository: &str) -> String {
+pub(crate) fn repository_not_found(repository: &str) -> String {
     let repository: String = repository
         .chars()
         .filter(|c| !c.is_control())
@@ -220,6 +220,11 @@ pub(crate) async fn lookup(
         "github" => github(settings, repository, cwd).await,
         "gitlab" => gitlab(repository, cwd).await,
         "bitbucket" => bitbucket(repository).await,
+        crate::bitbucket_data_center::KIND => {
+            crate::bitbucket_data_center::lookup(settings, repository)
+                .await
+                .map_err(|detail| LookupFailure::provider(&detail, None).user_facing(detail))
+        }
         "azure-devops" => azure(repository, cwd).await,
         "forgejo" => forgejo(repository, cwd).await,
         "gitcafe" => gitcafe(repository, cwd).await,

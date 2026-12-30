@@ -10,8 +10,8 @@
 {"remoteUrl":"git@ssh.bitbucket.org:example-org/example-repo.git","canonicalKey":"bitbucket.org/example-org/example-repo","provider":"bitbucket","displayName":"example-org/example-repo"}
 {"remoteUrl":"git@bitbucket.org:example-org/example-repo.git","canonicalKey":"bitbucket.org/example-org/example-repo","provider":"bitbucket","displayName":"example-org/example-repo"}
 {"remoteUrl":"https://someone@bitbucket.org/example-org/example-repo.git","canonicalKey":"bitbucket.org/example-org/example-repo","provider":"bitbucket","displayName":"example-org/example-repo"}
-{"remoteUrl":"ssh://git@bitbucket.internal.example:7999/proj/repo.git","canonicalKey":"bitbucket.internal.example/proj/repo","provider":"bitbucket","displayName":"proj/repo"}
-{"remoteUrl":"https://bitbucket.internal.example/scm/proj/repo.git","canonicalKey":"bitbucket.internal.example/scm/proj/repo","provider":"bitbucket","displayName":"scm/proj/repo"}
+{"remoteUrl":"ssh://git@bitbucket.internal.example:7999/proj/repo.git","canonicalKey":"bitbucket.internal.example/proj/repo","provider":"bitbucket-data-center","displayName":"proj/repo"}
+{"remoteUrl":"https://bitbucket.internal.example/scm/proj/repo.git","canonicalKey":"bitbucket.internal.example/scm/proj/repo","provider":"bitbucket-data-center","displayName":"scm/proj/repo"}
 {"remoteUrl":"git@gitlab.com:group/subgroup/project.git","canonicalKey":"gitlab.com/group/subgroup/project","provider":"gitlab","displayName":"group/subgroup/project"}
 {"remoteUrl":"https://gitlab.example.com/group/project","canonicalKey":"gitlab.example.com/group/project","provider":"gitlab","displayName":"group/project"}
 {"remoteUrl":"git@codeberg.org:owner/repo.git","canonicalKey":"codeberg.org/owner/repo","provider":"forgejo","displayName":"owner/repo"}

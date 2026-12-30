@@ -616,6 +616,22 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
                 .collect();
             entry.insert("tokens".into(), merged.into());
         }
+        if kind == crate::bitbucket_data_center::KIND {
+            // These settings are an open record in the shared contract. Do not
+            // persist a credential-bearing URL or a malformed secret as plain JSON.
+            if entry.get("serverUrl").is_some_and(|v| {
+                v.as_str().is_none_or(|url| {
+                    !url.trim().is_empty()
+                        && crate::bitbucket_data_center::server_url(url).is_none()
+                })
+            }) || entry.get("accessToken").is_some_and(|v| {
+                !(v.is_string()
+                    || super::secrets::reference(v)
+                        && v.as_object().is_some_and(|fields| fields.len() == 2))
+            }) {
+                return Err("write-source-control-host".into());
+            }
+        }
         next["sourceControlHosts"][kind] = entry.into();
     }
     if patch.get("projectSettingsOverrides").is_some()

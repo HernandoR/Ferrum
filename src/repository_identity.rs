@@ -203,7 +203,7 @@ pub(crate) fn parse_git_remote_host(remote_url: &str) -> Option<(String, String)
 /// The source control host a remote is on, in the reference's recognition order, or
 /// `unknown` for a host no definition claims.
 pub fn recognize_remote(remote_url: &str) -> Option<&'static str> {
-    let (_, hostname) = parse_git_remote_host(remote_url)?;
+    let (host, hostname) = parse_git_remote_host(remote_url)?;
     let labels: Vec<&str> = hostname.split('.').collect();
     let kind = if matches!(hostname.as_str(), "git.cafe" | "staging.git.cafe") {
         "gitcafe"
@@ -221,6 +221,8 @@ pub fn recognize_remote(remote_url: &str) -> Option<&'static str> {
         "gitlab"
     } else if is_azure_hostname(&hostname) {
         "azure-devops"
+    } else if crate::bitbucket_data_center::remote_base(remote_url, &host, &hostname).is_some() {
+        crate::bitbucket_data_center::KIND
     } else if hostname == "bitbucket.org"
         || hostname.ends_with(".bitbucket.org")
         || labels.contains(&"bitbucket")
