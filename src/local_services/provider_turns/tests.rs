@@ -681,17 +681,25 @@ async fn claude_turn_streams_text_tool_calls_and_usage() {
     assert!(args.contains(&format!("--session-id={first}")), "{args}");
 }
 
+fn saved_claude_session(spec: &mut TurnSpec, home: &Path, session: &str) {
+    let project = home.join("projects/-workspace");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join(format!("{session}.jsonl")),
+        r#"{"type":"user","message":{}}"#,
+    )
+    .unwrap();
+    spec.env
+        .push(("CLAUDE_CONFIG_DIR".into(), home.display().to_string()));
+}
+
 #[tokio::test]
 async fn claude_turn_resumes_the_native_session() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("in.jsonl");
-    let (events, exit) = run(fake_spec(
-        CLAUDE_AGENT,
-        "claude_resume.json",
-        &log,
-        Some("sess-saved"),
-    ))
-    .await;
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_resume.json", &log, Some("sess-saved"));
+    saved_claude_session(&mut spec, dir.path(), "sess-saved");
+    let (events, exit) = run(spec).await;
     assert!(exit.success, "{exit:?}");
     assert_eq!(native_thread(&events), ("sess-saved".into(), true));
     let args = std::fs::read_to_string(dir.path().join("in.jsonl.args")).unwrap();
@@ -719,6 +727,7 @@ async fn claude_turn_fails_when_the_session_is_gone_and_the_next_one_recovers() 
         &log,
         Some(&session),
     );
+    saved_claude_session(&mut spec, dir.path(), &session);
     spec.provider.as_mut().unwrap().recovery_prompt = Some("Recovered\n\nHello".into());
     let (events, exit) = run(spec).await;
     // As the reference's ClaudeConversationNotFoundError, the turn fails.
@@ -737,6 +746,7 @@ async fn claude_turn_fails_when_the_session_is_gone_and_the_next_one_recovers() 
         &log,
         Some(&session),
     );
+    saved_claude_session(&mut spec, dir.path(), &session);
     spec.provider.as_mut().unwrap().recovery_prompt = Some("Recovered\n\nHello".into());
     let (events, exit) = run(spec).await;
     assert!(exit.success, "{exit:?}");
@@ -1980,12 +1990,20 @@ async fn opencode2_turn_prompts_its_session_and_ends_with_the_execution() {
         e,
         ProviderEvent::ProviderThread { opencode2: Some(server), .. } if server.version == "2.2.6"
     )));
-    // Named by its prompt's id, never more strongly.
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ProviderEvent::ProviderTurn { native_turn_ref: Some(reference), .. }
-            if reference["nativeId"] == "msg_t3_turn_ses_1:attempt-1" && reference["strength"] == "weak"
-    )));
+    // The weak rewind reference must be exactly the timestamped id sent on the wire.
+    let prompt_id = events
+        .iter()
+        .find_map(|e| match e {
+            ProviderEvent::ProviderTurn {
+                native_turn_ref: Some(reference),
+                ..
+            } if reference["strength"] == "weak" => reference["nativeId"].as_str(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(prompt_id
+        .strip_prefix("msg_t3_turn_ses_1:attempt-1:")
+        .is_some_and(|stamp| stamp.parse::<u64>().is_ok()));
     let command = items(&events, "command_execution");
     let done = command.last().expect("the shell call");
     assert_eq!(
@@ -2020,7 +2038,7 @@ async fn opencode2_turn_prompts_its_session_and_ends_with_the_execution() {
     assert_eq!(requests[0]["body"]["title"], Value::Null);
     assert_eq!(
         requests[2]["body"],
-        json!({"id": "msg_t3_turn_ses_1:attempt-1", "text": "Say hello", "delivery": null, "resume": null})
+        json!({"id": prompt_id, "text": "Say hello", "delivery": null, "resume": null})
     );
 }
 
@@ -2858,6 +2876,7 @@ async fn codex_mcp_sign_in_loads_an_unloaded_thread_with_its_own_launch() {
                 mcp: Some(McpServer {
                     url: "http://127.0.0.1:9999/mcp".into(),
                     authorization: "Bearer thread-credential".into(),
+                    browser_tools: false,
                     device_tools: false,
                 }),
                 ..ProviderTurn::default()
@@ -3187,8 +3206,14 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
     use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("in.jsonl");
-    // A turn ends and its CLI stays running for the thread.
-    let (events, exit) = run(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
+    // The same fixture session id runs concurrently in the sign-in test.
+    // Replacing this thread's CLI must only affect its own process registry.
+    let processes = std::sync::Arc::new(ProviderProcesses::default());
+    let run_here = |spec| async {
+        let (_cancel, cancelled) = oneshot::channel();
+        collect(start(spec, cancelled, processes.clone()).unwrap()).await
+    };
+    let (events, exit) = run_here(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
     assert!(exit.success, "{exit:?}");
     let (session, _) = native_thread(&events);
     let target = crate::workspace::ProviderLiveSession {
@@ -3198,7 +3223,6 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
         app_thread: format!("thread:claude_sign_in.json:{}", log.display()),
         resume: None,
     };
-    let processes = TEST_SERVERS.clone();
     let started = super::sign_in::run(
         &processes,
         &target,
@@ -3220,7 +3244,7 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
     if let Some(provider) = spec.provider.as_mut() {
         provider.launch_args.push("--another-launch".into());
     }
-    let (events2, exit2) = run(spec).await;
+    let (events2, exit2) = run_here(spec).await;
     assert!(exit2.success, "{exit2:?}");
     assert_eq!(terminal(&events2), (TurnStatus::Completed, None));
 
@@ -3326,6 +3350,7 @@ fn routed_provider_mcp() -> (McpServer, Vec<ProviderMcpServer>) {
         McpServer {
             url: "http://127.0.0.1:9/mcp".into(),
             authorization: "Bearer t3-session".into(),
+            browser_tools: false,
             device_tools: false,
         },
         vec![
@@ -3566,6 +3591,46 @@ async fn opencode2_registers_user_servers_under_thread_names_and_allows_them() {
     }));
 }
 
+/// An unanswered thread/sample must not absorb the child completion that
+/// arrives after its parent has finished.
+#[tokio::test]
+async fn codex_subagent_wakes_while_a_prompt_suggestion_is_pending() {
+    let processes = std::sync::Arc::new(ProviderProcesses::default());
+    let mut wakes = processes.take_wakes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_subagent_wake.json", &log, None);
+    // Gate child completion on the sample request rather than on a timer.
+    let mut scenario: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("codex_subagent_wake.json")).unwrap(),
+    )
+    .unwrap();
+    let pause = scenario["steps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|step| step.get("sleep").is_some())
+        .unwrap();
+    *pause = json!({"expect": "thread/sample"});
+    let path = dir.path().join("scenario.json");
+    std::fs::write(&path, scenario.to_string()).unwrap();
+    spec.env[0].1 = path.display().to_string();
+    spec.turn_id = format!("wake-{}", uuid::Uuid::new_v4());
+    let provider = spec.provider.as_mut().unwrap();
+    provider.app_thread_id = "thread:parent".into();
+    provider.prompt_suggestions = true;
+    let (_cancel, cancelled) = oneshot::channel();
+    let (first, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
+    assert!(exit.success, "{first:#?}");
+    assert_eq!(terminal(&first).0, TurnStatus::Completed);
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), wakes.recv())
+        .await
+        .expect("the child wakes the parent despite the pending sample")
+        .unwrap();
+    assert_eq!(wake.driver, CODEX);
+    assert_eq!(wake.app_thread_id, "thread:parent");
+}
+
 #[tokio::test]
 async fn prompt_suggestions_follow_the_completed_turn() {
     for (driver, fixture) in [
@@ -3594,27 +3659,25 @@ async fn prompt_suggestions_follow_the_completed_turn() {
         let (_cancel, cancelled) = oneshot::channel();
         let (events, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
         assert!(exit.success, "{exit:?}");
-        let suggestion = if driver == CODEX {
+        assert_eq!(terminal(&events).0, TurnStatus::Completed);
+        let suggestion = tokio::time::timeout(std::time::Duration::from_secs(5), idle.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event;
+        if driver == CODEX {
             let sent = received(&log);
             let sample = sent
                 .iter()
                 .find(|m| m["method"] == "thread/sample")
                 .unwrap();
             assert!(sample["params"]["expectedTurnId"].is_string());
-            events
-                .into_iter()
-                .find(|e| matches!(e, ProviderEvent::PromptSuggestion { .. }))
-                .unwrap()
+            assert_eq!(sample["params"]["turnTrigger"], "automation");
         } else {
             assert!(received(&log)
                 .iter()
                 .any(|m| m["request"]["promptSuggestions"] == true));
-            tokio::time::timeout(std::time::Duration::from_secs(5), idle.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .event
-        };
+        }
         assert!(
             matches!(suggestion,ProviderEvent::PromptSuggestion{run_id,text} if run_id==format!("suggest-{driver}") && text=="Next step")
         );

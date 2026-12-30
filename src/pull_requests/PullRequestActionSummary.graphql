@@ -1,4 +1,13 @@
 fragment PullRequestActionSummary on PullRequest {
+  ...PullRequestActionSummaryBase
+  isInMergeQueue
+  mergeQueueEntry {
+    state
+    position
+  }
+}
+
+fragment PullRequestActionSummaryBase on PullRequest {
   number
   title
   url

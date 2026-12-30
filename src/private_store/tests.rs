@@ -61,6 +61,7 @@ fn rich_thread() -> Thread {
     thread.provider.session_title = Some("One".into());
     thread.provider.session_title_run = Some(RUN.parse().unwrap());
     thread.provider.other_threads.push(ThreadRecord {
+        stored_id: None,
         driver: "claudeAgent".into(),
         first_run: FIRST_RUN.parse().unwrap(),
         created_at: 1,
@@ -72,6 +73,7 @@ fn rich_thread() -> Thread {
         opencode2: None,
         native_title: None,
         attachment_budget: Some((10, 1)),
+        delivered_instructions: None,
         native_updated_at: None,
         context_usage: None,
     });

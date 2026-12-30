@@ -101,12 +101,14 @@ struct Follow {
     title: String,
     namespace: String,
     limit: String,
+    question_cursor: Option<String>,
 }
 
 impl Follow {
     fn of(parent: &Value) -> Self {
         let id = parent["id"].as_str().unwrap_or_default().to_owned();
         Follow {
+            question_cursor: None,
             namespace: format!("remote-task:{id}"),
             title: parent["title"].as_str().unwrap_or_default().to_owned(),
             limit: format!(
@@ -131,8 +133,18 @@ impl Follow {
             tool,
             args,
             &self.namespace,
-            &self.limit,
-            Some((&self.parent_id, &self.title)),
+            crate::mcp_oauth::PeerHeaders {
+                limit: self.limit.clone(),
+                sender: Some(sender_thread(
+                    host.environment_id(),
+                    &self.parent_id,
+                    &self.title,
+                )),
+                question_cursor: self
+                    .question_cursor
+                    .clone()
+                    .filter(|_| tool == "t3_thread_wait"),
+            },
         )
         .await
     }
@@ -297,13 +309,6 @@ pub(super) async fn delegate<S: McpHost>(
             "Delegated tasks require an active run owned by this MCP provider session.",
         ));
     };
-    // A worktree there would branch from a commit this checkout has and the other may not.
-    if a["isolation"] == "worktree" {
-        return Err(failure(
-            "invalid_request",
-            "A task in a linked environment runs in that project's checkout; isolation \"worktree\" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.",
-        ));
-    }
     let target = &a["target"];
     let inherited = &parent["modelSelection"];
     let inherited_instance = inherited["instanceId"].as_str().unwrap_or_default();
@@ -335,15 +340,28 @@ pub(super) async fn delegate<S: McpHost>(
             "Pass target.model from orchestrator_capabilities with this environmentId.",
         ));
     };
-    let options = target
-        .get("options")
-        .filter(|o| !o.is_null())
-        .cloned()
-        .or_else(|| {
-            (instance == inherited_instance && inherited["model"] == model.as_str())
-                .then(|| inherited.get("options").cloned())
-                .flatten()
-        });
+    let options = requested_options(target).or_else(|| {
+        (instance == inherited_instance && inherited["model"] == model.as_str()).then(|| {
+            // Absent means use the peer's defaults. Send [] to preserve an
+            // empty selection. Only a full-access link can inherit agent modes.
+            let mut options = records(inherited, "options");
+            if parent["runtimeMode"] != "full-access"
+                || !host
+                    .peer_link(environment)
+                    .is_some_and(|link| link.access == "full-access" && !link.expired)
+            {
+                let providers = host.providers();
+                let provider = providers
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| entry["instanceId"] == instance.as_str())
+                    .unwrap_or(&Value::Null);
+                options.retain(|option| !agent_mode(provider, option));
+            }
+            options
+        })
+    });
     // Modes asked for are checked against this thread; omitted ones are left to the other side.
     let runtime = match arg_str(a, "runtimeMode")? {
         None | Some("inherit") => None,
@@ -374,7 +392,7 @@ pub(super) async fn delegate<S: McpHost>(
         .unwrap_or_else(|| parent["title"].as_str().unwrap_or_default().to_owned());
     let mut selection = json!({"instanceId": instance, "model": model});
     if let Some(options) = options {
-        selection["options"] = options;
+        selection["options"] = Value::Array(options);
     }
     let mut launch = json!({
         "projectId": project_id,
@@ -394,7 +412,25 @@ pub(super) async fn delegate<S: McpHost>(
     if let Some(interaction) = interaction {
         launch["interactionMode"] = json!(interaction);
     }
-    let launched = forward(host, caller, "t3_thread_launch", &launch, environment).await?;
+    let isolated = a["isolation"] == "worktree";
+    if isolated {
+        // A local commit may not exist there. Let the peer choose its base.
+        launch["workspaceStrategy"] = json!({"type":"worktree","startFromOrigin":true});
+    } else {
+        // Shared must override any automatic worktree default on the peer.
+        launch["workspaceStrategy"] = json!({"type":"root"});
+    }
+    let launched = match forward(host, caller, "t3_thread_launch", &launch, environment).await {
+        Err(Refusal::Failure("invalid_request", message))
+            if isolated && message.contains("baseRef") =>
+        {
+            return Err(failure(
+                "invalid_request",
+                r#"This linked environment does not yet support isolation "worktree" on delegate_task. Update the peer, omit isolation, or use t3_thread_launch with environmentId and an explicit workspaceStrategy.baseRef."#,
+            ))
+        }
+        other => other?,
+    };
     let label = host
         .peer_link(environment)
         .map(|link| link.label)
@@ -542,7 +578,7 @@ async fn complete<S: McpHost>(
     result: &str,
     stopped_there: Option<&str>,
     stop_count: Option<u64>,
-    executed_model: Option<&str>,
+    answer: Option<(&str, Option<&str>)>,
 ) -> Result<(), Value> {
     let mut command = json!({
         "type": "delegated_task.remote.complete",
@@ -558,8 +594,11 @@ async fn complete<S: McpHost>(
     if let Some(count) = stop_count {
         command["stopCount"] = json!(count);
     }
-    if let Some(model) = executed_model {
-        command["executedModel"] = json!(model);
+    if let Some((run, model)) = answer {
+        command["remoteResultRunId"] = json!(run);
+        if let Some(model) = model {
+            command["executedModel"] = json!(model);
+        }
     }
     match host.dispatch(command).await {
         Ok(_) => {
@@ -682,13 +721,12 @@ async fn last_reply<S: McpHost>(
             .flatten();
     }
     if let Some(run) = &run {
-        // `withExecutedModelNote`.
-        if let Some(executed) = run["executedModel"].as_str() {
-            let requested = run["model"].as_str().unwrap_or_default();
-            if executed != requested {
-                text = format!("Requested model {requested}; the provider reported running {executed}.\n\n{text}");
-            }
-        }
+        let requested = run["model"].as_str().unwrap_or_default();
+        text = crate::orchestration::delegation::with_executed_model_note(
+            text,
+            requested,
+            run["executedModel"].as_str(),
+        );
     }
     Ok((Some(text), executed))
 }
@@ -741,10 +779,11 @@ async fn after_cancel<S: McpHost>(host: &Arc<S>, task_id: &str) {
 /// there when it ended here first. A gone link, thread or run fails the task; anything else is
 /// retried with back-off.
 async fn follow<S: McpHost>(host: &Arc<S>, parent_id: &str, task_id: &str) {
+    let mut questions = Vec::new();
     let mut backoff = Duration::from_secs(2);
     loop {
-        match follow_once(host, parent_id, task_id).await {
-            Ok(true) => return,
+        match follow_once(host, parent_id, task_id, &mut questions).await {
+            Ok(true) => break,
             Ok(false) => backoff = Duration::from_secs(2),
             Err((code, message)) => {
                 let Some(task) = read_task_row(host, parent_id, task_id).await else {
@@ -766,13 +805,92 @@ async fn follow<S: McpHost>(host: &Arc<S>, parent_id: &str, task_id: &str) {
                         None,
                     )
                     .await;
-                    return;
+                    break;
                 }
                 host.sleep(backoff).await;
                 backoff = (backoff * 2).min(FOLLOW_MAX_BACKOFF);
             }
         }
     }
+    let _ = sync_questions(host, parent_id, task_id, &mut questions, &[]).await;
+}
+
+fn question_notification(task_id: &str, task: &Value) -> Value {
+    let remote = &task["remoteChild"];
+    let mut link = json!({
+        "environmentId": remote["environmentId"],
+        "threadId": remote["threadId"],
+    });
+    if let Some(title) = remote["title"].as_str() {
+        link["title"] = json!(title);
+    }
+    let mut notice = json!({
+        "source": {"kind": "delegated_task", "taskIds": [task_id]},
+        "outcome": "updated",
+        "summary": "Delegated task has a question",
+        "threads": [link],
+    });
+    if !task["runId"].is_null() {
+        notice["sourceRunId"] = task["runId"].clone();
+    }
+    notice
+}
+
+async fn sync_questions<S: McpHost>(
+    host: &Arc<S>,
+    parent_id: &str,
+    task_id: &str,
+    known: &mut Vec<String>,
+    pending: &[String],
+) -> Result<(), Value> {
+    let prefix = format!("remote-question:{}:", encode_component(task_id));
+    for id in known.clone() {
+        if pending.contains(&id) {
+            continue;
+        }
+        let message = format!("message:{prefix}{id}");
+        let queued = {
+            let store = host.control_state().store.read().await;
+            store.threads.get(parent_id).and_then(|t| {
+                runs(&t.projection())
+                    .into_iter()
+                    .find(|r| r["status"] == "queued" && r["userMessageId"] == message)
+            })
+        };
+        if let Some(run) = queued {
+            host.dispatch(json!({"type":"queued-run.cancel","commandId":format!("cancel:{prefix}{id}"),"threadId":parent_id,"runId":run["id"]})).await?;
+        }
+        known.retain(|q| q != &id);
+    }
+    if !pending.iter().any(|id| !known.contains(id)) {
+        return Ok(());
+    }
+    let Some(task) = read_task_row(host, parent_id, task_id).await else {
+        return Ok(());
+    };
+    let remote = &task["remoteChild"];
+    if !task["result"].is_null() || !remote.is_object() {
+        return Ok(());
+    }
+    let Some(parent) = parent_row(host, parent_id).await else {
+        return Ok(());
+    };
+    for id in pending {
+        if known.contains(id) {
+            continue;
+        }
+        if parent["archivedAt"].is_null() && parent["deletedAt"].is_null() {
+            let target = json!({"environmentId":remote["environmentId"],"threadId":remote["threadId"],"requestId":id});
+            let text=format!("Delegated task {task_id} is blocked on a question. Use t3_pending_request with {target} for both actions. Read it with action read. If still pending, answer with action respond when the answer follows from the task or the user's instructions. Otherwise ask the user first.");
+            let notice = question_notification(task_id, &task);
+            host.dispatch(json!({"type":"message.dispatch","commandId":format!("server:{prefix}{id}"),"threadId":parent_id,
+                "messageId":format!("message:{prefix}{id}"),"text":text,"notification":notice,"attachments":[],
+                "dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"})).await?;
+        }
+        known.push(id.clone());
+    }
+    known.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    Ok(())
 }
 
 /// `followOnce`: one wait on the task's thread there; true once the task here is done.
@@ -780,6 +898,7 @@ async fn follow_once<S: McpHost>(
     host: &Arc<S>,
     parent_id: &str,
     task_id: &str,
+    questions: &mut Vec<String>,
 ) -> Result<bool, (&'static str, String)> {
     after_cancel(host, task_id).await;
     let Some(task) = read_task_row(host, parent_id, task_id).await else {
@@ -792,7 +911,8 @@ async fn follow_once<S: McpHost>(
     let Some(parent) = parent_row(host, parent_id).await else {
         return Ok(true);
     };
-    let follow = Follow::of(&parent);
+    let mut follow = Follow::of(&parent);
+    follow.question_cursor = Some(question_digest(questions));
     let fail =
         |refusal: Refusal| refusal_code(&refusal).unwrap_or(("orchestration_error", String::new()));
     // Ended here: it still has to be stopped there.
@@ -880,26 +1000,44 @@ async fn follow_once<S: McpHost>(
     {
         return Ok(false);
     }
+    if let Some(ids) = waited["pendingQuestionRequestIds"].as_array() {
+        let ids = ids
+            .iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        sync_questions(host, parent_id, task_id, questions, &ids)
+            .await
+            .map_err(|_| {
+                (
+                    "orchestration_error",
+                    "Unable to update remote questions.".into(),
+                )
+            })?;
+        return Ok(false);
+    }
     if waited["timedOut"] == true {
         return Ok(false);
     }
-    let complete_with = |status: &str, text: Option<String>, model: Option<String>| {
-        let status = status.to_owned();
-        async move {
-            after_cancel(host, task_id).await;
-            let _ = complete(
-                host,
-                parent_id,
-                task_id,
-                &status,
-                text.as_deref().unwrap_or(NO_REPLY),
-                Some("ran-out"),
-                None,
-                model.as_deref(),
-            )
-            .await;
-        }
-    };
+    let complete_with =
+        |status: &str, text: Option<String>, answer: Option<(String, Option<String>)>| {
+            let status = status.to_owned();
+            async move {
+                after_cancel(host, task_id).await;
+                let _ = complete(
+                    host,
+                    parent_id,
+                    task_id,
+                    &status,
+                    text.as_deref().unwrap_or(NO_REPLY),
+                    Some("ran-out"),
+                    None,
+                    answer
+                        .as_ref()
+                        .map(|(id, model)| (id.as_str(), model.as_deref())),
+                )
+                .await;
+            }
+        };
     let Some(run_id) = waited["runId"].as_str() else {
         // A thread there with no run has nothing left to wait for.
         let (text, _) = last_reply(host, &follow, &remote, None, false)
@@ -945,16 +1083,42 @@ async fn follow_once<S: McpHost>(
             waited["status"].as_str().unwrap_or_default().to_owned(),
         ),
     };
-    let (text, model) = last_reply(
-        host,
-        &follow,
-        &remote,
-        Some(&result_run),
-        result_status == "failed",
+    // A later follower (including one resumed after restart) can reuse
+    // the first result without another remote transcript read.
+    let previous = {
+        let store = host.control_state().store.read().await;
+        store.threads.get(parent_id).and_then(|parent| {
+            records(&parent.stored_row(), "subagents")
+                .into_iter()
+                .find(|row| {
+                    row["remoteChild"]["environmentId"] == remote["environmentId"]
+                        && row["remoteChild"]["threadId"] == remote["threadId"]
+                        && row["remoteResultRunId"] == result_run
+                        && row["result"].is_string()
+                })
+        })
+    };
+    let (text, model) = match previous {
+        Some(row) => (
+            row["result"].as_str().map(str::to_owned),
+            row["executedModel"].as_str().map(str::to_owned),
+        ),
+        None => last_reply(
+            host,
+            &follow,
+            &remote,
+            Some(&result_run),
+            result_status == "failed",
+        )
+        .await
+        .map_err(fail)?,
+    };
+    complete_with(
+        terminal_status(&result_status),
+        text,
+        Some((result_run, model)),
     )
-    .await
-    .map_err(fail)?;
-    complete_with(terminal_status(&result_status), text, model).await;
+    .await;
     Ok(settled(host, parent_id, task_id).await)
 }
 
@@ -1178,11 +1342,12 @@ pub(super) async fn read<S: McpHost>(
         "providerInstanceId": task["providerInstanceId"],
         "model": task["model"],
         "executedModel": task.get("executedModel").cloned().unwrap_or(Value::Null),
+        "options": task.get("options").cloned().unwrap_or_else(|| json!([])),
         "summary": task["result"],
         "resultContextTransferId": null,
         "latestTerminalRunId": null,
         "latestTerminalStatus": if terminal { json!(status) } else { Value::Null },
-        "latestTerminalSummary": if terminal { task["result"].clone() } else { Value::Null },
+        "latestTerminalSummary": null,
         "latestTerminalResultContextTransferId": null,
         "hasPendingQuestion": false,
         "pendingApproval": null,
@@ -1310,6 +1475,24 @@ pub(super) async fn cancel<S: McpHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_questions_link_only_the_child_identity_and_title() {
+        let mut task = json!({"remoteChild": {
+            "environmentId": "env-peer", "threadId": "thread:there", "stopCount": 1
+        }});
+        let notification = question_notification("task", &task);
+        assert_eq!(
+            notification["threads"],
+            json!([{"environmentId": "env-peer", "threadId": "thread:there"}])
+        );
+        assert!(notification.get("sourceRunId").is_none());
+        task["runId"] = json!("run");
+        task["remoteChild"]["title"] = json!("Remote task");
+        let notification = question_notification("task", &task);
+        assert_eq!(notification["threads"][0]["title"], "Remote task");
+        assert_eq!(notification["sourceRunId"], "run");
+    }
 
     #[test]
     fn only_a_gone_link_thread_or_run_ends_following() {

@@ -20,18 +20,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PREFLIGHT: [(&str, &str); 5] = [
     ("access-control-allow-origin", "*"),
-    ("access-control-expose-headers", "etag"),
+    ("access-control-expose-headers", "etag,content-range,content-encoding"),
     ("access-control-allow-methods", "GET, POST, OPTIONS"),
     ("access-control-max-age", "600"),
     (
         "access-control-allow-headers",
-        "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol",
+        "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol",
     ),
 ];
 
 const SIMPLE: [(&str, &str); 2] = [
     ("access-control-allow-origin", "*"),
-    ("access-control-expose-headers", "etag"),
+    (
+        "access-control-expose-headers",
+        "etag,content-range,content-encoding",
+    ),
 ];
 
 struct Reply {

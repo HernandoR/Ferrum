@@ -1368,6 +1368,26 @@
   },
   {
     "group": "general",
+    "name": "serverSetTelemetryTier",
+    "tag": "server.setTelemetryTier",
+    "required": [
+      "tier"
+    ],
+    "scope": "settings:write"
+  },
+  {
+    "group": "general",
+    "name": "serverReportClientError",
+    "tag": "server.reportClientError",
+    "required": [
+      "runtime",
+      "source",
+      "errorTag"
+    ],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
     "name": "serverListTextGeneratorModels",
     "tag": "server.listTextGeneratorModels",
     "required": [
@@ -1425,6 +1445,13 @@
     "group": "general",
     "name": "serverRefreshUsageRates",
     "tag": "server.refreshUsageRates",
+    "required": [],
+    "scope": "diagnostics:read"
+  },
+  {
+    "group": "general",
+    "name": "serverGetWrappedHistory",
+    "tag": "server.getWrappedHistory",
     "required": [],
     "scope": "diagnostics:read"
   },
@@ -1524,6 +1551,33 @@
   },
   {
     "group": "general",
+    "name": "homeWidgetsSubscribe",
+    "tag": "homeWidgets.subscribe",
+    "required": [],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "homeWidgetsDelete",
+    "tag": "homeWidgets.delete",
+    "required": [
+      "id"
+    ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
+    "name": "homeWidgetsApplyEdits",
+    "tag": "homeWidgets.applyEdits",
+    "required": [
+      "id",
+      "items",
+      "counters"
+    ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
     "name": "scheduledTasksUpsert",
     "tag": "scheduledTasks.upsert",
     "required": [
@@ -1585,6 +1639,12 @@
       "turnItemId",
       "answer"
     ],
+    "scope": "orchestration:operate"
+  },
+  {
+    "group": "general",
+    "name": "secretsStorePasted",
+    "tag": "secrets.storePasted",
     "scope": "orchestration:operate"
   },
   {
@@ -1761,6 +1821,18 @@
       "projectId",
       "repository",
       "number"
+    ],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
+    "name": "pullRequestsArtifacts",
+    "tag": "pullRequests.artifacts",
+    "required": [
+      "projectId",
+      "repository",
+      "number",
+      "page"
     ],
     "scope": "orchestration:read"
   },
@@ -2051,6 +2123,18 @@
   },
   {
     "group": "general",
+    "name": "issuesSummaries",
+    "tag": "issues.summaries",
+    "required": [
+      "projectId",
+      "tracker",
+      "scope",
+      "keys"
+    ],
+    "scope": "orchestration:read"
+  },
+  {
+    "group": "general",
     "name": "issuesComments",
     "tag": "issues.comments",
     "required": [
@@ -2220,6 +2304,16 @@
       "visibility"
     ],
     "scope": "source-control:write"
+  },
+  {
+    "group": "general",
+    "name": "sourceControlPublishHost",
+    "tag": "sourceControl.publishHost",
+    "required": [
+      "cwd",
+      "provider"
+    ],
+    "scope": "orchestration:read"
   },
   {
     "group": "general",

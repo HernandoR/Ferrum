@@ -167,7 +167,10 @@ pub(super) async fn thread_handoff<S: McpHost>(
     };
 
     if !host.linked_environments_enabled() {
-        return Err(failure("capability_denied", LINKS_OFF_HERE));
+        let message = host
+            .linked_environments_denial()
+            .unwrap_or_else(|| LINKS_OFF_HERE.to_owned());
+        return Err(failure("capability_denied", message));
     }
     threads::writing_caller(&**host, caller).await?;
     let (Some(thread_caller), Some(scope)) = (&caller.thread, &caller.granted.thread) else {
@@ -325,6 +328,7 @@ pub(super) async fn thread_import<S: McpHost>(
             "worktreePath",
             "branch",
             "bundle",
+            "scratch",
             "messages",
             "continuationPrompt",
         ],
@@ -384,7 +388,11 @@ pub(super) async fn thread_import<S: McpHost>(
         }
     };
 
-    let project_id = req_non_empty_str(a, "projectId", "t3_thread_import")?;
+    let requested_project = opt_non_empty_str(a, "projectId", "t3_thread_import")?;
+    let scratch = opt_non_empty_str(a, "scratch", "t3_thread_import")?;
+    if scratch.is_some_and(|id| id.len() > 256) {
+        return Err(invalid_arguments());
+    }
     let title = req_non_empty_str(a, "title", "t3_thread_import")?;
     if title.len() > 512 {
         return Err(Refusal::Rpc(
@@ -548,16 +556,35 @@ pub(super) async fn thread_import<S: McpHost>(
         }
     };
 
+    let project_id = match (requested_project, scratch) {
+        (Some(id), None) => id.to_owned(),
+        (None, None) => {
+            return Err(failure(
+                "invalid_request",
+                "A move needs a project or a No project folder.",
+            ))
+        }
+        (None, Some(_)) if bundle.is_none() && branch.is_none() && worktree_path.is_none() => host
+            .ensure_scratch_project()
+            .await
+            .map_err(|msg| failure("invalid_request", msg))?,
+        _ => {
+            return Err(failure(
+                "invalid_request",
+                "A No project move picks its own folder and cannot include a Git checkout.",
+            ))
+        }
+    };
     // Look up destination project & compute link origin.
     let (project_root, link_origin) = {
         let store = host.control_state().store.read().await;
         let project = store
             .projects
-            .get(project_id)
+            .get(&project_id)
             .filter(|_| {
                 store
                     .project_rows
-                    .get(project_id)
+                    .get(&project_id)
                     .is_none_or(|r| r["deletedAt"].is_null())
             })
             .ok_or_else(|| failure("invalid_request", "The project was not found."))?;
@@ -610,20 +637,35 @@ pub(super) async fn thread_import<S: McpHost>(
             false
         } else {
             let mut applied_for_undo: Option<crate::mcp_oauth::AppliedHandoffBundle> = None;
-            let (final_worktree, final_branch) = if let Some(bundle) = bundle {
-                let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
-                if !attachment_id.starts_with("pending-") {
+            let mut scratch_folder = None;
+            if let Some(id) = scratch.or_else(|| bundle.and_then(|b| b["attachmentId"].as_str())) {
+                if !id.starts_with("pending-") {
                     return Err(failure(
                         "invalid_request",
-                        "The bundle must be a pending upload from t3_attachment_prepare_upload.",
+                        "The file must be a pending upload from t3_attachment_prepare_upload.",
                     ));
                 }
-                if !attachments::owns_upload(caller, attachment_id) {
+                if !attachments::owns_upload(caller, id) {
                     return Err(failure(
                         "invalid_request",
                         "Only the caller that prepared a pending upload can import it.",
                     ));
                 }
+            }
+            let (final_worktree, final_branch) = if let Some(id) = scratch {
+                let applied = host
+                    .apply_scratch_handoff(thread_id.clone(), title.to_owned(), id.to_owned())
+                    .await;
+                let _ = host
+                    .attachment_store("discard", json!({"attachmentId":id}))
+                    .await;
+                attachments::forget_upload(id);
+                let folder = applied.map_err(|msg| failure("invalid_request", msg))?;
+                let path = folder.path().to_string_lossy().into_owned();
+                scratch_folder = Some(folder);
+                (Some(path), None)
+            } else if let Some(bundle) = bundle {
+                let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
                 let applied = host
                     .apply_handoff_bundle(
                         project_root.clone(),
@@ -664,6 +706,9 @@ pub(super) async fn thread_import<S: McpHost>(
                     host.undo_handoff_bundle(applied).await;
                 }
                 return Err(failure("orchestration_error", dispatch_message(&error)));
+            }
+            if let Some(folder) = scratch_folder {
+                let _ = folder.keep();
             }
             true
         }
@@ -747,11 +792,8 @@ mod tests {
     async fn setup() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
-        // Turn on linked environments for handoff tool tests.
-        let _ = state.settings.update(
-            &json!({ "patch": { "linkedEnvironmentsEnabled": true } }),
-            false,
-        );
+        // Linked environments are enabled by default unless restricted by managed policy.
+        let _ = state.settings.update(&json!({ "patch": {} }), false);
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         state
@@ -780,6 +822,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -811,6 +854,7 @@ mod tests {
                 model_options: json!([]),
             }),
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -938,6 +982,97 @@ mod tests {
         );
     }
 
+    async fn pending_scratch(state: &Arc<AppState>, caller: &Caller, archive: &[u8]) -> String {
+        let result = call(state,caller,"t3_attachment_prepare_upload",&json!({"upload":{
+            "type":"file","name":"scratch.tar","mimeType":"application/x-tar","sizeBytes":archive.len()
+        }})).await.unwrap_or_else(|_|panic!("upload preparation failed"));
+        let id = result["attachmentId"].as_str().unwrap().to_owned();
+        std::fs::create_dir_all(&state.paths.attachments).unwrap();
+        std::fs::write(state.paths.attachments.join(format!("{id}.tar")), archive).unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn scratch_import_checks_the_owner_and_replays_after_removing_the_original_folder() {
+        let (dir, state) = setup().await;
+        let root = dir.path().canonicalize().unwrap().join("source");
+        let folder = root.join("thread");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("work.txt"), "in progress").unwrap();
+        std::fs::write(root.join("not-shared"), "private").unwrap();
+        let (tar, _) =
+            crate::thread_handoff::pack_scratch_fixture(&root, &folder, dir.path()).unwrap();
+        let caller = linked_caller("scratch-link", "auto");
+        let id = pending_scratch(&state, &caller, &std::fs::read(tar).unwrap()).await;
+        let payload = json!({
+            "source":{"environmentId":"source","threadId":"unbound","handoffId":"hf-scratch"},
+            "scratch":id,"title":"Moved","modelSelection":{"instanceId":"codex","model":"gpt-5"},
+            "runtimeMode":"auto","interactionMode":"default","messages":[]
+        });
+        let mut conflicting = payload.clone();
+        conflicting["projectId"] = json!("proj-1");
+        assert!(
+            matches!(call(&state,&caller,"t3_thread_import",&conflicting).await,
+            Err(Refusal::Failure("invalid_request",msg)) if msg.contains("picks its own folder"))
+        );
+        let stranger = linked_caller("other-link", "auto");
+        assert!(
+            matches!(call(&state,&stranger,"t3_thread_import",&payload).await,
+            Err(Refusal::Failure("invalid_request",msg)) if msg.contains("Only the caller"))
+        );
+        let first = call(&state, &caller, "t3_thread_import", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("scratch import failed"));
+        assert_eq!(first["created"], true);
+        assert!(crate::asset_http::attachment_file(&state, &id).is_none());
+        assert!(!attachments::owns_upload(&caller, &id));
+        let thread_id = first["threadId"].as_str().unwrap();
+        let target = {
+            let store = state.store.read().await;
+            let thread = &store.threads[thread_id];
+            assert_eq!(thread.project_id, first["projectId"]);
+            assert_eq!(thread.stored_row()["worktreePath"], thread.cwd);
+            std::path::PathBuf::from(&thread.cwd)
+        };
+        assert_eq!(
+            target.parent().unwrap(),
+            state.paths.base_dir.join("scratch").canonicalize().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("work.txt")).unwrap(),
+            "in progress"
+        );
+        assert!(!target.join("not-shared").exists());
+        // Import committed but its caller missed the reply. Neither the input
+        // folder nor the original upload needs to exist to confirm it.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let retry = call(&state, &caller, "t3_thread_import", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("retry failed"));
+        assert_eq!(retry["created"], false);
+        assert_eq!(retry["threadId"], first["threadId"]);
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
+        assert!(call(&state, &stranger, "t3_thread_import", &payload)
+            .await
+            .is_err());
+        let broken = pending_scratch(&state, &caller, b"not a tar archive").await;
+        let mut invalid = payload;
+        invalid["source"]["handoffId"] = json!("hf-broken");
+        invalid["scratch"] = json!(broken);
+        assert!(
+            matches!(call(&state,&caller,"t3_thread_import",&invalid).await,
+            Err(Refusal::Failure("invalid_request",msg)) if msg.contains("unpacked safely"))
+        );
+        assert!(crate::asset_http::attachment_file(&state, &broken).is_none());
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn t3_thread_import_creates_idempotent_imported_thread_and_checks_guards() {
         let (dir, state) = setup().await;
@@ -984,6 +1119,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         };
         let denied = call(&state, &non_linked, "t3_thread_import", &payload).await;

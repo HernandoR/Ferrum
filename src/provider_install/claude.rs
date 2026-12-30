@@ -1,6 +1,6 @@
 //! Claude Code's vendor CLI install, using the shared `VendorCliInstallation`
 //! path in [`super::vendor`].
-use super::vendor::Vendor;
+use super::vendor::{Step, Vendor};
 use crate::provider_status::ProcessEnv;
 
 fn spec() -> Vendor {
@@ -9,9 +9,9 @@ fn spec() -> Vendor {
 
 pub(crate) async fn install(
     env: &ProcessEnv,
-    verifying: impl FnOnce(),
+    progress: impl FnMut(Step),
 ) -> Result<(String, String), String> {
-    spec().install(env, verifying).await
+    spec().install(env, progress).await
 }
 
 pub(crate) fn with_vendor_path(env: &ProcessEnv) -> ProcessEnv {
@@ -58,7 +58,7 @@ mod tests {
         let again = with_vendor_path(&with);
         assert_eq!(again["PATH"], with["PATH"]);
         let empty = with_vendor_path(&env_with(home, ""));
-        assert_eq!(empty["PATH"], directory);
+        assert_eq!(empty["PATH"], format!(":{directory}"));
     }
 
     #[cfg(unix)]
@@ -80,11 +80,11 @@ mod tests {
         );
         let mut env = env_with(&home, &bin.display().to_string());
         env.insert("T3_TEST_MARKER".into(), marker.display().to_string());
-        let mut verifying = false;
-        let (path, version) = install(&env, || verifying = true).await.unwrap();
+        let mut steps = Vec::new();
+        let (path, version) = install(&env, |step| steps.push(step)).await.unwrap();
         assert_eq!(version, "2.3.4");
         assert_eq!(path, bin.join("claude").display().to_string());
-        assert!(!verifying);
+        assert!(steps.is_empty());
         assert!(!marker.exists());
     }
 
@@ -135,14 +135,16 @@ chmod +x "$HOME/.local/bin/claude"
         env.insert("T3_TEST_CALLBACK".into(), callback.display().to_string());
         env.insert("T3_TEST_UNTRUSTED".into(), "'; touch /pwned; echo '".into());
         env = with_vendor_path(&env);
-        let mut verifying = false;
-        let (path, version) = install(&env, || {
-            verifying = true;
-            std::fs::write(&callback, b"verifying").unwrap();
+        let mut steps = Vec::new();
+        let (path, version) = install(&env, |step| {
+            steps.push(step);
+            if step == Step::Verifying {
+                std::fs::write(&callback, b"verifying").unwrap();
+            }
         })
         .await
         .unwrap();
-        assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
         assert_eq!(version, "9.8.7");
         assert_eq!(
             path,
@@ -152,12 +154,16 @@ chmod +x "$HOME/.local/bin/claude"
                 .display()
                 .to_string()
         );
+        let cwd = crate::provider_install::vendor::host_home()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
         let log = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             log,
             format!(
                 "curl cwd={} args=-fsSL https://claude.ai/install.sh stdin=\n",
-                home.display()
+                cwd.display()
             )
         );
         let bash_log = std::fs::read_to_string(&bash_log).unwrap();
@@ -165,7 +171,7 @@ chmod +x "$HOME/.local/bin/claude"
             bash_log,
             format!(
                 "bash cwd={} args= stdin=echo fake-install-script\n",
-                home.display()
+                cwd.display()
             )
         );
         assert!(!log.contains("pwned"));
@@ -187,20 +193,20 @@ chmod +x "$HOME/.local/bin/claude"
         );
         let mut env = env_with(&home, &system_path(&tools));
         env = with_vendor_path(&env);
-        let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let mut steps = Vec::new();
+        let error = install(&env, |step| steps.push(step)).await.unwrap_err();
         assert_eq!(error, "The Claude Code installer failed (exit code 7).");
         assert!(!error.contains("LEAKED"));
-        assert!(!verifying);
+        assert_eq!(steps, [Step::Downloading]);
 
         executable(&tools.join("bash"), "#!/bin/sh\ncat >/dev/null\nexit 0\n");
-        let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let mut steps = Vec::new();
+        let error = install(&env, |step| steps.push(step)).await.unwrap_err();
         assert_eq!(
             error,
             "The Claude Code installer finished, but T3 Code cannot find the CLI."
         );
-        assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
     }
 
     #[cfg(unix)]
@@ -224,13 +230,13 @@ chmod +x "$HOME/.local/bin/claude"
         );
         let mut env = env_with(&home, &system_path(&tools));
         env = with_vendor_path(&env);
-        let mut verifying = false;
-        let error = install(&env, || verifying = true).await.unwrap_err();
+        let mut steps = Vec::new();
+        let error = install(&env, |step| steps.push(step)).await.unwrap_err();
         assert_eq!(
             error,
             "The Claude Code CLI was installed but does not start."
         );
         assert!(!error.contains("SECRET"));
-        assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
     }
 }

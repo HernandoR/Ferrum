@@ -8,16 +8,6 @@
 //! instead of falling back, so a request never switches accounts silently. Settings
 //! are read again for each request, so a saved change applies at once.
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
-
-/// The server's settings, once the server has started. Without them (the workspace
-/// daemon), only the environment variables are read.
-static SETTINGS: OnceLock<Arc<crate::settings::Settings>> = OnceLock::new();
-
-pub(crate) fn install(settings: Arc<crate::settings::Settings>) {
-    let _ = SETTINGS.set(settings);
-}
-
 #[derive(Clone, Debug, Hash, PartialEq)]
 pub(crate) enum Credential {
     AccessToken(String),
@@ -90,7 +80,7 @@ async fn literal(
 /// The credential for the next Bitbucket request, or the message of a secret that
 /// could not be read.
 pub(crate) async fn current() -> Result<Option<Credential>, String> {
-    let Some(service) = SETTINGS.get() else {
+    let Some(service) = crate::provider_rpc::host_settings() else {
         return Ok(from_environment());
     };
     // A settings file that cannot be read leaves only the environment, as in the reference.

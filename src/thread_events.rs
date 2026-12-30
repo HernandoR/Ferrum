@@ -108,6 +108,9 @@ fn thread_event(before: &Value, after: &Value) -> &'static str {
         } else {
             "thread.unarchived"
         }
+    } else if changed("pinnedAt") && set("pinnedAt") {
+        // A pin can also wake a snoozed thread or return a settled thread to active.
+        "thread.pinned"
     } else if changed("settledAt") || changed("settledOverride") {
         if set("settledAt") {
             "thread.settled"
@@ -121,11 +124,7 @@ fn thread_event(before: &Value, after: &Value) -> &'static str {
             "thread.unsnoozed"
         }
     } else if changed("pinnedAt") {
-        if set("pinnedAt") {
-            "thread.pinned"
-        } else {
-            "thread.unpinned"
-        }
+        "thread.unpinned"
     } else if changed("issues") {
         "thread.issue-synced"
     } else if changed("tags") {
@@ -196,6 +195,22 @@ fn event(thread_id: &str, kind: &str, payload: &Value, occurred_at: &str) -> Val
         .or(payload["createdAt"].as_str())
         .unwrap_or(occurred_at));
     event
+}
+
+/// An acknowledgement from a CLI retiring after its session was detached.
+/// The session update and detach share one sequence and leave no live session.
+pub(crate) fn session_stop_events(thread_id: &str, session: &Value, at: &str) -> [Value; 2] {
+    let updated = event(thread_id, "provider-session.updated", session, at);
+    let mut detached = event(
+        thread_id,
+        "provider-session.detached",
+        &json!({"providerSessionId":session["id"],"detachedAt":at}),
+        at,
+    );
+    for key in ["driver", "providerInstanceId"] {
+        detached[key] = session[key].clone();
+    }
+    [updated, detached]
 }
 
 /// The order a commit's domain events go in: the order the reference's
@@ -792,7 +807,9 @@ fn diff_with_command(
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|old| crate::thread_projection::same_link(old, link, false))
+                        .any(|old| {
+                            old != *link && crate::thread_projection::same_link(old, link, false)
+                        })
                 })
                 .cloned()
                 .map(|link| ("thread.pull-request-link-updated", link)),
@@ -894,6 +911,25 @@ fn diff_with_command(
         .chain(["nodes", "messages", "turnItems"])
         .map(|name| changed(name).map(|records| (name, records)))
         .collect::<Option<_>>()?;
+    // A lost Codex stream fails the attempt but leaves the native turn
+    // running. The reference reports that unchanged turn after the session error.
+    if order == Order::End && collections["providerTurns"].is_empty() {
+        let failed = &collections["attempts"];
+        let repeated = after["providerTurns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|turn| {
+                turn["nativeTurnRef"]["driver"] == "codex"
+                    && turn["status"] == "running"
+                    && failed.iter().any(|(_, attempt)| {
+                        attempt["status"] == "failed" && turn["runAttemptId"] == attempt["id"]
+                    })
+            })
+            .map(|turn| (false, turn.clone()))
+            .collect();
+        collections.insert("providerTurns", repeated);
+    }
     // A turn starting on a session already open reports that session again
     // with its running transition, as the reference's turn start does.
     if order == Order::Start && collections["providerSessions"].is_empty() {
@@ -1212,9 +1248,8 @@ fn diff_with_command(
                     Phase::Finalized => finalized(item),
                 }) {
                     // Each adapter writes an item's records in its own order:
-                    // Pi's projection writes the turn item before its message,
-                    // Muse's the message before the node; the others the
-                    // node, the message, then the item.
+                    // Muse writes the message before the node. All other
+                    // providers write node, message and then turn item.
                     let driver = item["nativeItemRef"]["driver"].as_str();
                     if driver == Some(crate::workspace::provider::MUSE) {
                         if let Some(message) = take_message(&mut messages, &item["messageId"]) {
@@ -1243,13 +1278,6 @@ fn diff_with_command(
                         {
                             out.push(event(thread_id, "subagent.updated", record, occurred_at));
                         }
-                    }
-                    if driver == Some(crate::workspace::provider::PI) {
-                        out.push(event(thread_id, "turn-item.updated", item, occurred_at));
-                        if let Some(message) = take_message(&mut messages, &item["messageId"]) {
-                            out.push(event(thread_id, "message.updated", message, occurred_at));
-                        }
-                        continue;
                     }
                     if let Some(message) = take_message(&mut messages, &item["messageId"]) {
                         out.push(event(thread_id, "message.updated", message, occurred_at));
@@ -1313,6 +1341,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pinning_a_snoozed_thread_emits_the_pin_event() {
+        let before = json!({"snoozedUntil": "9999-12-31T23:59:59.000Z"});
+        let after = json!({"pinnedAt": "now", "snoozedUntil": null});
+        assert_eq!(thread_event(&before, &after), "thread.pinned");
+        assert_eq!(thread_event(&before, &json!({})), "thread.unsnoozed");
+    }
+
+    #[test]
     fn a_subagents_model_alone_changes_its_record_alone() {
         let before = json!({"id": "s", "status": "completed", "model": null, "updatedAt": "1"});
         let model = json!({"id": "s", "status": "completed", "model": "m", "updatedAt": "2"});
@@ -1368,7 +1404,7 @@ mod tests {
         );
         assert_eq!(
             types("pi"),
-            ["node.updated", "turn-item.updated", "message.updated"]
+            ["node.updated", "message.updated", "turn-item.updated"]
         );
         assert_eq!(
             types("muse"),
@@ -1486,6 +1522,26 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "thread.pull-request-synced");
         assert_eq!(events[0]["payload"], after["thread"]);
+    }
+
+    #[test]
+    fn a_pull_request_sync_emits_the_changed_link_in_a_stack() {
+        let before = json!({"thread": {"id":"t","pullRequests":[
+            {"host":"github.com","repository":"example/repo","number":3},
+            {"host":"github.com","repository":"example/repo","number":4}
+        ]}});
+        let mut after = before.clone();
+        after["thread"]["pullRequests"][1]["snapshot"] = json!({"state":"closed"});
+        for command in [
+            "thread.pull-request-link.sync",
+            "thread.pull-request-watch.sync",
+        ] {
+            let events =
+                diff_for_command("t", &before, &after, "x", Order::Default, Some(command)).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "thread.pull-request-link-updated");
+            assert_eq!(events[0]["payload"], after["thread"]["pullRequests"][1]);
+        }
     }
 
     fn types(events: &[Value]) -> Vec<String> {

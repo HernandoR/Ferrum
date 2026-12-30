@@ -97,9 +97,11 @@ def matches(row, predicate):
     if m := re.fullmatch(r'\(title ~ "(.*)" OR description ~ "(.*)"\)', predicate):
         needle = m.group(1).replace('\\"', '"').replace("\\\\", "\\").lower()
         return needle in row["title"].lower() or needle in row.get("description", "").lower()
-    if m := re.fullmatch(r'\(author\.nickname = "(.*)" OR author\.display_name = "(.*)"\)', predicate):
-        who = m.group(1)
-        return who in (row["author"].get("nickname"), row["author"].get("display_name"))
+    if m := re.fullmatch(r'(author|reviewers)\.(account_id|uuid) = "(.*)"', predicate):
+        role, field, value = m.groups()
+        expected = {"account_id": "my-id", "uuid": "{my-uuid}"}[field]
+        actors = [row["author"]] if role == "author" else row["reviewers"]
+        return value == expected and any(a.get("nickname") == VIEWER for a in actors)
     if m := re.fullmatch(r"draft = (true|false)", predicate):
         return row["draft"] == (m.group(1) == "true")
     if m := re.fullmatch(r"updated_on (<=?) (\S+)", predicate):
@@ -111,7 +113,7 @@ def matches(row, predicate):
     raise AssertionError(f"unexpected predicate {predicate!r}")
 
 
-def fake_accepting(seen):
+def fake_accepting(seen, account):
     rows = pull_requests()
 
     class Bitbucket(BaseHTTPRequestHandler):
@@ -132,7 +134,7 @@ def fake_accepting(seen):
                 return self.reply(401, {"type": "error"})
             parts = urlsplit(self.path)
             if parts.path == "/2.0/user":
-                return self.reply(200, {"nickname": VIEWER, "display_name": "Fixture Viewer"})
+                return self.reply(200, {"nickname": VIEWER, "display_name": "Fixture Viewer", **account})
             if parts.path == "/2.0/repositories/example-org/broken/pullrequests":
                 return self.reply(500, {"type": "error"})
             query = parse_qs(parts.query)
@@ -213,7 +215,7 @@ def mask(value, port):
     return json.loads(re.sub(r'"observedAt": \d+', '"observedAt": "<ms>"', text))
 
 
-def listing(url, cookie, port):
+def listing(url, cookie, port, account):
     """Every list call of the accepted-credential scenario: {name: answer}."""
     record = {}
     main = {"projectId": "project:main"}
@@ -225,7 +227,14 @@ def listing(url, cookie, port):
     for state in ("open", "merged", "closed", "all"):
         call(f"state {state}", {**main, "state": state})
     call("a search", {**main, "state": "all", "query": "fix"})
+    # Different list keys avoid reusing a cached failure when /user gains an id.
+    call("author @me without an account id", {**main, "state": "open", "filters": {"author": "@me"}})
+    account.update({"account_id": "my-id", "uuid": "{my-uuid}"})
     call("author @me", {**main, "state": "all", "filters": {"author": "@me"}})
+    call("another author", {**main, "state": "all", "filters": {"author": "Author 8"}})
+    call("reviewing", {**main, "state": "all", "involvement": "reviewing"})
+    del account["account_id"]
+    call("authored with uuid", {**main, "state": "all", "involvement": "authored"})
     call("drafts only", {**main, "state": "all", "filters": {"draft": "only"}})
     call("a label filter (no Bitbucket row has labels)", {**main, "state": "all", "filters": {"labels": [["bug"]]}})
     # Six a page ends the first page on #7, which shares its millisecond with #6: the cursor
@@ -262,10 +271,11 @@ def main():
                     record[f"viewer {case}: requests"] = seen
             with ExitStack() as stack:
                 seen = []
-                port = start_api(stack, fake_accepting(seen))
+                account = {}
+                port = start_api(stack, fake_accepting(seen, account))
                 url, cookie = start_server(stack, command, tmp / side / "accepted", tmp, f"http://127.0.0.1:{port}/2.0",
                                            REPOSITORIES, {"T3CODE_BITBUCKET_ACCESS_TOKEN": TOKEN})
-                record.update({f"listing: {k}": v for k, v in listing(url, cookie, port).items()})
+                record.update({f"listing: {k}": v for k, v in listing(url, cookie, port, account).items()})
                 # Repositories are read side by side, so compare the set of requests.
                 record["listing: requests"] = sorted(set(json.loads(parity_harness.mask_port(json.dumps(seen), port))))
     # Every server ran behind a loopback proxy that forwards nothing; what it refused never left.

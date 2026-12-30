@@ -1,2 +1,3 @@
 src/statev2/reference_schema.sql -text
+src/statev2/migrations/*.sql -text
 tests/fixtures/statev2_migration/schema_119.sql -text

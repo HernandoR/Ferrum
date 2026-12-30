@@ -18,11 +18,15 @@ use tokio::sync::mpsc;
 
 /// `STATUS_TIMEOUT`.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+/// `forceKillAfter`: how long a stopped CLI gets after SIGTERM.
+const FORCE_KILL_AFTER: Duration = Duration::from_secs(3);
 const MAX_URL_LENGTH: usize = 16_384;
 const MAX_CODE_LENGTH: usize = 4_096;
 const MAX_STATUS_OUTPUT: usize = 64 * 1024;
 /// How often a captured browser link is looked for.
 const CAPTURE_POLL: Duration = Duration::from_millis(100);
+/// ClaudeAuth.ts gives the browser helper a second to arrive after stdout.
+const OPENED_URL_FALLBACK_GRACE: Duration = Duration::from_secs(1);
 
 static ANSI_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("valid regex")
@@ -135,18 +139,27 @@ impl Authenticator for ClaudeAuth {
     }
 }
 
-/// The CLI's process group, stopped when the sign-in ends however it ends;
-/// then the provider is checked again when the CLI may have changed the
-/// sign-in (`reportChange`).
+/// The sign-in's scope: when it ends however it ends, the CLI's process
+/// group is stopped (unless the CLI was already reaped), then its temporary
+/// folder removed, then the provider checked again when the CLI may have
+/// changed the sign-in (`reportChange`). Dropped with the sign-in (cancel,
+/// expiry, logout), it does this through [`Context::defer`], so the flow
+/// waits for it.
 struct Running {
-    pid: Option<u32>,
-    change_pending: Arc<AtomicBool>,
+    child: Option<tokio::process::Child>,
+    directory: Option<tempfile::TempDir>,
+    change_pending: bool,
     on_changed: OnChanged,
+    context: Context,
 }
 
 impl Running {
-    async fn report_change(&self) {
-        if self.change_pending.swap(false, Ordering::SeqCst) {
+    fn child(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("running until dropped")
+    }
+
+    async fn report_change(&mut self) {
+        if std::mem::take(&mut self.change_pending) {
             (self.on_changed)().await;
         }
     }
@@ -154,15 +167,18 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
-            // SAFETY: kill(2) with a negative pid signals that process group;
-            // it touches no memory of ours.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-        if self.change_pending.swap(false, Ordering::SeqCst) {
-            tokio::spawn((self.on_changed)());
-        }
+        let child = self.child.take();
+        let directory = self.directory.take();
+        let report = std::mem::take(&mut self.change_pending).then(|| self.on_changed.clone());
+        self.context.defer(async move {
+            if let Some(mut child) = child {
+                crate::provider_status::terminate_group(&mut child, FORCE_KILL_AFTER).await;
+            }
+            drop(directory);
+            if let Some(on_changed) = report {
+                on_changed().await;
+            }
+        });
     }
 }
 
@@ -194,6 +210,7 @@ impl ClaudeAuth {
         let mut child = command.spawn()?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let child = &mut child;
         let run = async {
             let read = async {
                 let mut text = Vec::new();
@@ -213,7 +230,12 @@ impl ClaudeAuth {
             let (stdout, (), status) = tokio::join!(read, drain, child.wait());
             (status.ok().and_then(|s| s.code()).unwrap_or(-1), stdout)
         };
-        Ok(tokio::time::timeout(STATUS_TIMEOUT, run).await.ok())
+        let result = tokio::time::timeout(STATUS_TIMEOUT, run).await.ok();
+        if result.is_none() {
+            // The timed-out scope stops the command's process group.
+            crate::provider_status::terminate_group(child, FORCE_KILL_AFTER).await;
+        }
+        Ok(result)
     }
 
     async fn is_signed_in(&self) -> bool {
@@ -265,14 +287,19 @@ impl ClaudeAuth {
         let mut child = command
             .spawn()
             .map_err(|_| SetupError::new("start", "Could not start Claude Code sign-in."))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         // The CLI can save an account even when the flow is cancelled.
-        let running = Running {
-            pid: child.id(),
-            change_pending: Arc::new(AtomicBool::new(true)),
+        let mut running = Running {
+            child: Some(child),
+            directory: Some(directory),
+            change_pending: true,
             on_changed: self.on_changed.clone(),
+            context: context.clone(),
         };
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = stdin {
             tokio::spawn(async move {
                 while let Some(text) = stdin_rx.recv().await {
                     if stdin.write_all(text.as_bytes()).await.is_err() {
@@ -283,7 +310,7 @@ impl ClaudeAuth {
             });
         }
         let (printed_tx, mut printed) = mpsc::unbounded_channel::<String>();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = stdout {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -293,19 +320,21 @@ impl ClaudeAuth {
                 }
             });
         }
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(mut stderr) = stderr {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             });
         }
 
         let use_opened_url = same_machine && captures_browser;
+        let read_captured = || async {
+            let text = tokio::fs::read_to_string(&captured).await.ok()?;
+            sign_in_url(&text)
+        };
         let opened = async {
             loop {
-                if let Ok(text) = tokio::fs::read_to_string(&captured).await {
-                    if let Some(url) = sign_in_url(&text) {
-                        return url;
-                    }
+                if let Some(url) = read_captured().await {
+                    return url;
                 }
                 tokio::time::sleep(CAPTURE_POLL).await;
             }
@@ -323,11 +352,18 @@ impl ClaudeAuth {
                 // helper a moment to write the captured link first.
                 tokio::pin!(opened);
                 tokio::select! {
+                    biased;
                     url = &mut opened => (url, true),
-                    url = printed_link => {
-                        match tokio::time::timeout(CAPTURE_POLL, &mut opened).await {
-                            Ok(url) => (url, true),
-                            Err(_) => (url, false),
+                    printed = printed_link => {
+                        let opened = match tokio::time::timeout(OPENED_URL_FALLBACK_GRACE, &mut opened).await {
+                            Ok(url) => Some(url),
+                            // A poll can be asleep or still reading at the deadline.
+                            // Recheck the file before offering to accept a pasted code.
+                            Err(_) => read_captured().await,
+                        };
+                        match opened {
+                            Some(url) => (url, true),
+                            None => (printed, false),
                         }
                     }
                 }
@@ -340,7 +376,7 @@ impl ClaudeAuth {
         let (url, opened_link) = tokio::select! {
             biased;
             link = &mut link => link,
-            status = child.wait() => {
+            status = running.child().wait() => {
                 match tokio::time::timeout(CAPTURE_POLL, &mut link).await {
                     Ok(link) => {
                         exited = Some(status);
@@ -361,7 +397,7 @@ impl ClaudeAuth {
         context.set_interaction(
             json!({
                 "type":"browser","id":context.flow_id,"url":url,
-                "requiresConsent":false,
+                "requiresConsent":false,"callbackKind":"code",
                 // The localhost link needs no code. claude.ai's code page shows one to paste back.
                 "acceptsCallback":accepts_callback,
             }),
@@ -373,7 +409,7 @@ impl ClaudeAuth {
             Some(status) => status.map_err(|_| {
                 SetupError::new("start", "Claude Code sign-in stopped unexpectedly.")
             })?,
-            None => child.wait().await.map_err(|_| {
+            None => running.child().wait().await.map_err(|_| {
                 SetupError::new("start", "Claude Code sign-in stopped unexpectedly.")
             })?,
         };
@@ -392,7 +428,6 @@ impl ClaudeAuth {
                 "Claude Code did not report a signed-in account. Start sign-in again.",
             ));
         }
-        drop(directory);
         Ok(())
     }
 }

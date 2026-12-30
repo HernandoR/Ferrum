@@ -1227,6 +1227,44 @@ async fn request(server: &Server, tag: &str, payload: Value) -> Vec<String> {
     replies
 }
 
+#[tokio::test]
+async fn embedded_hosts_report_empty_widgets_and_missing_integrations_without_leaking_values() {
+    let (_dir, server) = connected_plane().await;
+    for (tag, input, expected) in [
+        ("homeWidgets.subscribe", json!({}), r#""widgets":[]"#),
+        (
+            "homeWidgets.applyEdits",
+            json!({"id":"x","items":[],"counters":[]}),
+            r#""applied":0"#,
+        ),
+        ("homeWidgets.delete", json!({"id":"x"}), "HomeWidgetError"),
+        (
+            "secrets.storePasted",
+            json!({"threadId":"x","value":"synthetic-only"}),
+            "store_failed",
+        ),
+        (
+            "issues.summaries",
+            json!({"projectId":"x","tracker":"github","scope":"org/repo","keys":["1"]}),
+            "tracker-unsupported",
+        ),
+        (
+            "pullRequests.artifacts",
+            json!({"projectId":"x","repository":"org/repo","number":1,"page":1}),
+            "provider-unsupported",
+        ),
+        (
+            "sourceControl.publishHost",
+            json!({"provider":"github","cwd":"/workspace"}),
+            r#""host":null"#,
+        ),
+    ] {
+        let replies = request(&server, tag, input).await.join("");
+        assert!(!replies.contains("synthetic-only"));
+        assert!(replies.contains(expected), "{tag}: {replies}");
+    }
+}
+
 /// The sweep that guards every contract: a live desktop got "registered but
 /// unavailable in the control plane" for `assets.createUrl`,
 /// `server.updateSettings` and `orchestration.getOlderSettledThreads`, and no
@@ -1242,6 +1280,18 @@ async fn no_contract_newly_answers_registered_but_unavailable_in_the_control_pla
         let payload =
             desktop_payload(contract.tag).unwrap_or_else(|| placeholder_payload(contract.tag));
         let replies = request(&server, contract.tag, payload).await;
+        if contract.tag == "server.getWrappedHistory" {
+            let result = exit(&replies);
+            assert_eq!(result["_tag"], "Failure", "{result}");
+            assert_eq!(
+                result["cause"][0]["error"]["_tag"], "WrappedReadError",
+                "{result}"
+            );
+            let config = exit(&request(&server, "server.getConfig", json!({})).await);
+            assert_eq!(config["_tag"], "Success", "{config}");
+            let capabilities = &config["value"]["environment"]["capabilities"];
+            assert!(capabilities.is_object() && capabilities.get("wrappedHistory").is_none());
+        }
         // These methods answer in the plane but cannot perform OAuth there.
         if matches!(
             contract.tag,

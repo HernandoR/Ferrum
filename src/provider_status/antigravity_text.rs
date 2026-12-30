@@ -560,6 +560,13 @@ pub(crate) async fn turn_launch(
             profile.gemini_home.display().to_string(),
             "--app-data-dir".into(),
             "antigravity-acp".into(),
+            "--log-file".into(),
+            profile
+                .gemini_home
+                .join("antigravity-acp/log")
+                .join(format!("acp-server-t3-{}.log", uuid::Uuid::new_v4()))
+                .display()
+                .to_string(),
         ],
         env: spawn_env,
         run_temp_parent: runtime_temp,

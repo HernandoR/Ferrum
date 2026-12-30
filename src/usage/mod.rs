@@ -1,5 +1,5 @@
 //! `server.getUsageSummary` and `server.refreshUsageRates`: token usage and
-//! cost from Claude Code and Codex transcripts on this machine
+//! cost from Claude Code, Codex and GitHub Copilot transcripts on this machine
 //! (`apps/server/src/usage/UsageService.ts`).
 //!
 //! Transcripts are parsed once and kept in memory by path, size and mtime; a
@@ -10,12 +10,14 @@
 mod aggregate;
 mod claude;
 mod codex;
+mod copilot;
 mod pricing;
 mod project;
 mod rates;
 mod reader;
 mod record;
 mod scan;
+pub(crate) mod wrapped;
 
 use aggregate::{format_day, parse_day, resolve_model_aliases, ModelFilter, Window};
 use record::{days_from_civil, parse_iso_ms, Provider};
@@ -144,7 +146,7 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
 }
 
 /// The provider drivers the summary covers, with the provider name their sources report.
-const DRIVERS: [(&str, &str); 7] = [
+const DRIVERS: [(&str, &str); 8] = [
     ("claudeAgent", "claude"),
     ("codex", "codex"),
     ("pi", "pi"),
@@ -152,6 +154,7 @@ const DRIVERS: [(&str, &str); 7] = [
     ("muse", "muse"),
     ("antigravity", "antigravity"),
     ("cursor", "cursor"),
+    ("githubCopilot", "githubCopilot"),
 ];
 
 /// The enabled instances of `driver`, its default instance included unless settings configure
@@ -176,12 +179,12 @@ fn enabled_instances(settings: &Value, driver: &str) -> Vec<(String, Value)> {
     entries
 }
 
-/// A Claude or Codex instance's transcript folder: a configured home, else the instance's or
-/// host's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else `~/.claude` / `~/.codex`.
+/// The provider's transcript folder under the configured, instance, or default home.
 fn transcript_dir(provider: Provider, instance: &Value, home: &Path) -> PathBuf {
     let (variable, folder, leaf) = match provider {
         Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "projects"),
         Provider::Codex => ("CODEX_HOME", ".codex", "sessions"),
+        Provider::Copilot => ("COPILOT_HOME", ".copilot", "session-state"),
     };
     let config = &instance["config"];
     let configured = config["homePath"]
@@ -211,11 +214,12 @@ fn transcript_dir(provider: Provider, instance: &Value, home: &Path) -> PathBuf 
     std::fs::canonicalize(&dir).unwrap_or(dir)
 }
 
-/// The folders an instance of `driver` keeps transcripts in. Only Claude's and Codex's are read.
+/// The folders an instance of `driver` keeps transcripts in.
 fn instance_dirs(driver: &str, instance: &Value, home: &Path) -> Vec<PathBuf> {
     match driver {
         "claudeAgent" => vec![transcript_dir(Provider::Claude, instance, home)],
         "codex" => vec![transcript_dir(Provider::Codex, instance, home)],
+        "githubCopilot" => vec![transcript_dir(Provider::Copilot, instance, home)],
         "pi" => vec![home.join(".pi/agent/sessions")],
         "opencode" => vec![home.join(".local/share/opencode")],
         "antigravity" => [
@@ -242,6 +246,7 @@ fn sources(settings: &Value, home: &Path) -> (Vec<Source>, Vec<Value>) {
         let provider = match driver {
             "claudeAgent" => Some(Provider::Claude),
             "codex" => Some(Provider::Codex),
+            "githubCopilot" => Some(Provider::Copilot),
             _ => None,
         };
         for (instance_id, instance) in enabled_instances(settings, driver) {

@@ -37,6 +37,10 @@ FAKE_CLAUDE = r"""#!/bin/sh
 state="$(cd "$(dirname "$0")" && pwd)"
 case "$1 $2" in
 "auth login")
+  if [ -f "$state/print-first" ]; then
+    echo 'https://claude.ai/oauth/authorize?code=true'
+    sleep 0.25
+  fi
   if [ "$BROWSER" != true ]; then
     "$BROWSER" 'https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback'
   fi
@@ -207,6 +211,13 @@ def claude_local(client, fake):
     return [started, refused]
 
 
+def claude_delayed_browser(client, fake):
+    # The CLI can print its code page before the browser helper records the
+    # local callback. The server must wait for the helper and refuse a paste.
+    (fake / "print-first").write_text("")
+    return claude_local(client, fake)
+
+
 def claude_cancel(client, fake):
     client.subscribe("claudeAgent")
     started = client.call("provider.auth.start", {"instanceId": "claudeAgent"})
@@ -262,8 +273,8 @@ def codex_unsupported(client, fake):
                                                   "response": {"type": "browser", "action": "accept"}})]
 
 
-SCENARIOS = [claude_paste, claude_local, claude_cancel, codex_device_code, codex_browser_refused,
-             codex_device_code_refused, codex_api_key, codex_unsupported]
+SCENARIOS = [claude_paste, claude_local, claude_delayed_browser, claude_cancel, codex_device_code,
+             codex_browser_refused, codex_device_code_refused, codex_api_key, codex_unsupported]
 
 
 def install_fakes(fake):
@@ -325,7 +336,7 @@ import fs from "node:fs";
 const root=process.argv[1];
 const require=createRequire(path.join(root,"apps/server/package.json"));
 const Schema=await import(pathToFileURL(require.resolve("effect/Schema")));
-const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/index.ts")));
+const contracts=await import(pathToFileURL(path.join(root,"packages/contracts/src/providerSetup.ts")));
 const SetupError=Schema.Struct({_tag:Schema.Literal("ProviderSetupError"),instanceId:Schema.String,
   operation:Schema.String,detail:Schema.String});
 let failures=0;

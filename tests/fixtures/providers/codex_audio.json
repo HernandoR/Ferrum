@@ -1,0 +1,17 @@
+{
+  "variants": [{"scenario": "codex_turn.json"}],
+  "replies": {
+    "configRequirements/read": {"requirements": null},
+    "skills/list": {"data": []},
+    "model/list": {
+      "data": [{
+        "id": "fixture", "model": "fixture", "displayName": "Fixture",
+        "description": "", "hidden": false, "isDefault": true,
+        "inputModalities": ["text", "audio"],
+        "defaultReasoningEffort": "medium",
+        "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": ""}]
+      }],
+      "nextCursor": null
+    }
+  }
+}

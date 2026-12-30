@@ -61,7 +61,12 @@ impl Forge<'_> {
         }
     }
 
-    async fn find(&self, head: &str, source: &str) -> Result<Option<Value>, Value> {
+    async fn find(
+        &self,
+        head: &str,
+        source: &str,
+        base: Option<&str>,
+    ) -> Result<Option<Value>, Value> {
         let rows = if let Some(gh) = &self.gh {
             let (owner, name) = self.repo.split_once('/').unwrap();
             let query = include_str!("PullRequestsByHead.graphql");
@@ -81,7 +86,7 @@ impl Forge<'_> {
         } else if let Some(bb) = &self.bb {
             let filter = format!("source.branch.name = {} AND state = \"OPEN\"", json!(head));
             let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("pagelen", "1")
+                .append_pair("pagelen", "20")
                 .append_pair("sort", "-updated_on")
                 .append_pair("q", &filter)
                 .append_pair("state", "OPEN")
@@ -112,6 +117,9 @@ impl Forge<'_> {
                 .as_str()
                 .or(r["headRepositoryNameWithOwner"].as_str());
             r["headRefName"].as_str().or(r["headBranch"].as_str()) == Some(head)
+                && base.is_none_or(|name| {
+                    r["baseRefName"].as_str().or(r["baseBranch"].as_str()) == Some(name)
+                })
                 && from.is_none_or(|s| s.eq_ignore_ascii_case(source))
                 && (self.repo.eq_ignore_ascii_case(source) || from.is_some())
         }))
@@ -165,13 +173,21 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
     } else {
         None
     };
-    let gh = gh_target.as_ref().map(|_| Github::new(&tools.gh, cwd));
     let repo = gh_target
         .as_deref()
         .and_then(|s| s.split_once('/'))
         .map(|(_, repo)| repo.to_owned())
         .or_else(|| bb.as_ref().map(|b| b.repo.clone()))
         .unwrap_or_default();
+    let gh = if let Some((host, _)) = gh_target.as_deref().and_then(|s| s.split_once('/')) {
+        Some(
+            Github::at_host(&tools.gh, cwd, host)
+                .routed(crate::provider_rpc::host_settings(), &repo)
+                .await,
+        )
+    } else {
+        None
+    };
     let forge = Forge { cwd, repo, gh, bb };
     if input["private"] == true {
         let (name, terms) = if forge.gh.is_some() {
@@ -232,11 +248,18 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
             .await
             .as_deref()
             != Some("0");
+    let requested_base = input["base"].as_str();
     let mut head = tracked.unwrap_or(&branch).to_owned();
     if needs_push {
         let base = forge.base(&branch, upstream.as_deref(), cross).await;
         let publish = branch.strip_prefix(&format!("{dest}/")).unwrap_or(&branch);
-        if !cross && base == publish && forge.find(publish, &source).await?.is_none() {
+        if !cross
+            && base == publish
+            && forge
+                .find(publish, &source, requested_base)
+                .await?
+                .is_none()
+        {
             return Err(manager(
                 cwd,
                 "runStackedAction",
@@ -264,20 +287,35 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
             .unwrap_or(publish)
             .to_owned();
     }
-    if let Some(pr) = forge.find(&head, &source).await? {
-        return Ok(json!({"url":pr["url"],"headBranch":head,"created":false}));
+    // Only GitHub refuses duplicate PRs from the same source into a known base.
+    // On every other host, or without an explicit base, keep the preflight.
+    let deduplicates = forge.gh.is_some() && requested_base.is_some() && scope(&dest_url).is_some();
+    let existing = |pr: Value| json!({"url":pr["url"],"headBranch":head,"created":false});
+    if !deduplicates {
+        if let Some(pr) = forge.find(&head, &source, requested_base).await? {
+            return Ok(existing(pr));
+        }
     }
-    let resolved = forge.base(&branch, upstream.as_deref(), cross).await;
-    forge
-        .open(
-            &head,
-            &source,
-            input["base"].as_str().unwrap_or(&resolved),
-            input,
-        )
-        .await?;
+    let resolved;
+    let base = match requested_base {
+        Some(base) => base,
+        None => {
+            resolved = forge.base(&branch, upstream.as_deref(), cross).await;
+            &resolved
+        }
+    };
+    if let Err(error) = forge.open(&head, &source, base, input).await {
+        // A denied write is only recoverable if the exact open PR really exists.
+        // Never retry the mutation, and retain the original error on a failed lookup.
+        if deduplicates {
+            if let Ok(Some(pr)) = forge.find(&head, &source, Some(base)).await {
+                return Ok(existing(pr));
+            }
+        }
+        return Err(error);
+    }
     let listed = forge
-        .find(&head, &source)
+        .find(&head, &source, Some(base))
         .await
         .ok()
         .flatten()

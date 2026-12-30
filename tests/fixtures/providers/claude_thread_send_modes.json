@@ -1524,6 +1524,9 @@
      }
     },
     {
+     "waitForProviderTurn": 1
+    },
+    {
      "mcp": {
       "tool": "t3_thread_send",
       "arguments": {
@@ -1531,10 +1534,7 @@
        "message": "Stop at 10 and say STEERED.",
        "mode": "steer"
       },
-      "as": "steer",
-      "retryWhenText": "has no running turn",
-      "retries": 60,
-      "retryDelay": 0.25
+      "as": "steer"
      }
     },
     {
@@ -1562,16 +1562,16 @@
      }
     },
     {
+     "waitForProviderTurn": 2
+    },
+    {
      "mcp": {
       "tool": "t3_thread_send",
       "arguments": {
        "threadId": "thread:target",
        "message": "Keep going.",
        "mode": "steer"
-      },
-      "retryWhenText": "has no running turn",
-      "retries": 60,
-      "retryDelay": 0.25
+      }
      }
     },
     {
@@ -1669,14 +1669,21 @@
      }
     },
     {
+     "waitForCheckpoint": 6
+    },
+    {
      "mcp": {
       "tool": "t3_thread_send",
       "arguments": {
        "threadId": "thread:target",
        "message": "Nothing to steer.",
        "mode": "steer"
-      }
+      },
+      "as": "idle"
      }
+    },
+    {
+     "waitForCheckpoint": 7
     },
     {
      "mcp": {

@@ -248,7 +248,12 @@ def removal_state(server, folder, path, repositories):
     """After a removal: the folder's record, what is left at its path, and each repository's
     registered worktrees and whether it still has the thread's branch."""
     found = server.rpc("workspace.taskFolder", {"worktreePath": path or ""}).get("value", {})
-    state = {"task folder": found.get("taskFolder"), "folder exists": bool(path) and Path(path).exists(),
+    # As on launch, discovery order varies even between reference reads.
+    # Compare every repository field, retaining duplicate entries.
+    task = found.get("taskFolder")
+    if isinstance(task, dict) and isinstance(task.get("repositories"), list):
+        task = {**task, "repositories": sorted(task["repositories"], key=lambda r: r["worktreePath"])}
+    state = {"task folder": task, "folder exists": bool(path) and Path(path).exists(),
              "layout": layout(path) if path and Path(path).exists() else None}
     for name in repositories:
         repo = folder / name if name != "." else folder

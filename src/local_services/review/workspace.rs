@@ -25,6 +25,14 @@ pub(crate) async fn check(state: &AppState, method: &str, cwd: &str) -> Result<(
         return Ok(());
     }
 
+    if known_workspace(state, &candidate).await {
+        return Ok(());
+    }
+    Err(error())
+}
+
+/// As for reviews, but the process's own cwd alone never authorizes a write.
+pub(crate) async fn known_workspace(state: &AppState, candidate: &Path) -> bool {
     let settings = state.settings.internal().unwrap_or_default();
     let mut managed = vec![state.paths.worktrees.clone()];
     for setting in settings["worktreesDirectory"].as_str().into_iter().chain(
@@ -47,11 +55,25 @@ pub(crate) async fn check(state: &AppState, method: &str, cwd: &str) -> Result<(
         let projects: Vec<_> = store
             .projects
             .values()
-            .map(|p| PathBuf::from(&p.path))
+            .flat_map(|p| {
+                let tracked = store
+                    .project_rows
+                    .get(&p.id)
+                    .and_then(|row| row["trackedFolders"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| folder["path"].as_str())
+                    .filter(|path| Path::new(path).is_absolute())
+                    .map(PathBuf::from);
+                std::iter::once(PathBuf::from(&p.path)).chain(tracked)
+            })
             .collect();
         let threads: Vec<_> = store
             .threads
             .values()
+            .filter(|thread| {
+                !store.deleted_thread_ids.contains(&thread.id) && thread.row["deletedAt"].is_null()
+            })
             .filter_map(|thread| {
                 let path = PathBuf::from(thread.row["worktreePath"].as_str()?);
                 let project = store.projects.get(&thread.project_id)?;
@@ -65,7 +87,7 @@ pub(crate) async fn check(state: &AppState, method: &str, cwd: &str) -> Result<(
             .await
             .is_some_and(|real| real.parent().is_some() && candidate.starts_with(real))
         {
-            return Ok(());
+            return true;
         }
     }
     for (path, project) in threads {
@@ -79,7 +101,7 @@ pub(crate) async fn check(state: &AppState, method: &str, cwd: &str) -> Result<(
             .iter()
             .any(|root| lexical_path(&path).starts_with(root))
         {
-            return Ok(());
+            return true;
         }
         let listed = read(&project, &["worktree", "list", "--porcelain", "-z"])
             .await
@@ -89,9 +111,9 @@ pub(crate) async fn check(state: &AppState, method: &str, cwd: &str) -> Result<(
             .filter_map(|field| field.strip_prefix("worktree "))
         {
             if resolved(Path::new(entry)).await.as_ref() == Some(&real) {
-                return Ok(());
+                return true;
             }
         }
     }
-    Err(error())
+    false
 }

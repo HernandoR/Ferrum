@@ -204,9 +204,9 @@ A run can be continued only if it has all of these:
 
 #### 2.1.1 Migrating an older home (Not3 fork addition)
 
-Not3 Code shipped Ferrum pinned at migration 119 (T3 Code v0.1.13) and accepting 120 and 121, so
-its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference refuses them
-(the table above). The fork can migrate them in place instead, keeping their history:
+Ferrum now opens statev2 at migration 185, the ledger in T3 Code v0.1.18.
+The Not3 desktop shell upgrades compatible homes in place on startup. A home at
+133 from v0.1.15 can upgrade directly, without installing intervening releases.
 
 - **Only when asked.** `--migrate-database` (or `T3CODE_MIGRATE_DATABASE=1`) turns it on. Without
   it Rust behaves as above, so the reference, the parity checks and any other embedder see no
@@ -219,11 +219,12 @@ its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference re
   `statev2-before-migration-<from>-to-<to>-<UTC time>.sqlite`, with SQLite's backup API: page
   for page, so the message search index still matches the rowids it is keyed by. A caller that
   has copied the database already names its copy with `--database-backup <path>`
-  (`T3CODE_DATABASE_BACKUP`); Rust checks that it exists and takes none of its own. If the copy
-  fails, nothing is migrated.
+  (`T3CODE_DATABASE_BACKUP`). Ferrum checks that the file is distinct, passes a SQLite
+  quick check and contains the same schema and committed data, including the message
+  rowids and search index. It reads the two snapshots in bounded memory. A bad supplied
+  copy stops the upgrade. An invalid automatic copy is skipped on retry.
 - **The reference's migrations, ported.** `src/statev2/migrate.rs` holds each migration after
-  119: the same statements, in the same order, recorded under the same id and name. Two carry
-  data logic:
+  119: the same statements, in the same order, recorded under the same id and name. Examples include the following operations.
   - 130 (`CleanMessageSearchIndex`) replaces the five message search triggers with the ones the
     pinned schema holds, then empties the search index and refills it with the include
     trigger's statement over every thread (`rebuildMessageSearch`).
@@ -232,14 +233,17 @@ its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference re
     that mentions an image, and rewrites the ones it changed as `JSON.stringify` writes them
     (`src/wire_json.rs`). A payload `serde_json` cannot read as `JSON.parse` does (a lone
     surrogate escape, or nesting deeper than 128) keeps its bytes, with a warning.
+  - Later migrations rebuild search triggers and refresh readable message text and
+    CJK bigrams in bounded pages. SQL in `src/statev2/migrations/` retains whitespace
+    inside SQL literals, including carriage returns that affect text matching.
 - **One transaction per migration**, `BEGIN IMMEDIATE`, as the reference's `runMigrations`. A
   failure rolls back that migration only, and the error names it, the level the database is at,
   and the backup. The next start continues from there. A transaction that finds another head than
   the one before it stops the run.
 - **Proof.** `tests/fixtures/statev2_migration` holds a home at 119 as T3 Code v0.1.13 creates it
   (`schema_119.sql`) with rows each migration reads or changes (`seed.sql`), and `expected.json`:
-  what the pinned reference's own migrator leaves when it migrates that home from 119, 120 and 121
-  (`scripts/update_statev2_migration_fixture.py`, checked in CI with `--check`). The tests migrate
+  what the pinned reference's own migrator leaves when it migrates that home from 119, 120, 121,
+  133, 135, 164, 180 and 184 (`scripts/update_statev2_migration_fixture.py`, checked in CI with `--check`). The tests migrate
   the same home from each start and compare every schema object, in order, and every row,
   including the search index's tables. A unit test fails when the pinned reference records a
   migration the port lacks: port it, or such homes are refused again.
@@ -569,16 +573,19 @@ rows, so either server can maintain a database the other wrote
   prompt from (`promptSequence`). Command receipts stay. Nothing Rust reads needs the
   deleted events: stream heads give `stream_version` and each stream's high water, the
   shell replay answers a resume from before `event-log-pruned-through` with a snapshot,
-  and the archived shell snapshot is read from the store.
+  and the archived shell snapshot is read from the store. An interrupted prune keeps the
+  previous mark so the next pass can resume without waiting another day.
 - **Pace.** The pass runs on a connection of its own, on a blocking thread. It reads and
   deletes 50 events per transaction and rests nine times as long as it works, so the
   server's writer waits for one short step at most. Shutdown stops it at its next step.
 - **Space.** After a prune, free pages go back to the file system with
   `PRAGMA incremental_vacuum`, 64 pages a step, when `auto_vacuum` is incremental, as it is
   for every database Rust or a reference from 0.1.0 on created. Settings' Reclaim
-  (`server.reclaimDatabaseSpace`) runs a pass at once, unpaced. On a database without
-  incremental `auto_vacuum`, it writes `reclaim-requested` beside the database, as the
-  reference does, and asks for a restart. At its next start, before serving, Rust prunes,
+  (`server.reclaimDatabaseSpace`) reclaims all available pages without throttling. The
+  automatic pass stops after 1,024 pages. Shutdown interrupts either at a step boundary
+  and an interrupted Settings request returns an error. Full auto-vacuum needs no
+  manual reclaim. When auto-vacuum is off, the request writes `reclaim-requested`
+  beside the database and asks for a restart. At its next start, before serving, Rust prunes,
   sets `auto_vacuum = INCREMENTAL` and runs one `VACUUM`. One attempt per request; a
   failure goes to `reclaim-failed`, which `server.getDatabaseStorage` reports.
 - **Empty commits.** A commit with no event, project, effect or receipt, whose thread
@@ -601,7 +608,13 @@ the event log is busy. Each successful record is applied with its sequence
 and broadcast before the next write starts. A failed transaction stops the
 batch at its successful prefix. If a custom log fails after SQLite succeeds,
 further writes require a restart to avoid reusing the sequence. The native
-private store queues its updates after application as before.
+private store queues its updates after application as before. A no-op command writes
+its receipt through the same gate and observes the last published sequence.
+
+File editing and asset downloads exclude internal SQLite files and their sidecars
+in both the state and database directories. The same checks cover the default
+backups and the configured live backup directory. A grant is checked again on
+read, including grants issued before a database move.
 
 | Flag | Environment | Default |
 | --- | --- | --- |
@@ -614,17 +627,29 @@ private store queues its updates after application as before.
   journal stay in the state directory, and so do the pre-migration backups (2.1.1), in
   `<state dir>/backups/` once the database dir differs. Every path to a database comes from
   `ServerPaths::statev2_database` and `ServerPaths::private_database`.
-- **Start-up**, under the ownership lock, before the ledger is checked or
-  `--migrate-database` runs, when the database dir has no `statev2.sqlite`:
+- **Start-up** runs under the ownership lock. Ferrum rejects aliases for separate
+  database paths and checks the ledger before it moves or restores a database. An
+  interrupted move with both files still present can resume only when the copies
+  agree. With no `statev2.sqlite` in the database directory, it proceeds in this order.
   1. **Move.** When the database dir differs and the state directory holds
      `statev2.sqlite`, it is copied there, then `ferrum-private.sqlite`. Once both copies are
      in place, the state directory's files are renamed `*.moved-<UTC stamp>`, after their WAL
      is folded in and their connections are closed. A move that stopped between the copies
      finishes at the next start.
-  2. **Restore.** Otherwise, when the live backup dir's `statev2.sqlite` passes
-     `PRAGMA integrity_check`, it and its `ferrum-private.sqlite` are copied in. A copy that
-     fails the check is refused, logged and left as it is.
-  3. **New.** Otherwise the server creates a new database, as before.
+  2. **Restore.** Ferrum verifies the shared database and any private database in the
+     live backup with `PRAGMA integrity_check` before copying either one. It publishes
+     the private copy first and the shared copy last. After an interruption, the
+     existing half must match the backup before the missing half can be restored.
+     Older shared-only backups still work. An unreadable or damaged backup, a private
+     copy without its shared database, or a manifest alone stops startup. The server
+     leaves the original files in place and cannot overwrite them on shutdown.
+  3. **New.** A new database requires an empty destination with no usable source,
+     incomplete backup, orphaned private database or unimported V1 database. A retired
+     database, default live backup or orphaned SQLite sidecar also prevents a blank
+     start. Restore the original `--database-dir` option, or explicitly choose a
+     verified backup with `--database-live-backup-dir`. A server using a separate
+     database directory holds that directory's `server-owner.sqlite` lock as well as
+     its own home lock for its lifetime. It publishes its runtime only in the home.
 
   Without `--database-dir`, a missing `statev2.sqlite` is restored the same way when a live
   backup dir is named. A `-wal` or `-shm` with no database beside it is renamed
@@ -646,7 +671,10 @@ private store queues its updates after application as before.
 - **`server.getDatabaseStorage`** adds `databaseDir` and `liveBackup` (`null` without one,
   otherwise `directory`, `intervalSeconds`, `writtenAt`, `lastEventSequence`,
   `migrationHead`, `lastError`). Until this process writes a copy, it reports the
-  `live.json` it found.
+  `live.json` it found. The optional `reclaimMode` tells clients what a confirmed
+  request will do. With `online`, incremental vacuum runs in the existing process.
+  With `next-start`, a conversion is requested and the user must restart the server.
+  A fully auto-vacuumed or unreadable file offers no manual operation.
 
 ## 3. Pull requests
 

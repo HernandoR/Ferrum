@@ -234,6 +234,10 @@ fn belongs(change: &str, thread: &str) -> bool {
     .any(|needle| change.contains(needle.as_str()))
 }
 
+fn bucket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, i64, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
 fn quoted(id: &str) -> String {
     format!("Text(\"'{id}'\")")
 }
@@ -336,12 +340,46 @@ async fn writing_back_lazily_read_threads_never_deletes_or_rewrites_other_rows()
             diff.removed
         );
         let threads: BTreeSet<String> = changed_threads.iter().map(|id| thread_row(id)).collect();
+        // Recompute both levels from the items rather than assuming that
+        // appending an item stays in the same ordinal bucket.
+        let buckets = "turn_item_ordinal_buckets";
+        let adds_items = added_tables.contains(&"turn_items");
+        if adds_items {
+            let mut statement = conn
+                .prepare(
+                    "SELECT thread_id, level, ordinal >> shift AS bucket, count(*)
+                 FROM orchestration_v2_projection_turn_items
+                 CROSS JOIN (SELECT 1 AS level, 26 AS shift UNION ALL SELECT 2, 10)
+                 GROUP BY thread_id, level, bucket ORDER BY thread_id, level, bucket",
+                )
+                .unwrap();
+            let expected = statement
+                .query_map([], bucket_row)
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT thread_id, level, bucket, item_count
+                 FROM orchestration_v2_projection_turn_item_ordinal_buckets
+                 ORDER BY thread_id, level, bucket",
+                )
+                .unwrap();
+            let actual = statement
+                .query_map([], bucket_row)
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(actual, expected, "{name}");
+        }
+        let item_bucket =
+            |change: &str| adds_items && table_of(change) == buckets && belongs(change, thread);
         for change in &diff.changed {
             if let Some(owner) = added_by.get(change) {
                 assert_eq!(owner, thread, "{name} changed {change}, added for {owner}");
                 continue;
             }
-            if threads.contains(change) {
+            if item_bucket(change) || threads.contains(change) {
                 continue;
             }
             let table = table_of(change);
@@ -355,7 +393,7 @@ async fn writing_back_lazily_read_threads_never_deletes_or_rewrites_other_rows()
         }
         for change in &diff.added {
             assert!(
-                added_tables.contains(&table_of(change)),
+                item_bucket(change) || added_tables.contains(&table_of(change)),
                 "{name} added {change}"
             );
             added_by.insert(change.clone(), thread.to_owned());

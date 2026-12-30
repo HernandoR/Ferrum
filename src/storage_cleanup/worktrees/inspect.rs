@@ -6,20 +6,6 @@ pub enum Scan {
     Size,
 }
 
-#[cfg(unix)]
-fn bytes(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    if meta.nlink() == 1 {
-        meta.blocks() * 512
-    } else {
-        0
-    }
-}
-#[cfg(not(unix))]
-fn bytes(meta: &fs::Metadata) -> u64 {
-    meta.len()
-}
-
 pub fn measure(path: &Path, mode: Scan, deadline: Instant) -> Result<u64, String> {
     let root = path
         .canonicalize()
@@ -48,7 +34,7 @@ pub fn measure(path: &Path, mode: Scan, deadline: Instant) -> Result<u64, String
                 }
             }
         } else if meta.is_file() && mode == Scan::Size {
-            total += bytes(&meta);
+            total += crate::storage_cleanup::reclaimable_bytes(&meta);
         }
     }
     Ok(total)

@@ -170,11 +170,11 @@ fn compact_label(value: Option<&str>, max: usize) -> Option<String> {
 
 /// The background work an item of `run` stands for, as the continuation's
 /// note names it (`cancelledTurnItemWork`).
-fn item_work(driver: &str, record: &crate::provider_state::ItemRecord) -> Option<Value> {
+fn item_work(run: &Run, driver: &str, record: &crate::provider_state::ItemRecord) -> Option<Value> {
     let item = &record.item;
     let field = |key: &str| item.fields.get(key).and_then(Value::as_str);
     let id = || crate::provider_projection::item_id("turn-item", driver, &item.id);
-    match item.kind.as_str() {
+    let mut work = match item.kind.as_str() {
         "command_execution" => {
             let mut work = json!({
                 "kind": if item.fields.get("monitor") == Some(&json!(true)) { "monitor" } else { "shell" },
@@ -203,7 +203,10 @@ fn item_work(driver: &str, record: &crate::provider_state::ItemRecord) -> Option
             "id": id(),
         })),
         _ => None,
-    }
+    }?;
+    // A later run may carry the restart note. Keep the item's original owner.
+    work["runId"] = json!(run.wire_id());
+    Some(work)
 }
 
 /// Shells and monitors wake a turn only when it said it waits on them
@@ -363,13 +366,13 @@ fn reconcile_thread(
                 if matches!(item.item.status.as_str(), "pending" | "running" | "waiting")
                     && (view.status(run) == "waiting" || native_subagent)
                 {
-                    work.extend(item_work(&record.driver, item));
+                    work.extend(item_work(run, &record.driver, item));
                 }
                 continue;
             }
             if item_open(thread, run, item) {
                 stale_items.push((run.id, item.item.id.clone()));
-                work.extend(item_work(&record.driver, item));
+                work.extend(item_work(run, &record.driver, item));
             }
         }
     }
@@ -525,7 +528,7 @@ fn open_awaited_work(thread: &Thread) -> bool {
         thread.provider.runs.get(&run.id).is_some_and(|record| {
             record.items.iter().any(|item| {
                 item_open(thread, run, item)
-                    && item_work(&record.driver, item).is_some_and(|w| awaited(&w))
+                    && item_work(run, &record.driver, item).is_some_and(|w| awaited(&w))
             })
         })
     })
@@ -609,6 +612,61 @@ pub(crate) struct Continuation {
     pub command: Value,
     /// When to send it (milliseconds since the epoch).
     pub due: u64,
+}
+
+/// Whether any run in `candidate_wire_ids` on `thread` is still owed a restart
+/// continuation (matching `Orchestrator.restartContinuationPending`), building
+/// `View::new(thread)` once in O(N).
+pub(crate) fn any_run_continuation_pending(
+    thread: &Thread,
+    candidate_wire_ids: &std::collections::HashSet<&str>,
+    settings: &Value,
+    now_iso: &str,
+) -> bool {
+    if candidate_wire_ids.is_empty()
+        || !continues_after_restart(settings, &thread.project_id)
+        || put_away(thread, now_iso)
+    {
+        return false;
+    }
+    let view = View::new(thread);
+    for (index, source) in thread.runs.iter().enumerate() {
+        let wire_id = source.wire_id();
+        if !candidate_wire_ids.contains(wire_id.as_str()) {
+            continue;
+        }
+        let losses = if let Some(losses) = source.owed_continuation() {
+            Some(losses)
+        } else if retry_delay(thread, source).is_some() {
+            source
+                .restart_continuation_of
+                .and_then(|id| effect_losses(thread, id))
+        } else {
+            continue;
+        };
+        let message_id = format!("message:restart-continuation:{wire_id}");
+        if thread
+            .messages
+            .iter()
+            .any(|message| message.id == message_id)
+            || !(continuation_source_run(thread, source) || failed_before_prompt(thread, source))
+        {
+            continue;
+        }
+        if thread.runs[index + 1..].iter().any(|later| {
+            later.status != "queued" && !(later.status == "cancelled" && view.never_started(later))
+        }) {
+            continue;
+        }
+        let too_many = match losses {
+            Some(losses) => losses > MAX_PROCESS_LOSSES,
+            None => chain_length(thread, source) >= MAX_PROCESS_LOSSES,
+        };
+        if !too_many {
+            return true;
+        }
+    }
+    false
 }
 
 /// The `message.dispatch` commands that continue the runs a restart cut off
@@ -748,6 +806,16 @@ fn note(thread: &Thread, source: &Run) -> (Vec<Value>, bool) {
     }
     let settled = note_source(thread, current);
     (work, settled)
+}
+
+/// A note about cancelled background work starts a prompted turn. Other
+/// restart continuations resume the interrupted turn without a new trigger.
+pub(crate) fn is_note_continuation(thread: &Thread, source_id: Uuid) -> bool {
+    thread
+        .runs
+        .iter()
+        .find(|run| run.id == source_id)
+        .is_some_and(|source| note(thread, source).1)
 }
 
 fn command(thread: &Thread, source: &Run, message_id: &str) -> Value {
@@ -1171,6 +1239,7 @@ mod tests {
     fn a_command_running_after_its_turn_is_background_work_that_wakes_the_turn() {
         let mut first = run("completed");
         first.finished_at = Some(12);
+        first.wire_id = Some("run:original".into());
         let id = first.id;
         let mut a = thread(vec![first]);
         for event in [
@@ -1230,7 +1299,7 @@ mod tests {
             work,
             &[
                 json!({"kind": "shell", "label": "sleep 60", "awaited": true,
-                "id": "turn-item:provider:codex:native-item:exec-1"})
+                "id": "turn-item:provider:codex:native-item:exec-1", "runId": "run:original"})
             ]
         );
         assert_eq!(thread.runs[0].continuation, Some(0));
@@ -1243,6 +1312,7 @@ mod tests {
         let commands = continuations(&store, &json!({}), "2026-01-01T00:00:00Z");
         assert_eq!(commands.len(), 1);
         let text = commands[0].command["text"].as_str().unwrap();
+        assert!(is_note_continuation(thread, commands[0].source));
         assert_eq!(text, format!("{NOTE_HEADING}\n- shell: sleep 60"));
         assert_eq!(
             commands[0].command["notification"]["summary"],

@@ -328,6 +328,15 @@ impl TerminalService {
             cmd.env(key, value);
         }
         cmd.env("TERM", "xterm-256color");
+        #[cfg(target_os = "linux")]
+        if cmd.get_env("BROWSER").is_none() {
+            if let Some(state) = self.logs.as_ref().and_then(|logs| logs.parent()?.parent()) {
+                let browser = state.join("bin/t3-browser");
+                if browser.is_file() && state.join("bin/preview.sock").exists() {
+                    cmd.env("BROWSER", browser);
+                }
+            }
+        }
         if let Some(env) = input.get("env") {
             for (k, v) in env
                 .as_object()
@@ -350,6 +359,7 @@ impl TerminalService {
                 cmd.env(k, v);
             }
         }
+        cmd.env("T3CODE_THREAD_ID", thread);
         let history=self.logs.as_ref().map(|dir|read_history(dir,thread,id)).transpose().map_err(|e|json!({"_tag":"TerminalHistoryError","operation":"read","threadId":thread,"terminalId":id,"cause":{"name":"Error","message":e.to_string()}}))?.unwrap_or_default();
         let history_path = self
             .logs

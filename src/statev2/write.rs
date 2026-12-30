@@ -301,6 +301,7 @@ enum Source {
     Flag(&'static str),
     /// `search_text` for a message.
     SearchText,
+    CjkBigrams,
     /// `inline_work_output` for a turn item.
     InlineWorkOutput,
 }
@@ -452,6 +453,7 @@ const TABLES: &[Table] = &[
             ("created_at", Field("createdAt")),
             ("updated_at", Field("updatedAt")),
             ("search_text", SearchText),
+            ("cjk_bigrams", CjkBigrams),
         ],
     },
     Table {
@@ -542,20 +544,186 @@ const TABLES: &[Table] = &[
     },
 ];
 
-/// `readableSearchText`: the text as it reads, or NULL when that is the
-/// text itself. An assistant quote's link (`assistantCitationsToPlainText`)
-/// becomes its quoted words and comment, and a file mention's escaped label
-/// reads unescaped.
-fn search_text(text: &str) -> Option<String> {
-    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PATTERN
-        .get_or_init(|| regex::Regex::new(r"(!?\[)([^\]\n]*)(\]\([^)\s]*\))").expect("pattern"));
-    let quoted = citations_to_plain_text(text);
-    let readable = pattern.replace_all(&quoted, |captures: &regex::Captures| {
-        let label = captures[2].replace("\\*", "*").replace("\\_", "_");
-        format!("{}{}{}", &captures[1], label, &captures[3])
-    });
-    (readable != text).then(|| readable.into_owned())
+/// Store decoded text only if a quote or an escape changes what the user
+/// reads. A plain link alone leaves search_text NULL, as in the reference.
+pub(super) fn search_text(text: &str) -> Option<String> {
+    if !text.contains('\\') && !text.contains("&#9") && !text.contains(CITATION_HREF_PREFIX) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    // The Markdown parser already identifies fenced and indented blocks,
+    // including those inside a list or blockquote. Keep byte offsets into the
+    // original string, even when a line ends in CRLF.
+    let mut code = Vec::new();
+    if text.contains("    ") || text.contains('\t') || text.contains("```") || text.contains("~~~")
+    {
+        for (event, range) in pulldown_cmark::Parser::new(text).into_offset_iter() {
+            if matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(_))
+            ) {
+                code.push(range);
+            }
+        }
+    }
+    let mut code = code.into_iter().peekable();
+    let mut start = 0;
+    for line in text.split_inclusive(['\n', '\r']) {
+        while code.peek().is_some_and(|r| r.end <= start) {
+            code.next();
+        }
+        start += line.len();
+        if code.peek().is_some_and(|r| r.start < start) {
+            out.push_str(line);
+        } else {
+            changed |= decode_search_line(line, &mut out);
+        }
+    }
+    changed.then_some(out)
+}
+
+fn decode_search_line(line: &str, out: &mut String) -> bool {
+    // Only copy decoded prose. Keep code spans, Windows paths and quoted
+    // passages literal, even if they themselves contain Markdown.
+    let mut changed = false;
+    let mut remaining = line;
+    let mut open = Vec::new();
+    // A run can close only a run of the same length. Index all closers
+    // once instead of rescanning a long line for every unmatched opener.
+    let ticks_by_length = std::cell::OnceCell::new();
+    let mut drive_until = 0;
+    while let Some(ch) = remaining.chars().next() {
+        let pos = line.len() - remaining.len();
+        if remaining.starts_with("[Assistant quote](t3-citation://v1/") {
+            if let Some((href, rest)) = remaining["[Assistant quote](".len()..].split_once(')') {
+                if let Some((text, comment)) = parse_citation(href) {
+                    out.push_str(&text);
+                    if let Some(comment) = comment {
+                        out.push_str("\nComment: ");
+                        out.push_str(&comment);
+                    }
+                    changed = true;
+                    remaining = rest;
+                    continue;
+                }
+            }
+        }
+        if ch == '`' {
+            let ticks = remaining.bytes().take_while(|b| *b == b'`').count();
+            let offsets = ticks_by_length.get_or_init(|| {
+                let mut offsets: HashMap<usize, Vec<usize>> = HashMap::new();
+                let mut i = pos + ticks;
+                while let Some(n) = line[i..].find('`') {
+                    i += n;
+                    let len = line[i..].bytes().take_while(|b| *b == b'`').count();
+                    offsets.entry(len).or_default().push(i);
+                    i += len;
+                }
+                offsets
+            });
+            let end = offsets
+                .get(&ticks)
+                .and_then(|runs| runs.get(runs.partition_point(|i| *i < pos + ticks)))
+                .map_or(ticks, |closing| closing - pos + ticks);
+            out.push_str(&remaining[..end]);
+            remaining = &remaining[end..];
+            continue;
+        }
+        if ch.is_ascii_alphabetic()
+            && pos >= drive_until
+            && remaining.as_bytes().get(1) == Some(&b':')
+            && matches!(remaining.as_bytes().get(2), Some(b'/' | b'\\'))
+            && (pos == 0
+                || !matches!(line.as_bytes()[pos - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        {
+            drive_until = pos
+                + remaining
+                    .find(char::is_whitespace)
+                    .unwrap_or(remaining.len());
+        }
+        if ch == '\\'
+            && pos >= drive_until
+            && remaining
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            out.push(remaining.as_bytes()[1] as char);
+            remaining = &remaining[2..];
+            changed = true;
+            continue;
+        }
+        if pos >= drive_until && (remaining.starts_with("&#91;") || remaining.starts_with("&#93;"))
+        {
+            out.push(if remaining.as_bytes()[3] == b'1' {
+                '['
+            } else {
+                ']'
+            });
+            remaining = &remaining[5..];
+            changed = true;
+            continue;
+        }
+        if ch == '[' || remaining.starts_with("![") {
+            let image = ch == '!';
+            open.push((out.len(), image, true));
+            if image {
+                out.push_str("![");
+                remaining = &remaining[2..];
+                continue;
+            }
+        } else if ch == ']' {
+            if let Some((start, image, true)) = open.pop() {
+                if let Some(end) = link_end(remaining) {
+                    out.replace_range(start..start + 1 + usize::from(image), "");
+                    if !image {
+                        for (_, image, active) in &mut open {
+                            if !*image {
+                                *active = false;
+                            }
+                        }
+                    }
+                    remaining = &remaining[end..];
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        remaining = &remaining[ch.len_utf8()..];
+    }
+    changed
+}
+
+fn link_end(s: &str) -> Option<usize> {
+    let dest = s.strip_prefix("](")?;
+    let mut escaped = false;
+    let mut depth = 0;
+    let mut angle = dest.starts_with('<');
+    for (i, byte) in dest.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if angle {
+            if byte == b'>' {
+                angle = false;
+            }
+            continue;
+        }
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(i + 3),
+            b')' => depth -= 1,
+            b'\r' | b'\n' => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 const CITATION_HREF_PREFIX: &str = "t3-citation://v1/";
@@ -681,6 +849,12 @@ fn value_of(
         SearchText => record["text"]
             .as_str()
             .and_then(search_text)
+            .map_or(Sql::Null, Sql::Text),
+        CjkBigrams if record["streaming"] == true => Sql::Null,
+        CjkBigrams => record["text"]
+            .as_str()
+            .filter(|s| !s.is_ascii())
+            .and_then(|s| crate::thread_search::cjk_pairs(search_text(s).as_deref().unwrap_or(s)))
             .map_or(Sql::Null, Sql::Text),
         InlineWorkOutput => {
             Sql::Integer(crate::deferred_work::inline_work_output(record, payload) as i64)
@@ -1059,7 +1233,7 @@ mod tests {
             "providerThreadId": null, "providerTurnId": null, "parentItemId": null, "ordinal": 1000001,
             "type": "user_message", "status": "completed", "updatedAt": "x"}]);
         first["messages"] = json!([{"id": "m", "threadId": "thread:w", "runId": "run:1", "nodeId": null,
-            "role": "user", "streaming": false, "createdAt": "x", "updatedAt": "x", "text": "see [a\\_b](file:///a_b)"}]);
+            "role": "user", "streaming": false, "createdAt": "x", "updatedAt": "x", "text": "東京駅 東京 한글 see [a\\_b](file:///a_b)"}]);
         let event = StoredEvent {
             sequence: 7,
             aggregate: "thread",
@@ -1094,7 +1268,15 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(search.as_deref(), Some("see [a_b](file:///a_b)"));
+        assert_eq!(search.as_deref(), Some("東京駅 東京 한글 see a_b"));
+        let pairs: String = conn
+            .query_row(
+                "SELECT cjk_bigrams FROM orchestration_v2_projection_messages",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pairs, "東京 京駅 한글");
         let ordinal: i64 = conn
             .query_row(
                 "SELECT ordinal FROM orchestration_v2_turn_item_positions",
@@ -1182,8 +1364,36 @@ mod tests {
         assert_eq!(search_text("plain"), None);
         assert_eq!(
             search_text("see [a\\_b](file:///a_b)").as_deref(),
-            Some("see [a_b](file:///a_b)")
+            Some("see a_b")
         );
+    }
+
+    #[test]
+    fn search_decodes_prose_only_and_keeps_code_paths_and_unmatched_backticks() {
+        for (text, expected) in [
+            (r"see `a\_b` [a\_b](file:///a_b)", r"see `a\_b` a_b"),
+            (r"unclosed `a\_b``", r"unclosed `a_b``"),
+            (
+                r"&#91;foo&#93; and [bar](http://host/a_(b))",
+                "[foo] and bar",
+            ),
+            (r"\!['a\_b'](url)", "!'a_b'"),
+            (
+                r"see C:\logs[old]\.t3 and \_x",
+                r"see C:\logs[old]\.t3 and _x",
+            ),
+            (
+                "\u{60}\u{60}\u{60}text\r\na\\_b\r\n```\r\na\\_b",
+                "```text\r\na\\_b\r\n```\r\na_b",
+            ),
+            ("    a\\_b\n\na\\_b", "    a\\_b\n\na_b"),
+            ("> ~~~\n> a\\_b\n> ~~~\na\\_b", "> ~~~\n> a\\_b\n> ~~~\na_b"),
+        ] {
+            assert_eq!(search_text(text).as_deref(), Some(expected), "{text}");
+        }
+        for unchanged in [r"`a\_b`", r"C:\logs[old]\.t3", "[text](href)", "    x\\_y"] {
+            assert_eq!(search_text(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]

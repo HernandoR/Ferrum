@@ -651,12 +651,25 @@ pub(super) async fn check(
     if let Some(email) = email {
         auth["email"] = json!(email);
     }
+    if let Some(endpoint) = config["apiEndpoint"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env.get("CURSOR_API_ENDPOINT")
+                .map(|e| e.trim())
+                .filter(|v| !v.is_empty())
+        })
+    {
+        auth["endpoint"] = json!(endpoint);
+    }
     let warning = discovered
         .is_empty()
         .then_some("Cursor SDK model discovery returned no built-in models.");
     let usage = read_usage(config, env, &api_key).await;
     Draft {
         installed: true,
+        version: Some("1.7.0".into()),
         status: if warning.is_some() {
             "warning"
         } else {

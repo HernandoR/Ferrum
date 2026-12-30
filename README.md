@@ -108,19 +108,19 @@ Connect to `/ws?orchestrationProtocol=2` with a session cookie or WebSocket tick
 
 Parity is tested by running the original TypeScript server and the Rust server side by side and comparing their responses. Each server gets a fresh home directory, the same fake provider CLIs (replaying recorded Codex and Claude sessions, scripted ACP sessions for Grok, ACP Registry agents, Antigravity, Kiro and fx, Pi RPC sessions, Muse MSP hosts, and OpenCode servers), and local stand-ins for outside services. No test reaches the network or a real model.
 
-- **Pinned reference:** [upstream commit `d6af543d`](https://github.com/pingdotgg/t3code/tree/d6af543d8fe027daae8034d1edc6daa10ba3768b) (`d6af543d8fe027daae8034d1edc6daa10ba3768b`, v0.1.15). This is the only place the README names it.
+- **Pinned reference:** [upstream commit `54edf6af`](https://github.com/pingdotgg/t3code/tree/54edf6af83e72fefa86c2977afdd762b9075101c) (`54edf6af83e72fefa86c2977afdd762b9075101c`, v0.1.18).
 
 | Area | Current status |
 | --- | --- |
 | CI parity suites | 66 suites across 13 shards on every change that can affect them ([`scripts/ci_changes.py`](scripts/ci_changes.py) skips docs-only, `agentd/`-only and `workers/`-only changes), plus twice nightly; 6 more run on their own |
 | Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
-| Live provider turns | 251 provider scenarios; 101 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
+| Live provider turns | 240 provider scenarios, 98 checks expected to fail, 49 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |
-| Provider status ([suite](scripts/provider_status_parity.py)) | 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
-| Other suites | 0 known differences |
-| Agent tools ([checklist](docs/agent-tools.md#checklist)) | 94 of 94 served |
+| Provider status ([suite](scripts/provider_status_parity.py)) | 235 scenarios; 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
+| Other suites | 4 [optional peer capabilities](docs/expected-failures.md#optional-peer-capabilities) differ |
+| Agent tools ([checklist](docs/agent-tools.md#checklist)) | 100 of 100 default tools served |
 
-A suite fails on any unlisted difference, and on any listed expected failure that starts to match.
+A suite fails on any unlisted difference. A matching expected failure also fails the suite unless the entry documents a race.
 
 **Intentional differences:** In `auto-accept-edits`, Antigravity runs a plainly read-only command line without asking, whereas the reference asks about every command. The line must be a single invocation of an allowlisted program (`ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `grep`, `rg`, `find` without `-exec`/`-delete`/`-fprint`, `git status`/`log`/`diff`/`show` and similar), or a pipe of them, with no redirection, chaining, substitution, variables, environment assignments, or write-capable flags; anything else asks, as does every other mode and provider. The `antigravity auto-accept-edits read-only command` scenario records this in `scripts/client_thread_parity_xfail.json`. With idle compaction set to compact before the cache expires (beta), the reference keeps its waiting compactions in memory, so a restart drops them; Ferrum looks again at start-up at the idle Claude threads whose last run completed within the hour and compacts those still due.
 
@@ -130,11 +130,15 @@ Ferrum is benchmarked against the pinned reference on the same machine with the 
 
 ### What works now
 
-Based on `main` and the parity test suites:
+The pinned release and the parity suites cover the following features.
+
+#### Projects and integrations
+- GitHub account selection follows repository, owner and host settings. Clients can page through pull request artifacts and query GitLab publish hosts and linked issue summaries.
+- The native server handles Home Screen widget subscriptions and edits, pasted secrets and browser preview requests. The embedded control plane has no native widget creator, credential store or forge integration.
 
 #### AI provider turns
-- **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
-- **Grok:** ACP turns in a per-thread `grok agent stdio` process with streaming reasoning, replies, tool calls, Grok's runtime modes, steering, delegated tasks, and T3 tools via `acp-mcp-bridge`. Stop restarts the process and the next turn reloads the session.
+- **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Codex reports the runtime modes allowed by managed sandbox settings and sends validated audio files to models that support them. After Codex rejects an overlong recording, the next turn restores context in a fresh session. Claude Code also recovers context when the saved transcript is missing. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
+- **Legacy Grok Build ACP:** Existing threads remain readable. Both servers reject new turns on these threads before launching a CLI.
 - **ACP Registry agents:** Generic ACP turns from a local command or registry distribution (downloaded binary, `npx`, or `uvx`), keeping the agent per thread with T3's MCP endpoint for terminal fallback. Stop sends `session/cancel` and keeps the agent running.
 - **Pi:** RPC mode in a per-thread process with the reference's extension written byte for byte (`--extension`), streaming thinking, replies, and tool calls, with approvals and steering. Stop aborts and stops the process; the next turn resumes Pi's session file.
 - **OpenCode (1.x & 2):** OpenCode 1.x runs a per-thread `opencode serve` (or configured server) with T3's MCP server and permission rules. OpenCode 2 shares one `opencode serve` per instance with status checks, writing per-thread MCP/instructions before each turn and using OpenCode 2's approvals, question forms, steering, and interrupt APIs.
@@ -159,9 +163,12 @@ Based on `main` and the parity test suites:
 #### Threads and history
 - **Restarted Claude turns:** If a resumed Claude turn fails, its retry can miss context from the failed attempt.
 - **Live provider updates:** A tool's node and turn item coalesce independently in the provider commit batch (upstream #39502). Batch boundaries can still hide intermediate command updates, including during automatic approvals. Short streaming replies, session status and request ordering account for other [live differences](scripts/client_thread_parity_xfail.json).
-- **Older databases:** Both servers share the current database format. If a home has only the older TypeScript database, start the matching TypeScript server once to upgrade it (see [`docs/shared-store.md`](docs/shared-store.md)).
+- **Older databases** can upgrade from a matching ledger at 119 through 184 with
+  `--migrate-database`. The Not3 shell checks the ledger and takes a fresh backup
+  before requesting this upgrade. See [shared store](docs/shared-store.md#211-migrating-an-older-home-not3-fork-addition).
 
 #### Agents and tools
+- **Home widgets:** The three optional widget tools require the upstream `home_widgets` feature flag and are outside the default tool list.
 - **Devices:** Simulators and emulators work locally, on SSH device hosts, from Simlock pools (alpha), and in Expo Simulators sessions; device detail and actions (settings, foreground app) work on this machine only.
 - **Delegated tasks (embeddable control plane):** A child cannot run in its own worktree (`isolation: "worktree"`).
 - **Secrets in schedules:** Scheduled tasks cannot use secrets yet, and the embeddable control plane stores no secrets.
@@ -173,7 +180,7 @@ Based on `main` and the parity test suites:
 - **Codex managed setup** uses the vendor CLI installer with a separate Codex home for each new managed instance. Explicit shadow or home paths take precedence. The reference's shared-state overlay and managed runtime removal remain unsupported.
 - **Antigravity managed runtime installation:** Antigravity installs the vendor CLI (`agy`) through Google's script; the reference's native managed-runtime download fallback, update and removal are not ported yet.
 - **Cursor turns:** Cursor gets status checks, but cannot run agent turns yet.
-- **Provider updates:** A one-click update does not wait for the instance's running turns to finish before it replaces the CLI, and does not restart OpenCode's managed server after its CLI updates.
+- **Provider updates:** CLI updates wait for active turns on the driver and require the installation lock. A second request for the same package through another instance is refused. After updating the OpenCode CLI, its managed server still needs a manual restart.
 - **Grok extras:** `ask_user_question`, plan-mode exit, background tasks/monitors, subagents, `$skill` mentions, context usage, session titles, and mid-turn restart parity are not ported yet.
 - **ACP Registry extras:** Per-agent adapter quirks (Copilot/Command Code MCP over HTTP, Devin client terminals, Claude ACP subagents/work state, Kimi prompt-outcome watch, GLM per-turn usage, Mistral Vibe extensions, Hermes post-settle continuation, Droid/omp/OpenCode elicitation forms), ACP protocol v2, URL sign-in, plan-mode session modes, custom models, pre-turn status probes, and remote-workspace installation are not ported yet.
 - **Pi extras:** Extension dialogs (select/input/editor) are cancelled rather than asked; notices, extension errors, provider retries, `/compact`, service tier, `$skill` chips, subagents, steering status, rollback, workspace handoff, and non-image attachment path text are not ported yet.

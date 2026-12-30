@@ -39,11 +39,18 @@ CLIENT_PAIRING = "/api/peer-link/client-pairing"
 
 
 def set_linked_environments(home, enabled):
-    path = home / "userdata" / "settings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    settings = json.loads(path.read_text()) if path.exists() else {}
-    settings["linkedEnvironmentsEnabled"] = enabled
-    path.write_text(json.dumps(settings))
+    """Kept for callers that import it; linked environments is on by default."""
+    assert enabled, "use links_disabled_env() to turn linked environments off via managed policy"
+
+
+def links_disabled_env(home):
+    path = home.parent / "links-disabled-policy.json"
+    path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "organization": "Fixture Org",
+        "limits": {"linkedEnvironments": False},
+    }))
+    return {"T3CODE_DEV_MANAGED_POLICY_PATH": str(path)}
 
 
 def post(url, cookie, path, data):
@@ -119,13 +126,41 @@ def get(url, path, token=None, extra=None):
     return answer(*http(url, "GET", path, None, headers))
 
 
-def read_event(response):
+def event_data(response):
     """The next data event on an open stream; heartbeats are skipped."""
     while True:
         line = response.fp.readline().decode()
         assert line, "the stream ended before its next event"
         if line.startswith("data: "):
-            return shape(json.loads(line[len("data: "):]))
+            return line[len("data: "):].rstrip("\r\n")
+
+
+def read_event(response):
+    return shape(json.loads(event_data(response)))
+
+
+def reconnect(url, token, thread=THREAD, **wire):
+    """Hash each owner's exact wire bytes before parsing or masking any fields."""
+    parts = urlsplit(url)
+    def read(**options):
+        connection = http_client.HTTPConnection(parts.hostname, parts.port, timeout=20)
+        try:
+            query = urlencode(dict(thread=thread, **wire, **options))
+            connection.request("GET", f"/api/links/thread/stream?{query}",
+                               headers={"authorization": f"Bearer {token}", "accept": "text/event-stream"})
+            response = connection.getresponse()
+            assert response.status == 200, response.status
+            return event_data(response)
+        finally:
+            connection.close()
+
+    initial = read()
+    assert json.loads(initial)["kind"] == "snapshot"
+    digest = hashlib.sha256(initial.encode()).hexdigest()
+    hit = json.loads(read(ifSnapshotMatches=digest))
+    assert hit == {"kind": "synchronized"}, hit
+    assert read(ifSnapshotMatches="0" * 64) == initial
+    return json.loads(initial)
 
 
 def first_event(url, token, then=None):
@@ -199,7 +234,6 @@ def run(command, home):
     """The same steps on one server; every answer, by name."""
     record = {}
     secret, key = secrets.token_urlsafe(32), secrets.token_bytes(32)
-    set_linked_environments(home, True)
     with ExitStack() as stack:
         url, cookie = managed_server(stack, shlex.split(command), home, secret, key)
         workspace = home.parent / "workspace"
@@ -210,6 +244,7 @@ def run(command, home):
         record["descriptor capabilities"] = {k: descriptor.get(k) for k in
                                              ("linkThreadStream", "linkClientPairing", "linkPairingForLink")}
 
+        record["stream: retained snapshot and stale hash"] = shape(reconnect(url, auto))
         record["stream: an auto link"] = first_event(url, auto)
         record["stream: a full-access link, then a rename"] = first_event(url, full, lambda: dispatch(url, cookie, {
             "type": "thread.metadata.update", "commandId": "rename", "threadId": THREAD, "title": "Renamed"}))
@@ -247,9 +282,9 @@ def run(command, home):
 
         assert post(url, cookie, "/api/auth/clients/revoke", dict(sessionId=session_id(auto))) == {"revoked": True}
         record["stream: a revoked link"] = get(url, stream, auto)
-    set_linked_environments(home, False)
+    off_env = links_disabled_env(home)
     with ExitStack() as stack:
-        url, cookie = managed_server(stack, shlex.split(command), home, secret, key)
+        url, cookie = managed_server(stack, shlex.split(command), home, secret, key, env=off_env)
         record["stream: Linked environments off"] = get(url, stream, full)
         record["item: Linked environments off"] = get(url, f"/api/links/thread/item?thread={THREAD}&item=i", full)
         record["pairing: Linked environments off"] = pairing(url, full, client)

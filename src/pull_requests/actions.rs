@@ -123,6 +123,8 @@ pub(super) async fn run(
             core["required"] = json!(true);
             core["requestedReviewers"] = json!(100);
             core["mergeQueue"] = json!(true);
+            core["branchRules"] = json!(true);
+            core["detailedChecks"] = json!(true);
             let pr = query_pr(gh, include_str!("PullRequestCore.graphql"), &core).await?;
             pr["state"] == "OPEN"
                 && pr["viewerCanUpdateBranch"] == true
@@ -137,11 +139,20 @@ pub(super) async fn run(
         return Err(refused("update-branch"));
     }
     let pinned = if let Some(expected) = input["expectedHeadSha"].as_str() {
-        let (current, contexts) = super::detail::read_core(gh, OP, repo, number).await?;
-        let pr = &current["repository"]["pullRequest"];
-        let head = pr["headRefOid"].as_str();
-        super::rerun::workflow_checks(gh, repo, number, pr, contexts, OP).await?;
-        Some(super::pinned_head(head, expected)?.to_owned())
+        // The permission read already observed the head under this operation's
+        // routed credential. A host that omits it, or a quota pause, still
+        // takes the full read path. Both paths pin the mutation to the full SHA.
+        if let Some(head) = repository["pullRequest"]["headRefOid"]
+            .as_str()
+            .filter(|sha| super::valid_sha(sha) && crate::github_rate::admits_read(gh.host()))
+        {
+            Some(super::pinned_head(Some(head), expected)?.to_owned())
+        } else {
+            let (current, contexts) = super::detail::read_core(gh, OP, repo, number).await?;
+            let pr = &current["repository"]["pullRequest"];
+            super::rerun::workflow_checks(gh, repo, number, pr, contexts, OP).await?;
+            Some(super::pinned_head(pr["headRefOid"].as_str(), expected)?.to_owned())
+        }
     } else {
         None
     };
@@ -167,10 +178,17 @@ pub(super) async fn run(
     let (method, signature, argument, parameters) = match action {
         "merge" | "enable-auto-merge" | "update-branch" => {
             let mut lookup = vars.clone();
+            lookup["branchRules"] = json!(matches!(action, "merge" | "enable-auto-merge"));
             lookup["headRef"] = json!(format!("refs/pull/{number}/head"));
-            let state =
-                query_pr(gh, include_str!("PullRequestActionState.graphql"), &lookup).await?;
-            let id = required(&state, "id")?;
+            let data = gh
+                .graphql(include_str!("PullRequestActionState.graphql"), lookup)
+                .await
+                .map_err(provider_error)?;
+            let state = &data["repository"]["pullRequest"];
+            if state.is_null() {
+                return Err(provider_error(Failure::NotFound));
+            }
+            let id = required(state, "id")?;
             if action == "update-branch" {
                 if state["baseRef"]["compare"]["behindBy"] == 0 {
                     return Ok(Value::Null);
@@ -189,20 +207,16 @@ pub(super) async fn run(
                     "updatePullRequestBranch",
                     "$input:UpdatePullRequestBranchInput!",
                     "$input",
-                    json!({"input":{"pullRequestId":id,"expectedHeadOid":required(&state,"headRefOid")?,"updateMethod":strategy}}),
+                    json!({"input":{"pullRequestId":id,"expectedHeadOid":required(state,"headRefOid")?,"updateMethod":strategy}}),
                 )
             } else {
-                let strategy = match input["mergeMethod"].as_str() {
-                    None | Some("merge") => "MERGE",
-                    Some("squash") => "SQUASH",
-                    Some("rebase") => "REBASE",
-                    Some(other) => {
-                        return Err(error(
-                            OP,
-                            &format!("This host cannot merge with the {other} strategy."),
-                        ))
-                    }
-                };
+                let capabilities = super::merge_rules::for_pr(gh, repo, OP, &data).await?;
+                let branch = state["stack"]["baseRefName"]
+                    .as_str()
+                    .or_else(|| state["baseRefName"].as_str())
+                    .unwrap_or_default();
+                let strategy =
+                    super::merge_rules::select(branch, &capabilities, input)?.to_ascii_uppercase();
                 let queue = state["isMergeQueueEnabled"] == true;
                 let ready = matches!(
                     state["mergeStateStatus"].as_str(),

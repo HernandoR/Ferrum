@@ -14,7 +14,12 @@ state="$FAKE_STATE"
 printf '%s\n' "$*" >> "$state/calls"
 case "$1 $2" in
 "auth login")
+  printf '%s' "$$" > "$state/claude-pid"
   printf '%s' "$BROWSER" > "$state/browser"
+  if [ -f "$state/print-first" ]; then
+    echo 'https://claude.ai/oauth/authorize?code=true'
+    sleep 0.25
+  fi
   if [ "$BROWSER" != true ]; then
     "$BROWSER" 'https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback'
   fi
@@ -65,6 +70,8 @@ def complete_later(login_id):
         send({"method": "account/login/completed", "params": {"loginId": login_id, "success": True, "error": None}})
     else:
         send({"method": "account/login/completed", "params": {"loginId": login_id, "success": False, "error": text}})
+with open(path("pid"), "w") as pid:
+    pid.write(str(os.getpid()))
 for line in sys.stdin:
     message = json.loads(line)
     with open(path("calls"), "a") as calls:
@@ -529,7 +536,7 @@ async fn claude_signs_in_with_a_pasted_code_and_signs_out() {
         waiting["interaction"],
         json!({"type":"browser","id":flow_id,
                "url":"https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback",
-               "requiresConsent":false,"acceptsCallback":true})
+               "requiresConsent":false,"callbackKind":"code","acceptsCallback":true})
     );
     assert_eq!(waiting["authorizationUrl"], waiting["interaction"]["url"]);
     // The CLI never opens a browser on this machine.
@@ -588,7 +595,19 @@ async fn claude_signs_in_with_a_pasted_code_and_signs_out() {
 
 #[tokio::test]
 async fn claude_on_this_machine_uses_the_link_it_opened() {
+    check_local_claude_link(false).await;
+}
+
+#[tokio::test]
+async fn claude_waits_for_a_delayed_browser_link_before_accepting_a_pasted_code() {
+    check_local_claude_link(true).await;
+}
+
+async fn check_local_claude_link(print_first: bool) {
     let fixture = Fixture::new().await;
+    if print_first {
+        std::fs::write(fixture.fake.join("print-first"), "").unwrap();
+    }
     std::fs::write(fixture.fake.join("local"), "").unwrap();
     let mut states = fixture.subscribe("owner", "claudeAgent");
     let mut other = fixture.subscribe("other", "claudeAgent");
@@ -643,6 +662,13 @@ async fn cancelling_claude_stops_the_cli() {
         .await
         .unwrap();
     next_in(&mut states, "waiting").await;
+    let pid: i32 = std::fs::read_to_string(fixture.fake.join("claude-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let helper =
+        std::path::PathBuf::from(std::fs::read_to_string(fixture.fake.join("browser")).unwrap());
+    assert!(helper.exists());
     let cancelled = fixture
         .call(
             "owner",
@@ -655,8 +681,14 @@ async fn cancelling_claude_stops_the_cli() {
     assert_eq!(cancelled["phase"], "cancelled");
     assert_eq!(cancelled["message"], "Sign-in cancelled.");
     assert!(!fixture.fake.join("signed-in").exists());
+    // SAFETY: signal 0 only checks that this process exists.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "Claude CLI still runs");
+    assert!(
+        !helper.parent().unwrap().exists(),
+        "login directory still exists"
+    );
     // A new flow can start straight away.
-    fixture
+    let restarted = fixture
         .call(
             "owner",
             "provider.auth.start",
@@ -665,6 +697,14 @@ async fn cancelling_claude_stops_the_cli() {
         .await
         .unwrap();
     next_in(&mut states, "waiting").await;
+    fixture
+        .call(
+            "owner",
+            "provider.auth.cancel",
+            json!({"instanceId":"claudeAgent","flowId":restarted["flowId"]}),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -716,6 +756,46 @@ async fn codex_signs_in_with_a_device_code() {
         "logout sends no parameters"
     );
     assert!(!fixture.fake.join("signed-in").exists());
+}
+
+#[tokio::test]
+async fn cancelling_codex_cancels_the_login_and_stops_the_server() {
+    let fixture = Fixture::new().await;
+    let mut states = fixture.subscribe("owner", "codex");
+    let started = fixture
+        .call(
+            "owner",
+            "provider.auth.start",
+            json!({"instanceId":"codex"}),
+        )
+        .await
+        .unwrap();
+    next_in(&mut states, "waiting").await;
+    let pid: i32 = std::fs::read_to_string(fixture.fake.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cancelled = fixture
+        .call(
+            "owner",
+            "provider.auth.cancel",
+            json!({"instanceId":"codex","flowId":started["flowId"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled["phase"], "cancelled");
+    // The cancel answers once the login was cancelled and the server stopped.
+    let calls = fixture.calls();
+    assert!(
+        calls.contains("account/login/cancel {\"loginId\": \"device-1\"}"),
+        "{calls}"
+    );
+    // SAFETY: signal 0 only checks that the process exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "codex app-server still runs"
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use crate::Project;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
+mod pipelines;
 const MAX_PAGE_SIZE: usize = 50;
 const CONVERSATION_PAGES: usize = 10;
 const ACTIONS: [&str; 2] = ["merge", "close"];
@@ -321,9 +322,17 @@ fn reviews(pr: &PullRequest) -> Vec<Value> {
         .collect()
 }
 
+type CommitKey = (String, u64, String, String, u64);
+type CommitValues = ((u64, u64, u64), &'static str);
+#[derive(Default, Debug)]
+pub(super) struct CommitReads(
+    tokio::sync::Mutex<indexmap::IndexMap<CommitKey, (std::time::Instant, CommitValues)>>,
+);
+
 /// A client for one repository's pull requests.
 #[derive(Clone, Copy)]
 pub(super) struct Repository<'a> {
+    pub service: &'a super::PullRequestService,
     pub repository: &'a str,
     pub host: &'a str,
     pub project: &'a Project,
@@ -448,7 +457,7 @@ impl Repository<'_> {
     }
 
     /// `listChecks`: statuses, reruns of a key collapsed to the last, failures first.
-    async fn checks(&self, number: u64) -> Result<Vec<Value>, ApiError> {
+    async fn checks(&self, number: u64, internal: bool) -> Result<Vec<Value>, ApiError> {
         let (path, _) = self.path()?;
         let pages = self
             .pages(
@@ -471,11 +480,17 @@ impl Repository<'_> {
                         Some("INPROGRESS") => "pending",
                         _ => "neutral",
                     };
-                    let check = json!({"name": name, "status": state, "description": trimmed(&status["description"]), "url": trimmed(&status["url"])});
+                    let mut check = json!({"name": name, "status": state, "description": trimmed(&status["description"]), "url": trimmed(&status["url"])});
+                    if let Some(sha)=trimmed(&status["commit"]["hash"]).filter(|s|matches!(s.len(),40|64)&&s.bytes().all(|c|c.is_ascii_hexdigit())){check["nativeId"]=json!(sha);}
                     Some((trimmed(&status["key"]).unwrap_or_default(), check))
                 })
                 .collect();
             all.extend(dedupe_checks(entries));
+        }
+        if !internal {
+            for check in &mut all {
+                check.as_object_mut().unwrap().shift_remove("nativeId");
+            }
         }
         Ok(sort_checks(all))
     }
@@ -548,24 +563,61 @@ impl Repository<'_> {
         Ok(all)
     }
 
-    /// `getChangeRequest`: the pull request with its diffstat, mergeability, checks and the
-    /// viewer's permissions, read side by side.
-    async fn change_request(&self, number: u64) -> Result<Value, ApiError> {
-        let (pr, diffstat, mergeability, checks, can_write) = tokio::join!(
-            self.pull_request(number, true),
-            self.diffstat(number),
-            self.mergeability(number),
-            self.checks(number),
-            self.can_write()
+    async fn with_commits(&self, number: u64) -> Result<(PullRequest, CommitValues), ApiError> {
+        let pr = self.pull_request(number, true).await?;
+        let cache = &self.service.commit_reads.0;
+        let credential = crate::bitbucket_credential::current()
+            .await
+            .map_err(ApiError::unresolved)?;
+        let scope = self.service.diffs.scope(&(base_url(), credential));
+        let key = pr
+            .head_sha
+            .clone()
+            .zip(trimmed(&pr.raw["destination"]["commit"]["hash"]))
+            .map(|(head, base)| (self.repository.to_owned(), number, head, base, scope));
+        if let Some(key) = &key {
+            if let Some((at, value)) = cache.lock().await.get(key) {
+                if at.elapsed() < Duration::from_secs(900) {
+                    return Ok((pr, *value));
+                }
+            }
+        }
+        let (stat, conflicts) = tokio::join!(self.diffstat(number), self.mergeability(number));
+        let stat = stat?;
+        let value = match conflicts {
+            Ok(state) => (stat, state),
+            Err(e) if e.recoverable() => return Ok((pr, (stat, "unknown"))),
+            Err(e) => return Err(e),
+        };
+        if let Some(key) = key {
+            let mut entries = cache.lock().await;
+            if entries.len() >= 256 {
+                entries.shift_remove_index(0);
+            }
+            entries.insert(key, (std::time::Instant::now(), value));
+        }
+        Ok((pr, value))
+    }
+
+    async fn change_request(&self, number: u64, summary: bool) -> Result<Value, ApiError> {
+        let (data, checks, can_write) = tokio::join!(
+            self.with_commits(number),
+            self.checks(number, false),
+            async {
+                if summary {
+                    Ok(false)
+                } else {
+                    self.can_write().await
+                }
+            }
         );
-        let pr = pr?;
-        let (additions, deletions, changed_files) = diffstat?;
+        let (pr, ((additions, deletions, changed_files), mergeability)) = data?;
         let recover = |r: Result<Value, ApiError>, fallback: Value| match r {
             Ok(v) => Ok(v),
             Err(e) if e.recoverable() => Ok(fallback),
             Err(e) => Err(e),
         };
-        let mergeability = recover(mergeability.map(|m| json!(m)), json!("unknown"))?;
+
         let checks = recover(checks.map(|c| json!(c)), json!([]))?;
         let can_write = recover(can_write.map(|w| json!(w)), json!(true))?
             .as_bool()
@@ -727,7 +779,8 @@ pub(super) async fn run(
     let body_of = |k: &str| input[k].as_str().unwrap_or_default().to_owned();
     match op {
         "detail" => {
-            let (detail, viewer) = tokio::join!(repo.change_request(number), viewer_for(repo.host));
+            let (detail, viewer) =
+                tokio::join!(repo.change_request(number, false), viewer_for(repo.host));
             let mut detail = detail.map_err(|e| e.to_error("detail", "getChangeRequest"))?;
             let fields = json!({"provider": "bitbucket", "capabilities": capabilities(), "projectId": project.id,
                 "projectTitle": project.name, "workspaceRoot": project.path, "repository": repo.repository, "observedAt": now_ms()});
@@ -743,7 +796,7 @@ pub(super) async fn run(
         }
         "summary" => {
             let detail = repo
-                .change_request(number)
+                .change_request(number, true)
                 .await
                 .map_err(|e| e.to_error("summary", "getChangeRequest"))?;
             let mut result = json!({"provider":"bitbucket","projectId":project.id,"repository":repo.repository,"observedAt":now_ms()});
@@ -781,8 +834,18 @@ pub(super) async fn run(
                 "url": pr.url, "author": pr.author, "state": pr.state, "isDraft": pr.is_draft, "createdAt": pr.created_at}),
             )
         }
+        "rerunChecks" => {
+            let (pr, checks) =
+                tokio::join!(repo.pull_request(number, true), repo.checks(number, true));
+            let fail = |e: ApiError| e.to_error(op, "getChangeRequestChecks");
+            pr.map_err(fail)?;
+            let checks = checks.map_err(fail)?;
+            let selected = super::detail::select(&checks, input, op)?;
+            pipelines::rerun(&repo, &selected).await
+        }
         "checks" => {
-            let (pr, checks) = tokio::join!(repo.pull_request(number, true), repo.checks(number));
+            let (pr, checks) =
+                tokio::join!(repo.pull_request(number, true), repo.checks(number, false));
             let observed_at = now_ms();
             let pr = pr.map_err(|e| e.to_error("checks", "getChangeRequestChecks"))?;
             let checks = checks.map_err(|e| e.to_error("checks", "getChangeRequestChecks"))?;
@@ -1057,49 +1120,44 @@ pub(super) async fn run(
             }
             Ok(Value::Null)
         }
-        "replyToThread" => {
-            if body_of("body").trim().is_empty() {
-                return Err(refusal("replyToThread", "A reply cannot be empty."));
-            }
-            repo.can_write()
-                .await
-                .map_err(|e| e.to_error("replyToThread", "getViewerPermissions"))?;
-            let failed = |e: ApiError| e.to_error("replyToThread", "replyToThread");
-            let (path, _) = repo.path().map_err(failed)?;
-            let parent: Value = body_of("threadId")
-                .trim()
-                .parse::<f64>()
-                .map(|n| json!(n as i64))
-                .unwrap_or(Value::Null);
-            request(
-                "POST",
-                &format!("{path}/pullrequests/{number}/comments"),
-                Some(json!({"content": {"raw": body_of("body")}, "parent": {"id": parent}})),
-            )
-            .await
-            .map_err(failed)?;
-            Ok(Value::Null)
-        }
-        "setThreadResolution" => {
-            repo.can_write()
-                .await
-                .map_err(|e| e.to_error("setThreadResolution", "getViewerPermissions"))?;
-            let failed = |e: ApiError| e.to_error("setThreadResolution", "setThreadResolution");
-            let (path, _) = repo.path().map_err(failed)?;
-            let id = crate::thread_projection::uri_component(body_of("threadId").trim());
-            let method = if input["resolved"] == true {
-                "POST"
+        "respondToThread" | "replyToThread" | "setThreadResolution" => {
+            let reply = super::review::ThreadResponse::parse(op, input)?;
+            // All Bitbucket readers may reply and resolve. The permission endpoint
+            // still verifies the repository once before either write.
+            let first = if reply.body.is_some() {
+                "replyToThread"
             } else {
-                "DELETE"
+                "setThreadResolution"
             };
-            request(
-                method,
-                &format!("{path}/pullrequests/{number}/comments/{id}/resolve"),
-                None,
+            repo.can_write()
+                .await
+                .map_err(|e| e.to_error(first, "getViewerPermissions"))?;
+            let (path, _) = repo.path().map_err(|e| e.to_error(first, first))?;
+            let comments = format!("{path}/pullrequests/{number}/comments");
+            if let Some(body) = reply.body {
+                let parent = reply
+                    .thread
+                    .parse::<u64>()
+                    .map_err(|_| refusal("replyToThread", "Invalid subject."))?;
+                request(
+                    "POST",
+                    &comments,
+                    Some(json!({"content": {"raw": body}, "parent": {"id": parent}})),
+                )
+                .await
+                .map_err(|e| e.to_error("replyToThread", "replyToThread"))?;
+            }
+            let Some(resolved) = reply.resolved else {
+                return Ok(Value::Null);
+            };
+            let id = crate::thread_projection::uri_component(reply.thread);
+            let method = if resolved { "POST" } else { "DELETE" };
+            reply.finish(
+                request(method, &format!("{comments}/{id}/resolve"), None)
+                    .await
+                    .map(|_| Value::Null)
+                    .map_err(|e| e.to_error("setThreadResolution", "setThreadResolution")),
             )
-            .await
-            .map_err(failed)?;
-            Ok(Value::Null)
         }
         "diff" => {
             if input.get("path").is_some() {
@@ -1255,7 +1313,7 @@ async fn run_action(repo: &Repository<'_>, input: &Value, number: u64) -> Result
     }
     if let Some(expected) = input["expectedHeadSha"].as_str() {
         let current = repo
-            .change_request(number)
+            .change_request(number, false)
             .await
             .map_err(|e| e.to_error("runAction", "getChangeRequest"))?;
         super::pinned_head(current["headSha"].as_str(), expected)?;
@@ -1295,7 +1353,7 @@ async fn run_action(repo: &Repository<'_>, input: &Value, number: u64) -> Result
     });
     if action == "merge" {
         // A merge action can merely queue the pull request; its reply has no merge time to confirm it.
-        let _ = repo.change_request(number).await;
+        let _ = repo.change_request(number, true).await;
     }
     Ok(if input["replyWithSummary"] == true {
         summary.unwrap_or(Value::Null)

@@ -172,12 +172,12 @@ fn css_width(page: &Page) -> u64 {
 
 /// `recordingEncoderScript`: the reference's encoder, as it runs in the scratch page.
 fn encoder_script() -> String {
-    include_str!("recording_encoder.js")
-        .replace("${frameRate}", &FRAME_RATE.to_string())
-        .replace(
-            "${PROVIDER_SEND_TURN_MAX_FILE_BYTES}",
-            &MAX_BYTES.to_string(),
-        )
+    let options = serde_json::json!({
+        "frameRate": FRAME_RATE,
+        "maxBytes": MAX_BYTES,
+        "glideMs": 300,
+    });
+    include_str!("recording_encoder.js").replacen("__options__", &options.to_string(), 1)
 }
 
 impl Recording {

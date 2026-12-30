@@ -1328,7 +1328,12 @@ impl<'a> Turn<'a> {
             session: oc.session.clone(),
             resumed,
             native_turn: format!("{}:attempt:{attempt}", oc.session),
-            system: crate::agent_instructions::opencode_system(oc.has_mcp, oc.device, &model),
+            system: crate::agent_instructions::opencode_system(
+                oc.has_mcp,
+                oc.device,
+                &model,
+                &provider.agent_feedback,
+            ),
             model,
             provider_id,
             model_id,
@@ -2106,7 +2111,15 @@ fn prompt_parts(text: &str, attachments: &[Value]) -> Vec<Value> {
         let Some(path) = attachment["path"].as_str() else {
             continue;
         };
-        let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 20 * 1024 * 1024);
+        let limit = if mime.starts_with("image/") {
+            if !crate::workspace::attachment_prompt::is_native_image(attachment) {
+                continue;
+            }
+            crate::workspace::attachment_prompt::MAX_IMAGE_BYTES
+        } else {
+            20 * 1024 * 1024
+        };
+        let small = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= limit);
         let Ok(url) = url::Url::from_file_path(path) else {
             continue;
         };
@@ -2186,7 +2199,9 @@ pub(super) fn tool_item(id: &str, name: &str, state: &Value, interrupted: bool) 
         "command_execution" => {
             let command = nonblank(&["command", "cmd"])
                 .unwrap_or_else(|| serde_json::to_string_pretty(&input).unwrap_or_default());
-            item = item.with("input", command);
+            item = item
+                .with("input", command)
+                .command_description(input["description"].as_str());
             if let Some(output) = output {
                 item = item.with("output", output);
             }
@@ -2293,6 +2308,7 @@ mod tests {
             mcp: Some(crate::workspace::provider::McpServer {
                 url: "https://t3.example/mcp".into(),
                 authorization: "Bearer t3-session".into(),
+                browser_tools: false,
                 device_tools: false,
             }),
             mcp_servers: vec![crate::workspace::provider::ProviderMcpServer {

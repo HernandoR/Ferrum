@@ -158,7 +158,7 @@ def search_views(args, root, url, credential):
         for name, rpc, payload, stream in plan]}))
     result = run_driver(SimpleNamespace(**vars(args), cases=cases), url, credential, {})
     found = {s["name"]: s.get("value") for s in result["steps"] if s["outcome"] == "reply"}
-    assert all(name in found for name, *_ in plan), "search RPC did not decode or finish"
+    assert all(name in found for name, *_ in plan), [(s["name"], s.get("signature")) for s in result["steps"] if s["outcome"] != "reply"]
     assert [hit["threadId"] for hit in found["rank"]["matches"]] == [THREAD, RUST_THREAD]
     assert all(len(found[name]["matches"]) == 1 for name in ["accent", "cjk", "quote"])
     assert found["skipQuote"]["totalMatches"] == 0 and found["comment"]["totalMatches"] == 1
@@ -225,6 +225,7 @@ CROSS_SCENARIOS = [
     # A thread made on one server whose turn the other runs, steers (Codex `turn/steer`) and
     # stops.
     {"name": "codex steer then stop on the other server", "scenario": {
+        "awaitStatus": True,  # Let the startup probe finish before switching servers.
         "instance": "codex", "model": "fixture", "scenario": "codex_steer.json",
         "restart": {"after": "created", "liveTurn": True},
         "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"},
@@ -251,7 +252,8 @@ def cross_turn(args, credentials, scenario, first, second, follow_up):
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         root = tmp / "home"
-        env, fake_bin, log = turns.scenario_env(tmp, "cross", root, scenario, turns.scenario_drivers(scenario))
+        env, fake_bin, log = turns.scenario_env(tmp, "cross", root, scenario, turns.scenario_drivers(scenario),
+                                                reference_root=args.reference_root)
         outcome = turns.restart_turn(args, shlex.split(first), root, credentials, env, tmp / "checkouts",
                                      fake_bin, scenario, second=shlex.split(second), follow_up=follow_up)
         outcome["launches"] = turns.turn_launches(log)

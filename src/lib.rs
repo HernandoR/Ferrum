@@ -26,6 +26,7 @@ pub mod auth_service;
 #[cfg(feature = "native")]
 pub mod cloud_link;
 mod codex_models;
+mod composer_context;
 #[cfg(feature = "native")]
 pub mod config;
 #[cfg(feature = "native")]
@@ -95,6 +96,7 @@ pub(crate) mod thread_handoff;
 mod thread_history;
 mod thread_launch;
 mod thread_projection;
+mod thread_wire;
 mod title_generation;
 mod tool_output_images;
 mod turn;
@@ -154,6 +156,8 @@ mod static_http;
 #[cfg(feature = "native")]
 mod storage_cleanup;
 #[cfg(feature = "native")]
+pub mod terminal_browser;
+#[cfg(feature = "native")]
 mod thread_search;
 #[cfg(feature = "native")]
 mod usage;
@@ -175,6 +179,7 @@ mod commit_timing;
 mod compact_ids;
 mod deferred_work;
 pub mod event_log;
+mod event_log_run;
 pub mod persistence;
 pub mod platform;
 mod projection_eviction;
@@ -195,6 +200,7 @@ mod acp_install;
 mod acp_registry;
 #[cfg(feature = "native")]
 mod bitbucket_credential;
+mod bitbucket_data_center;
 #[cfg(feature = "native")]
 mod checkpoint_rollback;
 #[cfg(feature = "native")]

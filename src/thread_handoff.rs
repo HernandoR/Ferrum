@@ -58,6 +58,9 @@ pub enum OrchestrationV2ThreadHandoff {
         continuation_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirming_import: Option<bool>,
+        /// Reuse this exact upload when confirming an import after a lost reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_scratch: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Departed {
@@ -410,13 +413,22 @@ impl HandoffRuntime {
 }
 
 #[cfg(feature = "native")]
+mod promotion;
+#[cfg(feature = "native")]
+mod scratch_archive;
+#[cfg(feature = "native")]
+pub(crate) use promotion::create_project_from_thread;
+#[cfg(all(test, feature = "native"))]
+pub(crate) use scratch_archive::pack as pack_scratch_fixture;
+
+#[cfg(feature = "native")]
 mod native {
     use super::*;
     use crate::rpc_protocol::Reply;
     use crate::{dispatch_orchestration_command, AppState};
     use std::path::{Path, PathBuf};
 
-    const MAX_HANDOFF_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
+    pub(super) const MAX_HANDOFF_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
     const RUNTIME_MODES: [&str; 4] = [
         "approval-required",
         "auto-accept-edits",
@@ -448,13 +460,14 @@ mod native {
         Reply::Failure(json!({"_tag": "Fail", "error": err.to_json()}))
     }
 
-    fn fail_workspace(message: impl Into<String>) -> Reply {
+    pub(super) fn fail_workspace(message: impl Into<String>) -> Reply {
         let message = message.into();
         Reply::Failure(json!({
             "_tag": "Fail",
             "error": {
                 "_tag": "OrchestrationDispatchCommandError",
                 "message": message,
+                "cause": {"name":"ThreadWorkspaceError","message":message},
             }
         }))
     }
@@ -566,8 +579,11 @@ mod native {
                     environment_id,
                     "t3_project_list",
                     json!({ "limit": 100, "cursor": c }),
-                    &limit,
-                    Some(&sender),
+                    &crate::mcp_oauth::PeerHeaders {
+                        limit: limit.to_owned(),
+                        sender: Some(sender.to_owned()),
+                        question_cursor: None,
+                    },
                 )
                 .await
                 .map_err(|(_, message)| ThreadHandoffError::new("failed", message))?;
@@ -620,7 +636,7 @@ mod native {
         }
     }
 
-    async fn resolve_remote_project(
+    pub(super) async fn resolve_remote_project(
         state: &AppState,
         thread_id: &str,
         thread_title: &str,
@@ -628,9 +644,33 @@ mod native {
         environment_id: &str,
         local_workspace_root: Option<&str>,
         requested: Option<&str>,
-    ) -> Result<String, ThreadHandoffError> {
+    ) -> Result<Option<String>, ThreadHandoffError> {
+        // A scratch folder that became a Git checkout still travels with its history.
+        if let (Some(folder), Some(project_id)) = (
+            thread_row["worktreePath"].as_str(),
+            thread_row["projectId"].as_str(),
+        ) {
+            if crate::scratch::is_project(
+                &*state.workspace,
+                &state.paths.base_dir.join("scratch"),
+                &state.control,
+                project_id,
+            )
+            .await
+            {
+                let folder = PathBuf::from(folder);
+                let has_commit = tokio::task::spawn_blocking(move || {
+                    git_ok(&folder, &["rev-parse", "--verify", "HEAD"])
+                })
+                .await
+                .map_err(|e| ThreadHandoffError::new("failed", e.to_string()))?;
+                if !has_commit {
+                    return Ok(None);
+                }
+            }
+        }
         if let Some(requested) = requested {
-            return Ok(requested.to_owned());
+            return Ok(Some(requested.to_owned()));
         }
         let found = inspect_remote_project(
             state,
@@ -642,7 +682,7 @@ mod native {
         )
         .await?;
         if let Some(project_id) = found.project_id {
-            return Ok(project_id);
+            return Ok(Some(project_id));
         }
         Err(ThreadHandoffError::new(
             "project_required",
@@ -729,7 +769,7 @@ mod native {
             .is_some_and(|tasks| tasks.iter().any(|t| t["kind"] == "subagent"))
     }
 
-    fn is_busy_run(run: &crate::Run) -> bool {
+    pub(super) fn is_busy_run(run: &crate::Run) -> bool {
         matches!(
             run.status.as_str(),
             "running" | "starting" | "waiting" | "queued" | "preparing"
@@ -869,7 +909,7 @@ mod native {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
-    fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+    pub(super) fn git_ok(cwd: &Path, args: &[&str]) -> bool {
         git_run(cwd, args, &[])
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -1031,17 +1071,26 @@ mod native {
         })
     }
 
+    struct Upload<'a> {
+        path: &'a Path,
+        bytes: u64,
+        snapshot: Option<&'a str>,
+    }
+
     async fn upload_bundle(
-        state: &AppState,
+        state: &Arc<AppState>,
         environment_id: &str,
-        limit: &str,
-        sender: &str,
-        packed: &PackedBundle,
+        headers: &crate::mcp_oauth::PeerHeaders,
+        upload: Upload<'_>,
+        replacement: Option<(&str, &DepartingHandoff)>,
     ) -> Result<String, ThreadHandoffError> {
-        let name = format!(
-            "{}.bundle",
-            packed.snapshot.get(..12).unwrap_or(&packed.snapshot)
-        );
+        let (name, mime) = match upload.snapshot {
+            Some(snapshot) => (
+                format!("{}.bundle", snapshot.get(..12).unwrap_or(snapshot)),
+                "application/x-git-bundle",
+            ),
+            None => ("scratch.tar".to_owned(), "application/x-tar"),
+        };
         let prepared = state
             .peer_mcp
             .call(
@@ -1052,12 +1101,11 @@ mod native {
                     "upload": {
                         "type": "file",
                         "name": name,
-                        "mimeType": "application/x-git-bundle",
-                        "sizeBytes": packed.bundle_bytes,
+                        "mimeType": mime,
+                        "sizeBytes": upload.bytes,
                     }
                 }),
-                limit,
-                Some(sender),
+                headers,
             )
             .await
             .map_err(|(_, msg)| ThreadHandoffError::new("failed", msg))?;
@@ -1073,14 +1121,28 @@ mod native {
             .as_str()
             .ok_or_else(|| ThreadHandoffError::new("failed", "Upload attachmentId was missing."))?
             .to_owned();
-        let bytes = tokio::fs::read(&packed.bundle_path)
+        let bytes = tokio::fs::read(upload.path)
             .await
             .map_err(|_| ThreadHandoffError::new("failed", "The bundle could not be read."))?;
+        if let Some((thread_id, handoff)) = replacement {
+            // The upload can be stored even if the response is lost.
+            let confirmed = handoff.confirming(None, Some(attachment_id.clone()));
+            set_handoff(
+                state,
+                thread_id,
+                Some("departing"),
+                Some(&confirmed),
+                &format!("replace-scratch:{attachment_id}"),
+                None,
+                None,
+            )
+            .await?;
+        }
         let response = state
             .peer_links
             .http()
             .post(format!("{}{}", resolved.url, relative_url))
-            .header("content-type", "application/x-git-bundle")
+            .header("content-type", mime)
             .body(bytes)
             .send()
             .await
@@ -1114,6 +1176,59 @@ mod native {
         project_id: Option<String>,
         continuation_prompt: Option<String>,
         confirming_import: bool,
+        sent_scratch: Option<String>,
+    }
+
+    impl DepartingHandoff {
+        fn confirming(
+            &self,
+            project_id: Option<String>,
+            sent_scratch: Option<String>,
+        ) -> OrchestrationV2ThreadHandoff {
+            OrchestrationV2ThreadHandoff::Departing {
+                handoff_id: self.handoff_id.clone(),
+                environment_id: self.environment_id.clone(),
+                label: self.label.clone(),
+                project_id,
+                continuation_prompt: self.continuation_prompt.clone(),
+                confirming_import: Some(true),
+                sent_scratch,
+            }
+        }
+    }
+
+    async fn upload_scratch(
+        state: &Arc<AppState>,
+        handoff: &DepartingHandoff,
+        headers: &crate::mcp_oauth::PeerHeaders,
+        folder: Option<&str>,
+        replace_for: Option<&str>,
+    ) -> Result<String, ThreadHandoffError> {
+        let root = state.paths.base_dir.join("scratch");
+        let folder = PathBuf::from(folder.ok_or_else(|| {
+            ThreadHandoffError::new("refused", "The No project folder is unavailable.")
+        })?);
+        let temp = tempfile::Builder::new()
+            .prefix("t3-scratch-")
+            .tempdir()
+            .map_err(|_| ThreadHandoffError::new("failed", "No temp space for the move."))?;
+        let out = temp.path().to_owned();
+        let (path, bytes) =
+            tokio::task::spawn_blocking(move || scratch_archive::pack(&root, &folder, &out))
+                .await
+                .map_err(|e| ThreadHandoffError::new("failed", e.to_string()))??;
+        upload_bundle(
+            state,
+            &handoff.environment_id,
+            headers,
+            Upload {
+                path: &path,
+                bytes,
+                snapshot: None,
+            },
+            replace_for.map(|thread_id| (thread_id, handoff)),
+        )
+        .await
     }
 
     async fn depart_once(
@@ -1164,26 +1279,35 @@ mod native {
                 (thread.title.clone(), row, cwd, project_root, messages)
             };
 
-            let project_id = resolve_remote_project(
-                state,
-                thread_id,
-                &thread_title,
-                &thread_row,
-                environment_id,
-                local_project_root.as_deref(),
-                project_id_hint,
-            )
-            .await?;
-
-            let limit = thread_limit(&thread_row);
-            let sender = sender_header(state, thread_id, &thread_title);
+            let project_id = if handoff.sent_scratch.is_some() {
+                None
+            } else {
+                resolve_remote_project(
+                    state,
+                    thread_id,
+                    &thread_title,
+                    &thread_row,
+                    environment_id,
+                    local_project_root.as_deref(),
+                    project_id_hint,
+                ).await?
+            };
+            let headers = crate::mcp_oauth::PeerHeaders {
+                limit: thread_limit(&thread_row),
+                sender: Some(sender_header(state, thread_id, &thread_title)),
+                question_cursor: None,
+            };
+            let scratch = match (&project_id, &handoff.sent_scratch) {
+                (None,None) => Some(upload_scratch(state,handoff,&headers,thread_row["worktreePath"].as_str(),None).await?),
+                (_,saved) => saved.clone(),
+            };
 
             let temp_dir = tempfile::Builder::new()
                 .prefix("t3-handoff-")
                 .tempdir()
                 .map_err(|_| ThreadHandoffError::new("failed", "No temp space for the move."))?;
 
-            let packed = match local_cwd.as_deref() {
+            let packed = match local_cwd.as_deref().filter(|_| scratch.is_none()) {
                 None => None,
                 Some(cwd) => {
                     let cwd_path = PathBuf::from(cwd);
@@ -1202,7 +1326,8 @@ mod native {
             let attachment_id = match packed.as_ref() {
                 None => None,
                 Some(bundle) => {
-                    Some(upload_bundle(state, environment_id, &limit, &sender, bundle).await?)
+                    Some(upload_bundle(state, environment_id, &headers,
+                        Upload{path:&bundle.bundle_path,bytes:bundle.bundle_bytes,snapshot:Some(&bundle.snapshot)},None).await?)
                 }
             };
 
@@ -1217,18 +1342,22 @@ mod native {
                     "threadId": thread_id,
                     "handoffId": handoff_id,
                 },
-                "projectId": project_id,
                 "title": thread_title,
                 "modelSelection": thread_row["modelSelection"],
                 "runtimeMode": runtime_mode,
                 "interactionMode": thread_row["interactionMode"].as_str().unwrap_or("default"),
                 "messages": messages,
-                "continuationPrompt": continuation_prompt.unwrap_or(if packed.is_none() {
+                "continuationPrompt": continuation_prompt.unwrap_or(if packed.is_none() && scratch.is_none() {
                     CONVERSATION_ONLY_CONTINUATION
                 } else {
                     DEFAULT_CONTINUATION
                 }),
             });
+            if let Some(id) = &scratch {
+                import_args["scratch"] = json!(id);
+            } else {
+                import_args["projectId"] = json!(project_id);
+            }
             if let (Some(packed), Some(attachment_id)) = (packed.as_ref(), attachment_id.as_ref()) {
                 import_args["bundle"] = json!({
                     "attachmentId": attachment_id,
@@ -1239,14 +1368,7 @@ mod native {
             }
 
             if !confirming_import {
-                let confirming = OrchestrationV2ThreadHandoff::Departing {
-                    handoff_id: handoff_id.to_owned(),
-                    environment_id: environment_id.to_owned(),
-                    label: label.to_owned(),
-                    project_id: Some(project_id.clone()),
-                    continuation_prompt: continuation_prompt.map(str::to_owned),
-                    confirming_import: Some(true),
-                };
+                let confirming = handoff.confirming(project_id.clone(), scratch.clone());
                 set_handoff(
                     state,
                     thread_id,
@@ -1265,37 +1387,35 @@ mod native {
                     .insert(thread_id.to_owned(), handoff_id.to_owned());
             }
 
-            match state
-                .peer_mcp
-                .call(
-                    &state.peer_links,
-                    environment_id,
-                    "t3_thread_import",
-                    import_args.clone(),
-                    &limit,
-                    Some(&sender),
-                )
-                .await
-            {
-                Ok(reply) => Ok(reply),
-                Err((code, message)) if code != "orchestration_error" => {
-                    uncertain = false;
-                    Err(ThreadHandoffError::new("failed", message))
+            let import_there = |args| state.peer_mcp.call(
+                &state.peer_links, environment_id, "t3_thread_import", args, &headers);
+            let mut reply = import_there(import_args.clone()).await;
+            if let (Some(previous),Err(("invalid_request" | "thread_not_found",message))) = (scratch.as_deref(),&reply) {
+                // The receiver loses its pending-upload owners on restart. The
+                // destination checks for a previously imported thread first.
+                if message == "Only the caller that prepared a pending upload can import it." {
+                    let receipt = format!("command:handoff:{thread_id}:{handoff_id}:replace-scratch:{previous}");
+                    if !state.store.read().await.command_receipts.contains_key(&receipt) {
+                        let replacement = upload_scratch(state,handoff,&headers,thread_row["worktreePath"].as_str(),Some(thread_id)).await?;
+                        import_args["scratch"] = json!(replacement);
+                        reply = import_there(import_args.clone()).await;
+                    }
                 }
-                Err((_, message)) => {
+            }
+            match reply {
+                Ok(reply) => Ok(reply),
+                Err(("orchestration_error",message)) => {
                     uncertain = true;
-                    state
-                        .peer_mcp
-                        .call(
-                            &state.peer_links,
-                            environment_id,
-                            "t3_thread_import",
-                            import_args,
-                            &limit,
-                            Some(&sender),
-                        )
-                        .await
-                        .map_err(|_| ThreadHandoffError::new("failed", message))
+                    import_there(import_args).await.map_err(|_|ThreadHandoffError::new("failed",message))
+                }
+                Err((code,message)) => {
+                    uncertain = false;
+                    let outdated = scratch.is_some() && code == "invalid_request"
+                        && message.starts_with("Invalid parameters for tool 't3_thread_import': Unknown argument")
+                        && message.contains(r#""scratch""#);
+                    Err(ThreadHandoffError::new("failed", if outdated {
+                        "Update T3 Code on the other machine before moving a No project thread.".to_owned()
+                    } else { message }))
                 }
             }
         }
@@ -1374,6 +1494,7 @@ mod native {
             project_id,
             continuation_prompt,
             confirming_import,
+            sent_scratch,
         }) = current
         else {
             state
@@ -1412,6 +1533,7 @@ mod native {
                 project_id,
                 continuation_prompt,
                 confirming_import: confirming_import == Some(true),
+                sent_scratch,
             },
         )
         .await?;
@@ -1526,6 +1648,7 @@ mod native {
                 project_id,
                 continuation_prompt,
                 confirming_import: None,
+                sent_scratch: None,
             };
             if set_handoff(
                 &state,
@@ -1562,7 +1685,7 @@ mod native {
             Ok(id) => id,
             Err(defect) => return Reply::defect(defect),
         };
-        let (thread_title, thread_row, local_project_root) = {
+        let (thread_title, thread_row, project_id, local_project_root) = {
             let store = state.store.read().await;
             let Some(thread) = store
                 .threads
@@ -1575,12 +1698,35 @@ mod native {
                 .projects
                 .get(&thread.project_id)
                 .map(|p| p.path.clone());
-            (thread.title.clone(), thread.stored_row(), root)
+            (
+                thread.title.clone(),
+                thread.stored_row(),
+                thread.project_id.clone(),
+                root,
+            )
         };
         let listed = match state.peer_links.list().await {
             Ok(links) => links,
             Err(err) => return fail_handoff(ThreadHandoffError::new("failed", err.message)),
         };
+        let worktree = thread_row["worktreePath"].as_str();
+        let not_git = if let Some(cwd) = worktree.or(local_project_root.as_deref()) {
+            let path = PathBuf::from(cwd);
+            !tokio::task::spawn_blocking(move || git_ok(&path, &["rev-parse", "--verify", "HEAD"]))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let scratch = not_git
+            && worktree.is_some()
+            && crate::scratch::is_project(
+                &*state.workspace,
+                &state.paths.base_dir.join("scratch"),
+                &state.control,
+                &project_id,
+            )
+            .await;
         let mut results = Vec::with_capacity(listed.len());
         for (link, status) in listed {
             let env_id = link.environment_id;
@@ -1599,6 +1745,13 @@ mod native {
                     "label": label,
                     "projectId": Value::Null,
                     "reason": reason,
+                }));
+                continue;
+            }
+            if not_git {
+                let reason = (!scratch).then_some("This thread's folder is not a Git repository with a commit, so it cannot move.");
+                results.push(json!({
+                    "environmentId": env_id, "label": label, "projectId": null, "reason": reason,
                 }));
                 continue;
             }
@@ -1637,7 +1790,7 @@ mod native {
                 }
             }
         }
-        Reply::Success(json!({ "options": results }))
+        Reply::Success(json!({ "options": results, "scratch": scratch }))
     }
 
     /// `threadHandoff.start`: starts moving `threadId` to `environmentId` (or
@@ -1789,7 +1942,7 @@ mod native {
                 handoff_id,
                 environment_id,
                 label: link.label,
-                project_id: Some(project_id),
+                project_id,
                 continuation_prompt,
                 accepted_at: Some(crate::thread_projection::iso(crate::now())),
             };
@@ -1848,9 +2001,10 @@ mod native {
             handoff_id,
             environment_id,
             label: link.label,
-            project_id: Some(project_id),
+            project_id,
             continuation_prompt,
             confirming_import: None,
+            sent_scratch: None,
         };
         // Detach the move onto a server-owned task so a WebSocket disconnect or
         // RPC Interrupt does not cancel the in-flight handoff mid-flight.
@@ -2034,6 +2188,14 @@ mod native {
             let row = thread.stored_row();
             if !row["deletedAt"].is_null() || !row["archivedAt"].is_null() {
                 return fail_workspace("Thread is unavailable.");
+            }
+            if row["lineage"]["sideChat"] == true
+                && matches!(
+                    target,
+                    WorkspaceDestination::Project { .. } | WorkspaceDestination::Scratch
+                )
+            {
+                return fail_workspace("Side chats cannot change projects.");
             }
             let handoff_state = row.get("handoff").and_then(|h| h["state"].as_str());
             if row["lineage"]["relationshipToParent"] == "subagent"
@@ -2268,13 +2430,10 @@ mod native {
             ));
         }
 
-        if let Err(error) = state
-            .scheduled_database
-            .lock()
+        if super::promotion::move_tasks(state, &[thread_id.as_str()], &project_id)
             .await
-            .move_thread_tasks(&[thread_id.as_str()], &project_id)
+            .is_err()
         {
-            tracing::warn!(%error, thread_id, project_id, "could not update scheduled tasks after workspace move");
             return fail_workspace(
                 "The thread moved, but its scheduled tasks could not be updated. Retry the move.",
             );
@@ -2422,6 +2581,32 @@ mod native {
             }
         })
         .await;
+    }
+
+    pub(crate) async fn apply_scratch(
+        state: &AppState,
+        thread_id: String,
+        title: String,
+        attachment_id: String,
+    ) -> Result<tempfile::TempDir, String> {
+        let bundle = crate::asset_http::attachment_file(state, &attachment_id)
+            .ok_or_else(|| "The upload was not found. Upload it again.".to_owned())?;
+        let root = state.paths.base_dir.join("scratch");
+        tokio::task::spawn_blocking(move || {
+            let unavailable = "Could not create a No project folder.";
+            let root = root.canonicalize().map_err(|_| unavailable)?;
+            let iso = crate::auth_service::iso(crate::auth_service::now());
+            let name = crate::scratch::thread_folder_name(&iso[..10], &title, &thread_id, false);
+            let folder = tempfile::Builder::new()
+                .prefix(&format!("{name}-"))
+                .tempdir_in(root)
+                .map_err(|_| unavailable)?;
+            scratch_archive::unpack(&bundle, folder.path())?;
+            Ok::<_, &'static str>(folder)
+        })
+        .await
+        .map_err(|_| scratch_archive::INVALID.to_owned())?
+        .map_err(str::to_owned)
     }
 
     /// Applies an uploaded git bundle attachment into a new worktree of
@@ -2871,8 +3056,8 @@ mod native {
 
 #[cfg(feature = "native")]
 pub(crate) use native::{
-    adopt, apply_bundle, cancel, move_workspace, options, settle, spawn_background_recovery, start,
-    undo_bundle, validate_project_worktree,
+    adopt, apply_bundle, apply_scratch, cancel, move_workspace, options, settle,
+    spawn_background_recovery, start, undo_bundle, validate_project_worktree,
 };
 
 #[cfg(all(test, feature = "native"))]
@@ -2922,6 +3107,201 @@ mod tests {
         dispatch_orchestration_command(state.clone(), cmd)
             .await
             .unwrap();
+    }
+
+    async fn new_scratch_thread(state: &Arc<AppState>, id: &str) -> (String, PathBuf) {
+        let project = crate::rpc::ensure_scratch_project(state).await.unwrap();
+        let root = state.paths.base_dir.join("scratch");
+        let folder = crate::scratch::folder_for_thread(&*state.workspace, &root, id, id)
+            .await
+            .unwrap();
+        create_thread(
+            state,
+            id,
+            &project,
+            json!({"title":id,"worktreePath":folder}),
+        )
+        .await;
+        (project, PathBuf::from(folder))
+    }
+
+    #[tokio::test]
+    async fn scratch_promotion_keeps_files_and_moves_siblings_and_their_schedules_once() {
+        let (_dir, state) = test_state().await;
+        let (scratch, folder) = new_scratch_thread(&state, "main").await;
+        std::fs::write(folder.join("keep.txt"), "untracked").unwrap();
+        for id in ["archived", "side"] {
+            create_thread(&state, id, &scratch, json!({"worktreePath":folder})).await;
+        }
+        new_scratch_thread(&state, "elsewhere").await;
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type":"thread.archive", "commandId":"archive", "threadId":"archived"
+            }),
+        )
+        .await
+        .unwrap();
+        state
+            .store
+            .write()
+            .await
+            .threads
+            .get_mut("side")
+            .unwrap()
+            .row["lineage"]["sideChat"] = json!(true);
+        let at = crate::auth_service::iso(crate::platform::now_ms());
+        for id in ["archived", "side", "elsewhere"] {
+            state.scheduled_database.lock().await.save(&json!({
+                "id":id,"threadId":id,"threadMode":"continue","title":"Weekly","prompt":"Check","enabled":true,
+                "projectId":scratch,"schedule":{"type":"interval","everyMs":60_000},
+                "workspaceStrategy":{"type":"root"},"modelSelection":{"instanceId":"codex","model":"fixture"},
+                "runtimeMode":"auto","interactionMode":"default","createdBy":"user","creationSource":"web",
+                "createdAt":at,"updatedAt":at,"nextRunAt":at,"lastRunStatus":"never","runCount":0
+            })).unwrap();
+        }
+        let mut events = state.scheduled_task_events.subscribe();
+        let params = json!({"threadId":"main"});
+        let Reply::Success(created) =
+            crate::rpc::dispatch(&state, "projects.createFromThread", &params).await
+        else {
+            panic!("promotion failed")
+        };
+        let project_id = created["projectId"].as_str().unwrap();
+        assert_ne!(project_id, scratch);
+        assert!(events.try_recv().is_ok());
+        let Reply::Success(retry) = create_project_from_thread(&state, &params).await else {
+            panic!("retry failed")
+        };
+        assert_eq!(retry, created);
+        assert!(events.try_recv().is_err());
+        let store = state.store.read().await;
+        assert_eq!(store.projects.len(), 2);
+        assert_eq!(store.projects[project_id].name, "main");
+        assert_eq!(Path::new(&store.projects[project_id].path), folder);
+        for id in ["main", "archived"] {
+            let thread = &store.threads[id];
+            assert_eq!(thread.project_id, project_id);
+            assert_eq!(Path::new(&thread.cwd), folder);
+            assert!(thread.stored_row()["worktreePath"].is_null());
+        }
+        assert!(store.threads["archived"].archived);
+        for id in ["side", "elsewhere"] {
+            assert_eq!(store.threads[id].project_id, scratch);
+        }
+        drop(store);
+        let db = state.scheduled_database.lock().await;
+        for (id, expected) in [
+            ("archived", project_id),
+            ("side", scratch.as_str()),
+            ("elsewhere", scratch.as_str()),
+        ] {
+            let task = db.get(id).unwrap().unwrap();
+            assert_eq!(task["projectId"], expected);
+            assert_eq!(task["nextRunAt"], at);
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join("keep.txt")).unwrap(),
+            "untracked"
+        );
+    }
+
+    #[tokio::test]
+    async fn scratch_promotion_refuses_shared_root_outside_folder_side_chat_and_busy_sibling() {
+        let (dir, state) = test_state().await;
+        let (project, folder) = new_scratch_thread(&state, "main").await;
+        for (id, worktree) in [
+            ("shared", Value::Null),
+            ("outside", json!(dir.path())),
+            ("side", json!(folder)),
+            ("busy", json!(folder)),
+        ] {
+            create_thread(
+                &state,
+                id,
+                &project,
+                json!({"title":id,"worktreePath":worktree}),
+            )
+            .await;
+        }
+        {
+            let mut store = state.store.write().await;
+            store.threads.get_mut("side").unwrap().row["lineage"]["sideChat"] = json!(true);
+            store.threads.get_mut("busy").unwrap().row["runtimeRequests"] =
+                json!([{"status":"pending"}]);
+        }
+        for (id, message) in [
+            (
+                "shared",
+                "Only a No project thread with its own folder can become a project.",
+            ),
+            (
+                "outside",
+                "Only a No project thread with its own folder can become a project.",
+            ),
+            ("side", "Side chats cannot change projects."),
+            (
+                "main",
+                r#""busy" is still working. Finish or stop it first."#,
+            ),
+            ("missing", "Thread not found."),
+        ] {
+            let Reply::Failure(error) =
+                create_project_from_thread(&state, &json!({"threadId":id})).await
+            else {
+                panic!("unexpected promotion of {id}")
+            };
+            assert_eq!(error["error"]["message"], message);
+        }
+        assert_eq!(state.store.read().await.projects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_no_project_handoff_uses_the_folder_until_it_becomes_a_checkout() {
+        let (_dir, state) = test_state().await;
+        let (_, folder) = new_scratch_thread(&state, "scratch").await;
+        let row = state.store.read().await.threads["scratch"].stored_row();
+        for (checkout, expected) in [(false, None), (true, Some("target"))] {
+            if checkout {
+                assert!(native::git_ok(&folder, &["init"]));
+                assert!(native::git_ok(
+                    &folder,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=local@example.invalid",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "root"
+                    ]
+                ));
+            }
+            let project = native::resolve_remote_project(
+                &state,
+                "scratch",
+                "Title",
+                &row,
+                "env-target",
+                folder.parent().unwrap().to_str(),
+                Some("target"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(project.as_deref(), expected);
+            let Reply::Success(choices) = options(&state, &json!({"threadId":"scratch"})).await
+            else {
+                panic!("missing options")
+            };
+            assert_eq!(choices["scratch"], !checkout);
+        }
+        let marker = json!({"state":"departing","handoffId":"move","label":"Remote","environmentId":"env-target",
+            "confirmingImport":true,"sentScratch":"pending-archive-tar"});
+        let parsed: OrchestrationV2ThreadHandoff = serde_json::from_value(marker.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), marker);
     }
 
     #[test]
@@ -3018,7 +3398,7 @@ mod tests {
         let Reply::Success(val) = ok else {
             panic!("expected success");
         };
-        assert_eq!(val, json!({ "options": [] }));
+        assert_eq!(val, json!({ "options": [], "scratch": false }));
     }
 
     #[tokio::test]
@@ -3893,7 +4273,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_scope_checks_cover_all_six_new_methods() {
+    fn rpc_scope_checks_cover_thread_moves_and_preview_methods() {
         let read_only: crate::auth_service::Session = serde_json::from_value(json!({
             "id": "s-read",
             "permissions": ["orchestration:read"],
@@ -3941,6 +4321,7 @@ mod tests {
             ),
             ("threadHandoff.cancel", json!({"threadId": "thread-1"})),
             ("threadHandoff.adopt", json!({"threadId": "thread-1"})),
+            ("projects.createFromThread", json!({"threadId": "thread-1"})),
             (
                 "threads.moveWorkspace",
                 json!({"threadId": "thread-1", "target": {"kind": "worktree"}}),

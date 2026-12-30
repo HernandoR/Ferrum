@@ -44,6 +44,8 @@ struct Node {
     #[serde(default, deserialize_with = "present")]
     default: Option<Value>,
     fallback: Option<String>,
+    #[serde(rename = "fallbackValue")]
+    fallback_value: Option<Value>,
     #[serde(default)]
     transforms: Vec<String>,
     #[serde(default)]
@@ -146,6 +148,7 @@ impl Node {
         }
         match self.decode_value(v, path) {
             Ok(v) => Ok(Some(v)),
+            Err(_) if self.fallback_value.is_some() => Ok(self.fallback_value.clone()),
             Err(_) if self.fallback.is_some() => {
                 Ok((self.fallback.as_deref() == Some("null")).then_some(Value::Null))
             }
@@ -326,6 +329,19 @@ impl Node {
                 if candidates.len() == 1 {
                     return candidates[0].decode_value(v, path);
                 }
+                if candidates.len() > 1 {
+                    let mut issues = Vec::new();
+                    for member in candidates {
+                        match member.decode(v, path) {
+                            Ok(Some(value)) => return Ok(value),
+                            Ok(None) => {}
+                            Err(e) => issues.push(e.display()),
+                        }
+                    }
+                    if !issues.is_empty() {
+                        return Err(Issue::new(issues.join("\n"), ""));
+                    }
+                }
                 let mut best = None;
                 for id in &self.members {
                     let member = &CONTRACT.nodes[*id];
@@ -455,6 +471,15 @@ impl Node {
                 "filter" if v.is_object() => {
                     message = "Idle minutes must be smaller than session minutes.".into();
                     v["idleMinutes"].as_i64() < v["maxSessionMinutes"].as_i64()
+                }
+                // McpServerName and DeviceHostId each add a separate reserved-name filter.
+                "filter"
+                    if self.checks.iter().any(|(c, p, _)| {
+                        c == "isPattern" && p["source"] == "^[a-z][a-z0-9_-]*$"
+                    }) =>
+                {
+                    message = format!("{v} is reserved for T3 Code.");
+                    !matches!(v.as_str(), Some("t3-code" | "t3-code-direct"))
                 }
                 "filter" if self.checks.iter().any(|(c, _, _)| c == "isPattern") => {
                     message = "The local host id is reserved.".into();
@@ -591,6 +616,15 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn unrecognized_saved_telemetry_never_resets_to_opt_in() {
+        for value in [json!("future"), Value::Null, json!({}), json!(false)] {
+            let saved = normalize(&json!({"telemetryTier":value})).unwrap();
+            assert_eq!(saved["telemetryTier"], "off");
+        }
+        assert_eq!(normalize(&json!({})).unwrap()["telemetryTier"], "minimal");
     }
 
     #[test]

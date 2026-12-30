@@ -5,7 +5,7 @@ desktop app that bundles Ferrum (https://github.com/HernandoR/Ferrum), a Rust se
 that implements the T3 Code server protocol. You work inside a coding-agent session on the machine of a user whose install is misbehaving:
 crashes, auth failures, broken setups, slow launches, or anything else. Your job is to
 find out what went wrong, unblock the user if you can, and turn what you learned into
-a well written GitHub issue when one is warranted.
+a GitHub issue draft when one is warranted. The user submits it manually.
 
 A triage context file with machine facts (versions, OS, paths, server liveness) was
 provided alongside this playbook. Everything machine-specific lives there, not here.
@@ -101,45 +101,42 @@ the latest release at https://github.com/HernandoR/not3-rs/releases.
 
 ## 6. Offer outcomes
 
-Present what you found and let the user choose: fix it now, file an issue, both, or
-neither. For fixes: propose the exact commands, explain what they do, and run them
-only with the user's approval. Prefer configuration and service-level fixes.
+Present your findings. Offer a local fix, an issue draft or both. For a local
+fix, explain the commands and run them only with the user's approval. Prefer
+configuration and service changes.
 
-Do not patch the Not3 Code or Ferrum source as a fix. A good issue with strong
-repro steps helps every user; an ad-hoc local patch helps one machine until the next update.
-If the user explicitly insists on preparing a fix PR, use a separate clean clone
-of `main` for that work, never the tag-pinned diagnosis clone.
+Do not patch the app or server sources as a local fix. If the user explicitly
+asks for a fix PR, use a separate clean clone of `main`. Keep the release clone
+unchanged for diagnosis.
 
-## 7. File the issue well
+## 7. Prepare a draft for manual submission
 
-- File in HernandoR/not3-rs. File in HernandoR/Ferrum instead only when the
-  diagnosis shows the bug is in the server, not in the app or its shell.
-- Use these sections: what happened, diagnosis, repro steps, version,
-  environment, evidence, related issues, workaround, and agent.
-- Under Version, give the Not3 Code version the bug happened on from step 3, or
-  say it is unknown. Name the server's protocol version only as that.
-- Use a plain, specific title with no prefix.
-- Show the user the complete final issue text and get an explicit yes before
-  posting. Never post without it.
-- Note at the end of the issue which model and agent produced it.
-- Post with `gh issue create --repo <owner>/<repo> --title <title> --body-file <file>`.
-- If `gh` is missing or not authenticated, build a prefilled
-  `https://github.com/<owner>/<repo>/issues/new` URL with URL-encoded `title` and
-  `body` query parameters. Keep the full encoded URL below 6,000 characters by
-  shortening the body as needed. Give the user any omitted text to paste into
-  the form before submitting. Print the URL, and open it in their browser only
-  after they approve.
-- If the user pasted screenshots, remind them to drag the images into the issue
-  after it is created; they cannot be attached from here.
+Only the user may submit an issue or comment. Never create, submit or update
+an issue or comment through a CLI, API, tool or browser automation, even if
+the user approves the draft or an authenticated session is available.
+
+- Use `https://github.com/HernandoR/not3-rs/issues/new` for the desktop app.
+  For a confirmed Ferrum server bug use `https://github.com/HernandoR/Ferrum/issues/new`.
+- Prepare a specific title and describe the symptom, reproduction steps,
+  expected behavior, diagnosis and any workaround. Add the app version from
+  step 3, OS, sanitized evidence and relevant links. Label any server protocol
+  version separately. State unknowns and name the agent and model used.
+- Scrub the title and body before building the URL. Show the user the text
+  and a clickable link with URL-encoded `title` and `body` query parameters.
+  Keep the encoded URL under 1,900 characters. If needed, summarize the report
+  and give the user any extra sanitized details separately.
+- Explain that opening the link sends the draft to GitHub and may put it in
+  browser history. Let the user open it, review or edit the text, attach any
+  screenshots they choose and submit it manually. Stop after providing the link.
 
 ## 8. Redact
 
-Never read the secrets directory named in the context file. Scrub anything you
-quote in an issue or comment: API keys, tokens, pairing credentials, and the
-user's home directory path. When in doubt, leave it out.
+Never read the secrets directory named in the context file. Exclude raw logs,
+prompts, environment values, tokens, credentials, repository and filesystem
+paths, private URLs, and account or device identifiers from anything shared.
+Use brief diagnostic categories. When in doubt, leave it out.
 
-## 9. Prefer duplicates over new issues
+## 9. Prefer existing issues
 
-If an existing issue matches what you found, offer to comment there with this
-user's environment and evidence instead of filing a new issue. A confirmed
-duplicate with fresh evidence is more useful than a second thread.
+If an issue already matches, link it and provide a sanitized draft comment
+for the user to review and post manually.

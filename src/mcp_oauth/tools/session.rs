@@ -200,6 +200,7 @@ pub(super) async fn background_wait<S: McpHost>(host: &S, caller: &Caller, a: &V
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
     let awaited = arg_bool(a, "waiting")?.unwrap_or(true);
+    let needs_user_action = arg_bool(a, "needsUserAction")? == Some(true);
     let Some(thread) = caller.thread.as_ref() else {
         return Err(calling_thread_missing());
     };
@@ -208,6 +209,10 @@ pub(super) async fn background_wait<S: McpHost>(host: &S, caller: &Caller, a: &V
             "unsupported" => (
                 "invalid_request",
                 "This provider cannot mark background work as awaited.",
+            ),
+            "user_action_unsupported" => (
+                "invalid_request",
+                "This provider keeps the thread Working while it waits, so it cannot show that the wait needs the user. Nothing was marked. Tell the user in your message what they must do, then call again without `needsUserAction`.",
             ),
             "unmatched" => (
                 "invalid_request",
@@ -244,6 +249,9 @@ pub(super) async fn background_wait<S: McpHost>(host: &S, caller: &Caller, a: &V
     };
     if driver != "claudeAgent" {
         return Err(refusal("unsupported"));
+    }
+    if awaited && needs_user_action && !matches!(driver.as_str(), "claudeAgent") {
+        return Err(refusal("user_action_unsupported"));
     }
     if awaited {
         return Err(refusal("unmatched"));

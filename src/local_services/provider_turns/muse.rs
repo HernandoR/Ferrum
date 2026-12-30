@@ -44,7 +44,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// `turn/start` is retried this often when Muse admitted nothing.
 const TURN_START_ATTEMPTS: u32 = 3;
-const HARNESS: &str = "Muse Code";
 /// Tools whose rows the reference draws natively (not as tool items).
 const TOOLS_WITH_NATIVE_ROWS: [&str; 3] = ["write_todos", "request_user_input", "workflow"];
 /// Notifications whose unreadable params are only skipped.
@@ -857,10 +856,15 @@ impl<'a> Turn<'a> {
             }
         }
         let effort = Some(launch.reasoning_effort.clone()).filter(|effort| !effort.is_empty());
-        let mut input = vec![
-            json!({"type": "text", "text": crate::agent_instructions::runtime(
-            HARNESS, host.model.as_deref(), effort.as_deref())}),
-        ];
+        let mut input = vec![json!({
+            "type": "text",
+            "text": crate::agent_instructions::muse_runtime(
+                provider.mcp.is_some(),
+                host.model.as_deref(),
+                effort.as_deref(),
+                &provider.agent_feedback,
+            )
+        })];
         input.extend(prompt_parts(&spec.prompt, &provider.attachments));
         self.native = host.mint.next();
         self.sink.send(ProviderEvent::ProviderTurn {
@@ -871,7 +875,7 @@ impl<'a> Turn<'a> {
             native_turn_ref: Some(native_ref(&self.native)),
             conversation_head: None,
             status: TurnStatus::Running,
-            model: None,
+            model: host.model.clone(),
             session: Some(Box::new(SessionReport {
                 status: SessionStatus::Running,
                 model: host.model.clone(),
@@ -1580,27 +1584,17 @@ fn apply_delta(item: &mut Value, field: &str, delta: &str) -> bool {
 /// The turn's input parts after its runtime notes: the text, then each
 /// image attachment's bytes.
 fn prompt_parts(text: &str, attachments: &[Value]) -> Vec<Value> {
-    use base64::Engine;
+    let text = crate::workspace::attachment_prompt::text_with_paths(text, attachments);
     let mut parts = Vec::new();
     if !text.is_empty() {
         parts.push(json!({"type": "text", "text": text}));
     }
     for attachment in attachments {
-        let Some(mime) = attachment["mimeType"].as_str() else {
-            continue;
-        };
-        if !mime.starts_with("image/") {
-            continue;
+        if let Ok(data) = crate::workspace::attachment_prompt::image_base64(attachment) {
+            parts.push(
+                json!({"type": "image", "base64Data": data, "mediaType": attachment["mimeType"]}),
+            );
         }
-        let Some(bytes) = attachment["path"]
-            .as_str()
-            .and_then(|path| std::fs::read(path).ok())
-        else {
-            continue;
-        };
-        parts.push(json!({"type": "image",
-            "base64Data": base64::engine::general_purpose::STANDARD.encode(bytes),
-            "mediaType": mime}));
     }
     parts
 }
@@ -1756,6 +1750,7 @@ fn tool_presentation(identity: &str, item: &Value, status: &str) -> ProviderItem
             .or_else(|| raw_args.map(str::to_owned))
             .unwrap_or_default();
         let mut out = ProviderItem::new(identity, "command_execution", status)
+            .command_description(string_arg(&["description"]).as_deref())
             .titled(title)
             .with("input", input)
             .with("output", output);
@@ -1939,6 +1934,23 @@ mod tests {
                 {"choiceId": "allow_local_prefix", "label": "Always allow in this workspace: touch ...",
                  "decision": "approvedPolicyAmendment", "scope": "localPersistent"},
                 {"choiceId": "abort", "label": "Reject", "decision": "abort", "scope": "once"}]})
+    }
+
+    #[test]
+    fn ordinary_files_are_paths_even_if_their_mime_type_looks_like_an_image() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abc").unwrap();
+        let mut attachment = json!({
+            "id": "one", "type": "file", "name": "report.tiff",
+            "mimeType": "image/tiff", "path": file.path()
+        });
+        let parts = prompt_parts("", std::slice::from_ref(&attachment));
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0]["text"].as_str().unwrap().contains("report.tiff"));
+        attachment["type"] = json!("image");
+        attachment["mimeType"] = json!("image/png");
+        let parts = prompt_parts("", &[attachment]);
+        assert_eq!(parts[1]["base64Data"], "YWJj");
     }
 
     #[test]

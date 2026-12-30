@@ -447,11 +447,17 @@ impl<'a> Pricer<'a> {
         };
         let rate = match override_rate {
             Some(rate) => Some(rate),
-            None => self
-                .resolved
-                .entry(record.model.clone())
-                .or_insert_with(|| lookup_rate(self.rates, &record.model))
-                .clone(),
+            None => {
+                let model = if record.provider == super::record::Provider::Copilot {
+                    super::copilot::rate_model(&record.model)
+                } else {
+                    record.model.clone()
+                };
+                self.resolved
+                    .entry(model.clone())
+                    .or_insert_with(|| lookup_rate(self.rates, &model))
+                    .clone()
+            }
         };
         let Some(rate) = rate else {
             return match reported {

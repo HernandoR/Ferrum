@@ -610,8 +610,8 @@ pub(super) async fn start(
 /// The `ssh -L` connection that carries a host's hub (and agent daemon) here.
 pub(super) struct Tunnel {
     pub child: tokio::process::Child,
-    /// Held so the remote `cat` sees EOF, and ssh exits, when this server goes.
-    _stdin: Option<tokio::process::ChildStdin>,
+    /// Dropping this task closes the server's only write end of ssh stdin.
+    _heartbeat: tokio::task::JoinSet<()>,
     /// The end of ssh's stderr, for a forward that never answers.
     pub stderr: Arc<std::sync::Mutex<String>>,
 }
@@ -620,6 +620,34 @@ impl Tunnel {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+}
+
+const FORWARDS_HELD: &str = "t3-device-forwards-held";
+
+// A silently lost connection may never deliver EOF. Give SSH's own alive
+// probes time to expire, then let the remote holder end its connection.
+fn hold_tunnel() -> String {
+    format!(
+        "trap n=0 USR1; n=0; echo {FORWARDS_HELD}; exec 3<&0 >/dev/null 2>&1; \
+         (while read -r _ <&3; do kill -USR1 $$; done; kill $$) & \
+         while [ $n -lt 6 ]; do sleep 10; n=$((n+1)); done; kill $!; kill $PPID"
+    )
+}
+
+fn heartbeat(
+    mut writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    interval: Duration,
+) -> tokio::task::JoinSet<()> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            if writer.write_all(b"\n").await.is_err() {
+                return;
+            }
+        }
+    });
+    task
 }
 
 fn host_error(step: &str, message: impl Into<String>) -> HostError {
@@ -681,13 +709,12 @@ pub(super) async fn open_tunnel(
         args.push(format!("127.0.0.1:{daemon_port}:127.0.0.1:{remote}"));
     }
     args.push(config.target.clone());
-    // The server holds the only write end of this stdin, so when it exits for any reason the
-    // remote `cat` sees EOF and ssh exits once its forwarded connections close.
-    const FORWARDS_HELD: &str = "t3-device-forwards-held";
+    // Replace the remote login shell so the holder's parent is the SSH connection.
     args.extend([
+        "exec".into(),
         "sh".into(),
         "-c".into(),
-        quote_remote_arg(&format!("echo {FORWARDS_HELD}; exec cat >/dev/null")),
+        quote_remote_arg(&hold_tunnel()),
     ]);
     let mut child = crate::login_shell::tokio_command("ssh")
         .args(&args)
@@ -697,7 +724,10 @@ pub(super) async fn open_tunnel(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| host_error("forwarding ports", error.to_string()))?;
-    let stdin = child.stdin.take();
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| host_error("forwarding ports", "SSH stdin unavailable"))?;
     let stdout = child.stdout.take();
     let stderr = Arc::new(std::sync::Mutex::new(String::new()));
     if let Some(mut pipe) = child.stderr.take() {
@@ -720,7 +750,7 @@ pub(super) async fn open_tunnel(
     }
     let tunnel = Tunnel {
         child,
-        _stdin: stdin,
+        _heartbeat: heartbeat(stdin, Duration::from_secs(10)),
         stderr,
     };
     let held = match stdout {
@@ -830,6 +860,29 @@ pub(super) fn install_message(name: &str, tool: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tunnel_heartbeat_ends_with_its_owner_or_the_remote_pipe() {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (sender, mut receiver) = tokio::io::duplex(1);
+            let task = heartbeat(sender, Duration::from_millis(2));
+            for _ in 0..2 {
+                assert_eq!(receiver.read_u8().await.unwrap(), b'\n');
+            }
+            drop(task);
+            let mut trailing = Vec::new();
+            receiver.read_to_end(&mut trailing).await.unwrap();
+            assert!(trailing.iter().all(|&byte| byte == b'\n'));
+
+            let (sender, receiver) = tokio::io::duplex(1);
+            let mut task = heartbeat(sender, Duration::from_millis(2));
+            drop(receiver);
+            task.join_next().await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn fills_the_reference_bootstrap() {

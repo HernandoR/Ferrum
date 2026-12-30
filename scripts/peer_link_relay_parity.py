@@ -154,9 +154,21 @@ def steps(local, peer, peer_home, thread_id):
     made = local.rpc("peerLinks.link", dict(url=peer.url, pairingCode=peer.pairing_code(), access="auto"))
     assert made["_tag"] == "Success", made
     record["names"] = norm(local.rpc("peerLinks.names", {}))
+    conditional = dict(thread, ifSnapshotMatches=None, acceptCompactTurnItems=True,
+                       acceptDedupedBodies=True, acceptTextDeltas=True, acceptCompactItemBodies=True)
+    first = stream(local, conditional)["items"][0]
+    digest = first.pop("snapshotHash")
+    assert len(digest) == 64 and bytes.fromhex(digest).hex() == digest
+    record["stream: first conditional read"] = norm(first)
+    retained = dict(conditional, ifSnapshotMatches=digest)
+    record["stream: retained snapshot"] = stream(local, retained)
+    assert record["stream: retained snapshot"] == {"items": [{"kind": "synchronized"}]}
     record["stream: snapshot, then a rename there"] = norm(stream(local, thread, lambda: dispatch(
         peer.url, peer.cookie, {"type": "thread.metadata.update", "commandId": f"rename-{secrets.token_hex(4)}",
                                 "threadId": thread_id, "title": "Renamed there"})))
+    changed = stream(local, retained)["items"][0]
+    assert changed.pop("snapshotHash") != digest and changed["kind"] == "snapshot"
+    record["stream: stale snapshot"] = norm(changed)
     record["stream: a thread not there"] = norm(stream(local, dict(target, threadId="thread:missing")))
     record["stream: an environment not linked"] = norm(stream(local, dict(environmentId="environment-elsewhere",
                                                                           threadId=THREAD)))

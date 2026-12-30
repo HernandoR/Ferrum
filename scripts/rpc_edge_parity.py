@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import sys
 import shutil
 import tempfile
 import threading
@@ -43,8 +44,9 @@ ACP_REGISTRY = {"version": "1.0.0", "agents": [
      "website": "https://example.invalid/helper", "distribution": {"npx": {"package": "@fixture/claude-helper@1.2.3"}}},
     {"id": "claudette", "name": "Claudette", "version": "2.0.0", "description": "A Python agent",
      "distribution": {"uvx": {"package": "claudette==2.0.0"}}},
-    {"id": "claude-mac", "name": "Claude for Mac", "version": "3.0.0", "description": "macOS only",
-     "distribution": {"binary": {"darwin-aarch64": {"archive": "https://example.invalid/mac.zip", "cmd": "./mac"}}}},
+    # Always exercise the unsupported-platform error, even on an Apple Silicon host.
+    {"id": "claude-other", "name": "Claude for another OS", "version": "3.0.0", "description": "Other OS only",
+     "distribution": {"binary": {("linux-x86_64" if sys.platform == "darwin" else "darwin-aarch64"): {"archive": "https://example.invalid/other.zip", "cmd": "./other"}}}},
     {"id": "other-agent", "name": "Other", "version": "1.0.0", "description": "Works well alongside claude",
      "authors": ["Fixture"], "distribution": {"npx": {"package": "other-agent@1.0.0"}}},
     {"id": "Bad Id", "name": "Broken", "version": "1.0.0", "description": "", "distribution": {}},
@@ -62,7 +64,7 @@ ACP_FIXTURES = [
     ("server.searchAcpRegistry", {"query": "claude"}),
     ("server.searchAcpRegistry", {"query": "", "limit": 2}),
     ("server.prepareAcpRegistryAgent", {"agentId": "missing"}),
-    ("server.prepareAcpRegistryAgent", {"agentId": "claude-mac"}),
+    ("server.prepareAcpRegistryAgent", {"agentId": "claude-other"}),
 ]
 
 

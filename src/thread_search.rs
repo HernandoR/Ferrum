@@ -26,6 +26,38 @@ const SCAN_CANDIDATES: &str = "messages.rowid > (SELECT coalesce(max(rowid),0) F
     AND messages.streaming=0 AND (messages.role='assistant' OR
       (messages.role='user' AND coalesce(json_extract(messages.payload_json,'$.createdBy'),'user')='user'))";
 
+// Keep the exact letter ranges used by migration 163, including kana iteration marks.
+fn pair_letter(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{3096}'|'\u{309d}'..='\u{309f}'|'\u{30a1}'..='\u{30fa}'|
+        '\u{30fc}'..='\u{30ff}'|'\u{3400}'..='\u{4dbf}'|'\u{4e00}'..='\u{9fff}'|
+        '\u{ac00}'..='\u{d7af}'|'\u{f900}'..='\u{faff}')
+}
+
+pub(crate) fn cjk_pairs(text: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() {
+        return None;
+    }
+    let mut seen = indexmap::IndexSet::new();
+    let mut previous = None;
+    for c in text.nfc() {
+        if pair_letter(c) {
+            if let Some(first) = previous {
+                seen.insert([first, c]);
+            }
+            previous = Some(c);
+        } else {
+            previous = None;
+        }
+    }
+    (!seen.is_empty()).then(|| {
+        seen.into_iter()
+            .map(|pair| pair.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 fn reader(dir: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         dir.join(crate::statev2::FILE_NAME),
@@ -145,9 +177,22 @@ fn messages(
         |row| row.get(0),
     )?;
     let indexed = has_index && q.long.iter().all(|token| token.chars().count() >= 3);
+    let mut pairs = Vec::new();
+    if !indexed && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_cjk_search')",
+        [], |row| row.get::<_,bool>(0),
+    )? {
+        for word in q.long.iter().filter(|word| word.chars().all(pair_letter)) {
+            if let Some(tokens) = cjk_pairs(word) {
+                pairs.push(tokens);
+            }
+        }
+    }
     let mut narrow = q.short.iter().filter(|s| s.is_ascii()).collect::<Vec<_>>();
     if !indexed {
-        narrow.extend(&q.long);
+        narrow.extend(q.long.iter().filter(|word| {
+            pairs.is_empty() || word.chars().count() > 2 || !word.chars().all(pair_letter)
+        }));
     }
     let substrings = json!(narrow
         .iter()
@@ -163,6 +208,9 @@ fn messages(
     .to_string();
     let (source, candidates, rowid) = if indexed {
         ("orchestration_v2_message_search JOIN orchestration_v2_projection_messages messages ON messages.rowid=orchestration_v2_message_search.rowid",FTS_CANDIDATES,"orchestration_v2_message_search.rowid")
+    } else if !pairs.is_empty() {
+        // Do not truncate common pairs before applying the remaining word filters.
+        ("orchestration_v2_message_cjk_search JOIN orchestration_v2_projection_messages messages ON messages.rowid=orchestration_v2_message_cjk_search.rowid", "orchestration_v2_message_cjk_search MATCH :fts", "orchestration_v2_message_cjk_search.rowid")
     } else {
         (
             "orchestration_v2_projection_messages messages",
@@ -196,7 +244,9 @@ fn messages(
         stmt.parameter_index(":project_ids")?.unwrap(),
         scope.project_ids.as_deref(),
     )?;
-    if indexed {
+    if !pairs.is_empty() {
+        stmt.raw_bind_parameter(stmt.parameter_index(":fts")?.unwrap(), pairs.join(" "))?;
+    } else if indexed {
         let fts = q
             .long
             .iter()
@@ -395,6 +445,16 @@ mod tests {
                 VALUES(?1,'t',?2,0,'2026-01-01','2026-01-01',?3)",
                 rusqlite::params![id,role,json!({"text":text}).to_string()]).unwrap();
         }
+        db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages(rowid,message_id,thread_id,role,streaming,created_at,updated_at,payload_json,cjk_bigrams)
+            VALUES(4,'d','t','user',0,'2026','2026','{"text":"東京駅"}','東京 京駅'),
+            (21000,'e','t','user',0,'2026','2026','{"text":"recent"}',NULL);"#).unwrap();
+        let hits = messages_everywhere(&db, &Query::new("東京"), 50, 0).unwrap();
+        assert_eq!(hits[0]["messageId"], "d");
+        db.execute(
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id='e'",
+            [],
+        )
+        .unwrap();
         for indexed in [true, false] {
             if !indexed {
                 db.execute_batch("DROP TABLE orchestration_v2_message_search")

@@ -245,6 +245,11 @@ def masked(value):
         for key, entry in value.items():
             if key == "snapshotSequence":
                 continue
+            if key == "eventLogId":
+                # IDs are fresh for each server boot. Keep checking presence and shape.
+                assert isinstance(entry, str) and len(entry) == 16 and all(c in "0123456789abcdef" for c in entry), entry
+                out[key] = "<server-run>"
+                continue
             if key in ("historyCursor", "nextCursor", "cursor") and isinstance(entry, str):
                 decoded = parity_cursor(entry)
                 out[key] = decoded if decoded is not None else entry

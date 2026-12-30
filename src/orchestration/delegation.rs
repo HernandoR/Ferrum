@@ -29,9 +29,17 @@ fn task_message_id(command_id: &str) -> String {
 fn task_turn_item_id(command_id: &str) -> String {
     join_id("turn-item", &["delegated-task", command_id])
 }
-/// A run's root node (`derive.rootNode`).
-pub(crate) fn root_node_id(run_id: &str) -> String {
-    join_id("node", &["run", run_id, "root"])
+/// A restored run may already be on a later attempt even when its in-memory
+/// restart counter is zero. Prefer the active root exposed to the caller.
+fn root_node_id(thread: &Thread, run: &Run, projected: &Value) -> String {
+    projected["rootNodeId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            thread
+                .saved_or_new_attempt_ids(&run.wire_id(), run.steering_restarts + 1)
+                .1
+        })
 }
 
 /// `contextSourcePointForRun`: where in `projection`'s thread `run` left off.
@@ -223,9 +231,15 @@ pub(super) async fn request<H: CommandHost>(
         .runs
         .iter()
         .find(|run| run.wire_id() == parent_run_id && run.status == "running")
-        .cloned()
         .ok_or_else(|| anyhow::anyhow!(format!("Parent run {parent_run_id} is not active.")))?;
-    if parent_node_id != root_node_id(parent_run_id) {
+    let projection = parent.full_projection();
+    let projected_run = projection["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|run| run["id"] == parent_run_id)
+        .unwrap_or(&Value::Null);
+    if parent_node_id != root_node_id(&parent, parent_run, projected_run) {
         anyhow::bail!("Parent node {parent_node_id} is not part of active run {parent_run_id}.");
     }
     let settings = state.effective_settings().unwrap_or_default();
@@ -240,7 +254,6 @@ pub(super) async fn request<H: CommandHost>(
     let prompt = command["task"].as_str().unwrap_or_default();
     let ordinal = parent_row["subagents"].as_array().map_or(0, Vec::len) + 1;
     let title = subagent_thread_title(&parent.title, command["title"].as_str(), prompt, ordinal);
-    let projection = parent.full_projection();
     let provider_turn = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -248,13 +261,7 @@ pub(super) async fn request<H: CommandHost>(
         .rfind(|turn| turn["runId"] == parent_run_id)
         .map(|turn| turn["id"].clone())
         .unwrap_or(Value::Null);
-    let provider_thread = projection["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|run| run["id"] == parent_run_id)
-        .map(|run| run["providerThreadId"].clone())
-        .unwrap_or(Value::Null);
+    let provider_thread = projected_run["providerThreadId"].clone();
     // Where the card sits among its run's items, as a link card does.
     let after_items = parent
         .runs
@@ -455,7 +462,6 @@ pub(super) async fn request<H: CommandHost>(
         "updatedAt": at,
         "consumedAt": at,
     });
-    let _ = parent_run;
     state
         .commit(Event::ThreadPatched {
             thread_id: child_id,
@@ -637,11 +643,44 @@ fn result_for_run(child: &Value, run: &Value) -> (String, Value) {
             None => report,
         }
     };
+    let executed_model = (!run["activeAttemptId"].is_null())
+        .then(|| {
+            records(child, "providerTurns")
+                .into_iter()
+                .filter(|t| t["runAttemptId"] == run["activeAttemptId"])
+                .max_by_key(|t| t["ordinal"].as_u64().unwrap_or(0))
+        })
+        .flatten()
+        .and_then(|t| t["model"].as_str().map(str::to_owned));
+    let requested_model = run["modelSelection"]["model"].as_str().unwrap_or_default();
+    let text = with_executed_model_note(text, requested_model, executed_model.as_deref());
     let turn_item = failure
         .map(|f| f["id"].clone())
         .or_else(|| item.map(|i| i["id"].clone()))
         .unwrap_or(Value::Null);
     (text, turn_item)
+}
+
+/// Some agents (e.g. Antigravity) report the model ID with its thinking level appended.
+pub(crate) fn with_executed_model_note(
+    result: String,
+    requested_model: &str,
+    executed_model: Option<&str>,
+) -> String {
+    const THINKING_LEVEL_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+    let Some(executed) = executed_model else {
+        return result;
+    };
+    let matches_requested = executed == requested_model
+        || executed
+            .strip_prefix(requested_model)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| THINKING_LEVEL_SUFFIXES.contains(&suffix));
+    if matches_requested {
+        result
+    } else {
+        format!("Requested model {requested_model}; the provider reported running {executed}.\n\n{result}")
+    }
 }
 
 /// `delegatedCompletionWakeDetail`: each finished task and its result,
@@ -655,7 +694,9 @@ pub(crate) fn wake_detail(task_ids: &[Value], tasks: &[Value]) -> String {
             let task = tasks.iter().find(|t| t["id"] == id);
             let title = task
                 .and_then(|t| t["title"].as_str())
-                .map(|t| format!(" ({t})"))
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("\"{t}\" "))
                 .unwrap_or_default();
             // A follow-up gets a fresh task id; the child thread links it to
             // the task delegate_task returned (#39297).
@@ -663,11 +704,18 @@ pub(crate) fn wake_detail(task_ids: &[Value], tasks: &[Value]) -> String {
                 .and_then(|t| t["childThreadId"].as_str())
                 .map(|c| format!(" in child thread {c}"))
                 .unwrap_or_default();
-            let state = match task {
-                None => " reached a terminal state".to_owned(),
-                Some(t) => format!(" [{}]", t["status"].as_str().unwrap_or_default()),
+            let label = match task {
+                None => format!("Delegated task {id} reached a terminal state"),
+                Some(t) => {
+                    let status = t["status"].as_str().unwrap_or_default();
+                    let suffix = &id[id
+                        .char_indices()
+                        .rev()
+                        .nth(3)
+                        .map_or(0, |(offset, _)| offset)..];
+                    format!("Delegated task {title}[{status}]{thread} (…{suffix})")
+                }
             };
-            let label = format!("Delegated task {id}{title}{thread}{state}");
             if let Some(result) = task.and_then(|t| t["result"].as_str()) {
                 let detail = format!("{label}:\n{result}");
                 if detail.len() <= remaining {
@@ -687,53 +735,74 @@ fn report_label(label: Option<&str>) -> Option<String> {
     if first.is_empty() {
         return None;
     }
-    let units: Vec<u16> = first.encode_utf16().collect();
-    if units.len() <= 80 {
+    if first.encode_utf16().take(81).count() <= 80 {
         return Some(first.to_owned());
     }
-    let mut end = 79;
-    if (0xd800..=0xdbff).contains(&units[end - 1]) && (0xdc00..=0xdfff).contains(&units[end]) {
-        end -= 1;
-    }
-    Some(format!("{}…", String::from_utf16_lossy(&units[..end])))
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut used = 0;
+    let prefix = first
+        .graphemes(true)
+        .take_while(|cluster| {
+            used += cluster.encode_utf16().count();
+            used <= 79
+        })
+        .collect::<String>();
+    Some(format!("{prefix}…"))
 }
 
-/// `delegatedCompletionNotification`: how a delivery shows in the parent's
-/// timeline.
+/// The notification's labels and links must stay together, even when tasks
+/// share a title or when their outcomes move them into different groups.
 fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]) -> Value {
-    let reports: Vec<(&str, Option<String>, Value)> = task_ids
+    struct Report {
+        outcome: &'static str,
+        label: Option<String>,
+        child: Option<String>,
+        link: Option<Value>,
+    }
+    let reports: Vec<Report> = task_ids
         .iter()
         .map(|id| {
-            let task = tasks.iter().find(|t| t["id"] == *id);
-            let outcome = match task.and_then(|t| t["status"].as_str()) {
+            let task = tasks
+                .iter()
+                .find(|task| task["id"] == *id)
+                .unwrap_or(&Value::Null);
+            let outcome = match task["status"].as_str() {
                 Some("failed") => "failed",
                 Some("cancelled" | "interrupted") => "cancelled",
                 Some("completed") => "completed",
                 _ => "unknown",
             };
-            let label = task.and_then(|t| {
-                t["title"]
+            let label = report_label(
+                task["title"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .or(t["prompt"].as_str())
-                    .map(str::to_owned)
+                    .filter(|label| !label.is_empty())
+                    .or(task["prompt"].as_str()),
+            );
+            let child = task["childThreadId"].as_str().map(str::to_owned);
+            let mut link = child.as_ref().map(|id| json!({"threadId":id})).or_else(|| {
+                let remote = &task["remoteChild"];
+                let environment = remote["environmentId"].as_str()?;
+                let thread = remote["threadId"].as_str()?;
+                Some(json!({"environmentId":environment,"threadId":thread}))
             });
-            let child = task
-                .map(|t| t["childThreadId"].clone())
-                .unwrap_or(Value::Null);
-            (outcome, label, child)
+            if let (Some(link), Some(label)) = (&mut link, &label) {
+                link["title"] = json!(label);
+            }
+            Report {
+                outcome,
+                label,
+                child,
+                link,
+            }
         })
         .collect();
-    let outcomes: Vec<&str> = reports.iter().map(|r| r.0).collect();
-    let outcome = if outcomes.contains(&"failed") {
+    let outcome = if reports.iter().any(|r| r.outcome == "failed") {
         "failed"
-    } else if outcomes.contains(&"cancelled") {
+    } else if reports.iter().any(|r| r.outcome == "cancelled") {
         "cancelled"
-    } else if !outcomes.is_empty() && outcomes.iter().all(|o| *o == "completed") {
+    } else if !reports.is_empty() && reports.iter().all(|r| r.outcome == "completed") {
         "completed"
-    } else if outcomes.contains(&"updated") {
-        "updated"
     } else {
         "unknown"
     };
@@ -742,52 +811,114 @@ fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]
         "cancelled" => "stopped",
         _ => "finished",
     };
-    if let [(_, label, child)] = reports.as_slice() {
-        let mut source = json!({"kind": "delegated_task", "taskIds": task_ids});
-        if !child.is_null() {
-            source["childThreadId"] = child.clone();
+    let mut notification = json!({
+        "source": {"kind":"delegated_task","taskIds":task_ids},
+        "outcome": outcome,
+    });
+    if let [only] = reports.as_slice() {
+        if let Some(id) = &only.child {
+            notification["source"]["childThreadId"] = json!(id);
+        } else if let Some(link) = &only.link {
+            notification["threads"] = json!([link]);
         }
-        let label = report_label(label.as_deref())
+        let label = only
+            .label
+            .as_ref()
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
-        return json!({"source": source, "outcome": outcome, "summary": format!("Delegated task{label} {verb}")});
+        notification["summary"] = json!(format!("Delegated task{label} {verb}"));
+        return notification;
     }
-    let labels: Vec<String> = reports
-        .iter()
-        .filter_map(|r| report_label(r.1.as_deref()))
-        .collect();
+
+    let mut links = Vec::new();
+    let mut groups = Vec::new();
+    for outcome in ["failed", "cancelled", "completed"] {
+        let mut count = 0;
+        let mut labels = Vec::new();
+        for report in reports
+            .iter()
+            .filter(|r| r.outcome == outcome || (r.outcome == "unknown" && outcome == "completed"))
+        {
+            count += 1;
+            if let Some(link) = &report.link {
+                links.push(link);
+            }
+            if let Some(label) = &report.label {
+                labels.push(label.as_str());
+            }
+        }
+        if count > 0 {
+            let phrase = match (outcome, count) {
+                ("failed", _) => "failed",
+                ("cancelled", 1) => "was stopped",
+                ("cancelled", _) => "were stopped",
+                _ => "finished",
+            };
+            groups.push((count, phrase, labels.join(", ")));
+        }
+    }
+    if !links.is_empty() {
+        notification["threads"] = json!(links);
+    }
     let by_run = tasks
         .iter()
         .filter(|t| t["origin"] == "app_owned" && t["runId"] == parent_run)
         .count();
-    let count = if by_run > task_ids.len() {
+    let partial = by_run > task_ids.len();
+    let count = if partial {
         format!("{} of {by_run}", task_ids.len())
     } else {
         task_ids.len().to_string()
     };
-    let labels = if labels.is_empty() {
-        String::new()
+    let summary = if groups.len() > 1 {
+        let mut descriptions = groups
+            .iter()
+            .enumerate()
+            .map(|(i, (n, phrase, labels))| {
+                let subject = match (i, partial, *n) {
+                    (0, false, 1) => " delegated task",
+                    (0, false, _) => " delegated tasks",
+                    _ => "",
+                };
+                let named = if labels.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({labels})")
+                };
+                format!("{n}{subject} {phrase}{named}")
+            })
+            .collect::<Vec<_>>();
+        let last = descriptions.pop().unwrap();
+        let prefix = if partial {
+            format!("{count} delegated tasks: ")
+        } else {
+            String::new()
+        };
+        format!("{prefix}{} and {last}", descriptions.join(", "))
     } else {
-        format!(": {}", labels.join(", "))
+        let labels = groups
+            .first()
+            .filter(|g| !g.2.is_empty())
+            .map(|g| format!(": {}", g.2))
+            .unwrap_or_default();
+        format!("{count} delegated tasks {verb}{labels}")
     };
-    json!({
-        "source": {"kind": "delegated_task", "taskIds": task_ids},
-        "outcome": outcome,
-        "summary": format!("{count} delegated tasks {verb}{labels}"),
-    })
+    notification["summary"] = json!(summary);
+    notification
 }
 
 /// `delegatedCompletionText`: the delivery message's own text.
-fn completion_text(task_ids: &[Value]) -> String {
-    let list = task_ids
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if task_ids.len() == 1 {
-        format!("Delegated task {list} reached a terminal state. Use task_status with taskId {list} to read the result.")
+pub(crate) fn completion_text(task_ids: &[Value]) -> String {
+    if let [id] = task_ids {
+        format!(
+            "Delegated task finished. Read the result with task_status {}",
+            json!({"taskId": id})
+        )
     } else {
-        format!("Delegated tasks {list} reached terminal states. Use task_status with each taskId to read the results.")
+        format!(
+            "Delegated tasks finished. Call task_status once per taskId in {}",
+            json!(task_ids)
+        )
     }
 }
 
@@ -1162,6 +1293,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
         message_id: String,
         text: String,
         attachments: Value,
+        context: Option<Value>,
         created_by: String,
         creation_source: String,
         scheduled_task_id: Option<String>,
@@ -1194,11 +1326,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 if !matches!(source.status.as_str(), "completed" | "failed") {
                     return None;
                 }
-                if thread
-                    .runs
-                    .iter()
-                    .any(|r| r.user_message_id.as_deref() == Some(m.id.as_str()))
-                {
+                if thread.runs.iter().any(|r| {
+                    !r.cancelled_in_queue && r.user_message_id.as_deref() == Some(m.id.as_str())
+                }) {
                     return None;
                 }
                 let wire = m.wire.as_deref();
@@ -1231,6 +1361,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                     message_id: m.id.clone(),
                     text: m.content.clone(),
                     attachments,
+                    context: wire.and_then(|w| w.get("context")).cloned(),
                     created_by,
                     creation_source,
                     scheduled_task_id: m.scheduled_task_id.clone(),
@@ -1253,6 +1384,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
             "createdBy": steer.created_by,
             "creationSource": steer.creation_source,
         });
+        if let Some(context) = steer.context {
+            command["context"] = context;
+        }
         if let Some(task_id) = steer.scheduled_task_id {
             command["scheduledTaskId"] = json!(task_id);
         }
@@ -1270,6 +1404,48 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 "could not requeue an unread steer"
             );
         }
+    }
+    // `reopenUnreadDelegatedSteers`: a steered delegated completion that the
+    // provider accepted but never echoed as read before the turn ended is
+    // marked interrupted so it is not left pending.
+    let unread_notifications: Vec<(Uuid, String)> = {
+        let store = state.store.read().await;
+        let Some(thread) = store.threads.get(thread_id) else {
+            return;
+        };
+        thread
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::thread_projection::NOTIFICATION_ROLE)
+            .filter_map(|m| {
+                let steer = m.steer.as_ref()?;
+                if steer["status"] != "pending" || steer["untaken"] == true {
+                    return None;
+                }
+                let run_wire = steer["runId"].as_str()?;
+                let source = thread.runs.iter().find(|r| r.wire_id() == run_wire)?;
+                if !matches!(source.status.as_str(), "completed" | "failed") {
+                    return None;
+                }
+                Some((source.id, m.id.clone()))
+            })
+            .collect()
+    };
+    for (run_id, message_id) in unread_notifications {
+        let _ = state
+            .commit(crate::Event::RunProvider {
+                visible_text: None,
+                run_id,
+                thread_id: thread_id.to_owned(),
+                event: crate::workspace::ProviderEvent::SteerUpdated {
+                    message_id,
+                    status: "interrupted".into(),
+                    untaken: false,
+                    unread_notice_after: None,
+                },
+                position: None,
+            })
+            .await;
     }
 }
 
@@ -2002,6 +2178,24 @@ pub(super) async fn remote_request<H: CommandHost>(
         .id)
 }
 
+/// Different queued sends can complete through the same remote run. Only its
+/// first task owns the wake, even when followers race to commit the result.
+fn record_remote_answer(tasks: &[Value], updated: &mut Value, run: &str) {
+    let shared = tasks.iter().any(|other| {
+        other["id"] != updated["id"]
+            && other["remoteChild"]["environmentId"] == updated["remoteChild"]["environmentId"]
+            && other["remoteChild"]["threadId"] == updated["remoteChild"]["threadId"]
+            && other["remoteResultRunId"] == run
+            && !other["result"].is_null()
+    });
+    updated["remoteResultRunId"] = json!(run);
+    if shared && updated["completionDelivery"].is_null() {
+        updated["completionDelivery"] = json!({
+            "state":"disposed","observedByRunId":null,"sharedRemoteResult":true
+        });
+    }
+}
+
 /// `dispatchRemoteDelegatedTaskComplete`: a remote task's result, the parent half of
 /// finalizing a task, or that nothing is left to stop there. The first result stands; a
 /// report that changes nothing is refused.
@@ -2082,6 +2276,12 @@ pub(super) async fn remote_complete<H: CommandHost>(
     }
     updated["status"] = json!(status);
     updated["result"] = command["result"].clone();
+    if let Some(run) = command["remoteResultRunId"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+    {
+        record_remote_answer(&tasks, &mut updated, run);
+    }
     if let Some(model) = command.get("executedModel").filter(|m| m.is_string()) {
         updated["executedModel"] = model.clone();
     }
@@ -3165,6 +3365,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_wake_owns_a_shared_reply_within_its_environment_and_thread() {
+        let owner = json!({"id":"a","remoteChild":{"environmentId":"env","threadId":"t"},"remoteResultRunId":"r","result":"done"});
+        for (env, thread, run, shared) in [
+            ("env", "t", "r", true),
+            ("env", "other", "r", false),
+            ("env", "t", "next", false),
+            ("other", "t", "r", false),
+        ] {
+            let mut task = json!({"id":"b","remoteChild":{"environmentId":env,"threadId":thread}});
+            record_remote_answer(std::slice::from_ref(&owner), &mut task, run);
+            assert_eq!(task["remoteResultRunId"], run);
+            assert_eq!(
+                task["completionDelivery"]["sharedRemoteResult"] == true,
+                shared
+            );
+            task["completionDelivery"] = json!({"state":"acknowledged"});
+            record_remote_answer(std::slice::from_ref(&owner), &mut task, run);
+            assert_eq!(task["completionDelivery"]["state"], "acknowledged");
+        }
+    }
+
+    #[test]
     fn a_child_in_its_own_worktree_waits_for_it_on_its_first_run() {
         let parent = json!({"id": "thread:p", "branch": "main", "worktreePath": "/w/p",
             "runExtras": {"run:thread:p:ordinal:1": {"x": 1}}});
@@ -3195,9 +3417,45 @@ mod tests {
             task_thread_id(command),
             "thread:delegated-task:command%3Amcp%3Ans%3Adelegate-task%3Akey"
         );
+    }
+
+    #[test]
+    fn delegation_derives_a_compact_root_for_a_new_run() {
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": "run:thread:t:ordinal:1", "status": "running"}]
+            }),
+            None,
+        );
         assert_eq!(
-            root_node_id("run:thread:t:ordinal:1"),
-            "node:run:run%3Athread%3At%3Aordinal%3A1:root"
+            root_node_id(&thread, &thread.runs[0], &Value::Null),
+            "node:run:FwuGoqhaLDv9g-jZsf9LMf"
+        );
+    }
+
+    #[test]
+    fn delegation_keeps_the_saved_legacy_root() {
+        let run = "run:thread:t:ordinal:1";
+        let root = "node:run:run%3Athread%3At%3Aordinal%3A1:root";
+        let attempt = "run-attempt:run:run%3Athread%3At%3Aordinal%3A1:attempt:1";
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": run, "status": "running", "activeAttemptId": attempt}],
+                "attempts": [{"id": attempt, "runId": run, "attemptOrdinal": 1, "rootNodeId": root}]
+            }),
+            None,
+        );
+        let projection = thread.full_projection();
+        let active = &thread.runs[0];
+        assert_eq!(root_node_id(&thread, active, &projection["runs"][0]), root);
+
+        // On restoration the projected run can point past the first attempt.
+        let second = "node:run:run%3Athread%3At%3Aordinal%3A1:attempt:2:root";
+        assert_eq!(
+            root_node_id(&thread, active, &json!({"rootNodeId": second})),
+            second
         );
     }
 
@@ -3243,26 +3501,95 @@ mod tests {
     }
 
     #[test]
+    fn completion_links_to_a_remote_child_but_keeps_a_lone_local_child_in_source() {
+        let local =
+            json!({"id":"a","status":"completed","childThreadId":"thread:a","title":"Worker"});
+        let remote = json!({"id":"b","status":"cancelled","childThreadId":null,
+            "remoteChild":{"environmentId":"other","threadId":"thread:b"},"title":" Worker\nnote "});
+        let alone = completion_notification("r", &[json!("a")], std::slice::from_ref(&local));
+        assert_eq!(alone["source"]["childThreadId"], "thread:a");
+        assert!(alone.get("threads").is_none());
+        let linked = completion_notification("r", &[json!("b")], std::slice::from_ref(&remote));
+        assert!(linked["source"].get("childThreadId").is_none());
+        assert_eq!(
+            linked["threads"],
+            json!([{"environmentId":"other","threadId":"thread:b","title":"Worker"}])
+        );
+        assert_eq!(linked["summary"], "Delegated task \"Worker\" stopped");
+        let both = completion_notification("r", &[json!("a"), json!("b")], &[local, remote]);
+        assert_eq!(
+            both["threads"],
+            json!([
+                {"environmentId":"other","threadId":"thread:b","title":"Worker"},
+                {"threadId":"thread:a","title":"Worker"},
+            ])
+        );
+        assert_eq!(
+            both["summary"],
+            "1 delegated task was stopped (Worker) and 1 finished (Worker)"
+        );
+    }
+
+    #[test]
+    fn partial_completion_groups_the_threads_in_outcome_order() {
+        let mut tasks = vec![
+            json!({"id":"1","status":"failed","childThreadId":"t1","prompt":"Run tests"}),
+            json!({"id":"2","status":"interrupted","childThreadId":"t2"}),
+            json!({"id":"3","status":"cancelled","childThreadId":"t3"}),
+            json!({"id":"4","status":"pending","childThreadId":"t4"}),
+        ];
+        for task in &mut tasks {
+            task["origin"] = json!("app_owned");
+            task["runId"] = json!("parent");
+        }
+        let notification =
+            completion_notification("parent", &[json!("3"), json!("1"), json!("2")], &tasks);
+        assert_eq!(
+            notification["summary"],
+            "3 of 4 delegated tasks: 1 failed (Run tests) and 2 were stopped"
+        );
+        assert_eq!(
+            notification["threads"],
+            json!([{"threadId":"t1","title":"Run tests"},{"threadId":"t3"},{"threadId":"t2"}])
+        );
+        assert_eq!(notification["outcome"], "failed");
+        let prefix = "a".repeat(78);
+        assert_eq!(
+            report_label(Some(&format!("{prefix}e\u{301}x"))),
+            Some(format!("{prefix}…"))
+        );
+    }
+
+    #[test]
     fn a_wake_inlines_results_and_points_at_task_status_otherwise() {
         let tasks = vec![
             json!({"id": "t1", "title": "Greeter", "status": "completed", "result": "Hi."}),
+            json!({"id": "task:123456", "title": "  Say\n  hello  ", "status": "completed", "result": "Hello."}),
             json!({"id": "t3", "status": "failed", "childThreadId": "thread:child"}),
         ];
         assert_eq!(
             wake_detail(&[json!("t1")], &tasks),
-            "Delegated task t1 (Greeter) [completed]:\nHi."
+            "Delegated task \"Greeter\" [completed] (…t1):\nHi."
+        );
+        assert_eq!(
+            wake_detail(&[json!("task:123456")], &tasks),
+            "Delegated task \"Say hello\" [completed] (…3456):\nHello."
         );
         assert_eq!(
             wake_detail(&[json!("t3")], &tasks),
-            "Delegated task t3 in child thread thread:child [failed]. Use task_status with taskId t3 to read the result."
+            "Delegated task [failed] in child thread thread:child (…t3). Use task_status with taskId t3 to read the result."
         );
         assert_eq!(
             wake_detail(&[json!("t2")], &tasks),
             "Delegated task t2 reached a terminal state. Use task_status with taskId t2 to read the result."
         );
         assert_eq!(
+            completion_text(&[json!("t2")]),
+            r#"Delegated task finished. Read the result with task_status {"taskId":"t2"}"#
+        );
+        assert_eq!(
             completion_text(&[json!("a"), json!("b")]),
-            "Delegated tasks a, b reached terminal states. Use task_status with each taskId to read the results."
+            r#"Delegated tasks finished. Call task_status once per taskId in ["a","b"]"#
         );
     }
 

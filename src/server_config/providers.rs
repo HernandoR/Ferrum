@@ -108,6 +108,7 @@ pub(crate) fn list(state: &crate::AppState, settings: &Value, options: &Value) -
 fn initial_status(driver: &str) -> Option<(bool, &'static str)> {
     match driver {
         "fx" => Some((true, "Checking fx CLI availability...")),
+        "githubCopilot" => Some((false, "Checking GitHub Copilot CLI availability...")),
         "kiro" => Some((true, "Checking Kiro CLI availability...")),
         "pi" => Some((true, "Checking Pi CLI availability...")),
         "cursor" => Some((true, "Checking Cursor SDK availability...")),
@@ -224,6 +225,7 @@ pub(crate) fn list_with(
                 row[key] = v.clone();
             }
         }
+        row["investigatesCheckout"] = matches!(driver, "codex" | "claudeAgent").into();
         row["enabled"] = enabled.into();
         row["installed"] = false.into();
         row["version"] = Value::Null;
@@ -300,6 +302,12 @@ pub(crate) fn list_with(
         }
         if driver == "muse" && enabled && denied.is_none() {
             row["slashCommands"] = json!([{"name": "compact", "description": "Summarize the conversation and reduce context usage"}]);
+        }
+        if driver == "githubCopilot" {
+            // Copilot can resume and truncate a conversation, but this driver
+            // does not yet expose an isolated text generation endpoint.
+            row["supportsConversationRollback"] = json!(true);
+            row["supportsTextGeneration"] = json!(false);
         }
         if driver == "cursor" {
             // `stampSnapshot`: a configured CURSOR_API_KEY (the instance's own,

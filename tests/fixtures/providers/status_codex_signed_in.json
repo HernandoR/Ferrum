@@ -82,6 +82,9 @@
     }
    ]
   },
+  "configRequirements/read": {
+   "requirements": {"allowedSandboxModes": ["workspace-write", "read-only"]}
+  },
   "config/read": {
    "config": {},
    "origins": {}

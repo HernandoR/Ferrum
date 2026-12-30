@@ -37,9 +37,9 @@ use axum::{
 pub const ALLOWED_METHODS: &str = "GET, POST, OPTIONS";
 /// `browserApiCorsAllowedHeaders`, joined with `","` as Effect does.
 pub const ALLOWED_HEADERS: &str =
-    "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol";
+    "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol";
 /// `browserApiCorsExposedHeaders`, joined with `","` as Effect does.
-pub const EXPOSED_HEADERS: &str = "etag";
+pub const EXPOSED_HEADERS: &str = "etag,content-range,content-encoding";
 pub const MAX_AGE: &str = "600";
 /// `MCP_HTTP_PATH`: compared against the path without its query.
 const MCP_HTTP_PATH: &str = "/mcp";

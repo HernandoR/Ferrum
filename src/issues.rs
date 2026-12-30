@@ -24,6 +24,7 @@ impl IssueService {
     }
 }
 
+mod gitlab;
 mod jira;
 mod linear;
 mod planning;
@@ -64,6 +65,7 @@ pub(crate) async fn dispatch(
     match op {
         "detail" | "comments" | "templates" | "candidates" | "create" | "update" | "comment"
         | "setState" | "react" => Some(run(state, cli, op, input).await),
+        "summaries" => Some(summaries(state, input).await),
         "list" => Some(list(state, cli, input).await),
         _ => None,
     }
@@ -144,7 +146,9 @@ async fn run(state: &AppState, cli: &Path, op: &str, input: &Value) -> Reply {
             "A repository was named that GitHub cannot address.",
         ));
     }
-    let gh = Github::new(cli, &project.path);
+    let gh = Github::new(cli, &project.path)
+        .routed(Some(&state.settings), scope)
+        .await;
     let (owner, name) = scope.split_once('/').unwrap();
     let endpoint = format!("repos/{scope}/issues");
     let fail = |f| failed(op, f);
@@ -392,6 +396,7 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     let mut errors = Vec::new();
     let mut entries = Vec::new();
     let mut viewers = json!({});
+    let mut github_viewers = std::collections::HashMap::new();
     let mut next = json!({});
     let cfg = linear::record(state).await?;
     let mut linear_count = 0;
@@ -580,14 +585,24 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         if input.get("cursors").is_some() && cursor.is_null() {
             continue;
         }
-        let gh = Github::new(cli, &p.path);
+        let gh = Github::new(cli, &p.path)
+            .routed(Some(&state.settings), &scope)
+            .await;
         let result=async {
             let mut query=format!("is:issue repo:{scope}");
             if let Some(s @ ("open"|"closed"))=input["state"].as_str(){query.push_str(&format!(" is:{s}"))}
             let qualifier=match input["involvement"].as_str(){Some("assigned")=>Some("assignee"),Some("authored")=>Some("author"),Some("mentioned")=>Some("mentions"),_=>None};
             if let Some(q)=qualifier{
-                if viewers["github.com"].is_null(){let raw=gh.graphql("query {viewer{login}}",json!({})).await?;viewers["github.com"]=json!(raw["viewer"]["login"].as_str().ok_or(Failure::Invalid)?);}
-                query.push_str(&format!(" {q}:{}",viewers["github.com"].as_str().unwrap()));
+                let key = gh.pinned_token().map(str::to_owned);
+                let login = match github_viewers.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let raw = gh.graphql("query {viewer{login}}",json!({})).await?;
+                        entry.insert(raw["viewer"]["login"].as_str().ok_or(Failure::Invalid)?.to_owned())
+                    }
+                };
+                if viewers["github.com"].is_null() { viewers["github.com"] = json!(login); }
+                query.push_str(&format!(" {q}:{login}"));
             }
             let quote=|s:&str| format!("\"{}\"",s.replace('\\',"\\\\").replace('"',"\\\""));
             for label in input["labels"].as_array().into_iter().flatten().filter_map(Value::as_str){query.push_str(&format!(" label:{}",quote(label)))}
@@ -674,6 +689,22 @@ fn sort_entries(entries: &mut [Value], sort_field: &str) {
         let b_time = parse_sort_time(b_str).unwrap_or(i128::MIN);
         b_time.cmp(&a_time).then_with(|| b_str.cmp(&a_str))
     });
+}
+
+async fn summaries(state: &AppState, input: &Value) -> Reply {
+    let project = project(state, input).await.ok_or_else(unsupported)?;
+    if input["tracker"] == "gitlab" {
+        return gitlab::summaries(&project.path, input).await;
+    }
+    if (input["tracker"] == "github" && github_remote(&project).await.is_some())
+        || matches!(input["tracker"].as_str(), Some("linear" | "jira"))
+    {
+        return Err(error(
+            "summaries",
+            "This tracker does not support reading linked issues together.",
+        ));
+    }
+    Err(unsupported())
 }
 
 #[cfg(test)]

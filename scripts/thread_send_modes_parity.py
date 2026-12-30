@@ -13,9 +13,9 @@ second Claude thread:
 - starts another turn and queues a freshContext message behind it: once that turn ends, the
   message starts a new provider session too; each fresh session runs on a provider thread of its
   own, and the ones it leaves stay;
-- steers and restarts the idle thread: refused, as nothing runs there.
+- steers the idle thread (starts a new run), then tries to restart it once idle (refused).
 
-Steers and restarts are retried while the target's turn has not started yet. Compared: every MCP
+The target must be steerable before exercising delivery to a running turn. Compared: every MCP
 answer, the target's runs in order (status and message), the prompts its CLI was given (a steer
 marked as one), and whether each of its CLIs resumed a session. All data is fake: temporary
 homes, loopback addresses, generated keys and fake CLIs.
@@ -123,7 +123,7 @@ def main():
                     "worktreePath": None, "createdBy": "user", "creationSource": "web"})
                 dispatched = server.rpc("orchestration.dispatchCommand", seeded["dispatch"])
                 assert dispatched["_tag"] == "Success", dispatched
-                views = wait_settled(server, {THREAD: 1, TARGET: 6}, seconds=90, checkpoint_markers=markers)
+                views = wait_settled(server, {THREAD: 1, TARGET: 7}, seconds=90, checkpoint_markers=markers)
                 record = {
                     "mcp answers": sorted(without_retries(agent_mcp(log, tmp))),
                     "target runs": runs(views[TARGET]),

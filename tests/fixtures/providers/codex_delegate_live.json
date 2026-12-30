@@ -414,6 +414,7 @@
   {
    "expect": "turn/steer"
   },
+  {"sleep": 0.5},
   {
    "send": {
     "id": "$id",

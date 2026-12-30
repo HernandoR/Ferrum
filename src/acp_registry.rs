@@ -341,18 +341,6 @@ fn distribution(agent: &Value) -> Option<(&'static str, Option<&Value>)> {
     dist.get("uvx").is_some().then_some(("uvx", None))
 }
 
-/// Whether `name` is an executable on the server's PATH (`resolveExecutable`).
-fn on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(name);
-        crate::npm_release::is_executable(&candidate)
-    })
-}
-
-/// `searchRank`: lower ranks first; `None` does not match.
 fn search_rank(agent: &Value, query: &str) -> Option<u32> {
     let normalized = query.trim().to_lowercase();
     if normalized.is_empty() {
@@ -404,7 +392,7 @@ fn search_rank(agent: &Value, query: &str) -> Option<u32> {
         .then_some(50)
 }
 
-/// `server.searchAcpRegistry`: agents installable here that match `query`, best first.
+/// `server.searchAcpRegistry`: agents with a matching distribution that match `query`, best first.
 pub(crate) async fn search(caches: &Path, params: &Value) -> Result<Value, AcpError> {
     let index = recent(&mut *CATALOG.lock().await, caches).await?;
     let query = params["query"].as_str().unwrap_or_default();
@@ -414,14 +402,9 @@ pub(crate) async fn search(caches: &Path, params: &Value) -> Result<Value, AcpEr
         .filter_map(|agent| {
             let (kind, binary) = distribution(agent)?;
             let rank = search_rank(agent, query)?;
-            let manager = match kind {
-                "npx" => Some("npm"),
-                "uvx" => Some("uv"),
-                _ => None,
-            };
-            manager
-                .is_none_or(on_path)
-                .then_some((rank, agent, kind, binary))
+            // Discovery is independent of installed package managers.
+            // The prepare step reports missing npm or uv on selection.
+            Some((rank, agent, kind, binary))
         })
         .collect();
     let lower = |a: &Value| a["name"].as_str().unwrap_or_default().to_lowercase();
@@ -570,6 +553,15 @@ mod tests {
     fn agent(id: &str, name: &str, description: &str) -> Value {
         json!({"id": id, "name": name, "version": "1.0.0", "description": description,
             "distribution": {"npx": {"package": format!("{id}@1.0.0")}}})
+    }
+
+    #[test]
+    fn discovery_includes_both_package_manager_distributions() {
+        for kind in ["uvx", "npx"] {
+            let candidate = json!({"distribution":{(kind):{"package":"example"}}});
+            assert_eq!(distribution(&candidate).unwrap().0, kind);
+        }
+        assert!(distribution(&json!({"distribution":{}})).is_none());
     }
 
     #[test]

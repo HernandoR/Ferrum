@@ -50,26 +50,27 @@ PR.update({"body":"PR body","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","
            "closedAt":None,"headRefName":"feature","baseRefName":"main","headRefOid":"a"*40,
            "isCrossRepository":False,"maintainerCanModify":False,"headRepositoryOwner":{"__typename":"User","login":"tester"},
            "headRepository":{"viewerPermission":"WRITE","nameWithOwner":REPO,"id":"R1"},"headRef":{"id":"HD_3"},
-           "autoMergeRequest":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
-           "baseRef":{"compare":{"behindBy":0}},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
-           "latestReviews":{"nodes":[]},"stack":None,"stackEntry":None,"commits":{"nodes":[{"commit":{
+           "autoMergeRequest":None,"isInMergeQueue":False,"mergeQueueEntry":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
+           "baseRef":{"compare":{"behindBy":0},"refUpdateRule":None,"rules":None},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
+           "latestReviews":{"nodes":[]},"latestOpinionatedReviews":{"nodes":[]},"stack":None,"stackEntry":None,"commits":{"nodes":[{"commit":{
                "statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[{"__typename":"CheckRun","name":"build",
                    "status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T12:00:00Z",
                    "completedAt":"2026-01-01T13:00:00Z","detailsUrl":"https://example.test/build",
                    "isRequired":True,"checkSuite":{"workflowRun":{"event":"pull_request","runNumber":7,"workflow":{"id":"W1","name":"CI"}}}}],
                    "pageInfo":{"hasNextPage":False,"endCursor":None}}}}}]}})
 REPOSITORY = {"__typename":"Repository", "viewerPermission":"WRITE","mergeCommitAllowed":True,"squashMergeAllowed":True,
+              "defaultBranchRef":{"name":"main","refUpdateRule":None,"rules":None},
               "rebaseMergeAllowed":True,"autoMergeAllowed":True,"pullRequest":PR}
 
 STACK = {"number":6,"id":91,"url":"https://api.github.com/repos/example/parity/stacks/6",
          "html_url":"https://github.com/example/parity/stacks/6","base":{"ref":"main"},"pull_requests":[
              {"number":3,"head":{"ref":"feature","sha":"a"*40},"draft":False,"title":"First","state":"open"},
              {"number":4,"head":{"ref":"second"},"title":"Second","state":"closed","merged_at":"2026-11-10T00:00:00Z"}]}
-THREAD_COMMENT = {"id":"C42","author":{"__typename":"User","login":"reader","avatarUrl":"https://example.test/avatar"},
+THREAD_COMMENT = {"__typename": "PullRequestReviewComment", "id":"C42","author":{"__typename":"User","login":"reader","avatarUrl":"https://example.test/avatar"},
                   "body":"A visible comment","createdAt":"2026-11-01T10:00:00Z","lastEditedAt":None,
                   "url":"https://example.test/comment","isMinimized":False,"pullRequestReview":{"url":"https://example.test/review"},
                   "reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":True,
-                                     "reactors":{"totalCount":2,"nodes":[{"__typename":"User","login":"tester"},{"__typename":"User","login":"reader"}]}}]}
+                                     "reactors":{"totalCount":2}, "named":{"nodes":[{"__typename":"User","login":"tester"},{"__typename":"User","login":"reader"}]}}]}
 
 ACTION_METHODS = ["closePullRequest","reopenPullRequest","markPullRequestReadyForReview",
                   "convertPullRequestToDraft","mergePullRequest","revertPullRequest","disablePullRequestAutoMerge",
@@ -98,6 +99,12 @@ class Provider(BaseHTTPRequestHandler):
         if hasattr(self.server, "requests"):
             self.server.requests.append(f"GET {self.path}")
         path = urlsplit(self.path).path
+        if path == f"/repos/{REPO}/pulls/3/artifacts":
+            return self.reply(200, [
+                {"number": 1, "name": "report", "type": "embedded_html", "body": "<b>ok</b>",
+                 "updated_at": "v2", "updated_by_actor": {"login": "fixture"}, "commit_oid": None},
+                {"number": 2, "name": "results", "type": "generic", "body": "passed",
+                 "updated_at": "v1", "updated_by_actor": None, "commit_oid": "abc1234"}])
         if hasattr(self.server, "forge_calls"):
             self.server.forge_calls.append(("GET", self.path, None))
             if path == f"/repos/{REPO}":
@@ -179,11 +186,21 @@ class Provider(BaseHTTPRequestHandler):
         if hasattr(self.server, "forge_calls"):
             self.server.forge_calls.append(("POST", self.path, data))
         if self.path == f"/repos/{REPO}/pulls" and hasattr(self.server, "forge_calls"):
+            # GitHub rejects a second open PR from the same source branch into the same base.
+            # A different owner or base is a distinct PR, even when the branch name matches.
+            owner, _, head = data["head"].rpartition(":")
+            owner = owner or REPO.split("/")[0]
+            if any(row["state"] == "OPEN" and row["headRefName"] == head
+                   and row["headRepositoryOwner"]["login"].lower() == owner.lower()
+                   and row["baseRefName"] == data["base"] for row in self.server.status_rows):
+                return self.reply(422, {"message": "Validation Failed",
+                    "errors": [{"resource": "PullRequest", "code": "custom",
+                                "message": f"A pull request already exists for {owner}:{head}."}]})
             pr = deepcopy(PR)
             pr.update(title=data["title"], body=data["body"], headRefName=data["head"].split(":")[-1],
                       isDraft=data.get("draft", False), baseRefName=data["base"])
-            pr["headRepositoryOwner"] = {"__typename":"User", "login": "example"}
-            pr["headRepository"] = {**pr["headRepository"], "name": "parity"}
+            pr["headRepositoryOwner"] = {"__typename":"User", "login": owner}
+            pr["headRepository"] = {**pr["headRepository"], "name": "parity", "nameWithOwner": f"{owner}/parity"}
             self.server.status_rows.append(pr)
             self.reply(201, {"number": 3, "html_url": pr["url"]})
         elif self.path == f"/repos/{REPO}/issues/3/labels":
@@ -259,6 +276,12 @@ class Provider(BaseHTTPRequestHandler):
                         result = {key:{"pullRequest":pr,"revertPullRequest":{"id":"revert"}}}
                         self.reply(200,{"data":result})
                         return
+                for operation, result in [
+                        ("addPullRequestReviewThreadReply", {"comment": {"id": "C43"}}),
+                        ("resolveReviewThread", {"thread": {"isResolved": True}})]:
+                    if operation + "(" in query:
+                        assert data["variables"]["threadId"] == "Thread1"
+                        return self.reply(200, {"data": {operation: result}})
                 for operation, key in [("updatePullRequest(", "updatePullRequest"), ("addComment(", "addComment")]:
                     if operation in query:
                         args = data.get("variables", {})
@@ -282,6 +305,11 @@ class Provider(BaseHTTPRequestHandler):
             elif "assignableUsers(" in query and hasattr(self.server, "forge_calls"):
                 result = {"repository": {**self.server.repository, "assignableUsers": {
                     "pageInfo": {"hasNextPage": False}, "nodes": [{**AUTHOR, "login": "reviewer-one"}]}}}
+            elif "query SubjectPermissions(" in query:
+                subject = data["variables"]["subjectId"]
+                result = {"repository": self.server.repository,
+                          "node": {"__typename": "PullRequestReviewThread", "id": subject,
+                                   "threadPullRequest": {"id": "PR_3" if subject == "Thread1" else "Other"}}}
             elif "threadId" in data.get("variables", {}) and "comments(" in query:
                 variables=data["variables"]
                 pr="PR_3" if variables["threadId"]=="Thread1" else "Wrong"
@@ -316,6 +344,10 @@ class Provider(BaseHTTPRequestHandler):
             elif "pullRequest(number:" in query:
                 alias = re.search(r"(\w+)\s*:\s*repository\(", query)
                 result = {(alias.group(1) if alias else "repository"): self.server.repository}
+            elif "query PullRequestBaseMergeRules(" in query:
+                result = {"repository": {**self.server.repository, "ref": {
+                    "refUpdateRule": None, "rules": {"nodes": [], "pageInfo": {
+                        "hasNextPage": False, "endCursor": None}}}}}
             elif "defaultBranchRef" in query and "qualifiedName" in query:
                 result = {"node":{"__typename":"Repository","defaultBranchRef":{"name":"main"},
                                   "ref":{"target":{"__typename":"Commit","oid":self.server.ref_oid}} if self.server.ref_oid else None}}
@@ -416,6 +448,9 @@ def main():
             rpc("issues.setState", {**issue, "key": "13", "state": "Unknown"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Completed"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Unknown"}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "v2"}}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "old"}}),
             rpc("pullRequests.preview", ref),
             rpc("pullRequests.stack", ref),
             rpc("pullRequests.stack", {**ref,"number":99}),

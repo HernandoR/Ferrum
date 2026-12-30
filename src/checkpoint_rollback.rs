@@ -5,6 +5,7 @@
 //! (`checkpoint.rollback.fail`) with the message a client shows.
 use crate::orchestration::{CheckpointRestore, CommandHost};
 use crate::server::AppState;
+use crate::workspace::{CheckpointTree as Target, GitRestoreError};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -337,6 +338,13 @@ async fn rewind_provider(
                 later: codex_later_turn_ids(thread, effect.target, &native),
                 ..Default::default()
             },
+            crate::workspace::provider::COPILOT if runs_to_roll_back(thread, effect.target) => {
+                crate::workspace::ProviderRewind {
+                    turns: turns_to_drop(thread, effect.target, &native),
+                    later: later_turn_refs(thread, effect.target, &native),
+                    ..Default::default()
+                }
+            }
             crate::workspace::provider::OPENCODE if runs_to_roll_back(thread, effect.target) => {
                 crate::workspace::ProviderRewind {
                     // The turns to drop: something to send.
@@ -425,13 +433,6 @@ async fn fail(state: &Arc<AppState>, effect: &CheckpointRestore, message: String
     .await;
 }
 
-/// A folder a rollback restores: to `tree`, leaving out the repositories at `nested`.
-struct Target {
-    cwd: String,
-    tree: String,
-    nested: Vec<String>,
-}
-
 /// What the rollback restores: the thread's folder, then, for a thread in a task folder, each
 /// repository it checkpoints that has a checkpoint to go back to (in their order); and the
 /// names of those it leaves as they are although a later run recorded them.
@@ -488,6 +489,7 @@ async fn targets(
             None => {
                 if checkpoints.iter().any(|checkpoint| {
                     checkpoint.ordinal > effect.target
+                        && !checkpoint.stale
                         && (!checkpoint.missing || !checkpoint.baseline)
                 }) {
                     unrestorable.push(repository.label.clone());
@@ -496,33 +498,6 @@ async fn targets(
         }
     }
     (targets, unrestorable)
-}
-
-/// Restores every target in order, all or none: a folder already restored when a later one
-/// fails is put back from the snapshot taken just before it.
-async fn restore_all(state: &Arc<AppState>, targets: &[Target]) -> Result<(), String> {
-    let workspace = CommandHost::workspace(&**state);
-    let mut done: Vec<(&Target, String)> = Vec::new();
-    for target in targets {
-        let before = workspace
-            .capture_git_tree_excluding(&target.cwd, &target.nested)
-            .await;
-        if let Err(error) = workspace
-            .restore_git_tree(&target.cwd, &target.tree, &target.nested)
-            .await
-        {
-            for (restored, snapshot) in done.iter().rev() {
-                let _ = workspace
-                    .restore_git_tree(&restored.cwd, snapshot, &restored.nested)
-                    .await;
-            }
-            return Err(error);
-        }
-        if let Some(before) = before {
-            done.push((target, before));
-        }
-    }
-    Ok(())
 }
 
 /// The thread's folders back to the checkpoint, tried [`ATTEMPTS`] times: the repositories it
@@ -539,9 +514,16 @@ async fn restore_files(
             tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
         }
         let (targets, unrestorable) = targets(state, effect, cwd).await;
-        match restore_all(state, &targets).await {
+        match CommandHost::workspace(&**state)
+            .restore_git_trees(targets)
+            .await
+        {
             Ok(()) => return Some(unrestorable),
-            Err(error) => last = error,
+            Err(GitRestoreError::Retryable(error)) => last = error,
+            Err(GitRestoreError::Stop(error)) => {
+                last = error;
+                break;
+            }
         }
     }
     tracing::warn!(thread = %effect.thread_id, error = %last, "checkpoint file restore failed");

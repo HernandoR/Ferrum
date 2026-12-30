@@ -320,6 +320,9 @@ async fn status(
     result["isDefaultRef"] = json!(is_default);
     result["refName"] = json!(head);
     let head_sha = read(root, &["rev-parse", "--verify", "HEAD"]).await;
+    if let Some(sha) = &head_sha {
+        result["headSha"] = json!(sha);
+    }
     let basis = match head_sha {
         Some(id) => id,
         None => {

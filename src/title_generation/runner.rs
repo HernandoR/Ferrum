@@ -58,6 +58,7 @@ pub(crate) struct Request<'a> {
 pub(crate) enum OutputKind {
     /// `{title, needsRefinement}` (`generateThreadTitle`).
     Title,
+    RegenerateTitle,
     /// `{branch}` (`generateBranchName`).
     Branch,
     /// `{subject, body, branch}` (`generateCommitMessage`).
@@ -70,6 +71,7 @@ impl OutputKind {
     fn schema(self) -> &'static str {
         match self {
             OutputKind::Title => super::prompt::OUTPUT_SCHEMA,
+            OutputKind::RegenerateTitle => super::prompt::REGENERATE_SCHEMA,
             OutputKind::Branch => super::prompt::BRANCH_OUTPUT_SCHEMA,
             OutputKind::CommitMessage => super::prompt::COMMIT_MESSAGE_OUTPUT_SCHEMA,
             OutputKind::PullRequest => super::prompt::PULL_REQUEST_OUTPUT_SCHEMA,
@@ -80,6 +82,12 @@ impl OutputKind {
     fn decode(self, value: &Value) -> Option<Value> {
         match self {
             OutputKind::Title => decode_title_value(value),
+            OutputKind::RegenerateTitle => {
+                if value.get("declined").is_some_and(|v| !v.is_boolean()) {
+                    return None;
+                }
+                decode_title_value(value)
+            }
             OutputKind::Branch => {
                 value["branch"].as_str()?;
                 Some(value.clone())
@@ -736,6 +744,8 @@ async fn run_codex(
             "features.codex_hooks=false".to_owned(),
             "--config".to_owned(),
             "features.hooks=false".to_owned(),
+            "--config".to_owned(),
+            "daybreak=false".to_owned(),
         ]);
         if let Some(tier) = &service_tier {
             args.extend(["--config".to_owned(), format!("service_tier=\"{tier}\"")]);
@@ -1169,6 +1179,9 @@ pub(crate) async fn generate_thread_title(
     request: Request<'_>,
 ) -> Result<String, String> {
     let output = generate(state, settings, request).await?;
+    if output["declined"] == true {
+        return Err("The model declined to write a title for this thread.".to_owned());
+    }
     let raw = output["title"].as_str().unwrap_or_default();
     let title = super::prompt::sanitize_thread_title(raw);
     if title.eq_ignore_ascii_case("title") {
@@ -1301,6 +1314,23 @@ async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_regeneration_requests_a_decline_flag_and_accepts_older_providers() {
+        let regenerate = OutputKind::RegenerateTitle;
+        assert!(regenerate.schema().contains("declined"));
+        assert!(!OutputKind::Title.schema().contains("declined"));
+        assert!(regenerate.decode(&json!({"title":"t"})).is_some());
+        assert_eq!(
+            regenerate
+                .decode(&json!({"title":"", "declined":true}))
+                .unwrap()["declined"],
+            true
+        );
+        assert!(regenerate
+            .decode(&json!({"title":"t","declined":"yes"}))
+            .is_none());
+    }
 
     fn args(text: &str) -> Vec<String> {
         crate::provider_state::split_args(text)

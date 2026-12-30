@@ -33,7 +33,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/voice/models/link", post(link_models))
         .route("/api/voice/acceleration", post(update_acceleration))
         .route("/api/voice/model-unload-timeout", post(update_timeout))
-        .route("/api/voice/transcribe", post(local_transcribe))
+        .route(
+            "/api/voice/transcribe",
+            post(local_transcribe).layer(DefaultBodyLimit::max(voice::MAX_TRANSCRIBE_BODY_BYTES)),
+        )
         .route(
             "/api/voice/synthesis/:provider/models",
             get(synthesis_models),
@@ -81,9 +84,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/voice/cloud/openrouter/models", get(models))
         .route(
             "/api/voice/cloud/:provider/transcribe",
-            post(transcribe).layer(DefaultBodyLimit::max(
-                voice::MAX_PCM + voice::MAX_OPTIONS + 4,
-            )),
+            post(transcribe).layer(DefaultBodyLimit::max(voice::MAX_TRANSCRIBE_BODY_BYTES)),
         )
         .route("/api/voice/post-process", post(post_process))
         .route("/api/pull-requests/diff", post(diff))
@@ -130,7 +131,7 @@ fn parse_json(body: Result<Json<Value>, JsonRejection>) -> Result<Value, SpeechE
 }
 
 async fn local_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> Response {
-    response(&h, s.voice.local_status())
+    response(&h, s.voice.local_status().await)
 }
 
 #[derive(Deserialize)]
@@ -242,7 +243,7 @@ async fn update_acceleration(
     Json(input): Json<Value>,
 ) -> Response {
     match s.voice.local_update("acceleration", &input) {
-        Ok(_) => response(&h, s.voice.local_status()),
+        Ok(_) => response(&h, s.voice.local_status().await),
         Err(error) => response(&h, Err(error)),
     }
 }
@@ -253,12 +254,16 @@ async fn update_timeout(
     Json(input): Json<Value>,
 ) -> Response {
     match s.voice.local_update("timeout", &input) {
-        Ok(_) => response(&h, s.voice.local_status()),
+        Ok(_) => response(&h, s.voice.local_status().await),
         Err(error) => response(&h, Err(error)),
     }
 }
 
-async fn local_transcribe(State(_s): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> Response {
+async fn local_transcribe(
+    State(_s): State<Arc<AppState>>,
+    h: HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
     if h.get("content-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"))
@@ -269,8 +274,13 @@ async fn local_transcribe(State(_s): State<Arc<AppState>>, h: HeaderMap, body: B
         )
             .into_response();
     }
-    let _ = body;
-    response(&h, Err(SpeechError::Invalid("speech_unavailable")))
+    // Local recognition is unavailable on this host. Malformed payloads are
+    // rejected at the protocol boundary before reporting that service state.
+    let result = body
+        .map_err(|_| SpeechError::Invalid("invalid_audio"))
+        .and_then(|bytes| voice::validate_recording(&bytes))
+        .and(Err(SpeechError::Invalid("speech_unavailable")));
+    response(&h, result)
 }
 
 async fn synthesis_models(
@@ -577,9 +587,7 @@ async fn transcribe(
         async {
             let kind = voice::provider(&kind)?;
             let data = data.map_err(|_| SpeechError::Invalid("invalid_audio"))?;
-            s.voice
-                .transcribe(kind, query.model.as_deref(), &data)
-                .await
+            s.voice.transcribe(kind, query.model.as_deref(), data).await
         }
         .await,
     )

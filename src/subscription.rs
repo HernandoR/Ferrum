@@ -121,7 +121,7 @@ impl Subscription {
                 subscription.cursor = cursor;
                 let mut first = vec![snapshot];
                 if params["requestCompletionMarker"] == true {
-                    first.push(json!({"kind":"synchronized"}));
+                    first.push(control.event_run.marker(params));
                 }
                 (source, vec![Value::Array(first)])
             }
@@ -209,9 +209,12 @@ impl Subscription {
                 // The subscriber has seen the projection this commit started
                 // from: send what it changed as domain events.
                 let events = event.thread_events.as_ref().expect("checked above");
-                self.cursor = json!({"projection": events.after, "sequence": event.id});
+                self.cursor["projection"] = json!(events.after);
+                self.cursor["sequence"] = json!(event.id);
                 match events.items.as_deref() {
-                    Some(items) if !items.is_empty() => vec![Value::Array(items.to_vec())],
+                    Some(items) if !items.is_empty() => vec![Value::Array(
+                        crate::thread_wire::encode(items, &mut self.cursor, &self.params),
+                    )],
                     _ => Vec::new(),
                 }
             }
@@ -347,10 +350,13 @@ async fn thread_snapshot(control: &ControlState, params: &Value) -> Option<(Valu
     });
     // What the subscriber has seen: the thread's revision, which every commit
     // that changes its projection moves on (`thread_events::token`).
-    let cursor = json!({
+    let mut cursor = json!({
         "projection": crate::thread_events::token(thread.revision),
         "sequence": sequence,
     });
+    if params["acceptTextDeltas"] == true {
+        cursor["text"] = crate::thread_wire::seed(&snapshot);
+    }
     Some((snapshot, cursor))
 }
 
@@ -468,7 +474,10 @@ mod tests {
         assert!(opened.source.is_none());
         assert_eq!(opened.first.len(), 1);
         assert_eq!(opened.first[0][0]["kind"], "snapshot");
-        assert_eq!(opened.first[0][1], json!({"kind":"synchronized"}));
+        assert_eq!(
+            opened.first[0][1],
+            json!({"kind":"synchronized","eventLogId":control.event_run.id})
+        );
 
         // Stored and read back, as a host that suspends between messages would.
         let stored = serde_json::to_string(&opened.subscription).unwrap();

@@ -20,7 +20,7 @@ const CAPABILITIES_TIMEOUT_MS: u64 = 25_000;
 const READ_TIMEOUT: Duration = Duration::from_millis(4_000);
 /// `CAPABILITIES_PROBE_TTL`: a probe that read usage is reused this long.
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5 * 60);
-const SDK_VERSION: &str = "0.3.321";
+pub(crate) const SDK_VERSION: &str = crate::workspace::provider::CLAUDE_AGENT_SDK_VERSION;
 const MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// Variables a Claude Code session that started this server exports, which
@@ -1253,14 +1253,35 @@ pub(super) async fn check(
             ..Default::default()
         };
     let version_timeout = probe_timeout("claude", VERSION_TIMEOUT_MS, &resolved);
-    let result = run_collect(
+    let version_env = probe_env(&claude);
+    let version_args = ["--version".into()];
+    let version_check = run_collect(
         &binary,
-        &["--version".into()],
-        &probe_env(&claude),
+        &version_args,
+        &version_env,
         state_dir,
         version_timeout,
-    )
-    .await;
+    );
+    let caps_timeout = probe_timeout("claude", CAPABILITIES_TIMEOUT_MS, &resolved);
+    let key = json!({"config": config, "binary": binary, "usageAccess": usage_access});
+    let probe = capabilities(
+        service,
+        instance_id,
+        key,
+        config,
+        &binary,
+        &claude,
+        state_dir,
+        caps_timeout,
+        usage_access,
+    );
+    // Match the two scoped probes. Dropping the capabilities future on an
+    // early version error stops its child, even when the account check hangs.
+    tokio::pin!(version_check, probe);
+    let (result, probed) = tokio::select! {
+        result = &mut version_check => (result, None),
+        caps = &mut probe => (version_check.await, Some(caps)),
+    };
     let output =
         match result {
             Err(RunError::NotFound) => {
@@ -1298,20 +1319,10 @@ pub(super) async fn check(
     let version = parse_generic_version(&format!("{}\n{}", output.stdout, output.stderr));
     let update_required_models = update_required(&catalog, version.as_deref());
     let upgrade = upgrade_message(&catalog, version.as_deref(), None);
-    let caps_timeout = probe_timeout("claude", CAPABILITIES_TIMEOUT_MS, &resolved);
-    let key = json!({"config": config, "binary": binary, "usageAccess": usage_access});
-    let probed = capabilities(
-        service,
-        instance_id,
-        key,
-        config,
-        &binary,
-        &claude,
-        state_dir,
-        caps_timeout,
-        usage_access,
-    )
-    .await;
+    let probed = match probed {
+        Some(caps) => caps,
+        None => probe.await,
+    };
     let caps = probed.as_ref().ok();
     let supported: Vec<Value> = catalog
         .iter()
@@ -1390,7 +1401,7 @@ pub(super) async fn check(
     if caps.account["apiProvider"] == "bedrock" {
         auth["type"] = json!("bedrock");
         auth["label"] = json!("Amazon Bedrock");
-    } else if let Some(origin) = endpoint {
+    } else if let Some(origin) = &endpoint {
         auth["type"] = json!("customEndpoint");
         auth["label"] = json!("Custom API endpoint");
         if let Some(origin) = origin {
@@ -1421,7 +1432,7 @@ pub(super) async fn check(
             usage["resetCredits"] = credits;
         }
     }
-    if incomplete {
+    if incomplete && endpoint.is_some() {
         base.extra.push(("modelsIncomplete", json!(true)));
     }
     Draft {

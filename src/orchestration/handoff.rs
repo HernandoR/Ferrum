@@ -12,29 +12,46 @@ use crate::{CommandReceipt, ConversationMessage, Event, Thread};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Refuses commands that mutate a thread while it is `departing` or after it
-/// has `departed` to another environment (`refuseMovedThread` in the reference).
-pub(super) fn refuse_moved_thread(row: &Value) -> anyhow::Result<()> {
-    match row.get("handoff").and_then(|h| h["state"].as_str()) {
-        Some("departing") => {
-            let label = row["handoff"]["label"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("another environment");
-            anyhow::bail!("This thread is moving to {label}.");
+/// Keep the refusal tied to the command that observed the handoff. A later
+/// read of the thread can see a different phase, or even a cancelled move.
+#[derive(Debug)]
+pub(super) struct ThreadMovedError {
+    pub(super) state: &'static str,
+    pub(super) label: String,
+}
+
+impl std::fmt::Display for ThreadMovedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = &self.label;
+        if self.state == "departed" {
+            write!(f, "This thread moved to {label}. Continue it there.")
+        } else {
+            write!(f, "This thread is moving to {label}.")
         }
-        Some("departed") => {
-            let label = row["handoff"]["label"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("another environment");
-            anyhow::bail!("This thread moved to {label}. Continue it there.");
-        }
-        _ => Ok(()),
     }
 }
 
-fn is_active_or_queued_run(run: &crate::Run) -> bool {
+impl std::error::Error for ThreadMovedError {}
+
+/// Refuses commands that mutate a thread while it is `departing` or after it
+/// has `departed` to another environment (`refuseMovedThread` in the reference).
+pub(super) fn refuse_moved_thread(row: &Value) -> Result<(), ThreadMovedError> {
+    let state = match row["handoff"]["state"].as_str() {
+        Some("departing") => "departing",
+        Some("departed") => "departed",
+        _ => return Ok(()),
+    };
+    let label = row["handoff"]["label"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("another environment");
+    Err(ThreadMovedError {
+        state,
+        label: label.to_owned(),
+    })
+}
+
+pub(super) fn is_active_or_queued_run(run: &crate::Run) -> bool {
     matches!(
         run.status.as_str(),
         "preparing" | "queued" | "starting" | "running" | "waiting"
@@ -423,6 +440,9 @@ pub(super) async fn move_workspace<H: CommandHost>(
             anyhow::bail!("Thread is unavailable.");
         }
         refuse_moved_thread(&row)?;
+        if row["lineage"]["sideChat"] == true && thread.project_id != project_id {
+            anyhow::bail!("Side chats cannot change projects.");
+        }
         let current_worktree = row["worktreePath"].as_str();
         if thread.project_id != expected_project_id || current_worktree != expected_worktree_path {
             anyhow::bail!("The thread's workspace changed. Try again.");

@@ -40,7 +40,7 @@ import tempfile
 import time
 import urllib.request
 
-from fork_additions import without_fork_divergences
+from fork_additions import OPTIONAL_CAPABILITY_GAPS, without_fork_divergences
 from parity_harness import RELAY_TOOLS, encode, isolated_git_env, managed_server, path_without, run_concurrently, session_cookie, recv_frame
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,6 +278,8 @@ class Normalizer:
         if isinstance(value, list):
             return [self(v, key) for v in value]
         if isinstance(value, str):
+            if key == "eventLogId" and re.fullmatch("[0-9a-f]{16}", value):
+                return self.placeholder("eventLog", value)
             return value if key in ("_tag", "type", "kind", "diffHash") else self.text(value)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and VOLATILE_KEYS.search(key):
             return "<number>"
@@ -346,7 +348,24 @@ def plan_modes(cases):
     return modes
 
 
-def raw_frames(url, cookie, variables, normalizer_args):
+def compare_lifecycle_capabilities(original, rust):
+    """Compare the full lifecycle shape except the exact omissions checked in peer_link_parity."""
+    def capabilities(reply):
+        return reply["shape"]["items"][0]["payload"]["environment"]["capabilities"]
+
+    try:
+        expected, actual = capabilities(original), capabilities(rust)
+    except (KeyError, IndexError, TypeError):
+        return
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return
+    for key in OPTIONAL_CAPABILITY_GAPS:
+        if expected.get(key) == "bool" and key not in actual:
+            print(f"  descriptor capability {key}: checked separately in peer_link_parity")
+            del expected[key]
+
+
+def raw_frames(url, cookie, variables, normalizer_args, asset_key):
     """Replays RAW_REPLAYS with numeric ids, as the 0.1.10 client numbers its requests."""
     from websockets.sync.client import connect
     replies = []
@@ -355,10 +374,20 @@ def raw_frames(url, cookie, variables, normalizer_args):
         for index, (tag, payload) in enumerate(RAW_REPLAYS):
             payload = json.loads(json.dumps(payload).replace("$REPO", variables["REPO"])
                                  .replace("$HOME", variables["HOME"]))
+            before = time.time_ns() // 1_000_000
             ws.send(encode({"_tag": "Request", "id": index + 1, "tag": tag, "payload": payload,
                             "headers": []}).decode())
             try:
                 frame = json.loads(recv_frame(ws, timeout=15))
+                # A valid base64url signature may have no digits. Verify the signature,
+                # expiry and claims instead of guessing which strings are random.
+                reply = frame.get("exit")
+                if tag == "attachments.createUploadUrl" and isinstance(reply, dict) and reply.get("_tag") == "Success":
+                    value = reply["value"]
+                    parts = value["relativeUrl"].split("/")
+                    if len(parts) != 5 or parts[:4] != ["", "api", "attachments", "upload"]:
+                        raise ValueError("invalid upload route")
+                    reply["value"] = inspect_grant(value, asset_key, before, time.time_ns() // 1_000_000)
                 for reason in frame.get("exit", {}).get("cause", []) if isinstance(frame.get("exit"), dict) else []:
                     reason.pop("fiberId", None)
                 replies.append((f"raw.{tag}#{index + 1}", Normalizer(*normalizer_args)(frame)))
@@ -412,7 +441,7 @@ def main():
                                  for step in result["steps"]}
                 # The plan revokes every other client, the launch cookie included, so sign in again.
                 frames[name] = raw_frames(url, session_cookie(url, credential), variables,
-                                          (variables, environment_id))
+                                          (variables, environment_id), asset_key)
             print(f"{name}: {len(result['steps'])} client steps in {result.get('totalMs')} ms", flush=True)
 
         run_concurrently([lambda: run("original", args.original_command), lambda: run("rust", args.rust_command)],
@@ -427,6 +456,8 @@ def main():
                view(results["rust"].get(name), modes.get(name, "value"))) for name in names]
     checks += [(name, original, rust) for (name, original), (_, rust) in zip(frames["original"], frames["rust"])]
     for name, original, rust in checks:
+        if name == "connect.subscribeServerLifecycle":
+            compare_lifecycle_capabilities(original, rust)
         same = original is not None and without_fork_divergences(original) == without_fork_divergences(rust)
         # A client that never connects or a driver failure is never parity.
         if name in ("environment.initialSync", "driver") and (rust or {}).get("outcome") != "reply":

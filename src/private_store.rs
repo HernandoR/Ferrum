@@ -318,6 +318,8 @@ struct NativeRef {
 /// A provider thread the thread left: what resuming it takes.
 #[derive(Serialize, Deserialize)]
 struct OtherThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_id: Option<String>,
     driver: String,
     first_run: Uuid,
     created_at: u64,
@@ -329,11 +331,14 @@ struct OtherThread {
     conversation_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attachment_budget: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_instructions: Option<crate::workspace::provider::AcpInstructionDelivery>,
 }
 
 impl OtherThread {
     fn of(record: &ThreadRecord) -> Self {
         Self {
+            stored_id: record.stored_id.clone(),
             driver: record.driver.clone(),
             first_run: record.first_run,
             created_at: record.created_at,
@@ -342,11 +347,13 @@ impl OtherThread {
             status: record.status.to_owned(),
             conversation_head: record.conversation_head.clone(),
             attachment_budget: record.attachment_budget,
+            delivered_instructions: record.delivered_instructions.clone(),
         }
     }
 
     fn record(self) -> ThreadRecord {
         ThreadRecord {
+            stored_id: self.stored_id,
             driver: self.driver,
             first_run: self.first_run,
             created_at: self.created_at,
@@ -363,6 +370,7 @@ impl OtherThread {
             opencode2: None,
             native_title: None,
             attachment_budget: self.attachment_budget,
+            delivered_instructions: self.delivered_instructions,
             native_updated_at: None,
             context_usage: None,
         }

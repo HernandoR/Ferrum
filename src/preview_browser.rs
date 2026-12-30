@@ -18,37 +18,37 @@ use tokio::sync::watch;
 // Update the version, sizes and hashes from the reference's PreviewBrowser.ts
 // (each chrome-headless-shell zip of
 // https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json).
-pub(crate) const VERSION: &str = "158.0.8127.88";
+pub(crate) const VERSION: &str = "159.0.8154.112";
 const ARCHIVES: [(&str, u64, &str); 6] = [
     (
         "linux64",
-        132_091_593,
-        "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b",
+        131_970_436,
+        "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
     ),
     (
         "linux-arm64",
-        129_942_265,
-        "9f89b7ef6574e4bbf6ddda9f17f1fab5626e93d6f7d852653232d0d3554df975",
+        130_065_932,
+        "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
     ),
     (
         "mac-arm64",
-        105_060_087,
-        "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3",
+        105_866_992,
+        "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
     ),
     (
         "mac-x64",
-        112_314_759,
-        "dc1ac31965cb2ec7794aed8c66127aceea304ae15353cd56fc4b8bde44091548",
+        112_225_692,
+        "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8",
     ),
     (
         "win32",
-        122_509_314,
-        "936ad5e7f530bdd66b7261d0a2ceed76b057d429cf31b770a95fd903a7969856",
+        119_836_995,
+        "05114b94562f38218fcf7fc85ff58f88228f123c73680366206074f2b13dad92",
     ),
     (
         "win64",
-        127_879_225,
-        "e935ea2d4633495b5e9ab7bc66bcd982806329c0ee9ecbafc1ac9596a3b34cdb",
+        130_120_919,
+        "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
     ),
 ];
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -722,8 +722,8 @@ mod tests {
         assert_eq!(chrome_platform("win32", "arm64"), Some("win64"));
         assert_eq!(chrome_platform("freebsd", "x64"), None);
         let linux = release_for("linux", "x64").unwrap();
-        assert_eq!(linux.url, "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-headless-shell-linux64.zip");
-        assert_eq!(linux.bytes, 132_091_593);
+        assert_eq!(linux.url, "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip");
+        assert_eq!(linux.bytes, 131_970_436);
         assert!(numeric_compare("158.0.10.1", "158.0.9.1").is_gt());
     }
 
@@ -814,9 +814,13 @@ mod tests {
             .executable()
             .await
             .unwrap_err();
-        assert!(error
-            .message()
-            .contains("does not contain chrome-headless-shell"));
+        assert!(
+            error
+                .message()
+                .contains("does not contain chrome-headless-shell"),
+            "{}",
+            error.message()
+        );
     }
 
     #[tokio::test]

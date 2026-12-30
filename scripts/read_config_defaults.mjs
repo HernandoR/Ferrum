@@ -14,6 +14,7 @@ const definitions=[
  ["claudeAgent","apps/server/src/provider/ClaudeProvider.ts","makePendingClaudeProvider"],
  ["cursor","packages/provider-cursor/src/server/status.ts","buildInitialCursorProviderSnapshot"],
  ["opencode","packages/provider-opencode/src/server/status.ts","makePendingOpenCodeProvider"],
+ ["githubCopilot","packages/provider-copilot/src/server/status.ts","makePendingCopilotProvider"],
  ["antigravity",null,null],
  ["fx","packages/provider-fx/src/server/status.ts","buildInitialFxProviderSnapshot"],
  ["kiro","packages/provider-kiro/src/server/status.ts","buildInitialKiroProviderSnapshot"],
@@ -33,7 +34,7 @@ for(const [id,file,func] of definitions){
   for(const key of ["displayName","showInteractionModeToggle","reportsContextWindow","supportedRuntimeModes","supportsConversationRollback","supportsTextGeneration","models","slashCommands","skills"]){
     if(snapshot[key]!==undefined)catalog[key]=snapshot[key];
   }
-  catalog.setup={canAuthenticate:id==="cursor",canInstall:false};
+  catalog.setup={canAuthenticate:id==="cursor"||id==="githubCopilot",canInstall:false};
   providers[id]=catalog;
 }
 const defaults={keybindings:DEFAULT_KEYBINDINGS,commands:STATIC_KEYBINDING_COMMANDS,editors:EDITORS.map(({id,commands})=>({id,commands})),providers};

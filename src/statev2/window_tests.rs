@@ -145,3 +145,36 @@ fn a_window_read_answers_as_a_whole_read_on_a_real_database() {
     );
     assert!(differing.is_empty(), "{differing:?}");
 }
+
+#[test]
+fn a_gap_prompt_must_belong_to_the_run_in_the_window() {
+    let (_home, conn) = seeded_wide(1, 510, 16);
+    let id = "thread:0";
+    let snapshot = || {
+        let records = read::thread_window(&conn, id, Window::Snapshot)
+            .unwrap()
+            .unwrap();
+        let window = crate::thread_projection::wire_window_of(id, records);
+        crate::thread_history::snapshot_with_gap(&window, true, 7, &[], false)
+    };
+    // seeded_wide reuses a command from the first run after the last prompt.
+    assert!(snapshot().3.is_none());
+    let run = "run:thread:0:ordinal:3";
+    conn.execute(
+        "UPDATE orchestration_v2_projection_turn_items
+        SET run_id=?1, payload_json=json_set(payload_json,'$.runId',?1)
+        WHERE turn_item_id LIKE 'item:wide:0:%'",
+        [run],
+    )
+    .unwrap();
+    let answer = snapshot();
+    assert!(answer.3.is_some());
+    assert!(answer.2 && answer.1.is_some());
+    let whole = read::thread_projection(&conn, id).unwrap().unwrap();
+    let items = whole["turnItems"].as_array().unwrap().clone();
+    let full = crate::thread_projection::wire_projection_of(id, whole);
+    assert_eq!(
+        answer,
+        crate::thread_history::snapshot_with_gap(&full, false, 7, &items, false)
+    );
+}

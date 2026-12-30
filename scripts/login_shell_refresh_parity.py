@@ -5,13 +5,13 @@ The reference re-reads the user's login shell before source-control discovery,
 at most once per ten seconds, and merges its PATH into the environment every
 later child process starts with. Each server here gets a login profile that
 adds ~/.local/bin only once that directory exists, as Ubuntu's default profile
-does. After both servers start, `jj` and `glab` are installed there. Then:
+does. After both servers start, `jj`, `az` and `glab` are installed there. Then:
 
 - discovery right after the install reuses the refresh it ran just before, so
   `jj` is still missing;
 - a GitLab pull request lookup, which runs `glab` outside discovery, cannot
   find it yet either;
-- once the ten seconds pass, discovery reads the shell again and finds `jj`;
+- once the ten seconds pass, discovery reads the shell again and finds `jj` and the local YAML version of `az`;
 - and the same lookup now finds `glab`, because the refreshed PATH reaches
   every later child process, not only discovery's.
 """
@@ -33,6 +33,14 @@ from git_workflow_parity import git
 from source_control_hosts_parity import CLI as GLAB
 
 PROFILE = 'if [ -d "$HOME/.local/bin" ]; then\n    PATH="$HOME/.local/bin:$PATH"\nfi\nexport PATH\n'
+AZ = """#!/bin/sh
+case "$*" in
+    "version --output yaml") echo 'azure-cli: 2.81.0' ;;
+    "--version") echo 'azure-cli                         2.81.0' ;;
+    "account show --query user.name -o tsv") echo 'Please run az login' >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+"""
 JJ = "#!/bin/sh\necho 'jj 0.99.0-fixture'\n"
 # Longer than the reference's ten-second refresh window.
 REFRESH_WINDOW = 11
@@ -63,6 +71,10 @@ class Session:
         row.pop("implemented", None)
         return json.loads(json.dumps(row).replace(str(self.root), "<home>"))
 
+    def azure(self):
+        reply = self.call("server.discoverSourceControl", {})
+        return next(row for row in reply["value"]["sourceControlProviders"] if row["kind"] == "azure-devops")
+
     def pull_request(self, repo):
         return self.call("git.resolvePullRequest", dict(cwd=str(repo), reference="#3"))
 
@@ -87,7 +99,7 @@ def gitlab_repo(root):
 def install(root):
     tools = root / ".local/bin"
     tools.mkdir(parents=True)
-    for name, body in (("jj", JJ), ("glab", GLAB)):
+    for name, body in (("jj", JJ), ("glab", GLAB), ("az", AZ)):
         (tools / name).write_text(body)
         (tools / name).chmod(0o700)
 
@@ -138,6 +150,7 @@ def main():
              lambda name, s: s.pull_request(repos[name])["_tag"])
         time.sleep(REFRESH_WINDOW)
         step("after the refresh window: jj", lambda name, s: s.jj())
+        step("after the refresh window: az", lambda name, s: s.azure())
         step("after the refresh window: glab lookup",
              lambda name, s: masked(s.pull_request(repos[name]), s.root))
 
@@ -146,6 +159,7 @@ def main():
             "within the refresh window: jj": lambda row: row.get("status") == "missing",
             "within the refresh window: glab lookup": lambda tag: tag == "Failure",
             "after the refresh window: jj": lambda row: row.get("status") == "available",
+            "after the refresh window: az": lambda row: row["version"] == {"_tag": "Some", "value": "azure-cli: 2.81.0"},
             "after the refresh window: glab lookup": lambda exit: exit.get("_tag") == "Success",
         }
         failures = 0

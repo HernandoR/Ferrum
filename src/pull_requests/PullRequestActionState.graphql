@@ -1,15 +1,61 @@
-query PullRequestActionState($owner: String!, $name: String!, $number: Int!, $headRef: String!) {
+query PullRequestActionState($owner: String!, $name: String!, $number: Int!, $headRef: String!, $branchRules: Boolean!) {
+  rateLimit {
+    cost
+  }
   repository(owner: $owner, name: $name) {
+    ...RepositoryMergeMethods
+    autoMergeAllowed
     pullRequest(number: $number) {
-      id
-      headRefOid
-      isMergeQueueEnabled
-      mergeStateStatus
+      ...PullRequestActionFields
+      stack @include(if: $branchRules) {
+        baseRefName
+      }
       baseRef {
-        compare(headRef: $headRef) {
+        compare(headRef: $headRef) @skip(if: $branchRules) {
           behindBy
         }
+        rules(first: 100) @include(if: $branchRules) {
+          ...PullRequestMergeRules
+        }
+        ...PullRequestLinearHistory @include(if: $branchRules)
       }
     }
+  }
+}
+
+fragment RepositoryMergeMethods on Repository {
+  mergeCommitAllowed
+  squashMergeAllowed
+  rebaseMergeAllowed
+}
+
+fragment PullRequestActionFields on PullRequest {
+  id
+  headRefOid
+  baseRefName
+  isMergeQueueEnabled
+  isInMergeQueue
+  mergeStateStatus
+}
+
+fragment PullRequestMergeRules on RepositoryRuleConnection {
+  nodes {
+    type
+    parameters {
+      __typename
+      ... on PullRequestParameters {
+        allowedMergeMethods
+      }
+    }
+  }
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+}
+
+fragment PullRequestLinearHistory on Ref {
+  refUpdateRule {
+    requiresLinearHistory
   }
 }

@@ -1,4 +1,4 @@
-//! In-app provider sign-in (`provider.auth.*`) for Claude Code, Codex and
+//! In-app provider sign-in (`provider.auth.*`) for Claude Code, Codex, GitHub Copilot and
 //! Antigravity's personal Google account, as the reference's
 //! `ProviderAuthService` (`apps/server/src/provider/ProviderAuthService.ts`):
 //! each instance gets a sign-in controller ([`flow::Controller`]) built from
@@ -10,6 +10,7 @@
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
+mod copilot;
 pub(crate) mod flow;
 mod handoff;
 mod profiles;
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) type OnChanged = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The drivers whose sign-in this module runs.
-pub(crate) const DRIVERS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
+pub(crate) const DRIVERS: [&str; 4] = ["claudeAgent", "codex", "antigravity", "githubCopilot"];
 
 struct Entry {
     /// What the controller was built from; other settings rebuild it.
@@ -114,6 +115,14 @@ impl ProviderAuth {
                     Arc::new(authenticator),
                 ),
                 crate::server_config::providers::continuation(instance_id, driver, &config),
+            )
+        } else if driver == "githubCopilot" {
+            copilot::controller(
+                instance_id,
+                config,
+                &environment,
+                state.data_dir.clone(),
+                on_changed,
             )
         } else if driver == "antigravity" {
             (
@@ -235,7 +244,7 @@ fn text(params: &Value, key: &str) -> String {
     params[key].as_str().unwrap_or_default().to_owned()
 }
 
-/// Answer a `provider.auth.*` call for a Claude Code, Codex or Antigravity
+/// Answer a `provider.auth.*` call for a Claude Code, Codex, GitHub Copilot or Antigravity
 /// instance, as the session `owner`; `None` for every other instance. `send`
 /// streams a subscription's states.
 pub(crate) async fn rpc<F, Fut>(
@@ -268,6 +277,17 @@ where
     }
     let auth = &state.provider_auth;
     let (controller, credential_key) = auth.controller(state, instance_id).ok()?;
+    let stop_sessions = || -> BoxFuture<'static, ()> {
+        let state = state.clone();
+        let instance_id = instance_id.to_owned();
+        let credential_key = credential_key.clone();
+        Box::pin(async move {
+            state
+                .provider_auth
+                .invalidate_siblings(&instance_id, &credential_key)
+                .await;
+        })
+    };
     let codex = credential_key.starts_with("codex:");
     if matches!(operation, "export" | "import") && !codex {
         return None;
@@ -299,9 +319,13 @@ where
                     ));
                 }
                 let started = controller
-                    .start(owner, Some(method), Some("handoff".into()))
+                    .start_with_sessions(
+                        owner,
+                        stop_sessions(),
+                        Some(method),
+                        Some("handoff".into()),
+                    )
                     .await?;
-                auth.invalidate_siblings(instance_id, &credential_key).await;
                 drop(changing);
                 let id = text(&started, "flowId");
                 let waiting = handoff::ready(&controller, owner, &id, "waiting").await?;
@@ -317,17 +341,14 @@ where
             match auth.check_shared_binding(instance_id, &credential_key, "start") {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    let started = controller
-                        .start(
+                    controller
+                        .start_with_sessions(
                             owner,
+                            stop_sessions(),
                             params["methodId"].as_str().map(str::to_owned),
                             params["callbackMode"].as_str().map(str::to_owned),
                         )
-                        .await;
-                    if started.is_ok() {
-                        auth.invalidate_siblings(instance_id, &credential_key).await;
-                    }
-                    started
+                        .await
                 }
             }
         }
@@ -441,5 +462,5 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -201,11 +201,10 @@ impl Settings {
         let normalized = schema::normalize_runtime(settings).map_err(io::Error::other)?;
         let stripped = strip(&normalized, Some(&self.defaults), &schema::defaults())
             .unwrap_or_else(|| json!({}));
-        let mut disk = schema::encode_disk(sparse_order(
+        let disk = schema::encode_disk(sparse_order(
             self.policy.keep_stored(&stripped, &normalized, raw),
             &normalized,
         ));
-        preserve_mcp_tools_fields(&mut disk, raw);
         let mut bytes = Vec::new();
         crate::wire_json::pretty(&mut bytes, &disk)?;
         bytes.push(b'\n');
@@ -218,8 +217,23 @@ impl Settings {
     pub(crate) fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let raw = self.read_raw_settings()?;
-        let extracted = extract_mcp_tools_settings(&raw);
+        let effective = self
+            .policy
+            .summary()
+            .map(|_| self.policy.effective(&self.policy.with_defaults(&raw)));
+        let mut extracted = extract_mcp_tools_settings(effective.as_ref().unwrap_or(&raw));
+        if self.mcp_startup_locked() {
+            extracted["eagerMcpServersLocked"] = json!(true);
+        }
         Ok(self.materialize_mcp_tools(&extracted))
+    }
+
+    fn mcp_startup_locked(&self) -> bool {
+        self.policy.summary().is_some_and(|summary| {
+            summary["lockedSettings"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| k == "eagerMcpServers"))
+        })
     }
     /// Checks whether managed policy locks `mcpServers` / `projectSettingsOverrides`
     /// for `(project_id, name)` before callers execute side effects such as
@@ -275,6 +289,13 @@ impl Settings {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         self.check_mcp_server_writable(project_id, name)?;
+        if entry.is_some_and(|e| e.get("eager").is_some()) && self.mcp_startup_locked() {
+            let mut error = self.error("write-managed-setting");
+            error["settingKey"] = json!("eagerMcpServers");
+            error["cause"] =
+                json!({"message":"A policy sets which servers start with every session."});
+            return Err(error);
+        }
         let mut raw = self
             .read_raw_settings()
             .map_err(|e| self.io_failure(&e, "read-file"))?;
@@ -303,24 +324,29 @@ impl Settings {
             if let Some(map) = servers.as_object_mut() {
                 match entry {
                     Some(v) => {
-                        map.insert(name.to_owned(), v.clone());
+                        let saved = mutations::project_mcp_server(map.get(name), v);
+                        map.insert(name.to_owned(), saved);
                     }
                     None => {
                         map.shift_remove(name);
                     }
                 }
             }
-        } else if let Some(map) = next_tools
-            .get_mut("mcpServers")
-            .and_then(Value::as_object_mut)
-        {
-            match entry {
-                Some(v) => {
-                    map.insert(name.to_owned(), v.clone());
+        } else {
+            // Global startup preferences are a set separate from the server
+            // configs. Write both under this one settings transaction.
+            if let Some(entry) = entry {
+                let mut config = entry.clone();
+                if let Some(eager) = config.as_object_mut().and_then(|o| o.shift_remove("eager")) {
+                    mutations::set_membership(
+                        &mut next_tools["eagerMcpServers"],
+                        &json!(name),
+                        eager == true,
+                    );
                 }
-                None => {
-                    map.shift_remove(name);
-                }
+                next_tools["mcpServers"][name] = config;
+            } else if let Some(map) = next_tools["mcpServers"].as_object_mut() {
+                map.shift_remove(name);
             }
         }
         let (disk_tools, changes) =
@@ -437,6 +463,9 @@ impl Settings {
                 safe["providerDisplayNamesMigrated"] = json!(true);
                 safe["sidebarAutoSettleAfterDays"] = Value::Null;
                 safe["sidebarAutoSettleOnMerge"] = json!(false);
+                safe["promptSuggestionsEnabled"] = json!(false);
+                safe["deleteOldToolCalls"] = json!(false);
+                safe["telemetryTier"] = json!("off");
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,
@@ -466,11 +495,9 @@ impl Settings {
         })
     }
     fn effective(&self, disk: &Value) -> anyhow::Result<Value> {
-        let mut value = self.policy.effective(&secrets::materialize(
-            &*self.documents,
-            disk,
-            &self.secrets_dir,
-        )?);
+        let materialized = secrets::materialize(&*self.documents, disk, &self.secrets_dir)?;
+        let mut value = self.policy.effective(&materialized);
+        secrets::clear_moved_data_center_token(&materialized, &mut value);
         mutations::effective_selection(&mut value, |driver| {
             self.policy.provider_denial(driver).is_none()
         });
@@ -665,6 +692,14 @@ impl Settings {
         }
         let payload = make_payload(&loaded.settings);
         let payload = payload.as_ref();
+        for operation in ["setProjectMcpServer", "removeProjectMcpServer"] {
+            let change = &payload["patch"][operation];
+            if let (Some(project), Some(name)) =
+                (change["projectId"].as_str(), change["name"].as_str())
+            {
+                self.check_mcp_server_writable(Some(project), name)?;
+            }
+        }
         for (id, entry) in payload["patch"]["secretProviders"]
             .as_object()
             .into_iter()
@@ -801,7 +836,7 @@ fn locked_mcp_server_setting(
     None
 }
 
-fn extract_disabled_skills(raw: Option<&Value>) -> Vec<Value> {
+fn extract_names(raw: Option<&Value>) -> Vec<Value> {
     raw.and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -830,7 +865,7 @@ fn extract_mcp_tools_settings(raw: &Value) -> Value {
     let mcp_servers = Value::Object(crate::mcp_gateway::normalize_mcp_servers_map(
         raw.get("mcpServers"),
     ));
-    let disabled_skills = Value::Array(extract_disabled_skills(raw.get("disabledSkills")));
+    let disabled_skills = Value::Array(extract_names(raw.get("disabledSkills")));
     let mut projects = serde_json::Map::new();
     for (pid, entry) in raw["projectSettingsOverrides"]
         .as_object()
@@ -856,69 +891,11 @@ fn extract_mcp_tools_settings(raw: &Value) -> Value {
     }
     json!({
         "mcpGatewayEnabled": mcp_gateway_enabled,
+        "eagerMcpServers": extract_names(raw.get("eagerMcpServers")),
         "mcpServers": mcp_servers,
         "disabledSkills": disabled_skills,
         "projectSettingsOverrides": Value::Object(projects),
     })
-}
-
-fn preserve_mcp_tools_fields(disk: &mut Value, raw: &Value) {
-    let (Some(disk_obj), Some(raw_obj)) = (disk.as_object_mut(), raw.as_object()) else {
-        return;
-    };
-    if raw_obj.get("mcpGatewayEnabled") == Some(&Value::Bool(true)) {
-        disk_obj.insert("mcpGatewayEnabled".into(), Value::Bool(true));
-    }
-    if let Some(servers) = raw_obj
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .filter(|m| !m.is_empty())
-    {
-        disk_obj.insert("mcpServers".into(), Value::Object(servers.clone()));
-    }
-    if let Some(skills) = raw_obj
-        .get("disabledSkills")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        disk_obj.insert("disabledSkills".into(), Value::Array(skills.clone()));
-    }
-    if let Some(raw_projects) = raw_obj
-        .get("projectSettingsOverrides")
-        .and_then(Value::as_object)
-    {
-        for (pid, entry) in raw_projects {
-            let Some(entry_obj) = entry.as_object() else {
-                continue;
-            };
-            let has_servers = entry_obj
-                .get("mcpServers")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
-            let has_skills = entry_obj
-                .get("disabledSkills")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
-            if !has_servers && !has_skills {
-                continue;
-            }
-            let projects = disk_obj
-                .entry("projectSettingsOverrides")
-                .or_insert_with(|| json!({}));
-            if let Some(projects_obj) = projects.as_object_mut() {
-                let proj = projects_obj.entry(pid.clone()).or_insert_with(|| json!({}));
-                if let Some(proj_obj) = proj.as_object_mut() {
-                    if has_servers {
-                        proj_obj.insert("mcpServers".into(), entry_obj["mcpServers"].clone());
-                    }
-                    if has_skills {
-                        proj_obj
-                            .insert("disabledSkills".into(), entry_obj["disabledSkills"].clone());
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn apply_mcp_tools_to_raw(raw: &mut Value, disk_tools: &Value, project_id: Option<&str>) {
@@ -972,6 +949,17 @@ fn apply_mcp_tools_to_raw(raw: &mut Value, disk_tools: &Value, project_id: Optio
             }
         }
     } else {
+        if disk_tools["eagerMcpServers"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty())
+        {
+            raw_obj.insert(
+                "eagerMcpServers".into(),
+                disk_tools["eagerMcpServers"].clone(),
+            );
+        } else {
+            raw_obj.shift_remove("eagerMcpServers");
+        }
         let next_servers = disk_tools
             .get("mcpServers")
             .and_then(Value::as_object)
@@ -1091,6 +1079,180 @@ mod source_revision_tests {
             )
             .unwrap();
         assert_ne!(settings.source_revisions(), second, "a secret was written");
+    }
+
+    #[test]
+    fn setting_eager_membership_is_idempotent_and_preserves_other_servers() {
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+        settings
+            .update(
+                &serde_json::json!({"patch":{"eagerMcpServers":["other"]}}),
+                true,
+            )
+            .unwrap();
+        for eager in [true, true, false] {
+            settings.update(&serde_json::json!({"patch":{"setMcpServerEager":{"name":"watcher","eager":eager}}}),true).unwrap();
+            let reopened = Settings::open_plane(dir, documents.clone(), None).unwrap();
+            let expected = if eager {
+                serde_json::json!(["other", "watcher"])
+            } else {
+                serde_json::json!(["other"])
+            };
+            assert_eq!(reopened.internal().unwrap()["eagerMcpServers"], expected);
+            assert_eq!(
+                reopened.mcp_tools_settings().unwrap()["eagerMcpServers"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn project_server_patch_replaces_just_one_entry_and_preserves_other_overrides() {
+        use serde_json::json;
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+        settings
+            .update(
+                &json!({"patch":{"eagerMcpServers":["counter"], "projectSettingsOverrides":{"p":{
+                    "defaultAutoPull":true, "mcpServers":{"other":{"enabled":false}}
+                }}}}),
+                true,
+            )
+            .unwrap();
+        let server = json!({"enabled":true,"eager":false,"transport":{
+            "type":"stdio", "command":"example", "args":[], "env":[]
+        }});
+        let patch = json!({"patch":{"setProjectMcpServer":{"projectId":"p","name":"counter","server":server}}});
+        let decoded = super::schema::request(&patch).unwrap();
+        assert_eq!(
+            decoded["patch"]["setProjectMcpServer"]["server"]["eager"],
+            false
+        );
+        settings.update(&decoded, true).unwrap();
+        let reopened = Settings::open_plane(dir, documents, None).unwrap();
+        let current = reopened.internal().unwrap();
+        let project = &current["projectSettingsOverrides"]["p"];
+        assert_eq!(project["defaultAutoPull"], true);
+        assert_eq!(project["mcpServers"]["other"]["enabled"], false);
+        assert_eq!(project["mcpServers"]["counter"], server);
+        assert!(!crate::mcp_gateway::mcp_server_starts_eagerly(
+            &reopened.mcp_tools_settings().unwrap(),
+            Some("p"),
+            "counter"
+        ));
+        assert_eq!(current["eagerMcpServers"], json!(["counter"]));
+        let mut legacy = decoded;
+        let edit = &mut legacy["patch"]["setProjectMcpServer"]["server"];
+        edit.as_object_mut().unwrap().remove("eager");
+        edit["transport"]["command"] = json!("edited");
+        reopened.update(&legacy, true).unwrap();
+        let updated = reopened.internal().unwrap();
+        let edited = &updated["projectSettingsOverrides"]["p"]["mcpServers"]["counter"];
+        assert_eq!(edited["transport"]["command"], "edited");
+        assert_eq!(edited["eager"], false);
+        reopened
+            .update(
+                &json!({"patch":{"removeProjectMcpServer":{"projectId":"p","name":"counter"}}}),
+                true,
+            )
+            .unwrap();
+        let after = reopened.internal().unwrap();
+        assert!(after["projectSettingsOverrides"]["p"]["mcpServers"]
+            .get("counter")
+            .is_none());
+        assert_eq!(
+            after["projectSettingsOverrides"]["p"]["mcpServers"]["other"]["enabled"],
+            false
+        );
+    }
+
+    #[test]
+    fn disabling_the_mcp_gateway_survives_reopening_settings() {
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+        assert_eq!(settings.internal().unwrap()["mcpGatewayEnabled"], false);
+        for enabled in [true, false] {
+            let patch = serde_json::json!({ "patch": { "mcpGatewayEnabled": enabled } });
+            settings.update(&patch, true).unwrap();
+            let reopened = Settings::open_plane(dir, documents.clone(), None).unwrap();
+            assert_eq!(
+                reopened.mcp_tools_settings().unwrap()["mcpGatewayEnabled"],
+                enabled
+            );
+            assert_eq!(reopened.internal().unwrap()["mcpGatewayEnabled"], enabled);
+        }
+    }
+
+    #[test]
+    fn gateway_honors_managed_limits_and_legacy_locks() {
+        use serde_json::json;
+        for mut policy in [
+            json!({"limits":{"mcpGateway":false}}),
+            json!({"settings":{"mcpGatewayEnabled":{"value":false,"locked":true}}}),
+        ] {
+            let documents = Arc::new(MemoryStore::new());
+            let dir = Path::new("/plane");
+            let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+            let patch = json!({"patch":{"mcpGatewayEnabled":true}});
+            settings.update(&patch, true).unwrap();
+            policy["schemaVersion"] = json!(1);
+            policy["organization"] = json!("Test Org");
+            let managed = Settings::open_plane(dir, documents.clone(), Some(policy)).unwrap();
+            assert_eq!(managed.internal().unwrap()["mcpGatewayEnabled"], false);
+            assert_eq!(
+                managed.mcp_tools_settings().unwrap()["mcpGatewayEnabled"],
+                false
+            );
+            assert_eq!(
+                managed.update(&patch, true).unwrap_err()["operation"],
+                "write-managed-setting"
+            );
+            assert_eq!(
+                settings.mcp_tools_settings().unwrap()["mcpGatewayEnabled"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn managed_startup_set_cannot_be_bypassed_by_a_toggle_or_project() {
+        use serde_json::json;
+        let policy = json!({"schemaVersion":1, "organization":"Test Org", "settings":{
+            "eagerMcpServers":{"value":["watcher"],"locked":true}
+        }});
+        let settings = Settings::open_plane(
+            Path::new("/plane"),
+            Arc::new(MemoryStore::new()),
+            Some(policy),
+        )
+        .unwrap();
+        let patch = json!({"patch":{"setMcpServerEager":{"name":"watcher","eager":false}}});
+        assert_eq!(
+            settings.update(&patch, true).unwrap_err()["operation"],
+            "write-managed-setting"
+        );
+        let project = json!({"patch":{"setProjectMcpServer":{
+            "projectId":"project","name":"watcher","server":{
+                "enabled":true,"eager":false,
+                "transport":{"type":"stdio","command":"watch","args":[],"env":[]}
+            }
+        }}});
+        assert_eq!(
+            settings.update(&project, true).unwrap_err()["operation"],
+            "write-managed-setting"
+        );
+        let mut tools = settings.mcp_tools_settings().unwrap();
+        tools["projectSettingsOverrides"]["project"]["mcpServers"]["watcher"] =
+            json!({"eager":false,"transport":{"type":"stdio","command":"watch"}});
+        assert!(crate::mcp_gateway::mcp_server_starts_eagerly(
+            &tools,
+            Some("project"),
+            "watcher"
+        ));
     }
 
     #[test]

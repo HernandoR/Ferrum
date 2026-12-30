@@ -12,6 +12,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDITIONS = json.loads((ROOT / "contracts/fork-additions.json").read_text())
+# These optional flags are compared individually by peer_link_parity, with a
+# reason for each omission in parity_gaps.json. The reference only advertises
+# pre-created worktrees off macOS.
+OPTIONAL_CAPABILITY_GAPS = (
+    "cloudMintKeyManifests", "deleteOldToolCalls", "fastWorktreeCheckout", "telemetryTiers",
+    *(("createWorktreeAhead",) if sys.platform != "darwin" else ()),
+)
 SETTINGS_PATHS = [tuple(entry["path"]) for entry in ADDITIONS["settings"]]
 # The schema graphs of contracts/settings.json a settings field is in, and where settings start.
 GRAPHS = {"settings": (), "patch": (), "request": ("patch",)}

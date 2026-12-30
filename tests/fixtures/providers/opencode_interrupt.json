@@ -247,6 +247,7 @@
       "time": 1767225600002
      }
     },
+    {"sleep": 0.5},
     {
      "type": "message.updated",
      "properties": {

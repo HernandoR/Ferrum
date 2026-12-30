@@ -61,7 +61,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Cold builds include the server twice (standalone and through t3-agentd).
+    # Keep debug assertions and tests, but skip generating unused debug symbols.
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,7 +80,7 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 54edf6af83e72fefa86c2977afdd762b9075101c
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
@@ -126,6 +131,8 @@ jobs:
     if: needs.changes.outputs.parity == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -171,7 +178,7 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 54edf6af83e72fefa86c2977afdd762b9075101c
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
@@ -218,6 +225,7 @@ jobs:
           # pnpm 12 completes the workspace install on the first `exec`; the reference does not
           # run without it (Cannot find package 'effect').
           pnpm --dir reference --filter t3 exec node --version
+          node scripts/stamp_reference_version.mjs reference 0.1.18
           if [ "$PYTHON_CACHED" != true ]; then
             python3 -m venv "$RUNNER_TEMP/parity-python"
             "$RUNNER_TEMP/parity-python/bin/pip" install -r scripts/parity-requirements.txt

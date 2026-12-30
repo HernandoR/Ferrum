@@ -1,12 +1,12 @@
 {
-  "reference": "pingdotgg/t3code@d6af543d8fe027daae8034d1edc6daa10ba3768b",
+  "reference": "pingdotgg/t3code@54edf6af83e72fefa86c2977afdd762b9075101c",
   "generatedBy": "scripts/update_client_call_inventory.py",
   "calls": [
     {
       "kind": "rpc",
       "call": "agentFeedback.answerRequest",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2615"
+        "packages/client-runtime/src/state/server.ts:2272"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -70,7 +70,7 @@
       "kind": "rpc",
       "call": "assets.createUrl",
       "callers": [
-        "packages/client-runtime/src/state/assets.ts:259"
+        "packages/client-runtime/src/state/assetUrlMinter.ts:14"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -104,7 +104,7 @@
       "kind": "rpc",
       "call": "assets.persistChatAttachments",
       "callers": [
-        "packages/client-runtime/src/operations/commands.ts:443"
+        "packages/client-runtime/src/operations/commands.ts:493"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -126,7 +126,7 @@
       "kind": "rpc",
       "call": "attachments.createUploadUrl",
       "callers": [
-        "packages/client-runtime/src/state/attachments.ts:31"
+        "packages/client-runtime/src/state/attachments.ts:41"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -138,7 +138,8 @@
       "auth": "session (orchestration:operate)",
       "usage": "client",
       "existingCoverage": [
-        "client_thread_parity.py"
+        "client_thread_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -157,7 +158,7 @@
       "kind": "rpc",
       "call": "attachments.delete",
       "callers": [
-        "packages/client-runtime/src/state/attachments.ts:35"
+        "packages/client-runtime/src/state/attachments.ts:45"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -182,9 +183,10 @@
       "kind": "rpc",
       "call": "cloud.getRelayClientStatus",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:64"
+        "apps/web/src/cloud/relayClientInstall.ts:31",
+        "packages/client-runtime/src/cloudLink.ts:699"
       ],
-      "callerCount": 1,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "user action",
       "request": "Struct{}",
@@ -206,7 +208,7 @@
       "kind": "rpc-stream",
       "call": "cloud.installRelayClient",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:90"
+        "apps/web/src/cloud/relayClientInstall.ts:57"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -226,7 +228,7 @@
       "kind": "rpc",
       "call": "device.action",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:92"
+        "packages/client-runtime/src/state/device.ts:93"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -248,7 +250,7 @@
       "kind": "rpc",
       "call": "device.close",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:74"
+        "packages/client-runtime/src/state/device.ts:75"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -272,7 +274,7 @@
       "kind": "rpc",
       "call": "device.configure",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:48"
+        "packages/client-runtime/src/state/device.ts:49"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -297,7 +299,7 @@
       "kind": "rpc",
       "call": "device.detail",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:86"
+        "packages/client-runtime/src/state/device.ts:87"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -322,7 +324,7 @@
       "call": "device.easAccount",
       "callers": [
         "apps/web/src/state/device.ts:174",
-        "packages/client-runtime/src/state/device.ts:58"
+        "packages/client-runtime/src/state/device.ts:59"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -346,7 +348,7 @@
       "kind": "rpc",
       "call": "device.list",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:62"
+        "packages/client-runtime/src/state/device.ts:63"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -374,7 +376,7 @@
       "kind": "rpc",
       "call": "device.open",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:68"
+        "packages/client-runtime/src/state/device.ts:69"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -399,7 +401,7 @@
       "kind": "rpc",
       "call": "device.shutdown",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:80"
+        "packages/client-runtime/src/state/device.ts:81"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -442,7 +444,7 @@
       "kind": "rpc",
       "call": "device.testHost",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:54"
+        "packages/client-runtime/src/state/device.ts:55"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -465,7 +467,7 @@
       "kind": "rpc",
       "call": "filesystem.browse",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:250"
+        "packages/client-runtime/src/state/filesystem.ts:290"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -487,9 +489,9 @@
       "kind": "rpc",
       "call": "filesystem.getMetadata",
       "callers": [
-        "packages/client-runtime/src/state/fileMetadata.ts:145",
-        "packages/client-runtime/src/state/filesystem.ts:241",
-        "packages/client-runtime/src/state/filesystem.ts:246"
+        "packages/client-runtime/src/state/fileMetadata.ts:146",
+        "packages/client-runtime/src/state/filesystem.ts:281",
+        "packages/client-runtime/src/state/filesystem.ts:286"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -582,7 +584,7 @@
       "kind": "rpc",
       "call": "guestShare.create",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2600"
+        "packages/client-runtime/src/state/server.ts:2253"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -599,6 +601,78 @@
       "validationOnly": false,
       "clientHarness": [
         "threads.guestShare.create.missing"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
+      "call": "homeWidgets.applyEdits",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:2191"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "HomeWidgetApplyEditsInput",
+      "response": "HomeWidgetApplyEditsResult",
+      "error": "Schema.Union([HomeWidgetError, EnvironmentAuthorizationError])",
+      "stream": false,
+      "auth": "session (orchestration:operate)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.applyEdits.missing"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
+      "call": "homeWidgets.delete",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:2197"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "HomeWidgetDeleteInput",
+      "response": "HomeWidgetDeleteResult",
+      "error": "Schema.Union([HomeWidgetError, EnvironmentAuthorizationError])",
+      "stream": false,
+      "auth": "session (orchestration:operate)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.delete.missing"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc-stream",
+      "call": "homeWidgets.subscribe",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:1796"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "HomeWidgetListInput",
+      "response": "HomeWidgetListResult",
+      "error": "Schema.Union([HomeWidgetError, EnvironmentAuthorizationError])",
+      "stream": true,
+      "auth": "session (orchestration:read)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.subscribe"
       ],
       "knownGaps": []
     },
@@ -678,7 +752,7 @@
       "kind": "rpc",
       "call": "issues.candidates",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:389"
+        "packages/client-runtime/src/state/issues.ts:566"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -702,7 +776,7 @@
       "kind": "rpc",
       "call": "issues.comment",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:400"
+        "packages/client-runtime/src/state/issues.ts:577"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -726,7 +800,7 @@
       "kind": "rpc",
       "call": "issues.comments",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:372"
+        "packages/client-runtime/src/state/issues.ts:549"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -749,7 +823,7 @@
       "kind": "rpc",
       "call": "issues.create",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:394"
+        "packages/client-runtime/src/state/issues.ts:571"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -773,7 +847,7 @@
       "kind": "rpc",
       "call": "issues.detail",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:294"
+        "packages/client-runtime/src/state/issues.ts:416"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -797,7 +871,7 @@
       "kind": "rpc",
       "call": "issues.linkedThreads",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:339"
+        "packages/client-runtime/src/state/issues.ts:504"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -821,8 +895,8 @@
       "kind": "rpc",
       "call": "issues.list",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:325",
-        "packages/client-runtime/src/state/issues.ts:359"
+        "packages/client-runtime/src/state/issues.ts:490",
+        "packages/client-runtime/src/state/issues.ts:524"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -846,7 +920,7 @@
       "kind": "rpc",
       "call": "issues.react",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:421"
+        "packages/client-runtime/src/state/issues.ts:598"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -869,7 +943,7 @@
       "kind": "rpc",
       "call": "issues.setState",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:414"
+        "packages/client-runtime/src/state/issues.ts:591"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -891,9 +965,33 @@
     },
     {
       "kind": "rpc",
+      "call": "issues.summaries",
+      "callers": [
+        "packages/client-runtime/src/state/issues.ts:354"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "IssueSummariesInput",
+      "response": "Schema.Array(IssueSummary)",
+      "error": "IssueRpcError",
+      "stream": false,
+      "auth": "session (orchestration:read)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "issues.summaries.absent"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "issues.templates",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:383"
+        "packages/client-runtime/src/state/issues.ts:560"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -916,7 +1014,7 @@
       "kind": "rpc",
       "call": "issues.update",
       "callers": [
-        "packages/client-runtime/src/state/issues.ts:407"
+        "packages/client-runtime/src/state/issues.ts:584"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1026,7 +1124,7 @@
       "kind": "rpc",
       "call": "mcpGateway.serverIcons",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2000"
+        "packages/client-runtime/src/state/server.ts:1608"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1046,19 +1144,21 @@
       "kind": "rpc",
       "call": "mcpGateway.servers",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1991"
+        "packages/client-runtime/src/state/server.ts:1596"
       ],
       "callerCount": 1,
       "mobileCallers": [],
       "trigger": "user action",
-      "request": "Struct{}",
+      "request": "McpGatewayServersInput",
       "response": "McpGatewayServers",
       "error": "Schema.Union([ServerSettingsError, EnvironmentAuthorizationError])",
       "stream": false,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -1066,7 +1166,7 @@
       "kind": "rpc",
       "call": "mcpGateway.signIn.complete",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2014"
+        "packages/client-runtime/src/state/server.ts:1622"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1077,8 +1177,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -1086,7 +1188,7 @@
       "kind": "rpc",
       "call": "mcpGateway.signIn.start",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2010"
+        "packages/client-runtime/src/state/server.ts:1618"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1097,8 +1199,10 @@
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -1106,19 +1210,21 @@
       "kind": "rpc",
       "call": "mcpGateway.signOut",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2019"
+        "packages/client-runtime/src/state/server.ts:1627"
       ],
       "callerCount": 1,
       "mobileCallers": [],
       "trigger": "user action",
-      "request": "McpGatewayServerInput",
+      "request": "McpGatewaySignOutInput",
       "response": "Schema.Void",
       "error": "Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError])",
       "stream": false,
       "auth": "session (providers:manage)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -1126,9 +1232,9 @@
       "kind": "rpc",
       "call": "orchestration.dispatchCommand",
       "callers": [
-        "packages/client-runtime/src/operations/commands.ts:351",
-        "packages/client-runtime/src/operations/commands.ts:354",
-        "packages/client-runtime/src/state/orchestration.ts:151"
+        "packages/client-runtime/src/operations/commands.ts:368",
+        "packages/client-runtime/src/operations/commands.ts:371",
+        "packages/client-runtime/src/state/orchestration.ts:207"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -1174,6 +1280,8 @@
         "thread_queue_ops_parity.py",
         "thread_queue_parity.py",
         "thread_send_modes_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -1202,7 +1310,7 @@
       "kind": "rpc",
       "call": "orchestration.forceStopThread",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:209"
+        "packages/client-runtime/src/state/orchestration.ts:265"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1214,7 +1322,8 @@
       "auth": "session (orchestration:operate)",
       "usage": "client",
       "existingCoverage": [
-        "orchestration_parity.py"
+        "orchestration_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -1226,10 +1335,11 @@
       "kind": "rpc",
       "call": "orchestration.getArchivedShellSnapshot",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:243",
-        "packages/client-runtime/src/state/orchestration.ts:245"
+        "packages/client-runtime/src/state/orchestration.ts:299",
+        "packages/client-runtime/src/state/orchestration.ts:301",
+        "packages/client-runtime/src/state/wrappedThreadHistory.ts:49"
       ],
-      "callerCount": 2,
+      "callerCount": 3,
       "mobileCallers": [],
       "trigger": "user action",
       "request": "OrchestrationV2RpcSchemas.getArchivedShellSnapshot.input",
@@ -1251,7 +1361,7 @@
       "kind": "rpc",
       "call": "orchestration.getFullThreadDiff",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:220"
+        "packages/client-runtime/src/state/orchestration.ts:276"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1276,7 +1386,7 @@
       "kind": "rpc",
       "call": "orchestration.getNativeChildWork",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:199"
+        "packages/client-runtime/src/state/orchestration.ts:255"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1300,8 +1410,8 @@
       "kind": "rpc",
       "call": "orchestration.getOlderSettledThreads",
       "callers": [
-        "packages/client-runtime/src/state/olderSettledThreads.ts:245",
-        "packages/client-runtime/src/state/olderSettledThreads.ts:263"
+        "packages/client-runtime/src/state/olderSettledThreads.ts:264",
+        "packages/client-runtime/src/state/olderSettledThreads.ts:282"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -1324,10 +1434,10 @@
       "kind": "rpc",
       "call": "orchestration.getThreadFamily",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:260",
-        "packages/client-runtime/src/state/orchestration.ts:262",
-        "packages/client-runtime/src/state/threadCommands.ts:605",
-        "packages/client-runtime/src/state/threadFamilies.ts:112"
+        "packages/client-runtime/src/state/orchestration.ts:316",
+        "packages/client-runtime/src/state/orchestration.ts:318",
+        "packages/client-runtime/src/state/threadCommandQueue.ts:290",
+        "packages/client-runtime/src/state/threadFamilies.ts:115"
       ],
       "callerCount": 4,
       "mobileCallers": [],
@@ -1353,7 +1463,7 @@
       "kind": "rpc",
       "call": "orchestration.getThreadLinkMetadata",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:114"
+        "packages/client-runtime/src/state/orchestration.ts:57"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1377,9 +1487,10 @@
       "kind": "rpc",
       "call": "orchestration.getThreadProjection",
       "callers": [
-        "packages/client-runtime/src/operations/commands.ts:425"
+        "packages/client-runtime/src/operations/commands.ts:459",
+        "packages/client-runtime/src/state/wrappedThreadHistory.ts:68"
       ],
-      "callerCount": 1,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "user action",
       "request": "OrchestrationV2RpcSchemas.getThreadProjection.input",
@@ -1405,6 +1516,8 @@
         "shared_store_parity.py",
         "thread_history_parity.py",
         "thread_queue_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "worktree_launch_parity.py"
       ],
       "validationOnly": false,
@@ -1419,10 +1532,9 @@
       "call": "orchestration.getThreadTitles",
       "callers": [
         "apps/web/src/state/orchestration.ts:14",
-        "packages/client-runtime/src/state/orchestration.ts:89",
-        "packages/client-runtime/src/state/orchestration.ts:116"
+        "packages/client-runtime/src/state/orchestration.ts:61"
       ],
-      "callerCount": 3,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "open project/thread",
       "request": "OrchestrationV2RpcSchemas.getThreadTitles.input",
@@ -1446,7 +1558,7 @@
       "kind": "rpc",
       "call": "orchestration.getTurnDiff",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:187"
+        "packages/client-runtime/src/state/orchestration.ts:243"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1473,9 +1585,9 @@
       "kind": "rpc",
       "call": "orchestration.getTurnItem",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:61",
-        "packages/client-runtime/src/state/orchestration.ts:68",
-        "packages/client-runtime/src/state/threads.ts:1343"
+        "packages/client-runtime/src/state/environmentThreads.ts:1643",
+        "packages/client-runtime/src/state/orchestration.ts:134",
+        "packages/client-runtime/src/state/orchestration.ts:141"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -1500,7 +1612,7 @@
       "kind": "rpc",
       "call": "orchestration.getWorkflowScript",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:192"
+        "packages/client-runtime/src/state/orchestration.ts:248"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1522,7 +1634,7 @@
       "kind": "rpc",
       "call": "orchestration.getWorktreeThreadIds",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:273"
+        "packages/client-runtime/src/state/orchestration.ts:329"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1547,7 +1659,7 @@
       "kind": "rpc",
       "call": "orchestration.launchThread",
       "callers": [
-        "packages/client-runtime/src/operations/commands.ts:893"
+        "packages/client-runtime/src/operations/commands.ts:950"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1574,7 +1686,7 @@
       "kind": "rpc",
       "call": "orchestration.searchThread",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:225"
+        "packages/client-runtime/src/state/orchestration.ts:281"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1596,7 +1708,7 @@
       "kind": "rpc-stream",
       "call": "orchestration.searchThreadStream",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:231"
+        "packages/client-runtime/src/state/orchestration.ts:287"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1620,8 +1732,8 @@
       "kind": "rpc",
       "call": "orchestration.searchThreads",
       "callers": [
-        "packages/client-runtime/src/state/olderSettledThreads.ts:407",
-        "packages/client-runtime/src/state/orchestration.ts:237"
+        "packages/client-runtime/src/state/olderSettledThreads.ts:440",
+        "packages/client-runtime/src/state/orchestration.ts:293"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -1643,7 +1755,7 @@
       "kind": "rpc",
       "call": "orchestration.stopWorkflow",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:205"
+        "packages/client-runtime/src/state/orchestration.ts:261"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1665,7 +1777,7 @@
       "kind": "rpc-stream",
       "call": "orchestration.subscribeCommandOutput",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:167"
+        "packages/client-runtime/src/state/orchestration.ts:223"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1687,7 +1799,7 @@
       "kind": "rpc-stream",
       "call": "orchestration.subscribePromptSuggestion",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:181"
+        "packages/client-runtime/src/state/orchestration.ts:237"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1711,11 +1823,12 @@
       "kind": "rpc-stream",
       "call": "orchestration.subscribeShell",
       "callers": [
-        "packages/client-runtime/src/rpc/clientGroup.ts:66",
-        "packages/client-runtime/src/state/orchestration.ts:155",
-        "packages/client-runtime/src/state/shell.ts:984"
+        "packages/client-runtime/src/rpc/clientGroup.ts:72",
+        "packages/client-runtime/src/state/environmentShells.ts:1029",
+        "packages/client-runtime/src/state/orchestration.ts:211",
+        "packages/client-runtime/src/state/wrappedThreadHistory.ts:42"
       ],
-      "callerCount": 3,
+      "callerCount": 4,
       "mobileCallers": [],
       "trigger": "connect",
       "request": "OrchestrationV2RpcSchemas.subscribeShell.input",
@@ -1754,8 +1867,8 @@
       "kind": "rpc-stream",
       "call": "orchestration.subscribeThread",
       "callers": [
-        "packages/client-runtime/src/state/orchestration.ts:159",
-        "packages/client-runtime/src/state/threads.ts:1480"
+        "packages/client-runtime/src/state/environmentThreads.ts:1787",
+        "packages/client-runtime/src/state/orchestration.ts:215"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -1787,7 +1900,7 @@
       "kind": "rpc",
       "call": "peerLinks.answerRequest",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:168"
+        "packages/client-runtime/src/state/peerLinks.ts:182"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1809,8 +1922,8 @@
       "kind": "rpc",
       "call": "peerLinks.link",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:130",
-        "packages/client-runtime/src/state/peerLinks.ts:136"
+        "packages/client-runtime/src/state/peerLinks.ts:144",
+        "packages/client-runtime/src/state/peerLinks.ts:150"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -1837,7 +1950,7 @@
       "kind": "rpc",
       "call": "peerLinks.list",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:46"
+        "packages/client-runtime/src/state/peerLinks.ts:56"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1865,7 +1978,7 @@
       "kind": "rpc",
       "call": "peerLinks.names",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:53"
+        "packages/client-runtime/src/state/peerLinks.ts:63"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1887,7 +2000,7 @@
       "kind": "rpc",
       "call": "peerLinks.pairClient",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:154"
+        "packages/client-runtime/src/state/peerLinks.ts:168"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1909,7 +2022,7 @@
       "kind": "rpc",
       "call": "peerLinks.pairLink",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:163"
+        "packages/client-runtime/src/state/peerLinks.ts:177"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1931,7 +2044,7 @@
       "kind": "rpc-stream",
       "call": "peerLinks.subscribeThread",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:84"
+        "packages/client-runtime/src/state/peerLinks.ts:95"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1953,7 +2066,7 @@
       "kind": "rpc",
       "call": "peerLinks.threadHistoryPage",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:90"
+        "packages/client-runtime/src/state/peerLinks.ts:104"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1976,7 +2089,7 @@
       "kind": "rpc",
       "call": "peerLinks.threadItem",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:148"
+        "packages/client-runtime/src/state/peerLinks.ts:162"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -1998,7 +2111,7 @@
       "kind": "rpc",
       "call": "peerLinks.unlink",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:140"
+        "packages/client-runtime/src/state/peerLinks.ts:154"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2022,7 +2135,7 @@
       "kind": "rpc",
       "call": "preview.adjust",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:84"
+        "packages/client-runtime/src/state/preview.ts:86"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2044,7 +2157,7 @@
       "kind": "rpc",
       "call": "preview.clearProfile",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:96"
+        "packages/client-runtime/src/state/preview.ts:98"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2068,7 +2181,7 @@
       "kind": "rpc",
       "call": "preview.close",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:90"
+        "packages/client-runtime/src/state/preview.ts:92"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2093,7 +2206,7 @@
       "kind": "rpc",
       "call": "preview.list",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:51"
+        "packages/client-runtime/src/state/preview.ts:53"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2120,7 +2233,7 @@
       "kind": "rpc",
       "call": "preview.open",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:72"
+        "packages/client-runtime/src/state/preview.ts:74"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2143,7 +2256,7 @@
       "kind": "rpc",
       "call": "preview.reportProfiles",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:100"
+        "packages/client-runtime/src/state/preview.ts:102"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2168,7 +2281,7 @@
       "kind": "rpc",
       "call": "preview.reportStatus",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:109"
+        "packages/client-runtime/src/state/preview.ts:111"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2192,7 +2305,7 @@
       "kind": "rpc",
       "call": "preview.resize",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:78"
+        "packages/client-runtime/src/state/preview.ts:80"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2214,7 +2327,7 @@
       "kind": "rpc",
       "call": "preview.stopLocalServer",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:105"
+        "packages/client-runtime/src/state/preview.ts:107"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2236,7 +2349,7 @@
       "kind": "rpc",
       "call": "projectClone.cancel",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:60"
+        "packages/client-runtime/src/state/sourceControl.ts:67"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2258,7 +2371,7 @@
       "kind": "rpc",
       "call": "projectClone.retry",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:69"
+        "packages/client-runtime/src/state/sourceControl.ts:76"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2280,7 +2393,7 @@
       "kind": "rpc",
       "call": "projectClone.start",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:49"
+        "packages/client-runtime/src/state/sourceControl.ts:56"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2303,7 +2416,7 @@
       "kind": "rpc",
       "call": "projects.createFromThread",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:239"
+        "packages/client-runtime/src/state/projectCommands.ts:256"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2323,7 +2436,7 @@
       "kind": "rpc",
       "call": "projects.createNew",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:224"
+        "packages/client-runtime/src/state/projectCommands.ts:241"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2345,7 +2458,7 @@
       "kind": "rpc",
       "call": "projects.ensureScratch",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:203"
+        "packages/client-runtime/src/state/projectCommands.ts:220"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2365,8 +2478,8 @@
       "kind": "rpc",
       "call": "projects.listEntries",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:159",
-        "packages/client-runtime/src/state/projectCommands.ts:164"
+        "packages/client-runtime/src/state/projectCommands.ts:176",
+        "packages/client-runtime/src/state/projectCommands.ts:181"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -2398,7 +2511,7 @@
       "kind": "rpc",
       "call": "projects.listIgnoredFiles",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:170"
+        "packages/client-runtime/src/state/projectCommands.ts:187"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2422,7 +2535,7 @@
       "kind": "rpc",
       "call": "projects.mutate",
       "callers": [
-        "packages/client-runtime/src/operations/commands.ts:491"
+        "packages/client-runtime/src/operations/commands.ts:543"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2439,6 +2552,8 @@
         "parity-fixtures.json",
         "project_clone_parity.py",
         "storage_cleanup_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -2455,8 +2570,8 @@
       "kind": "rpc",
       "call": "projects.readFile",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:105",
-        "packages/client-runtime/src/state/projectCommands.ts:120"
+        "packages/client-runtime/src/state/projectCommands.ts:122",
+        "packages/client-runtime/src/state/projectCommands.ts:137"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -2483,7 +2598,7 @@
       "kind": "rpc",
       "call": "projects.searchContents",
       "callers": [
-        "apps/web/src/state/projects.ts:24"
+        "apps/web/src/state/projects.ts:83"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2509,8 +2624,8 @@
       "kind": "rpc",
       "call": "projects.searchEntries",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:149",
-        "packages/client-runtime/src/state/projectCommands.ts:153"
+        "packages/client-runtime/src/state/projectCommands.ts:166",
+        "packages/client-runtime/src/state/projectCommands.ts:170"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -2536,8 +2651,8 @@
       "kind": "rpc",
       "call": "projects.writeFile",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:245",
-        "packages/client-runtime/src/state/projectCommands.ts:253"
+        "packages/client-runtime/src/state/projectCommands.ts:262",
+        "packages/client-runtime/src/state/projectCommands.ts:270"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -2559,7 +2674,7 @@
       "kind": "rpc",
       "call": "provider.auth.cancel",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2061"
+        "packages/client-runtime/src/state/server.ts:1669"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2582,7 +2697,7 @@
       "kind": "rpc",
       "call": "provider.auth.complete",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2041"
+        "packages/client-runtime/src/state/server.ts:1649"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2604,7 +2719,7 @@
       "kind": "rpc",
       "call": "provider.auth.logout",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2069"
+        "packages/client-runtime/src/state/server.ts:1677"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2626,7 +2741,7 @@
       "kind": "rpc",
       "call": "provider.auth.removeMethod",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2065"
+        "packages/client-runtime/src/state/server.ts:1673"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2648,7 +2763,7 @@
       "kind": "rpc",
       "call": "provider.auth.respond",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2037"
+        "packages/client-runtime/src/state/server.ts:1645"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2670,7 +2785,7 @@
       "kind": "rpc",
       "call": "provider.auth.start",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2029"
+        "packages/client-runtime/src/state/server.ts:1637"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2693,7 +2808,7 @@
       "kind": "rpc-stream",
       "call": "provider.auth.subscribe",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2024"
+        "packages/client-runtime/src/state/server.ts:1632"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2715,7 +2830,7 @@
       "kind": "rpc-stream",
       "call": "provider.chatgpt.handoff.subscribe",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2056"
+        "packages/client-runtime/src/state/server.ts:1664"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2735,7 +2850,7 @@
       "kind": "rpc",
       "call": "provider.chatgpt.import-profile",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2049"
+        "packages/client-runtime/src/state/server.ts:1657"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2755,7 +2870,7 @@
       "kind": "rpc",
       "call": "provider.chatgpt.reconnect-profile",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2045"
+        "packages/client-runtime/src/state/server.ts:1653"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2775,7 +2890,7 @@
       "kind": "rpc",
       "call": "provider.consumeResetCredit",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2298"
+        "packages/client-runtime/src/state/server.ts:1945"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2797,7 +2912,7 @@
       "kind": "rpc",
       "call": "provider.install.cancel",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2086"
+        "packages/client-runtime/src/state/server.ts:1694"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2817,7 +2932,7 @@
       "kind": "rpc",
       "call": "provider.install.remove",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2090"
+        "packages/client-runtime/src/state/server.ts:1698"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2837,7 +2952,7 @@
       "kind": "rpc",
       "call": "provider.install.start",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2078"
+        "packages/client-runtime/src/state/server.ts:1686"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2859,7 +2974,7 @@
       "kind": "rpc-stream",
       "call": "provider.install.subscribe",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2073"
+        "packages/client-runtime/src/state/server.ts:1681"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2881,7 +2996,7 @@
       "kind": "rpc",
       "call": "provider.mcpSignIn.complete",
       "callers": [
-        "packages/client-runtime/src/state/threadCommands.ts:567"
+        "packages/client-runtime/src/state/threadCommands.ts:368"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2901,7 +3016,7 @@
       "kind": "rpc",
       "call": "provider.mcpSignIn.start",
       "callers": [
-        "packages/client-runtime/src/state/threadCommands.ts:557"
+        "packages/client-runtime/src/state/threadCommands.ts:358"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2921,7 +3036,7 @@
       "kind": "rpc",
       "call": "provider.uploadFeedback",
       "callers": [
-        "packages/client-runtime/src/state/threadCommands.ts:550"
+        "packages/client-runtime/src/state/threadCommands.ts:351"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -2944,8 +3059,8 @@
       "call": "pullRequests.activity",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:43",
-        "packages/client-runtime/src/state/pullRequests.ts:1581",
-        "packages/client-runtime/src/state/pullRequests.ts:1582"
+        "packages/client-runtime/src/state/pullRequests.ts:1576",
+        "packages/client-runtime/src/state/pullRequests.ts:1577"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -2965,11 +3080,37 @@
     },
     {
       "kind": "rpc",
+      "call": "pullRequests.artifacts",
+      "callers": [
+        "packages/client-runtime/src/state/pullRequestRouting.ts:44",
+        "packages/client-runtime/src/state/pullRequests.ts:2024",
+        "packages/client-runtime/src/state/pullRequests.ts:2025"
+      ],
+      "callerCount": 3,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "PullRequestArtifactsInput",
+      "response": "PullRequestArtifacts",
+      "error": "PullRequestRpcError",
+      "stream": false,
+      "auth": "session (orchestration:read)",
+      "usage": "client",
+      "existingCoverage": [
+        "github_provider_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "pullRequests.artifacts.absent"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "pullRequests.changeBreakdown",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:47",
-        "packages/client-runtime/src/state/pullRequests.ts:2068",
-        "packages/client-runtime/src/state/pullRequests.ts:2069"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:48",
+        "packages/client-runtime/src/state/pullRequests.ts:2089",
+        "packages/client-runtime/src/state/pullRequests.ts:2090"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -2993,8 +3134,8 @@
       "call": "pullRequests.checks",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:42",
-        "packages/client-runtime/src/state/pullRequests.ts:1897",
-        "packages/client-runtime/src/state/pullRequests.ts:1898"
+        "packages/client-runtime/src/state/pullRequests.ts:1904",
+        "packages/client-runtime/src/state/pullRequests.ts:1905"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3016,9 +3157,9 @@
       "kind": "rpc",
       "call": "pullRequests.comment",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:57",
-        "packages/client-runtime/src/state/pullRequests.ts:2144",
-        "packages/client-runtime/src/state/pullRequests.ts:2145"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:58",
+        "packages/client-runtime/src/state/pullRequests.ts:2165",
+        "packages/client-runtime/src/state/pullRequests.ts:2166"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3043,9 +3184,9 @@
       "call": "pullRequests.detail",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:40",
-        "packages/client-runtime/src/state/pullRequests.ts:1602",
-        "packages/client-runtime/src/state/pullRequests.ts:1603",
-        "packages/client-runtime/src/state/pullRequests.ts:1823"
+        "packages/client-runtime/src/state/pullRequests.ts:1607",
+        "packages/client-runtime/src/state/pullRequests.ts:1608",
+        "packages/client-runtime/src/state/pullRequests.ts:1835"
       ],
       "callerCount": 4,
       "mobileCallers": [],
@@ -3067,9 +3208,9 @@
       "kind": "rpc",
       "call": "pullRequests.diffFileContents",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:45",
-        "packages/client-runtime/src/state/pullRequests.ts:2036",
-        "packages/client-runtime/src/state/pullRequests.ts:2039"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:46",
+        "packages/client-runtime/src/state/pullRequests.ts:2053",
+        "packages/client-runtime/src/state/pullRequests.ts:2056"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3092,9 +3233,9 @@
       "kind": "rpc",
       "call": "pullRequests.filesViewed",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:46",
-        "packages/client-runtime/src/state/pullRequests.ts:2061",
-        "packages/client-runtime/src/state/pullRequests.ts:2062"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:47",
+        "packages/client-runtime/src/state/pullRequests.ts:2081",
+        "packages/client-runtime/src/state/pullRequests.ts:2082"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3117,7 +3258,7 @@
       "kind": "rpc",
       "call": "pullRequests.filterOptions",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:2002"
+        "packages/client-runtime/src/state/pullRequests.ts:2013"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3137,8 +3278,8 @@
       "kind": "rpc",
       "call": "pullRequests.generateReviewGuide",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:2269",
-        "packages/client-runtime/src/state/pullRequests.ts:2270"
+        "packages/client-runtime/src/state/pullRequests.ts:2290",
+        "packages/client-runtime/src/state/pullRequests.ts:2291"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -3158,9 +3299,9 @@
       "kind": "rpc",
       "call": "pullRequests.invalidate",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:217",
-        "packages/client-runtime/src/state/pullRequests.ts:2314",
-        "packages/client-runtime/src/state/pullRequests.ts:2315"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:256",
+        "packages/client-runtime/src/state/pullRequests.ts:2335",
+        "packages/client-runtime/src/state/pullRequests.ts:2336"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3182,9 +3323,9 @@
       "kind": "rpc",
       "call": "pullRequests.labelCandidates",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:49",
-        "packages/client-runtime/src/state/pullRequests.ts:1739",
-        "packages/client-runtime/src/state/pullRequests.ts:1740"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:50",
+        "packages/client-runtime/src/state/pullRequests.ts:1751",
+        "packages/client-runtime/src/state/pullRequests.ts:1752"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3206,8 +3347,8 @@
       "kind": "rpc",
       "call": "pullRequests.linkedThreads",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1944",
-        "packages/client-runtime/src/state/pullRequests.ts:1953"
+        "packages/client-runtime/src/state/pullRequests.ts:1951",
+        "packages/client-runtime/src/state/pullRequests.ts:1960"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -3231,7 +3372,7 @@
       "kind": "rpc",
       "call": "pullRequests.list",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1961"
+        "packages/client-runtime/src/state/pullRequests.ts:1968"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3246,7 +3387,8 @@
         "bitbucket_pull_requests_parity.py",
         "bitbucket_settings_parity.py",
         "client_thread_parity.py",
-        "github-voice-parity.json"
+        "github-voice-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -3256,7 +3398,7 @@
       "kind": "rpc",
       "call": "pullRequests.listStats",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1995"
+        "packages/client-runtime/src/state/pullRequests.ts:2006"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3282,8 +3424,8 @@
       "call": "pullRequests.preview",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:41",
-        "packages/client-runtime/src/state/pullRequests.ts:1696",
-        "packages/client-runtime/src/state/pullRequests.ts:1697"
+        "packages/client-runtime/src/state/pullRequests.ts:1708",
+        "packages/client-runtime/src/state/pullRequests.ts:1709"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3307,9 +3449,9 @@
       "kind": "rpc",
       "call": "pullRequests.replyToThread",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:60",
-        "packages/client-runtime/src/state/pullRequests.ts:2174",
-        "packages/client-runtime/src/state/pullRequests.ts:2175"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:61",
+        "packages/client-runtime/src/state/pullRequests.ts:2195",
+        "packages/client-runtime/src/state/pullRequests.ts:2196"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3332,7 +3474,7 @@
       "kind": "rpc",
       "call": "pullRequests.reportState",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:234"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:273"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3352,9 +3494,9 @@
       "kind": "rpc",
       "call": "pullRequests.requestReviewers",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:63",
-        "packages/client-runtime/src/state/pullRequests.ts:2184",
-        "packages/client-runtime/src/state/pullRequests.ts:2185"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:64",
+        "packages/client-runtime/src/state/pullRequests.ts:2205",
+        "packages/client-runtime/src/state/pullRequests.ts:2206"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3378,8 +3520,8 @@
       "kind": "rpc",
       "call": "pullRequests.reviewGuide",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1779",
-        "packages/client-runtime/src/state/pullRequests.ts:1780"
+        "packages/client-runtime/src/state/pullRequests.ts:1791",
+        "packages/client-runtime/src/state/pullRequests.ts:1792"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -3399,10 +3541,10 @@
       "kind": "rpc",
       "call": "pullRequests.reviewerCandidates",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:48",
-        "packages/client-runtime/src/state/pullRequests.ts:1789",
-        "packages/client-runtime/src/state/pullRequests.ts:1790",
-        "packages/client-runtime/src/state/pullRequests.ts:1797"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:49",
+        "packages/client-runtime/src/state/pullRequests.ts:1801",
+        "packages/client-runtime/src/state/pullRequests.ts:1802",
+        "packages/client-runtime/src/state/pullRequests.ts:1809"
       ],
       "callerCount": 5,
       "mobileCallers": [],
@@ -3425,7 +3567,7 @@
       "kind": "rpc",
       "call": "pullRequests.routing",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:383"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:425"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3447,7 +3589,7 @@
       "kind": "rpc",
       "call": "pullRequests.routingIdentity",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:457"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:501"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3460,7 +3602,8 @@
       "usage": "client",
       "existingCoverage": [
         "client_thread_parity.py",
-        "github-voice-parity.json"
+        "github-voice-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -3470,9 +3613,9 @@
       "kind": "rpc",
       "call": "pullRequests.runAction",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:55",
-        "packages/client-runtime/src/state/pullRequests.ts:1861",
-        "packages/client-runtime/src/state/pullRequests.ts:2090"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:56",
+        "packages/client-runtime/src/state/pullRequests.ts:1868",
+        "packages/client-runtime/src/state/pullRequests.ts:2111"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3495,9 +3638,9 @@
       "kind": "rpc",
       "call": "pullRequests.setFilesViewed",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:54",
-        "packages/client-runtime/src/state/pullRequests.ts:2079",
-        "packages/client-runtime/src/state/pullRequests.ts:2080"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:55",
+        "packages/client-runtime/src/state/pullRequests.ts:2100",
+        "packages/client-runtime/src/state/pullRequests.ts:2101"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3520,9 +3663,9 @@
       "kind": "rpc",
       "call": "pullRequests.setLabels",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:64",
-        "packages/client-runtime/src/state/pullRequests.ts:2280",
-        "packages/client-runtime/src/state/pullRequests.ts:2281"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:65",
+        "packages/client-runtime/src/state/pullRequests.ts:2301",
+        "packages/client-runtime/src/state/pullRequests.ts:2302"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3544,9 +3687,9 @@
       "kind": "rpc",
       "call": "pullRequests.setReaction",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:61",
-        "packages/client-runtime/src/state/pullRequests.ts:2303",
-        "packages/client-runtime/src/state/pullRequests.ts:2304"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:62",
+        "packages/client-runtime/src/state/pullRequests.ts:2324",
+        "packages/client-runtime/src/state/pullRequests.ts:2325"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3569,9 +3712,9 @@
       "kind": "rpc",
       "call": "pullRequests.setThreadResolution",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:62",
-        "packages/client-runtime/src/state/pullRequests.ts:2296",
-        "packages/client-runtime/src/state/pullRequests.ts:2297"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:63",
+        "packages/client-runtime/src/state/pullRequests.ts:2317",
+        "packages/client-runtime/src/state/pullRequests.ts:2318"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3595,9 +3738,9 @@
       "call": "pullRequests.stack",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:39",
-        "packages/client-runtime/src/state/pullRequests.ts:1491",
-        "packages/client-runtime/src/state/pullRequests.ts:1492",
-        "packages/client-runtime/src/state/pullRequests.ts:1836"
+        "packages/client-runtime/src/state/pullRequests.ts:1489",
+        "packages/client-runtime/src/state/pullRequests.ts:1490",
+        "packages/client-runtime/src/state/pullRequests.ts:1843"
       ],
       "callerCount": 4,
       "mobileCallers": [],
@@ -3619,9 +3762,9 @@
       "kind": "rpc",
       "call": "pullRequests.submitReview",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:59",
-        "packages/client-runtime/src/state/pullRequests.ts:2167",
-        "packages/client-runtime/src/state/pullRequests.ts:2168"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:60",
+        "packages/client-runtime/src/state/pullRequests.ts:2188",
+        "packages/client-runtime/src/state/pullRequests.ts:2189"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3645,7 +3788,7 @@
       "kind": "rpc-stream",
       "call": "pullRequests.subscribeLinkedThreadRefreshes",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1369"
+        "packages/client-runtime/src/state/pullRequestRefreshes.ts:209"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3667,7 +3810,7 @@
       "kind": "rpc-stream",
       "call": "pullRequests.subscribeRefreshes",
       "callers": [
-        "packages/client-runtime/src/state/pullRequests.ts:1319"
+        "packages/client-runtime/src/state/pullRequestRefreshes.ts:189"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3692,8 +3835,8 @@
       "call": "pullRequests.summary",
       "callers": [
         "packages/client-runtime/src/state/pullRequestRouting.ts:38",
-        "packages/client-runtime/src/state/pullRequests.ts:1424",
-        "packages/client-runtime/src/state/pullRequests.ts:1425"
+        "packages/client-runtime/src/state/pullRequests.ts:1422",
+        "packages/client-runtime/src/state/pullRequests.ts:1423"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3717,9 +3860,9 @@
       "kind": "rpc",
       "call": "pullRequests.threadComments",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:44",
-        "packages/client-runtime/src/state/pullRequests.ts:2013",
-        "packages/client-runtime/src/state/pullRequests.ts:2014"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:45",
+        "packages/client-runtime/src/state/pullRequests.ts:2030",
+        "packages/client-runtime/src/state/pullRequests.ts:2031"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3741,9 +3884,9 @@
       "kind": "rpc",
       "call": "pullRequests.update",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:56",
-        "packages/client-runtime/src/state/pullRequests.ts:2133",
-        "packages/client-runtime/src/state/pullRequests.ts:2134"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:57",
+        "packages/client-runtime/src/state/pullRequests.ts:2154",
+        "packages/client-runtime/src/state/pullRequests.ts:2155"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3767,9 +3910,9 @@
       "kind": "rpc",
       "call": "pullRequests.updateComment",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestRouting.ts:58",
-        "packages/client-runtime/src/state/pullRequests.ts:2151",
-        "packages/client-runtime/src/state/pullRequests.ts:2152"
+        "packages/client-runtime/src/state/pullRequestRouting.ts:59",
+        "packages/client-runtime/src/state/pullRequests.ts:2172",
+        "packages/client-runtime/src/state/pullRequests.ts:2173"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -3792,7 +3935,7 @@
       "kind": "rpc",
       "call": "review.getBranchCommits",
       "callers": [
-        "packages/client-runtime/src/state/review.ts:193"
+        "packages/client-runtime/src/state/review.ts:409"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3816,7 +3959,7 @@
       "kind": "rpc",
       "call": "review.getDiffFileContents",
       "callers": [
-        "packages/client-runtime/src/state/review.ts:241"
+        "packages/client-runtime/src/state/review.ts:432"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3838,10 +3981,10 @@
       "kind": "rpc",
       "call": "review.getDiffPreview",
       "callers": [
-        "packages/client-runtime/src/state/review.ts:93",
-        "packages/client-runtime/src/state/review.ts:110",
-        "packages/client-runtime/src/state/review.ts:118",
-        "packages/client-runtime/src/state/review.ts:126"
+        "packages/client-runtime/src/state/review.ts:206",
+        "packages/client-runtime/src/state/review.ts:283",
+        "packages/client-runtime/src/state/review.ts:304",
+        "packages/client-runtime/src/state/review.ts:312"
       ],
       "callerCount": 5,
       "mobileCallers": [],
@@ -3867,7 +4010,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.delete",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2550"
+        "packages/client-runtime/src/state/server.ts:2203"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3891,7 +4034,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.getWebhookDelivery",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2158"
+        "packages/client-runtime/src/state/server.ts:1766"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3911,7 +4054,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.listWebhookDeliveries",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2154"
+        "packages/client-runtime/src/state/server.ts:1762"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3933,7 +4076,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.rotateWebhookToken",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2563"
+        "packages/client-runtime/src/state/server.ts:2216"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3953,7 +4096,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.runNow",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2559"
+        "packages/client-runtime/src/state/server.ts:2212"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3975,7 +4118,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.setEnabled",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2544"
+        "packages/client-runtime/src/state/server.ts:2185"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -3998,7 +4141,7 @@
       "kind": "rpc-stream",
       "call": "scheduledTasks.subscribe",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2187"
+        "packages/client-runtime/src/state/server.ts:1792"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4010,7 +4153,8 @@
       "auth": "session (orchestration:read)",
       "usage": "client",
       "existingCoverage": [
-        "secret_request_parity.py"
+        "secret_request_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -4022,7 +4166,7 @@
       "kind": "rpc",
       "call": "scheduledTasks.upsert",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2538"
+        "packages/client-runtime/src/state/server.ts:2179"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4036,7 +4180,9 @@
       "existingCoverage": [
         "client_thread_parity.py",
         "mcp_parity.py",
-        "shared_store_parity.py"
+        "shared_store_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -4046,7 +4192,7 @@
       "kind": "rpc",
       "call": "secrets.answerRequest",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2606"
+        "packages/client-runtime/src/state/server.ts:2259"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4067,9 +4213,33 @@
     },
     {
       "kind": "rpc",
+      "call": "secrets.storePasted",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:2268"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "SecretStorePastedInput",
+      "response": "SecretStorePastedResult",
+      "error": "Schema.Union([SecretRequestError, EnvironmentAuthorizationError])",
+      "stream": false,
+      "auth": "session (orchestration:operate)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.secrets.storePasted"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "server.acceptAcpRegistryUrlAuth",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2463"
+        "packages/client-runtime/src/state/server.ts:2104"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4089,7 +4259,7 @@
       "kind": "rpc",
       "call": "server.checkOtlpEndpoint",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2635"
+        "packages/client-runtime/src/state/server.ts:2324"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4109,7 +4279,7 @@
       "kind": "rpc",
       "call": "server.checkSecretSource",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2639"
+        "packages/client-runtime/src/state/server.ts:2336"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4131,9 +4301,9 @@
       "kind": "rpc",
       "call": "server.commitDesktopUpdate",
       "callers": [
-        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:201",
-        "packages/client-runtime/src/state/server.ts:1554",
-        "packages/client-runtime/src/state/server.ts:1635"
+        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:197",
+        "packages/client-runtime/src/state/server.ts:892",
+        "packages/client-runtime/src/state/server.ts:970"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -4153,7 +4323,7 @@
       "kind": "rpc",
       "call": "server.deleteAcpRegistrySession",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2490"
+        "packages/client-runtime/src/state/server.ts:2131"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4173,7 +4343,7 @@
       "kind": "rpc",
       "call": "server.disableAcpRegistryProvider",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2517"
+        "packages/client-runtime/src/state/server.ts:2158"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4219,8 +4389,8 @@
       "kind": "rpc",
       "call": "server.getConfig",
       "callers": [
-        "packages/client-runtime/src/connection/supervisor.ts:681",
-        "packages/client-runtime/src/connection/supervisor.ts:683"
+        "packages/client-runtime/src/connection/supervisor.ts:724",
+        "packages/client-runtime/src/connection/supervisor.ts:726"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -4236,7 +4406,9 @@
         "config_snapshot_parity.py",
         "managed_policy_parity.py",
         "preview_tunnel_parity.py",
-        "provider_status_parity.py"
+        "provider_status_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -4246,7 +4418,7 @@
       "kind": "rpc-stream",
       "call": "server.getDatabaseStorage",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1853"
+        "packages/client-runtime/src/state/server.ts:1418"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4268,8 +4440,8 @@
       "kind": "rpc",
       "call": "server.getHostResources",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2117",
-        "packages/client-runtime/src/state/server.ts:2126"
+        "packages/client-runtime/src/state/server.ts:1725",
+        "packages/client-runtime/src/state/server.ts:1734"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -4289,7 +4461,7 @@
       "kind": "rpc",
       "call": "server.getNpmRelease",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2104"
+        "packages/client-runtime/src/state/server.ts:1712"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4311,7 +4483,7 @@
       "kind": "rpc",
       "call": "server.getProcessDiagnostics",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2110"
+        "packages/client-runtime/src/state/server.ts:1718"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4331,9 +4503,9 @@
       "kind": "rpc",
       "call": "server.getProcessResourceHistory",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2130",
-        "packages/client-runtime/src/state/server.ts:2137",
-        "packages/client-runtime/src/state/server.ts:2147"
+        "packages/client-runtime/src/state/server.ts:1738",
+        "packages/client-runtime/src/state/server.ts:1745",
+        "packages/client-runtime/src/state/server.ts:1755"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -4355,7 +4527,7 @@
       "kind": "rpc",
       "call": "server.getProviderRuntimeModeLimits",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2095"
+        "packages/client-runtime/src/state/server.ts:1703"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4375,9 +4547,9 @@
       "kind": "rpc",
       "call": "server.getResourceTelemetryHistory",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2263",
-        "packages/client-runtime/src/state/server.ts:2270",
-        "packages/client-runtime/src/state/server.ts:2280"
+        "packages/client-runtime/src/state/server.ts:1910",
+        "packages/client-runtime/src/state/server.ts:1917",
+        "packages/client-runtime/src/state/server.ts:1927"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -4424,7 +4596,7 @@
       "kind": "rpc-stream",
       "call": "server.getStorageCleanupReport",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1974"
+        "packages/client-runtime/src/state/server.ts:1578"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4451,7 +4623,7 @@
       "kind": "rpc",
       "call": "server.getTraceDiagnostics",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2100"
+        "packages/client-runtime/src/state/server.ts:1708"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4473,12 +4645,11 @@
       "kind": "rpc",
       "call": "server.getUsageSummary",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:33",
-        "packages/client-runtime/src/state/server.ts:2194",
-        "packages/client-runtime/src/state/server.ts:2221",
-        "packages/client-runtime/src/state/server.ts:2236"
+        "packages/client-runtime/src/state/server.ts:1833",
+        "packages/client-runtime/src/state/server.ts:1848",
+        "packages/client-runtime/src/state/server.ts:1857"
       ],
-      "callerCount": 5,
+      "callerCount": 3,
       "mobileCallers": [],
       "trigger": "background",
       "request": "UsageSummaryInput",
@@ -4496,9 +4667,30 @@
     },
     {
       "kind": "rpc",
+      "call": "server.getWrappedHistory",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:1871",
+        "packages/client-runtime/src/state/server.ts:1879"
+      ],
+      "callerCount": 2,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "Struct{}",
+      "response": "WrappedHistory",
+      "error": "Schema.Union([EnvironmentAuthorizationError, WrappedReadError])",
+      "stream": false,
+      "auth": "session (diagnostics:read)",
+      "usage": "client",
+      "existingCoverage": [],
+      "validationOnly": true,
+      "clientHarness": [],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "server.importAcpRegistrySession",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2481"
+        "packages/client-runtime/src/state/server.ts:2122"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4518,7 +4710,7 @@
       "kind": "rpc",
       "call": "server.listAcpRegistryProviders",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2499"
+        "packages/client-runtime/src/state/server.ts:2140"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4538,7 +4730,7 @@
       "kind": "rpc",
       "call": "server.listAcpRegistrySessions",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2472"
+        "packages/client-runtime/src/state/server.ts:2113"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4558,7 +4750,7 @@
       "kind": "rpc",
       "call": "server.listTextGeneratorModels",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2643"
+        "packages/client-runtime/src/state/server.ts:2340"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4578,7 +4770,7 @@
       "kind": "rpc",
       "call": "server.logoutAcpRegistry",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2526"
+        "packages/client-runtime/src/state/server.ts:2167"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4598,7 +4790,7 @@
       "kind": "rpc",
       "call": "server.prepareAcpRegistryAgent",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2447"
+        "packages/client-runtime/src/state/server.ts:2088"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4621,7 +4813,7 @@
       "kind": "rpc",
       "call": "server.prepareTriage",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1962"
+        "packages/client-runtime/src/state/server.ts:1570"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4641,7 +4833,7 @@
       "kind": "rpc",
       "call": "server.probe",
       "callers": [
-        "packages/client-runtime/src/rpc/session.ts:893"
+        "packages/client-runtime/src/rpc/session.ts:1100"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4669,7 +4861,7 @@
       "kind": "rpc",
       "call": "server.reclaimDatabaseSpace",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1969"
+        "packages/client-runtime/src/state/server.ts:1423"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4689,11 +4881,10 @@
       "kind": "rpc",
       "call": "server.refreshProviders",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:39",
-        "packages/client-runtime/src/state/server.ts:2307",
-        "packages/client-runtime/src/state/server.ts:2321"
+        "packages/client-runtime/src/state/server.ts:1954",
+        "packages/client-runtime/src/state/server.ts:1975"
       ],
-      "callerCount": 3,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "connect",
       "request": "Struct{instanceId,cwd,fresh,refreshModels,opened,modelCatalogOnly}",
@@ -4717,7 +4908,7 @@
       "kind": "rpc",
       "call": "server.refreshUsageRates",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2624"
+        "packages/client-runtime/src/state/server.ts:2316"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4737,8 +4928,8 @@
       "kind": "rpc",
       "call": "server.removeKeybinding",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2415",
-        "packages/client-runtime/src/state/server.ts:2422"
+        "packages/client-runtime/src/state/server.ts:2056",
+        "packages/client-runtime/src/state/server.ts:2063"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -4761,11 +4952,10 @@
       "kind": "rpc",
       "call": "server.reportClientActivity",
       "callers": [
-        "apps/web/src/lib/backgroundActivityReporter.ts:532",
-        "apps/web/src/rpc/requestLatencyState.ts:34",
-        "packages/client-runtime/src/rpc/backgroundActivity.ts:512"
+        "apps/web/src/lib/backgroundActivityReporter.ts:531",
+        "packages/client-runtime/src/rpc/backgroundActivity.ts:511"
       ],
-      "callerCount": 3,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "background",
       "request": "ClientActivityReportInput",
@@ -4786,9 +4976,29 @@
     },
     {
       "kind": "rpc",
+      "call": "server.reportClientError",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:2332"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "ServerReportClientErrorInput",
+      "response": "Schema.Boolean",
+      "error": "EnvironmentAuthorizationError",
+      "stream": false,
+      "auth": "session (orchestration:read)",
+      "usage": "client",
+      "existingCoverage": [],
+      "validationOnly": true,
+      "clientHarness": [],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "server.retryResourceTelemetry",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2647"
+        "packages/client-runtime/src/state/server.ts:2344"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4808,7 +5018,7 @@
       "kind": "rpc",
       "call": "server.runStorageCleanup",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1957"
+        "packages/client-runtime/src/state/server.ts:1565"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4832,7 +5042,7 @@
       "kind": "rpc",
       "call": "server.searchAcpRegistry",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2287"
+        "packages/client-runtime/src/state/server.ts:1934"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4854,7 +5064,7 @@
       "kind": "rpc",
       "call": "server.setAcpRegistryProvider",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2508"
+        "packages/client-runtime/src/state/server.ts:2149"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4872,9 +5082,29 @@
     },
     {
       "kind": "rpc",
+      "call": "server.setTelemetryTier",
+      "callers": [
+        "packages/client-runtime/src/state/server.ts:2328"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "ServerSetTelemetryTierInput",
+      "response": "ServerTelemetryStatus",
+      "error": "Schema.Union([TelemetryLockedError, ServerSettingsError, EnvironmentAuthorizationError])",
+      "stream": false,
+      "auth": "session (settings:write)",
+      "usage": "client",
+      "existingCoverage": [],
+      "validationOnly": true,
+      "clientHarness": [],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "server.signalProcess",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2534"
+        "packages/client-runtime/src/state/server.ts:2175"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4894,7 +5124,7 @@
       "kind": "rpc",
       "call": "server.uninstallAcpRegistryManagedBinary",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2455"
+        "packages/client-runtime/src/state/server.ts:2096"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -4916,12 +5146,11 @@
       "kind": "rpc",
       "call": "server.updateProvider",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:38",
-        "packages/client-runtime/src/state/server.ts:2376"
+        "packages/client-runtime/src/state/server.ts:2017"
       ],
-      "callerCount": 2,
+      "callerCount": 1,
       "mobileCallers": [],
-      "trigger": "background",
+      "trigger": "user action",
       "request": "ServerProviderUpdateInput",
       "response": "ServerProviderUpdatedPayload",
       "error": "Schema.Union([ServerProviderUpdateError, EnvironmentAuthorizationError])",
@@ -4937,14 +5166,13 @@
       "kind": "rpc",
       "call": "server.updateServer",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:40",
-        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:181",
-        "packages/client-runtime/src/state/server.ts:1525",
-        "packages/client-runtime/src/state/server.ts:2381"
+        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:176",
+        "packages/client-runtime/src/state/server.ts:866",
+        "packages/client-runtime/src/state/server.ts:2022"
       ],
-      "callerCount": 4,
+      "callerCount": 3,
       "mobileCallers": [],
-      "trigger": "background",
+      "trigger": "connect",
       "request": "ServerSelfUpdateInput",
       "response": "ServerSelfUpdateResult",
       "error": "Schema.Union([ServerSelfUpdateError, EnvironmentAuthorizationError])",
@@ -4960,8 +5188,8 @@
       "kind": "rpc-stream",
       "call": "server.updateServerWithProgress",
       "callers": [
-        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:155",
-        "packages/client-runtime/src/state/server.ts:1476"
+        "packages/client-runtime/src/connection/outdatedHostUpdate.ts:152",
+        "packages/client-runtime/src/state/server.ts:822"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -4981,8 +5209,8 @@
       "kind": "rpc",
       "call": "server.updateSettings",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1933",
-        "packages/client-runtime/src/state/server.ts:1940"
+        "packages/client-runtime/src/state/server.ts:1512",
+        "packages/client-runtime/src/state/server.ts:1519"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -5011,6 +5239,8 @@
         "settings_secrets_parity.py",
         "settings_syntax_parity.py",
         "storage_cleanup_parity.py",
+        "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_peer_link_parity.py",
         "workflow_rpc_parity.py"
       ],
@@ -5029,8 +5259,8 @@
       "kind": "rpc",
       "call": "server.upsertKeybinding",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2385",
-        "packages/client-runtime/src/state/server.ts:2392"
+        "packages/client-runtime/src/state/server.ts:2026",
+        "packages/client-runtime/src/state/server.ts:2033"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -5134,9 +5364,33 @@
     },
     {
       "kind": "rpc",
+      "call": "sourceControl.publishHost",
+      "callers": [
+        "packages/client-runtime/src/state/sourceControl.ts:48"
+      ],
+      "callerCount": 1,
+      "mobileCallers": [],
+      "trigger": "user action",
+      "request": "SourceControlPublishHostInput",
+      "response": "SourceControlPublishHostResult",
+      "error": "Schema.Union([SourceControlRepositoryError, EnvironmentAuthorizationError])",
+      "stream": false,
+      "auth": "session (orchestration:read)",
+      "usage": "client",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "sourceControl.publishHost.github"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "rpc",
       "call": "sourceControl.publishRepository",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:95"
+        "packages/client-runtime/src/state/sourceControl.ts:102"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5156,7 +5410,7 @@
       "kind": "rpc",
       "call": "sourceControl.signInCancel",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:87"
+        "packages/client-runtime/src/state/sourceControl.ts:94"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5176,7 +5430,7 @@
       "kind": "rpc",
       "call": "sourceControl.signInStart",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:79"
+        "packages/client-runtime/src/state/sourceControl.ts:86"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5196,12 +5450,11 @@
       "kind": "rpc",
       "call": "sourceControl.signInWait",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:35",
-        "packages/client-runtime/src/state/sourceControl.ts:83"
+        "packages/client-runtime/src/state/sourceControl.ts:90"
       ],
-      "callerCount": 2,
+      "callerCount": 1,
       "mobileCallers": [],
-      "trigger": "background",
+      "trigger": "user action",
       "request": "SourceControlSignInInput",
       "response": "SourceControlSignInResult",
       "error": "Schema.Union([SourceControlSignInError, EnvironmentAuthorizationError])",
@@ -5261,7 +5514,7 @@
       "kind": "rpc-stream",
       "call": "subscribeAuthAccess",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:163"
+        "packages/client-runtime/src/state/auth.ts:194"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5289,7 +5542,7 @@
       "kind": "rpc-stream",
       "call": "subscribeDeviceState",
       "callers": [
-        "packages/client-runtime/src/state/device.ts:43"
+        "packages/client-runtime/src/state/device.ts:44"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5313,7 +5566,7 @@
       "kind": "rpc-stream",
       "call": "subscribeDiscoveredLocalServers",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:65"
+        "packages/client-runtime/src/state/preview.ts:67"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5335,7 +5588,7 @@
       "kind": "rpc-stream",
       "call": "subscribeHtmlPreviewTheme",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:25"
+        "packages/client-runtime/src/state/preview.ts:27"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5355,7 +5608,7 @@
       "kind": "rpc-stream",
       "call": "subscribePreviewEvents",
       "callers": [
-        "packages/client-runtime/src/state/preview.ts:59"
+        "packages/client-runtime/src/state/preview.ts:61"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5377,7 +5630,7 @@
       "kind": "rpc-stream",
       "call": "subscribeProjectClones",
       "callers": [
-        "packages/client-runtime/src/state/sourceControl.ts:91"
+        "packages/client-runtime/src/state/sourceControl.ts:98"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5402,7 +5655,7 @@
       "kind": "rpc-stream",
       "call": "subscribeResourceTelemetry",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2258"
+        "packages/client-runtime/src/state/server.ts:1905"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5422,8 +5675,8 @@
       "kind": "rpc-stream",
       "call": "subscribeServerConfig",
       "callers": [
-        "packages/client-runtime/src/rpc/session.ts:585",
-        "packages/client-runtime/src/state/server.ts:869"
+        "packages/client-runtime/src/rpc/session.ts:755",
+        "packages/client-runtime/src/state/environmentServers.ts:263"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -5452,9 +5705,9 @@
       "kind": "rpc-stream",
       "call": "subscribeServerLifecycle",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1052",
-        "packages/client-runtime/src/state/server.ts:1443",
-        "packages/client-runtime/src/state/server.ts:1602"
+        "packages/client-runtime/src/state/environmentServers.ts:422",
+        "packages/client-runtime/src/state/server.ts:791",
+        "packages/client-runtime/src/state/server.ts:937"
       ],
       "callerCount": 3,
       "mobileCallers": [],
@@ -5478,7 +5731,7 @@
       "kind": "rpc-stream",
       "call": "subscribeTerminalMetadata",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:163"
+        "packages/client-runtime/src/state/terminal.ts:201"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5505,7 +5758,7 @@
       "kind": "rpc-stream",
       "call": "subscribeVcsBranch",
       "callers": [
-        "packages/client-runtime/src/rpc/client.ts:593"
+        "packages/client-runtime/src/rpc/client.ts:604"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5532,8 +5785,8 @@
       "kind": "rpc-stream",
       "call": "subscribeVcsStatus",
       "callers": [
-        "packages/client-runtime/src/rpc/client.ts:610",
-        "packages/client-runtime/src/state/vcs.ts:440"
+        "packages/client-runtime/src/rpc/client.ts:621",
+        "packages/client-runtime/src/state/vcsStatuses.ts:63"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -5562,7 +5815,7 @@
       "kind": "rpc-stream",
       "call": "subscribeWorktreeSetup",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:555"
+        "packages/client-runtime/src/state/vcs.ts:466"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5586,7 +5839,7 @@
       "kind": "rpc-stream",
       "call": "terminal.attach",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:242",
+        "packages/client-runtime/src/state/terminal.ts:281",
         "packages/shared/src/socketFrameParts.ts:13"
       ],
       "callerCount": 2,
@@ -5610,7 +5863,7 @@
       "kind": "rpc",
       "call": "terminal.clear",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:273"
+        "packages/client-runtime/src/state/terminal.ts:309"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5634,7 +5887,7 @@
       "kind": "rpc",
       "call": "terminal.close",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:279"
+        "packages/client-runtime/src/state/terminal.ts:315"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5646,7 +5899,8 @@
       "auth": "session (terminal:operate)",
       "usage": "client",
       "existingCoverage": [
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -5658,7 +5912,7 @@
       "kind": "rpc-stream",
       "call": "terminal.observe",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:201",
+        "packages/client-runtime/src/state/terminal.ts:239",
         "packages/shared/src/socketFrameParts.ts:14"
       ],
       "callerCount": 2,
@@ -5683,7 +5937,7 @@
       "kind": "rpc",
       "call": "terminal.open",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:257"
+        "packages/client-runtime/src/state/terminal.ts:135"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5696,7 +5950,8 @@
       "usage": "client",
       "existingCoverage": [
         "host-parity.json",
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -5709,7 +5964,7 @@
       "kind": "rpc",
       "call": "terminal.resize",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:267"
+        "packages/client-runtime/src/state/terminal.ts:303"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5734,7 +5989,7 @@
       "kind": "rpc",
       "call": "terminal.write",
       "callers": [
-        "packages/client-runtime/src/state/terminal.ts:263"
+        "packages/client-runtime/src/state/terminal.ts:299"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5748,7 +6003,8 @@
       "existingCoverage": [
         "auth_parity.py",
         "host-parity.json",
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -5761,7 +6017,7 @@
       "kind": "rpc",
       "call": "threadHandoff.adopt",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:192"
+        "packages/client-runtime/src/state/peerLinks.ts:206"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5781,12 +6037,12 @@
       "kind": "rpc",
       "call": "threadHandoff.cancel",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:221"
+        "packages/client-runtime/src/state/peerLinks.ts:235"
       ],
       "callerCount": 1,
       "mobileCallers": [],
       "trigger": "user action",
-      "request": "Struct{threadId,turnItemId}",
+      "request": "Struct{threadId,turnItemId,handoffId}",
       "response": "Struct{}",
       "error": "Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError])",
       "stream": false,
@@ -5801,19 +6057,21 @@
       "kind": "rpc",
       "call": "threadHandoff.options",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:199"
+        "packages/client-runtime/src/state/peerLinks.ts:213"
       ],
       "callerCount": 1,
       "mobileCallers": [],
       "trigger": "user action",
       "request": "Struct{threadId}",
-      "response": "Struct{options}",
+      "response": "Struct{options,scratch}",
       "error": "Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError])",
       "stream": false,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -5821,7 +6079,7 @@
       "kind": "rpc",
       "call": "threadHandoff.start",
       "callers": [
-        "packages/client-runtime/src/state/peerLinks.ts:205"
+        "packages/client-runtime/src/state/peerLinks.ts:219"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5841,7 +6099,7 @@
       "kind": "rpc",
       "call": "threads.moveWorkspace",
       "callers": [
-        "packages/client-runtime/src/state/projectCommands.ts:230"
+        "packages/client-runtime/src/state/projectCommands.ts:247"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5852,8 +6110,10 @@
       "stream": false,
       "auth": "session (orchestration:operate)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -5861,7 +6121,7 @@
       "kind": "rpc",
       "call": "tools.agentMcpServers",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2006"
+        "packages/client-runtime/src/state/server.ts:1614"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5881,7 +6141,7 @@
       "kind": "rpc",
       "call": "tools.list",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1985"
+        "packages/client-runtime/src/state/server.ts:1590"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5901,7 +6161,7 @@
       "kind": "rpc",
       "call": "vcs.createRef",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:571"
+        "packages/client-runtime/src/state/vcs.ts:482"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5926,9 +6186,10 @@
       "kind": "rpc",
       "call": "vcs.createWorktree",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:548"
+        "packages/client-runtime/src/state/vcs.ts:453",
+        "packages/client-runtime/src/state/vcs.ts:460"
       ],
-      "callerCount": 1,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "open project/thread",
       "request": "Struct{path}",
@@ -5952,7 +6213,7 @@
       "kind": "rpc",
       "call": "vcs.init",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:585"
+        "packages/client-runtime/src/state/vcs.ts:496"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -5974,8 +6235,8 @@
       "kind": "rpc",
       "call": "vcs.listRefs",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:172",
-        "packages/client-runtime/src/state/vcs.ts:493"
+        "packages/client-runtime/src/state/vcs.ts:171",
+        "packages/client-runtime/src/state/vcs.ts:395"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -6004,7 +6265,7 @@
       "kind": "rpc",
       "call": "vcs.pull",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:521"
+        "packages/client-runtime/src/state/vcs.ts:426"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6029,8 +6290,8 @@
       "kind": "rpc",
       "call": "vcs.refreshBranch",
       "callers": [
-        "packages/client-runtime/src/rpc/client.ts:637",
-        "packages/client-runtime/src/state/vcs.ts:503"
+        "packages/client-runtime/src/rpc/client.ts:648",
+        "packages/client-runtime/src/state/vcs.ts:405"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -6054,14 +6315,13 @@
       "kind": "rpc",
       "call": "vcs.refreshStatus",
       "callers": [
-        "apps/web/src/rpc/requestLatencyState.ts:41",
-        "packages/client-runtime/src/state/vcs.ts:528",
-        "packages/client-runtime/src/state/vcs.ts:537",
-        "packages/client-runtime/src/state/vcs.ts:539"
+        "packages/client-runtime/src/state/vcs.ts:433",
+        "packages/client-runtime/src/state/vcs.ts:442",
+        "packages/client-runtime/src/state/vcs.ts:444"
       ],
-      "callerCount": 4,
+      "callerCount": 3,
       "mobileCallers": [],
-      "trigger": "background",
+      "trigger": "open project/thread",
       "request": "Struct{localOnly,omitResult}",
       "response": "VcsRefreshStatusResponse",
       "error": "Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError])",
@@ -6084,7 +6344,7 @@
       "kind": "rpc",
       "call": "vcs.removeWorktree",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:564"
+        "packages/client-runtime/src/state/vcs.ts:475"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6110,7 +6370,7 @@
       "kind": "rpc",
       "call": "vcs.switchRef",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:578"
+        "packages/client-runtime/src/state/vcs.ts:489"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6136,7 +6396,7 @@
       "kind": "rpc",
       "call": "workflows.about",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2174"
+        "packages/client-runtime/src/state/server.ts:1535"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6158,7 +6418,7 @@
       "kind": "rpc",
       "call": "workflows.answer",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2569"
+        "packages/client-runtime/src/state/server.ts:2222"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6180,7 +6440,7 @@
       "kind": "rpc",
       "call": "workflows.cancel",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2582"
+        "packages/client-runtime/src/state/server.ts:2235"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6222,7 +6482,7 @@
       "kind": "rpc",
       "call": "workflows.deleteDefinition",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2594"
+        "packages/client-runtime/src/state/server.ts:2247"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6242,7 +6502,7 @@
       "kind": "rpc",
       "call": "workflows.get",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2164"
+        "packages/client-runtime/src/state/server.ts:1772"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6264,7 +6524,7 @@
       "kind": "rpc",
       "call": "workflows.getDefinition",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2179"
+        "packages/client-runtime/src/state/server.ts:1784"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6284,7 +6544,7 @@
       "kind": "rpc",
       "call": "workflows.resume",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2577"
+        "packages/client-runtime/src/state/server.ts:2230"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6306,7 +6566,7 @@
       "kind": "rpc",
       "call": "workflows.saveDefinition",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:2588"
+        "packages/client-runtime/src/state/server.ts:2241"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6326,7 +6586,7 @@
       "kind": "rpc-stream",
       "call": "workflows.subscribe",
       "callers": [
-        "packages/client-runtime/src/state/server.ts:1883"
+        "packages/client-runtime/src/state/server.ts:1462"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6348,7 +6608,7 @@
       "kind": "rpc",
       "call": "workspace.addTaskFolderRepository",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:276"
+        "packages/client-runtime/src/state/filesystem.ts:316"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6370,7 +6630,7 @@
       "kind": "rpc",
       "call": "workspace.approveLayoutCommands",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:291"
+        "packages/client-runtime/src/state/filesystem.ts:331"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6392,8 +6652,8 @@
       "kind": "rpc",
       "call": "workspace.layoutCommands",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:281",
-        "packages/client-runtime/src/state/filesystem.ts:287"
+        "packages/client-runtime/src/state/filesystem.ts:321",
+        "packages/client-runtime/src/state/filesystem.ts:327"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -6415,7 +6675,7 @@
       "kind": "rpc",
       "call": "workspace.listFolders",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:265"
+        "packages/client-runtime/src/state/filesystem.ts:305"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6437,7 +6697,7 @@
       "kind": "rpc",
       "call": "workspace.scanFolders",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:259"
+        "packages/client-runtime/src/state/filesystem.ts:299"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6459,7 +6719,7 @@
       "kind": "rpc",
       "call": "workspace.taskFolder",
       "callers": [
-        "packages/client-runtime/src/state/filesystem.ts:271"
+        "packages/client-runtime/src/state/filesystem.ts:311"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6481,7 +6741,7 @@
       "kind": "rpc",
       "call": "worktreeSetup.cancel",
       "callers": [
-        "packages/client-runtime/src/state/vcs.ts:560"
+        "packages/client-runtime/src/state/vcs.ts:471"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6505,10 +6765,10 @@
       "kind": "http",
       "call": "GET /.well-known/t3/environment",
       "callers": [
-        "apps/desktop/src/backend/DesktopBackendManager.ts:59",
+        "apps/desktop/src/backend/DesktopBackendManager.ts:66",
         "apps/desktop/src/backend/tailscaleEndpointProvider.ts:117",
-        "packages/client-runtime/src/environment/descriptor.ts:13",
-        "packages/client-runtime/src/environment/descriptor.ts:15"
+        "packages/client-runtime/src/environment/descriptor.ts:20",
+        "packages/client-runtime/src/environment/descriptor.ts:22"
       ],
       "callerCount": 4,
       "mobileCallers": [],
@@ -6528,6 +6788,7 @@
         "peer_link_outgoing_parity.py",
         "peer_link_parity.py",
         "peer_link_routes_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -6540,10 +6801,10 @@
       "kind": "http",
       "call": "GET /api/auth/session",
       "callers": [
-        "apps/web/src/environments/primary/auth.ts:185",
-        "packages/client-runtime/src/authorization/remote.ts:183",
-        "packages/client-runtime/src/authorization/remote.ts:185",
-        "packages/client-runtime/src/state/session.ts:113"
+        "apps/web/src/environments/primary/auth.ts:175",
+        "packages/client-runtime/src/authorization/remote.ts:211",
+        "packages/client-runtime/src/authorization/remote.ts:213",
+        "packages/client-runtime/src/state/environmentSessions.ts:62"
       ],
       "callerCount": 4,
       "mobileCallers": [],
@@ -6556,7 +6817,8 @@
       "usage": "client",
       "existingCoverage": [
         "auth_parity.py",
-        "cors_parity.py"
+        "cors_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -6568,7 +6830,7 @@
       "kind": "http",
       "call": "POST /api/auth/browser-session",
       "callers": [
-        "apps/web/src/environments/primary/auth.ts:228"
+        "apps/web/src/environments/primary/auth.ts:237"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6592,10 +6854,10 @@
       "kind": "http",
       "call": "POST /oauth/token",
       "callers": [
-        "packages/client-runtime/src/authorization/remote.ts:130",
-        "packages/client-runtime/src/authorization/remote.ts:132",
         "packages/client-runtime/src/authorization/remote.ts:158",
-        "packages/client-runtime/src/authorization/remote.ts:160"
+        "packages/client-runtime/src/authorization/remote.ts:160",
+        "packages/client-runtime/src/authorization/remote.ts:186",
+        "packages/client-runtime/src/authorization/remote.ts:188"
       ],
       "callerCount": 7,
       "mobileCallers": [],
@@ -6609,7 +6871,8 @@
       "existingCoverage": [
         "auth_parity.py",
         "cors_parity.py",
-        "relay_provisioning_parity.py"
+        "relay_provisioning_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -6621,9 +6884,9 @@
       "kind": "http",
       "call": "POST /api/auth/websocket-ticket",
       "callers": [
-        "packages/client-runtime/src/authorization/remote.ts:194",
-        "packages/client-runtime/src/authorization/remote.ts:232",
+        "packages/client-runtime/src/authorization/remote.ts:222",
         "packages/client-runtime/src/authorization/remote.ts:263",
+        "packages/client-runtime/src/authorization/remote.ts:295",
         "packages/client-runtime/src/state/deviceHubAccess.ts:45"
       ],
       "callerCount": 4,
@@ -6637,7 +6900,8 @@
       "usage": "client",
       "existingCoverage": [
         "auth_parity.py",
-        "cors_parity.py"
+        "cors_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -6647,9 +6911,9 @@
       "kind": "http",
       "call": "POST /api/auth/websocket-ticket/:use",
       "callers": [
-        "packages/client-runtime/src/authorization/remote.ts:194",
-        "packages/client-runtime/src/authorization/remote.ts:233",
+        "packages/client-runtime/src/authorization/remote.ts:222",
         "packages/client-runtime/src/authorization/remote.ts:264",
+        "packages/client-runtime/src/authorization/remote.ts:296",
         "packages/client-runtime/src/state/deviceHubAccess.ts:46"
       ],
       "callerCount": 5,
@@ -6663,7 +6927,8 @@
       "usage": "client",
       "existingCoverage": [
         "auth_parity.py",
-        "cors_parity.py"
+        "cors_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -6675,10 +6940,11 @@
       "kind": "http",
       "call": "POST /api/auth/pairing-token",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:101",
+        "packages/client-runtime/src/connection/onboarding.ts:314",
+        "packages/client-runtime/src/state/auth.ts:132",
         "packages/client-runtime/src/state/peerPairingCode.ts:62"
       ],
-      "callerCount": 2,
+      "callerCount": 3,
       "mobileCallers": [],
       "trigger": "connect",
       "request": "auth.pairingCredential",
@@ -6698,6 +6964,7 @@
         "peer_link_parity.py",
         "peer_link_routes_parity.py",
         "source_control_clone_parity.py",
+        "v0116_features_parity.py",
         "workers_peer_link_parity.py"
       ],
       "validationOnly": false,
@@ -6710,9 +6977,10 @@
       "kind": "http",
       "call": "POST /api/auth/pairing-links/revoke",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:112"
+        "packages/client-runtime/src/connection/onboarding.ts:342",
+        "packages/client-runtime/src/state/auth.ts:143"
       ],
-      "callerCount": 1,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "connect",
       "request": "auth.revokePairingLink",
@@ -6735,7 +7003,7 @@
       "kind": "http",
       "call": "POST /api/auth/clients/revoke",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:123"
+        "packages/client-runtime/src/state/auth.ts:154"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6752,7 +7020,8 @@
         "peer_forwarding_parity.py",
         "peer_link_parity.py",
         "peer_link_relay_parity.py",
-        "peer_link_routes_parity.py"
+        "peer_link_routes_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -6762,7 +7031,7 @@
       "kind": "http",
       "call": "POST /api/auth/connect-devices/approve",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:146"
+        "packages/client-runtime/src/state/auth.ts:177"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6784,7 +7053,7 @@
       "kind": "http",
       "call": "POST /api/auth/connect-devices/revoke",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:157"
+        "packages/client-runtime/src/state/auth.ts:188"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6806,7 +7075,7 @@
       "kind": "http",
       "call": "POST /api/auth/clients/revoke-others",
       "callers": [
-        "packages/client-runtime/src/state/auth.ts:134"
+        "packages/client-runtime/src/state/auth.ts:165"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -6907,7 +7176,8 @@
         "peer_forwarding_parity.py",
         "peer_link_parity.py",
         "peer_link_routes_parity.py",
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -6937,8 +7207,8 @@
       "kind": "http",
       "call": "POST /oauth/mcp/approval",
       "callers": [
-        "apps/web/src/components/auth/ConnectAgentSurface.tsx:113",
-        "packages/client-runtime/src/state/connectMcpApproval.ts:108"
+        "apps/web/src/components/auth/ConnectAgentSurface.tsx:123",
+        "packages/client-runtime/src/state/connectMcpApproval.ts:110"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -6960,8 +7230,8 @@
       "kind": "http",
       "call": "POST /oauth/mcp/decision",
       "callers": [
-        "apps/web/src/components/auth/ConnectAgentSurface.tsx:116",
-        "packages/client-runtime/src/state/connectMcpApproval.ts:119"
+        "apps/web/src/components/auth/ConnectAgentSurface.tsx:126",
+        "packages/client-runtime/src/state/connectMcpApproval.ts:121"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -6976,7 +7246,8 @@
         "mcp_parity.py",
         "peer_forwarding_parity.py",
         "peer_link_parity.py",
-        "peer_link_routes_parity.py"
+        "peer_link_routes_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -6999,7 +7270,8 @@
         "mcp_parity.py",
         "peer_forwarding_parity.py",
         "peer_link_parity.py",
-        "peer_link_routes_parity.py"
+        "peer_link_routes_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -7027,7 +7299,7 @@
       "kind": "http",
       "call": "GET /api/orchestration/shell",
       "callers": [
-        "packages/client-runtime/src/state/shellSnapshotHttp.ts:73"
+        "packages/client-runtime/src/state/shellSnapshotHttp.ts:79"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7105,7 +7377,7 @@
       "kind": "http",
       "call": "GET /api/orchestration/threads/:threadId/bounded",
       "callers": [
-        "packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts:51"
+        "packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts:53"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7132,7 +7404,7 @@
       "kind": "http",
       "call": "GET /api/orchestration/threads/:threadId/history",
       "callers": [
-        "packages/client-runtime/src/state/threadHistoryHttp.ts:52"
+        "packages/client-runtime/src/state/threadHistoryHttp.ts:56"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7242,7 +7514,7 @@
       "kind": "http",
       "call": "POST /api/pull-requests/diff",
       "callers": [
-        "packages/client-runtime/src/state/pullRequestDiffHttp.ts:66"
+        "packages/client-runtime/src/state/pullRequestDiffHttp.ts:73"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7264,9 +7536,31 @@
     },
     {
       "kind": "http",
+      "call": "POST /api/preview/open",
+      "callers": [],
+      "callerCount": 0,
+      "mobileCallers": [],
+      "trigger": "-",
+      "request": "preview.open",
+      "response": "preview.open",
+      "error": "",
+      "stream": false,
+      "auth": "session (cookie/bearer/DPoP)",
+      "usage": "server-only/unused",
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.preview.open"
+      ],
+      "knownGaps": []
+    },
+    {
+      "kind": "http",
       "call": "GET /api/voice/synthesis/:provider/models",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:405"
+        "packages/client-runtime/src/voice-input/environment.ts:503"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7286,7 +7580,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/:provider/stream",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:424"
+        "packages/client-runtime/src/voice-input/environment.ts:522"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7306,7 +7600,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/timings",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:455"
+        "packages/client-runtime/src/voice-input/environment.ts:553"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7326,7 +7620,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/math",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:471"
+        "packages/client-runtime/src/voice-input/environment.ts:569"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7346,7 +7640,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/local/prepare",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:485"
+        "packages/client-runtime/src/voice-input/environment.ts:583"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7366,7 +7660,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/local/models/download",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:495"
+        "packages/client-runtime/src/voice-input/environment.ts:603"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7386,7 +7680,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/local/models/cancel",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:504"
+        "packages/client-runtime/src/voice-input/environment.ts:612"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7406,7 +7700,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/local/models/link",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:515"
+        "packages/client-runtime/src/voice-input/environment.ts:623"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7426,7 +7720,7 @@
       "kind": "http",
       "call": "POST /api/voice/synthesis/local/models/remove",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:524"
+        "packages/client-runtime/src/voice-input/environment.ts:632"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7446,7 +7740,7 @@
       "kind": "http",
       "call": "GET /api/voice/cloud/keys",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:88"
+        "packages/client-runtime/src/voice-input/environment.ts:104"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7469,7 +7763,7 @@
       "kind": "http",
       "call": "POST /api/voice/cloud/:provider/key",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:128"
+        "packages/client-runtime/src/voice-input/environment.ts:147"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7493,7 +7787,7 @@
       "kind": "http",
       "call": "POST /api/voice/cloud/openrouter/sign-in",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:155"
+        "packages/client-runtime/src/voice-input/environment.ts:174"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7513,7 +7807,7 @@
       "kind": "http",
       "call": "POST /api/voice/cloud/openrouter/sign-in/code",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:167"
+        "packages/client-runtime/src/voice-input/environment.ts:186"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7533,7 +7827,7 @@
       "kind": "http",
       "call": "POST /api/voice/cloud/openrouter/sign-in/status",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:177"
+        "packages/client-runtime/src/voice-input/environment.ts:202"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7571,7 +7865,7 @@
       "kind": "http",
       "call": "GET /api/voice/cloud/openrouter/models",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:97"
+        "packages/client-runtime/src/voice-input/environment.ts:116"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7591,7 +7885,7 @@
       "kind": "http",
       "call": "POST /api/voice/cloud/:provider/transcribe",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:197"
+        "packages/client-runtime/src/voice-input/environment.ts:228"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7615,7 +7909,7 @@
       "kind": "http",
       "call": "GET /api/voice/status",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:79"
+        "packages/client-runtime/src/voice-input/environment.ts:94"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7626,7 +7920,9 @@
       "stream": false,
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "client",
-      "existingCoverage": [],
+      "existingCoverage": [
+        "v0116_features_parity.py"
+      ],
       "validationOnly": false,
       "clientHarness": [
         "connect.http.voiceStatus"
@@ -7636,16 +7932,18 @@
     {
       "kind": "http",
       "call": "POST /api/voice/models/prepare",
-      "callers": [],
-      "callerCount": 0,
+      "callers": [
+        "packages/client-runtime/src/voice-input/environment.ts:450"
+      ],
+      "callerCount": 1,
       "mobileCallers": [],
-      "trigger": "-",
+      "trigger": "user action",
       "request": "voice.prepareModel",
       "response": "voice.prepareModel",
       "error": "",
       "stream": false,
       "auth": "session (cookie/bearer/DPoP)",
-      "usage": "server-only/unused",
+      "usage": "client",
       "existingCoverage": [],
       "validationOnly": false,
       "clientHarness": [],
@@ -7655,7 +7953,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/unload",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:393"
+        "packages/client-runtime/src/voice-input/environment.ts:490"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7675,7 +7973,7 @@
       "kind": "http",
       "call": "GET /api/voice/models",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:246"
+        "packages/client-runtime/src/voice-input/environment.ts:277"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7695,7 +7993,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/download",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:257"
+        "packages/client-runtime/src/voice-input/environment.ts:288"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7715,7 +8013,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/select",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:266"
+        "packages/client-runtime/src/voice-input/environment.ts:299"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7735,7 +8033,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/cancel",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:297"
+        "packages/client-runtime/src/voice-input/environment.ts:331"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7755,7 +8053,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/remove",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:384"
+        "packages/client-runtime/src/voice-input/environment.ts:432"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7775,7 +8073,7 @@
       "kind": "http",
       "call": "POST /api/voice/models/link",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:375"
+        "packages/client-runtime/src/voice-input/environment.ts:411"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7795,7 +8093,7 @@
       "kind": "http",
       "call": "POST /api/voice/acceleration",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:351"
+        "packages/client-runtime/src/voice-input/environment.ts:385"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7815,7 +8113,7 @@
       "kind": "http",
       "call": "POST /api/voice/model-unload-timeout",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:364"
+        "packages/client-runtime/src/voice-input/environment.ts:399"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7835,7 +8133,7 @@
       "kind": "http",
       "call": "POST /api/voice/transcribe",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:314"
+        "packages/client-runtime/src/voice-input/environment.ts:348"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7855,7 +8153,7 @@
       "kind": "http",
       "call": "POST /api/voice/post-process",
       "callers": [
-        "packages/client-runtime/src/voice-input/environment.ts:339"
+        "packages/client-runtime/src/voice-input/environment.ts:373"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7877,11 +8175,11 @@
       "kind": "http",
       "call": "POST /api/connect/link-proof",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:436"
+        "packages/client-runtime/src/cloudLink.ts:380"
       ],
       "callerCount": 1,
       "mobileCallers": [
-        "apps/mobile/src/features/cloud/linkEnvironment.ts:279"
+        "apps/mobile/src/features/cloud/linkEnvironment.ts:284"
       ],
       "trigger": "user action",
       "request": "connect.linkProof",
@@ -7901,11 +8199,11 @@
       "kind": "http",
       "call": "POST /api/connect/relay-config",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:481"
+        "packages/client-runtime/src/cloudLink.ts:429"
       ],
       "callerCount": 1,
       "mobileCallers": [
-        "apps/mobile/src/features/cloud/linkEnvironment.ts:321"
+        "apps/mobile/src/features/cloud/linkEnvironment.ts:329"
       ],
       "trigger": "user action",
       "request": "connect.relayConfig",
@@ -7925,7 +8223,7 @@
       "kind": "http",
       "call": "GET /api/connect/link-state",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:274"
+        "packages/client-runtime/src/cloudLink.ts:128"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7949,7 +8247,7 @@
       "kind": "http",
       "call": "POST /api/connect/reachability",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:296"
+        "packages/client-runtime/src/cloudLink.ts:235"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -7969,9 +8267,10 @@
       "kind": "http",
       "call": "POST /api/connect/unlink",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:349"
+        "packages/client-runtime/src/cloudLink.ts:285",
+        "packages/client-runtime/src/cloudLink.ts:609"
       ],
-      "callerCount": 1,
+      "callerCount": 2,
       "mobileCallers": [],
       "trigger": "user action",
       "request": "connect.unlink",
@@ -7991,11 +8290,11 @@
       "kind": "http",
       "call": "POST /api/connect/preferences",
       "callers": [
-        "apps/web/src/cloud/linkEnvironment.ts:323"
+        "packages/client-runtime/src/cloudLink.ts:258"
       ],
       "callerCount": 1,
       "mobileCallers": [
-        "apps/mobile/src/features/cloud/linkEnvironment.ts:241"
+        "apps/mobile/src/features/cloud/linkEnvironment.ts:246"
       ],
       "trigger": "user action",
       "request": "connect.preferences",
@@ -8018,7 +8317,7 @@
       "callers": [],
       "callerCount": 0,
       "mobileCallers": [
-        "apps/mobile/src/features/cloud/linkEnvironment.ts:185"
+        "apps/mobile/src/features/cloud/linkEnvironment.ts:188"
       ],
       "trigger": "-",
       "request": "connect.liveActivityPreference",
@@ -8028,46 +8327,6 @@
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "mobile-only",
       "existingCoverage": [],
-      "validationOnly": false,
-      "clientHarness": [],
-      "knownGaps": []
-    },
-    {
-      "kind": "http",
-      "call": "POST /api/t3-connect/health",
-      "callers": [],
-      "callerCount": 0,
-      "mobileCallers": [],
-      "trigger": "-",
-      "request": "connect.health",
-      "response": "connect.health",
-      "error": "",
-      "stream": false,
-      "auth": "none",
-      "usage": "server-only/unused",
-      "existingCoverage": [
-        "auth_parity.py"
-      ],
-      "validationOnly": false,
-      "clientHarness": [],
-      "knownGaps": []
-    },
-    {
-      "kind": "http",
-      "call": "POST /api/t3-connect/mint-credential",
-      "callers": [],
-      "callerCount": 0,
-      "mobileCallers": [],
-      "trigger": "-",
-      "request": "connect.t3MintCredential",
-      "response": "connect.t3MintCredential",
-      "error": "",
-      "stream": false,
-      "auth": "none",
-      "usage": "server-only/unused",
-      "existingCoverage": [
-        "auth_parity.py"
-      ],
       "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
@@ -8096,8 +8355,8 @@
       "kind": "http-raw",
       "call": "GET /ws",
       "callers": [
-        "packages/client-runtime/src/rpc/session.ts:422",
-        "packages/client-runtime/src/rpc/session.ts:423"
+        "packages/client-runtime/src/rpc/session.ts:585",
+        "packages/client-runtime/src/rpc/session.ts:586"
       ],
       "callerCount": 2,
       "mobileCallers": [],
@@ -8172,7 +8431,8 @@
       "usage": "client",
       "existingCoverage": [
         "attachment_tools_parity.py",
-        "cors_parity.py"
+        "cors_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -8182,7 +8442,7 @@
       "kind": "http-raw",
       "call": "POST /api/attachments/upload/:token",
       "callers": [
-        "apps/web/src/lib/attachmentUploadQueue.ts:156"
+        "apps/web/src/lib/attachmentUploadQueue.ts:155"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -8195,7 +8455,8 @@
       "usage": "client",
       "existingCoverage": [
         "attachment_tools_parity.py",
-        "cors_parity.py"
+        "cors_parity.py",
+        "v0116_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -8255,7 +8516,7 @@
       "kind": "http-raw",
       "call": "GET /api/preview-stream",
       "callers": [
-        "packages/client-runtime/src/preview/serverBrowserStream.ts:11"
+        "packages/client-runtime/src/preview/serverBrowserStream.ts:12"
       ],
       "callerCount": 1,
       "mobileCallers": [],
@@ -8305,7 +8566,7 @@
       "kind": "http-raw",
       "call": "POST /api/observability/v1/traces",
       "callers": [
-        "apps/web/src/observability/clientTracing.ts:88"
+        "apps/web/src/observability/clientTracing.ts:89"
       ],
       "callerCount": 1,
       "mobileCallers": [],

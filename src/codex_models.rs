@@ -6,7 +6,12 @@
 use serde_json::{json, Map, Value};
 
 /// The reference's `PREFERRED_DEFAULT_CODEX_MODELS`.
-const PREFERRED_DEFAULT_MODELS: [&str; 3] = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"];
+const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
+    "gpt-6.3-astra",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+];
 
 /// `codexModelFamily`: Bedrock's `openai.` prefix aside, the slug itself.
 fn family(slug: &str) -> &str {
@@ -149,6 +154,12 @@ pub(crate) fn from_model_list(entries: &[Value]) -> Vec<Value> {
             row.insert("isCustom".into(), false.into());
             if model["isDefault"] == true {
                 row.insert("isDefault".into(), true.into());
+            }
+            if model["inputModalities"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|v| v == "audio"))
+            {
+                row.insert("supportsAudioInput".into(), true.into());
             }
             row.insert("capabilities".into(), capabilities(model));
             Some(Value::Object(row))

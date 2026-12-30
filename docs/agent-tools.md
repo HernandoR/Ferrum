@@ -13,6 +13,11 @@ A thread with Agent browser access can run JavaScript, change the color scheme, 
 server browser tab. The Chromium parity suite exercises these tools against loopback pages
 through the fake provider CLI, including control handoff and project-level access refusals.
 
+The native server lists `t3_widget_set`, `t3_widget_list` and `t3_widget_delete` when
+`T3CODE_FEATURE_FLAGS` includes `home_widgets`. Clients can subscribe to widget changes
+and sync checklist and counter edits even when the agent tools are disabled. The v0.1.17
+suite checks tool visibility, live updates, stale edits and prompt buttons without a thread.
+
 Device discovery, boot, and screenshots depend on the host's iOS Simulator or Android Emulator.
 All four device tools are served on the native server. `scripts/device_tools_parity.py` checks them
 against loopback fakes without booting a real simulator or emulator: refusals when access is off, local
@@ -471,7 +476,8 @@ Served, native server only: `device_list`, `device_open`, `device_screenshot` an
 gated by the thread's `"device"` capability (`enableDeviceSupport` and effective
 `enableAgentDeviceAccess`, including project overrides). `DeviceService` starts the local
 `expo-device-hub` with the reference's environment (`FORCE_COLOR=0`, `NO_COLOR=1`, `ANDROID_HOME`,
-emulator camera overrides, `hub.json` stale-hub reaping, `/readyz` readiness), lists booted devices,
+emulator camera overrides, host GPU on macOS and Windows, `hub.json` stale-hub reaping and
+`/readyz` readiness), lists booted devices,
 unbooted AVDs (`emulator -list-avds`) and the `avdmanager`-failure `adb` fallback, resolves host ids
 or unique case-insensitive labels, checks `ffmpeg` `libx264` before opening Android emulators, and
 closes or shuts down thread sessions cleanly. `scripts/device_tools_parity.py` compares every tool
@@ -479,9 +485,11 @@ answer and every request sent to loopback fakes (fake `expo-device-hub`, fake An
 `ffmpeg` and a fake `agent-device` CLI and daemon). `device_open` starts this machine's
 `agent-device` daemon (`daemon.json`, `/health`), writes the host's endpoint config, and binds a
 launcher per agent-device session (`device/targets/<session>/agent-device`, the reference's launcher
-script). Closing a session releases its agent-device session on the daemon (`/rpc` `close`); a
-shutdown also runs the launcher's `close`. Turning agent access off stops the daemon with `daemon
-stop`. `device_screenshot` is an image tool: hub screenshot, `extractPng`, the Xcode 26 `simctl`
+script). An exact host and device ID can reuse a known device for selection. Opening still
+checks the target host. Closing releases the session on the daemon (`/rpc` `close`). Retiring a
+launcher reuses the current daemon connection and falls back to its CLI only if no connection
+is available. A shared lease stays with its host. Turning agent access off stops the daemon
+with `daemon stop`. The `device_screenshot` image tool uses the hub, `extractPng`, the Xcode 26 `simctl`
 fallback, and the reference's `imageToolFailure` shape. Threads that may use devices get the
 reference's device instruction text (see above).
 
@@ -519,9 +527,10 @@ drive the tools on the fake host and run the returned launcher through the tunne
 
 **Not done yet:** device detail and actions on SSH hosts.
 
-**Simlock hosts** (`SimlockDeviceHost.ts`, alpha): with `simlockDeviceHostsEnabled`, the hosts in
-`simlockDeviceHosts` (after the SSH hosts; an id two lists share stays the first one's) are listed,
-and clients receive them as `simlockHosts`, apart from this machine's and SSH hosts, as
+**Simlock hosts** (`SimlockDeviceHost.ts`) follow the configured `simlockDeviceHosts` list.
+SSH and Expo hosts take precedence on an ID collision. A policy that locked the retired
+`simlockDeviceHostsEnabled` switch off now locks the list to an empty array. Clients receive
+the pools as `simlockHosts`, apart from this machine's and SSH hosts, as
 `DeviceServiceState`'s encoding splits them. Their devices are the gateway's catalog (phones and
 tablets with a runtime, cached for a minute when every platform has some) and the leases this server
 holds. The agent token is the saved one for that gateway, else this machine's agent-device token
@@ -530,8 +539,9 @@ agent-device CLI (`connect proxy`, `open` from the thread's workspace, the lease
 `remote-connections`), within `maxLeases`; it is renewed every two minutes until the gateway ends it
 or it reaches `maxLeaseMinutes`, and released through its session (or `DELETE /v1/leases/<id>`) on
 shutdown, removal, turning device support off, or server shutdown. `device_open` binds the lease's
-own session and per-device config, with the reference's Simlock quick-start notes; screenshots go
-through the lease's session. `scripts/device_tools_parity.py`'s `simlock` phase compares the tools,
+own session and per-device config. Its quick-start notes distinguish simulators that are wiped
+from physical devices that keep data such as keychain items. Screenshots go through the lease's
+session. `scripts/device_tools_parity.py`'s `simlock` phase compares the tools,
 the wire state, the launcher and every request to a fake gateway on loopback. The Device panel's
 stream and input for a lease go through the hub proxy to the gateway's routes for that lease
 (`upstream`), with its token; its `simlock-stream` phase compares them.
@@ -681,7 +691,7 @@ still answer "Invalid tool arguments".
 ## Checklist
 
 <!-- tools:start -->
-<!-- Generated by scripts/update_agent_tools.py: 98 of 98 served. -->
+<!-- Generated by scripts/update_agent_tools.py: 103 of 103 served. -->
 
 | | Tool | Toolkit | Listed to | Caller check |
 |---|---|---|---|---|
@@ -697,6 +707,9 @@ still answer "Invalid tool arguments".
 | [x] | `t3_mcp_server_update` | environment | every caller | `writesEnvironment` |
 | [x] | `t3_mcp_servers_read` | environment | every caller | `reads` |
 | [x] | `t3_feedback` | feedback | feedback on | `writes` |
+| [x] | `t3_widget_delete` | homeWidgets | home_widgets flag on | `writes` |
+| [x] | `t3_widget_list` | homeWidgets | home_widgets flag on | `reads` |
+| [x] | `t3_widget_set` | homeWidgets | home_widgets flag on | `writes` |
 | [x] | `html_preview` | html | threads only | `readsAsCaller` |
 | [x] | `html_render` | html | threads only | `actsAsCaller` |
 | [x] | `comment_on_issue` | issues | every caller | `writesWithCapability` |
@@ -719,10 +732,11 @@ still answer "Invalid tool arguments".
 | [x] | `t3_environment_link` | orchestrator | links beta on | `writesEnvironment` |
 | [x] | `t3_environment_links` | orchestrator | links beta on | `reads` |
 | [x] | `t3_environment_unlink` | orchestrator | links beta on | `writesEnvironment` |
+| [x] | `t3_thread_force_stop` | orchestrator | outside clients only | `writesThreads` |
 | [x] | `t3_thread_handoff` | orchestrator | links beta on | `writesThreads` |
 | [x] | `t3_thread_interrupt` | orchestrator | every caller | `writesThreads` |
-| [x] | `t3_thread_list` | orchestrator | every caller | `readsHistory` |
-| [x] | `t3_thread_read` | orchestrator | every caller | `readsHistory` |
+| [x] | `t3_thread_list` | orchestrator | every caller | `afterForwarding(readsHistory)` |
+| [x] | `t3_thread_read` | orchestrator | every caller | `afterForwarding(readsHistory)` |
 | [x] | `t3_thread_send` | orchestrator | every caller | `afterForwarding(writesThreads)` |
 | [x] | `t3_thread_update` | orchestrator | every caller | `writesThreads` |
 | [x] | `t3_thread_wait` | orchestrator | every caller | `reads` |
@@ -746,11 +760,11 @@ still answer "Invalid tool arguments".
 | [x] | `t3_project_clone` | project | every caller | `writesEnvironment` |
 | [x] | `t3_project_create` | project | every caller | `writesEnvironment` |
 | [x] | `t3_project_delete` | project | every caller | `writesEnvironment` |
-| [x] | `t3_project_list` | project | every caller | `reads` |
+| [x] | `t3_project_list` | project | every caller | `afterForwarding(reads)` |
 | [x] | `t3_project_read` | project | every caller | `reads` |
 | [x] | `t3_project_update` | project | every caller | `writesEnvironment` |
 | [x] | `t3_thread_import` | project | linked callers only | `startsThreads` |
-| [x] | `t3_thread_launch` | project | every caller | `startsThreads` |
+| [x] | `t3_thread_launch` | project | every caller | `afterForwarding` |
 | [x] | `ci_logs` | pullRequests | a forge connected | `reads` |
 | [x] | `ci_rerun` | pullRequests | a forge connected | `writesWithCapability` |
 | [x] | `link_pull_request` | pullRequests | every caller | `writesThreads` |
@@ -776,6 +790,7 @@ still answer "Invalid tool arguments".
 | [x] | `t3_queue` | thread | every caller | `either(reads, writesThreads)` |
 | [x] | `t3_submit_output` | thread | threads only | `actsAsCaller` |
 | [x] | `t3_thread_configure` | thread | every caller | `either(reads, writesThreads)` |
+| [x] | `t3_thread_group` | thread | thread groups beta on | `writesThreads` |
 | [x] | `t3_thread_organize` | thread | every caller | `writesThreads` |
 | [x] | `t3_thread_search` | thread | every caller | `readsHistory` |
 | [x] | `t3_thread_transfer` | thread | every caller | `either(reads, writesThreads)` |

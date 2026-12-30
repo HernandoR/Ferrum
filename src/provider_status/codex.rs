@@ -24,7 +24,12 @@ const CONFIG_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CATALOG_REFRESH_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CATALOG_REFRESH_POLL: Duration = Duration::from_millis(100);
 const CLIENT_NAME: &str = "T3 Code";
-const PREFERRED_DEFAULT_MODELS: [&str; 3] = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"];
+const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
+    "gpt-6.3-astra",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+];
 
 /// Why the session failed, with the reference client's error messages.
 pub(crate) enum SessionError {
@@ -240,6 +245,13 @@ impl Session {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
     }
+
+    /// Close a sign-in session as `withCodexAppServerClient`'s scope does:
+    /// SIGTERM to the server's process group, SIGKILL after
+    /// `CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER` (2 s).
+    pub(crate) async fn terminate(mut self) {
+        super::terminate_group(&mut self.child, Duration::from_secs(2)).await;
+    }
 }
 
 /// What the session found (`CodexAppServerProviderSnapshot`).
@@ -251,6 +263,7 @@ struct Snapshot {
     rate_limits: Option<Result<Value, String>>,
     version: Option<String>,
     models: Option<Vec<Value>>,
+    runtime_modes: Vec<&'static str>,
     service_tier: Option<String>,
     daybreak_enabled: Option<bool>,
     cyber_unavailable: bool,
@@ -267,6 +280,7 @@ fn reasoning_label(effort: &str) -> String {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
+        "persistent" => "Persistent",
         other => other,
     }
     .to_owned()
@@ -414,6 +428,12 @@ fn parse_models(response: &Value) -> Vec<Value> {
                 "isCustom": false});
             if model["isDefault"] == true {
                 row["isDefault"] = json!(true);
+            }
+            if model["inputModalities"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|v| v == "audio"))
+            {
+                row["supportsAudioInput"] = json!(true);
             }
             row["capabilities"] = model_capabilities(model);
             row
@@ -936,8 +956,31 @@ async fn probe(
             (config.map(|c| c["config"].clone()), native, rate_limits)
         }
     };
-    let (skills, models, (config, native_usage, rate_limits)) =
-        tokio::join!(skills, models, config);
+    let requirements = async {
+        let reply = session
+            .lock()
+            .await
+            .send("configRequirements/read", Value::Null)
+            .await
+            .ok()?;
+        by_deadline(wait_reply(&session, reply), deadline, Some(CONFIG_TIMEOUT))
+            .await?
+            .ok()
+    };
+    let (skills, models, (config, native_usage, rate_limits), requirements) =
+        tokio::join!(skills, models, config, requirements);
+    let allowed = requirements
+        .as_ref()
+        .and_then(|r| r["requirements"]["allowedSandboxModes"].as_array());
+    let runtime_modes = [
+        ("approval-required", "read-only"),
+        ("auto-accept-edits", "workspace-write"),
+        ("auto", "workspace-write"),
+        ("full-access", "danger-full-access"),
+    ]
+    .into_iter()
+    .filter_map(|(mode, sandbox)| allowed?.iter().any(|s| s == sandbox).then_some(mode))
+    .collect();
     if let Ok(session) = Arc::try_unwrap(session) {
         session.into_inner().stop().await;
     }
@@ -948,6 +991,7 @@ async fn probe(
         )
     });
     Ok(Snapshot {
+        runtime_modes,
         endpoint: config.as_ref().and_then(custom_endpoint),
         native_usage,
         rate_limits,
@@ -1055,7 +1099,7 @@ pub(crate) async fn sign_in_session(
         )
         .await;
     if let Err(error) = initialize {
-        session.stop().await;
+        session.terminate().await;
         return Err(error);
     }
     session.notify("initialized").await;
@@ -1111,7 +1155,7 @@ pub(super) async fn consume_reset_credit(
                 Some(_) => Err(Some(json!({
                     "name": "CodexAppServerRequestError",
                     "message": format!("Invalid payload for method '{METHOD}' during 'decode-payload'"),
-                    "cause": {"name": "SchemaError", "message": "Expected V2ConsumeAccountRateLimitResetCreditResponse__ConsumeAccountRateLimitResetCreditOutcome\n  at [\"outcome\"]"},
+                    "cause": {"name": "SchemaError", "message": "Expected V2ConsumeAccountRateLimitResetCreditOutcome\n  at [\"outcome\"]"},
                 }))),
                 None => Err(None),
             }
@@ -1263,16 +1307,20 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
     let cwd = std::env::current_dir().unwrap_or_default();
     let timeout = probe_timeout("codex", PROBE_TIMEOUT_MS, &env);
     let result = tokio::time::timeout(timeout, probe(&binary, &args, &env, &cwd, timeout)).await;
-    let failed = |installed: bool, version: Option<String>, message: String| Draft {
-        installed,
-        version,
-        status: "error",
-        auth: json!({"status": "unknown"}),
-        checked_at: checked_at.clone(),
-        message: Some(message),
-        models: empty_models.clone(),
-        slash_commands: default_slash_commands(),
-        ..Default::default()
+    let failed = |installed: bool, version: Option<String>, message: String| {
+        let mut draft = Draft {
+            installed,
+            version,
+            status: "error",
+            auth: json!({"status": "unknown"}),
+            checked_at: checked_at.clone(),
+            message: Some(message),
+            models: empty_models.clone(),
+            slash_commands: default_slash_commands(),
+            ..Default::default()
+        };
+        apply_catalog(&mut draft, manifest);
+        draft
     };
     let snapshot = match result {
         Err(_) => {
@@ -1292,7 +1340,7 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
                 false,
                 None,
                 format!(
-                    "Could not start Codex CLI (`{binary_setting}`). Check Settings → Providers → Codex → Binary path on the server.{hint}"
+                    "Could not start Codex CLI (`{binary_setting}`). Check Settings → Providers → Codex → Command.{hint}"
                 ),
             );
         }
@@ -1431,6 +1479,11 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
         usage_limits: Some(usage),
         ..Default::default()
     };
+    if !snapshot.runtime_modes.is_empty() {
+        draft
+            .extra
+            .push(("supportedRuntimeModes", json!(snapshot.runtime_modes)));
+    }
     apply_catalog(&mut draft, manifest);
     draft
 }

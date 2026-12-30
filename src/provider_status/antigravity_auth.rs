@@ -808,7 +808,17 @@ for line in sys.stdin:
         assert_eq!(launch.program, fixture.agy.display().to_string());
         assert_eq!(launch.args[0], "acp");
         assert!(!launch.args.iter().any(|arg| arg == "--login"));
-        assert_eq!(launch.args[launch.args.len() - 1], "antigravity-acp");
+        assert_eq!(
+            launch.args[3..6],
+            ["--app-data-dir", "antigravity-acp", "--log-file"]
+        );
+        let log_path = std::path::Path::new(&launch.args[6]);
+        assert!(log_path.parent().unwrap().ends_with("antigravity-acp/log"));
+        assert!(log_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("acp-server-t3-"));
         assert!(launch.env.contains_key("SSH_CONNECTION"));
         assert!(launch.env.contains_key("GEMINI_HOME"));
         assert!(fixture.log_entries().is_empty());

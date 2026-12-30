@@ -412,6 +412,8 @@ def managed_server(stack, prefix, root, secret, signing_key, env=None, stderr_pa
 _VOLATILE = [
     # A server's clock (server.probe, getConfig), read a few milliseconds apart on each server.
     (re.compile(r'("serverTime"\s*:\s*")[^"]*(")'), r"\1<time>\2"),
+    # The startup marker for this database's event log, random per process.
+    (re.compile(r'("eventLogId"\s*:\s*")[0-9a-f]{16}(")'), r"\1<event-log>\2"),
     # The terminal manager's random id, new each process.
     (re.compile(r'("managerId"\s*:\s*")[0-9a-f-]{36}(")'), r"\1<uuid>\2"),
 ]
@@ -476,6 +478,10 @@ def check(fixture, servers, sockets):
             body = base64.b64decode(fixture["bodyBase64"], validate=True)
             headers.setdefault("content-type", "application/octet-stream")
         status, actual, data = http(url, fixture["method"], fixture["path"], body, headers)
+        # A fresh opaque log id identifies each server run. Keep matching
+        # the entire encoded response including the key order and id shape.
+        if fixture["path"].split("?", 1)[0] == "/api/orchestration/shell":
+            data = re.sub(rb'("eventLogId":")[0-9a-f]{16}(")', rb"\1<event-log>\2", data)
         responses.append((status, [(k, actual.get(k)) for k in fixture.get("compareHeaders", [])], data))
     return responses[0] == responses[1], [repr(v)[:1600] for v in responses]
 

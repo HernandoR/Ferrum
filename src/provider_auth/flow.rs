@@ -74,6 +74,8 @@ struct Flow {
     responding: AtomicBool,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Cleanup the stopped sign-in left running ([`Context::defer`]).
+    finalizers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Flow {
@@ -219,6 +221,15 @@ impl Context {
                 "authorizationUrl":authorization_url,"message":message,
             }),
         );
+    }
+
+    /// Run `cleanup` (from a guard dropped with the sign-in) to the end before
+    /// the flow reports how it ended, as closing the reference's scope runs
+    /// its finalizers: cancel, expiry, logout and shutdown wait for it.
+    pub(crate) fn defer(&self, cleanup: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            lock(&self.flow.finalizers).push(runtime.spawn(cleanup));
+        }
     }
 
     /// The person is done; the provider checks the sign-in.
@@ -378,9 +389,22 @@ impl Controller {
         lock(&self.shared.inner).operation != Operation::Idle
     }
 
+    #[cfg(test)]
     pub(crate) async fn start(
         &self,
         owner: &str,
+        method_id: Option<String>,
+        callback_mode: Option<String>,
+    ) -> Result<Value, SetupError> {
+        self.start_with_sessions(owner, Box::pin(async {}), method_id, callback_mode)
+            .await
+    }
+
+    /// Stop other sessions only when a new, advertised sign-in actually starts.
+    pub(crate) async fn start_with_sessions(
+        &self,
+        owner: &str,
+        stop_sessions: BoxFuture<'static, ()>,
         method_id: Option<String>,
         callback_mode: Option<String>,
     ) -> Result<Value, SetupError> {
@@ -407,6 +431,7 @@ impl Controller {
                 responding: AtomicBool::new(false),
                 cancel: Mutex::new(None),
                 task: Mutex::new(None),
+                finalizers: Mutex::new(Vec::new()),
             });
             inner.active = Some(flow.clone());
             inner.operation = Operation::Auth;
@@ -445,8 +470,13 @@ impl Controller {
             self.lock.clone(),
             flow.clone(),
             advertised.then(|| {
-                self.authenticator
-                    .authenticate(method_id.unwrap_or_default(), context)
+                let authenticate = self
+                    .authenticator
+                    .authenticate(method_id.unwrap_or_default(), context);
+                Box::pin(async move {
+                    stop_sessions.await;
+                    authenticate.await
+                }) as BoxFuture<'static, _>
             }),
             self.timeout,
             messages,
@@ -658,9 +688,18 @@ async fn run(
         }
     };
     let result = tokio::select! {
-        result = authenticate => result,
-        () = tokio::time::sleep(timeout) => Err(SetupError::new("start", messages.expired)),
-        _ = cancelled => return,
+        result = authenticate => Some(result),
+        () = tokio::time::sleep(timeout) => Some(Err(SetupError::new("start", messages.expired))),
+        _ = cancelled => None,
+    };
+    // The authentication future has dropped its guards. Finish stopping its
+    // children before accepting a new sign-in or reporting expiry.
+    let finalizers = std::mem::take(&mut *lock(&flow.finalizers));
+    for finalizer in finalizers {
+        let _ = finalizer.await;
+    }
+    let Some(result) = result else {
+        return;
     };
     {
         let _permit = lock_.lock().await;
@@ -937,6 +976,109 @@ mod tests {
                 .unwrap()["phase"],
             "starting"
         );
+    }
+
+    /// Never finishes; dropped, it leaves cleanup that sets `cleaned`.
+    struct Lingering {
+        cleaned: Arc<AtomicBool>,
+    }
+
+    struct Guard {
+        context: Context,
+        cleaned: Arc<AtomicBool>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let cleaned = self.cleaned.clone();
+            self.context.defer(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cleaned.store(true, Ordering::SeqCst);
+            });
+        }
+    }
+
+    impl Authenticator for Lingering {
+        fn authenticate(
+            &self,
+            _method_id: String,
+            context: Context,
+        ) -> BoxFuture<'static, Result<(), SetupError>> {
+            let cleaned = self.cleaned.clone();
+            Box::pin(async move {
+                let _guard = Guard {
+                    context: context.clone(),
+                    cleaned,
+                };
+                context.set_interaction(json!({"type":"credentials","id":"x"}), None, None);
+                std::future::pending().await
+            })
+        }
+
+        fn logout(&self) -> BoxFuture<'static, Result<String, SetupError>> {
+            Box::pin(async { Ok("Signed out.".to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_expiry_wait_for_the_sign_ins_cleanup() {
+        let methods = json!([{"id":"x","name":"X","description":null,"type":"agent"}]);
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let lingering = Arc::new(Lingering {
+            cleaned: cleaned.clone(),
+        });
+        let controller = Controller::new("inst", methods.clone(), None, lingering.clone());
+        let flow_id = controller.start("a", None, None).await.unwrap()["flowId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        until(&controller, "waiting").await;
+        controller.cancel("a", &flow_id).await.unwrap();
+        assert!(cleaned.load(Ordering::SeqCst), "cancel waited for cleanup");
+
+        cleaned.store(false, Ordering::SeqCst);
+        let controller =
+            Controller::with_timeout("inst", methods, None, lingering, Duration::from_millis(50));
+        controller.start("a", None, None).await.unwrap();
+        assert_eq!(
+            until(&controller, "failed").await["message"],
+            "Sign-in expired. Start again."
+        );
+        assert!(cleaned.load(Ordering::SeqCst), "expiry waited for cleanup");
+    }
+
+    #[tokio::test]
+    async fn only_a_new_advertised_sign_in_stops_sibling_sessions() {
+        let (controller, _started) = controller(FLOW_TIMEOUT);
+        let (stopped, mut events) = mpsc::unbounded_channel();
+        let stop_sessions = || -> BoxFuture<'static, ()> {
+            let stopped = stopped.clone();
+            Box::pin(async move {
+                stopped.send(()).unwrap();
+            })
+        };
+        controller
+            .start_with_sessions("a", stop_sessions(), Some("missing".into()), None)
+            .await
+            .unwrap();
+        until(&controller, "failed").await;
+        assert!(events.try_recv().is_err());
+        let started = controller
+            .start_with_sessions("a", stop_sessions(), None, None)
+            .await
+            .unwrap();
+        until(&controller, "waiting").await;
+        events.try_recv().expect("stopped before sign-in");
+        let repeated = controller
+            .start_with_sessions("a", stop_sessions(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(repeated["flowId"], started["flowId"]);
+        controller
+            .cancel("a", started["flowId"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

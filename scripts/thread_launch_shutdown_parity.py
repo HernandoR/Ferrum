@@ -118,6 +118,17 @@ def outcome(view):
     }
 
 
+def save_conversation(root, view):
+    # The resume fixture models a CLI that saved its conversation before shutdown.
+    native = next(t["nativeThreadRef"]["nativeId"] for t in view["providerThreads"]
+                  if (t.get("nativeThreadRef") or {}).get("nativeId"))
+    assert Path(native).name == native
+    project = root / ".claude" / "projects" / "-workspace"
+    project.mkdir(parents=True, exist_ok=True)
+    line = {"type": "user", "sessionId": native, "message": {"role": "user", "content": "Run echo hi"}}
+    (project / f"{native}.jsonl").write_text(json.dumps(line) + "\n")
+
+
 def one(args, credentials, case, first, second):
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -155,6 +166,8 @@ def one(args, credentials, case, first, second):
             if not recorded(view):
                 raise RuntimeError(f"{case}: {first} never recorded the launched run as started "
                                    f"({stored_run_statuses(root, launched)})")
+            if case == "running":
+                save_conversation(root, view)
         # Stopped as a service manager stops it. Its shutdown settled the launched thread's run
         # in the database before it exited; else the stop was not graceful, and the comparison
         # would be of a killed server.

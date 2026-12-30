@@ -347,6 +347,7 @@ pub(super) async fn create(
             "appId": app_id,
             "platform": if platform == "ios" { "IOS" } else { "ANDROID" },
             "type": "AGENT_DEVICE",
+            "packageVersion": "0.22.0",
             "name": name,
             "maxRunTimeMinutes": max_run_minutes,
             "maxIdleTimeMinutes": max_idle_minutes,

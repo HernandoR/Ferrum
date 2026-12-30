@@ -18,7 +18,12 @@ const NOT_PUBLISHED: &str =
 
 fn refused(id: &str, problem: &str, known: Option<&[String]>) -> ThemeRefusal {
     let known = known.map_or(String::new(), |ids| {
-        format!(" Available: {}.", ids.join(", "))
+        let available = if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(", ")
+        };
+        format!(" Available: {available}.")
     });
     ThemeRefusal::Refused(format!("Theme \"{id}\" {problem}{known}"))
 }
@@ -302,6 +307,7 @@ pub(crate) fn apply(
     id: Option<&str>,
     file: Option<&Value>,
     appearance: Option<&str>,
+    layout: Option<&Value>,
     select: impl FnOnce(Value) -> Result<(), ()>,
 ) -> Result<(), ThemeRefusal> {
     if let Some(id) = id.filter(|id| !themes::valid_id(id)) {
@@ -322,6 +328,10 @@ pub(crate) fn apply(
         };
         patch["defaultTheme"] = json!(default);
         patch["defaultThemeSetAt"] = json!(at);
+    }
+    if let Some(layout) = layout {
+        patch["defaultSidebarRowLayout"] = layout.clone();
+        patch["defaultSidebarRowLayoutSetAt"] = json!(at);
     }
     if let Some(appearance) = appearance {
         patch["defaultAppearance"] = json!(appearance);
@@ -347,4 +357,19 @@ pub(crate) fn apply(
         revert.run();
         ThemeRefusal::NotSelected
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_theme_directory_reports_no_available_themes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            read(dir.path(), Some("missing")),
+            Err(ThemeRefusal::Refused(message))
+                if message == "Theme \"missing\" is not a published theme. Available: none."
+        ));
+    }
 }

@@ -52,8 +52,8 @@ def cases(github):
         ("labels", "update", dict(number=num, addLabels=["bug"], removeLabels=["old"]), github),
         ("reviewers", "update", dict(number=num, requestReviewers=["reviewer-one"]), True),
         ("missing reviewer", "update", dict(number=num, requestReviewers=["unknown"]), False),
-        *([] if github else [("reply and resolve", "respond",
-            dict(number=num, reviewThreadId="201", body="Follow up", resolved=True), True)]),
+        ("reply and resolve", "respond",
+            dict(number=num, reviewThreadId="Thread1" if github else "201", body="Follow up", resolved=True), True),
         ("respond", "respond", dict(number=num, body="Top level"), True),
         ("review", "review", dict(number=num, verdict="comment", body="Looks good"), True),
         ("inline review", "review", dict(number=num, verdict="comment",
@@ -186,6 +186,15 @@ def bitbucket_requests(label, requests):
                 and sorted(r["path"].rsplit("/", 1)[-1] for r in merge_reads)
                 == ["7", "conflicts", "diffstat", "diffstat", "repositories", "repositories", "statuses"]):
             size = 7
+        elif (label in ("merge", "merge moved head") and i == 0
+              and all(r["method"] == "GET" for r in requests[:4])
+              and sorted(r["path"].rsplit("/", 1)[-1] for r in requests[:4])
+              == ["7", "repositories", "repositories", "statuses"]):
+            size = 4
+        elif (len(group) >= 2 and all(r["method"] == "GET" for r in group[:2])
+              and sorted(r["path"].rsplit("/", 1)[-1] for r in group[:2]) == ["7", "statuses"]
+              and ends != ["7", "conflicts", "diffstat", "diffstat", "repositories", "statuses"]):
+            size = 2
         elif ends == ["7", "conflicts", "diffstat", "diffstat", "repositories", "statuses"]:
             size = 6
         elif ([r["method"] for r in requests[i:i + 3]] == ["GET", "GET", "GET"]
@@ -220,6 +229,8 @@ def main():
             for original, rust in zip(*rows, strict=True):
                 label, answer, requests, success = original
                 good = answer == rust[1] and answer.get("isError") == (not success)
+                if label in ("create", "return existing"):
+                    good = good and answer["text"]["created"] is (label == "create")
                 if forge == "github":
                     requests_ok = github_requests(requests) == github_requests(rust[2])
                 else:

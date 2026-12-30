@@ -1,6 +1,14 @@
 {
   "about": "Calls client_rpc_driver.mjs makes through the reference client runtime, in order. Names start with the area used for the xfail list. compare: value (normalized decoded value, the default), shape (types and keys only), signature (outcome and discriminator), kinds (discriminator of each stream item), outcome (reply/error/silent only). $NAME is substituted from the harness variables; $step:<name>.<path> reads an earlier reply.",
   "steps": [
+    {"name":"sourceControl.publishHost.github","rpc":"sourceControl.publishHost","input":{"provider":"github","cwd":"/workspace"}},
+    {"name":"issues.summaries.absent","rpc":"issues.summaries","input":{"projectId":"project:absent","tracker":"github","scope":"org/repo","keys":["12"]}},
+    {"name":"pullRequests.artifacts.absent","rpc":"pullRequests.artifacts","input":{"projectId":"project:absent","repository":"org/repo","number":3,"page":1}},
+    {"name": "connect.homeWidgets.subscribe", "rpc": "homeWidgets.subscribe", "stream": {"take": 1}},
+    {"name": "connect.homeWidgets.applyEdits.missing", "rpc": "homeWidgets.applyEdits", "input": {"id": "absent", "items": [], "counters": []}},
+    {"name": "connect.homeWidgets.delete.missing", "rpc": "homeWidgets.delete", "input": {"id": "absent"}},
+    {"name": "connect.secrets.storePasted", "rpc": "secrets.storePasted", "input": {"threadId": "thread:fixture", "value": "synthetic fixture"}, "compare": "shape"},
+    {"name": "connect.preview.open", "http": true, "group": "preview", "endpoint": "open", "method": "POST", "path": "/api/preview/open", "args": {"payload": {"threadId": "thread:fixture", "url": "https://example.invalid/"}}},
     {"name": "connect.server.probe", "rpc": "server.probe"},
     {"parallel": [
       {"name": "connect.subscribeServerLifecycle", "rpc": "subscribeServerLifecycle", "stream": {"take": 1}, "compare": "shape"},

@@ -180,7 +180,10 @@ pub(crate) async fn launch<H: TurnHost>(
     };
     // Handoffs the resumed session has no room for go to a fresh one with
     // the thread's history (`handoff_budget_exhausted`).
-    if prepared_handoff.as_ref().is_some_and(|p| p.over_budget) {
+    // A rejected recording is persisted by Codex and would fail every later turn.
+    if prepared_handoff.as_ref().is_some_and(|p| p.over_budget)
+        || recovery.as_ref().is_some_and(|r| r.rejected_history)
+    {
         if let Some(fallback) = recovery.take() {
             if let Some(provider) = spec.provider.as_mut() {
                 provider.resume = None;
@@ -1750,9 +1753,13 @@ async fn record<H: TurnHost>(
             completed.await;
         }
     }
-    // Stopped turns also leave a rollback point. A stopped provider run is
-    // already terminal in the projection; only a completed one waits for capture.
-    if matches!(run_status, "completed" | "interrupted" | "cancelled") {
+    // Every settled turn, failed or stopped included, leaves a rollback point,
+    // except runs that settled in `ProviderTurnStartService` before opening a
+    // provider session (missing CLI / workspace).
+    if matches!(
+        run_status,
+        "completed" | "interrupted" | "cancelled" | "failed"
+    ) {
         let turn_count = host
             .store
             .read()
@@ -1760,6 +1767,9 @@ async fn record<H: TurnHost>(
             .threads
             .get(&thread_id)
             .and_then(|thread| {
+                if run_status == "failed" && thread.failed_before_session_open(run.id) {
+                    return None;
+                }
                 // Later input may already be queued. The checkpoint belongs to this
                 // run's ordinal, including when its exit is replayed after a reconnect.
                 let ordinal = thread.runs.iter().position(|r| r.id == run.id)? as u64 + 1;

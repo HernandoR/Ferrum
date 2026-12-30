@@ -17,7 +17,7 @@ const MAX_LIST_PAGES: usize = 10;
 const FILTERED_LIST_READS: usize = 5;
 
 pub(super) const UNAUTHENTICATED: &str =
-    "Bitbucket rejected the configured credentials. Check them in Settings → Source control & issues.";
+    "Bitbucket rejected the configured credentials. Check Settings → Source control & issues (an access token there takes precedence over an API token); API tokens require \"Create API token with scopes\" for Bitbucket, not classic Atlassian API tokens.";
 
 /// The viewer, or why it could not be read (`bitbucketProviderFailure`): `unauthenticated` for
 /// HTTP 401, otherwise an operation failure with the API's detail.
@@ -103,7 +103,15 @@ const VIEWER_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// `resolveViewers` for a Bitbucket host: the viewer kept from the last ten minutes, or a fresh one.
 pub(super) async fn viewer_for(host: &str) -> Viewer {
-    if let Some((at, name)) = VIEWERS.lock().unwrap().get(host) {
+    use std::hash::BuildHasher;
+    static SCOPE: std::sync::LazyLock<std::collections::hash_map::RandomState> =
+        std::sync::LazyLock::new(Default::default);
+    let credential = match crate::bitbucket_credential::current().await {
+        Ok(c) => c,
+        Err(_) => return Viewer::Unauthenticated,
+    };
+    let key = format!("{host}:{}", SCOPE.hash_one((base_url(), credential)));
+    if let Some((at, name)) = VIEWERS.lock().unwrap().get(&key) {
         if at.elapsed() <= VIEWER_CACHE_TTL {
             return Viewer::Known(name.clone());
         }
@@ -113,7 +121,7 @@ pub(super) async fn viewer_for(host: &str) -> Viewer {
         VIEWERS
             .lock()
             .unwrap()
-            .insert(host.to_owned(), (std::time::Instant::now(), name.clone()));
+            .insert(key, (std::time::Instant::now(), name.clone()));
     }
     viewer
 }
@@ -298,6 +306,35 @@ fn updated_before(boundary: &str) -> String {
     }
 }
 
+/// Bitbucket can narrow the search to the signed-in account. Other authors
+/// are matched against the returned rows by `matches_filters`.
+fn viewer_role(input: &Value, viewer: &str) -> Option<&'static str> {
+    match input["involvement"].as_str() {
+        Some("reviewing") => Some("reviewers"),
+        Some("authored") => Some("author"),
+        _ if input["filters"]["author"]
+            .as_str()
+            .is_some_and(|a| a == "@me" || a.eq_ignore_ascii_case(viewer)) =>
+        {
+            Some("author")
+        }
+        _ => None,
+    }
+}
+
+fn viewer_filter(role: &str, user: &Value) -> Option<String> {
+    if !optional_strings(user, &["account_id", "uuid", "nickname", "display_name"]) {
+        return None;
+    }
+    let account = trimmed(&user["account_id"]).or_else(|| trimmed(&user["uuid"]))?;
+    let field = if account.starts_with('{') {
+        "uuid"
+    } else {
+        "account_id"
+    };
+    Some(format!("{role}.{field} = \"{}\"", literal(&account)))
+}
+
 /// `listPullRequests`: a repository's pull requests in `state`, newest first, from `cursor`.
 async fn list_page(
     repository: &str,
@@ -326,6 +363,11 @@ async fn list_page(
         _ => &["OPEN", "MERGED", "DECLINED", "SUPERSEDED"],
     };
     let mut predicates = Vec::new();
+    if let Some(role) = viewer_role(input, viewer) {
+        let body = get("/user").await.map_err(|_| ())?;
+        let raw: Value = serde_json::from_str(&body).map_err(|_| ())?;
+        predicates.push(viewer_filter(role, &raw).ok_or(())?);
+    }
     if let Some(search) = input["query"]
         .as_str()
         .map(str::trim)
@@ -333,12 +375,6 @@ async fn list_page(
     {
         let l = literal(search);
         predicates.push(format!("(title ~ \"{l}\" OR description ~ \"{l}\")"));
-    }
-    if let Some(author) = input["filters"]["author"].as_str() {
-        let l = literal(if author == "@me" { viewer } else { author });
-        predicates.push(format!(
-            "(author.nickname = \"{l}\" OR author.display_name = \"{l}\")"
-        ));
     }
     if let Some(draft) = input["filters"]["draft"].as_str() {
         predicates.push(format!("draft = {}", draft == "only"));
@@ -466,7 +502,7 @@ async fn read_slice(target: &Target<'_>, cursor: Option<&Cursor>) -> Batch {
         .map(|item| {
             let requested = item.author.as_ref().and_then(|a| a["login"].as_str()).map(str::to_lowercase).as_deref() != Some(viewer.as_str())
                 && item.review_request_logins.iter().any(|l| l.to_lowercase() == viewer);
-            json!({"provider": "bitbucket", "host": target.host, "projectId": target.project_id,
+            json!({"viewer":target.viewer,"provider": "bitbucket", "host": target.host, "projectId": target.project_id,
                 "projectTitle": target.project_title, "repository": target.repository, "number": item.number,
                 "title": item.title, "url": item.url, "author": item.author, "headBranch": item.head_branch,
                 "baseBranch": item.base_branch, "state": item.state, "isDraft": item.is_draft,

@@ -10,6 +10,54 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, fs, io::Write, sync::Arc};
 use uuid::Uuid;
 
+/// Each shell owns a separate preferences file, even in a shared home. A
+/// missing preference must use the default, not another application's choice.
+fn desktop_opens_in_thread(state_dir: &std::path::Path, tauri: bool) -> bool {
+    let file = if tauri {
+        "tauri-client-settings.json"
+    } else {
+        "client-settings.json"
+    };
+    let doc = fs::read_to_string(state_dir.join(file))
+        .ok()
+        .and_then(|data| crate::settings::parse(&data).ok())
+        .unwrap_or_default();
+    doc.get("settings").unwrap_or(&doc)["browserLinkTarget"] == "app"
+}
+
+pub(crate) async fn preview_open(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let thread = body["threadId"].as_str().unwrap_or_default().trim();
+    let url = body["url"].as_str().unwrap_or_default().trim();
+    if thread.is_empty()
+        || url.encode_utf16().count() > 2048
+        || !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if state.runtime_config.mode == "desktop"
+        && !desktop_opens_in_thread(
+            &state.paths.state_dir,
+            std::env::var("T3CODE_DESKTOP_SHELL").as_deref() == Ok("tauri"),
+        )
+    {
+        return Json(json!({"target":"system"})).into_response();
+    }
+    let input = json!({"threadId":thread,"url":url,"runtime":"server","reveal":true});
+    match state.workspace.preview("open", &input).await {
+        Some(Ok(_)) => Json(json!({"target":"app"})).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"_tag":"EnvironmentInternalError","reason":"preview_open_failed"})),
+        )
+            .into_response(),
+    }
+}
 pub(crate) fn identity(dir: &std::path::Path) -> anyhow::Result<String> {
     let p = dir.join("environment-id");
     if !p.exists() {
@@ -67,7 +115,14 @@ pub(super) async fn shell_snapshot(
     }
     let store = state.store.read().await;
     let seq = *state.next_event_id.lock().await;
-    let after = query.get("resumeFrom").and_then(|v| v.parse::<u64>().ok());
+    let after = query
+        .get("resumeFrom")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&seq| {
+            state
+                .event_run
+                .holds(query.get("eventLogId").map(String::as_str), seq)
+        });
     if crate::shell_stream::replay(&state, &store, after, seq)
         .await
         .ok()
@@ -76,7 +131,7 @@ pub(super) async fn shell_snapshot(
     {
         return Json(json!({"resumable":true})).into_response();
     }
-    let snapshot = crate::environment::shell_snapshot(&store, seq, &query);
+    let snapshot = crate::environment::shell_snapshot(&store, seq, &query, &state.event_run.id);
     Json(snapshot).into_response()
 }
 fn valid_cursor(value: &str) -> bool {
@@ -168,12 +223,38 @@ pub(super) async fn thread_snapshot(
             &json!({"acceptBoundedSnapshot": true,
                 "acceptCompactTurnItems": flag("compactTurnItems"),
                 "acceptDedupedBodies": flag("dedupeBodies"),
+                "acceptHistoryGap": flag("historyGap"),
                 "acceptDeferredWork": flag("deferWork"),
                 "acceptCompactIds": flag("compactIds")}),
         );
-        out.as_object_mut().expect("snapshot").shift_remove("kind");
+        let snapshot = out.as_object_mut().expect("snapshot");
+        snapshot.shift_remove("kind");
+        // The HTTP response starts with the event log id, before its sequence.
+        snapshot.shift_insert(0, "eventLogId".into(), json!(state.event_run.id));
         return Json(out).into_response();
     }
     Json(json!({"snapshotSequence":sequence,"projection":thread.snapshot_projection()}))
         .into_response()
+}
+
+#[cfg(test)]
+mod terminal_link_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_links_use_the_preferences_of_the_launching_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let electron = dir.join("client-settings.json");
+        let tauri = dir.join("tauri-client-settings.json");
+        fs::write(&electron, r#"{"settings":{"browserLinkTarget":"app"}}"#).unwrap();
+        assert!(desktop_opens_in_thread(dir, false));
+        assert!(!desktop_opens_in_thread(dir, true));
+        fs::write(&electron, r#"{"settings":{"browserLinkTarget":"system"}}"#).unwrap();
+        fs::write(&tauri, r#"{"browserLinkTarget":"app"}"#).unwrap();
+        assert!(!desktop_opens_in_thread(dir, false));
+        assert!(desktop_opens_in_thread(dir, true));
+        fs::write(&tauri, "invalid").unwrap();
+        assert!(!desktop_opens_in_thread(dir, true));
+    }
 }

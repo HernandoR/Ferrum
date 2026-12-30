@@ -36,10 +36,11 @@ const HttpApi = await load("effect/http-api/HttpApi");
 const HttpApiClient = await load("effect/http-api/HttpApiClient");
 const FetchHttpClient = await load("effect/http/FetchHttpClient");
 // The contracts package exports TypeScript source for `import` only.
-const contracts = await import(
-  pathToFileURL(path.join(path.resolve(reference), "packages/contracts/src/index.ts")).href
-);
-const { EnvironmentHttpApi, MCP_PEER_LINK_SOFTWARE_ID } = contracts;
+const contract = (name) =>
+  import(pathToFileURL(path.join(path.resolve(reference), "packages/contracts/src", name)).href);
+const { EnvironmentHttpApi } = await contract("environmentHttp.ts");
+const { MCP_PEER_LINK_SOFTWARE_ID } = await contract("auth.ts");
+const contracts = await contract("orchestratorMcp.ts");
 const Schema = await load("effect/Schema");
 const root = process.env.T3_PEER_LINK_ROOT;
 // The result schemas the linking server decodes these tools' answers with.

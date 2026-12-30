@@ -2,6 +2,7 @@
 --all
 --android-device-allowlist
 --app
+--app-url
 --appium-version
 --artifact
 --artifacts-dir
@@ -15,6 +16,7 @@
 --bearer-token
 --bundle-url
 --button
+--capture-backend
 --config
 --count
 --crop-on
@@ -34,10 +36,10 @@
 --duration-ms
 -e
 --env
+--form
 --fps
 --from
 --geo-location
---github-actions-artifact
 --header
 --hold-ms
 --host
@@ -61,11 +63,14 @@
 --level
 --listen-host
 --locale
+--max-minutes
 --max-passes
 --max-steps
+--max-usd
 --metro-host
 --metro-kind
 --metro-port
+--needs
 --network-profile
 --on-error
 --os
@@ -103,6 +108,7 @@
 --public-base-url
 --public-origin
 --quality
+--reason
 --record-as
 --remote-config
 --reporter
@@ -114,6 +120,7 @@
 -s
 --scale
 --scope
+--screen-mask
 --search-path
 --serial
 --session
@@ -136,6 +143,8 @@
 --threshold
 --timeout
 --timezone
+--ttl-ms
 --udid
 --until
+--vendor
 --wait

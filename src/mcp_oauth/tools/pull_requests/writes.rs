@@ -89,20 +89,40 @@ impl<S: McpHost> Pr<'_, S> {
     }
 
     async fn respond(&self, args: &Value) -> Result<Value, String> {
-        let thread = args.get("reviewThreadId");
-        if let Some(body) = args.get("body") {
-            match thread {
-                Some(id) => {
-                    self.rpc("replyToThread", json!({"threadId":id,"body":body}))
-                        .await?
+        match (
+            args.get("reviewThreadId"),
+            args.get("body"),
+            args.get("resolved"),
+        ) {
+            (Some(id), Some(body), Some(resolved)) => {
+                // Share the permission and subject check. The two mutations still
+                // run in order, so a lost reply can never resolve a conversation.
+                let result = self
+                    .rpc(
+                        "respondToThread",
+                        json!({"threadId":id, "body":body, "resolved":resolved}),
+                    )
+                    .await?;
+                if let Some(error) = result.get("resolutionError") {
+                    let detail = forge_error(error);
+                    return Err(format!("The reply was posted, but setting resolved failed: {detail} Retry without body."));
                 }
-                None => self.rpc("comment", json!({"body":body})).await?,
-            };
-        }
-        if let (Some(id), Some(resolved)) = (thread, args.get("resolved")) {
-            self.rpc("setThreadResolution",json!({"threadId":id,"resolved":resolved})).await.map_err(|e| {
-                if args.get("body").is_some(){format!("The reply was posted, but setting resolved failed: {e} Retry without body.")}else{e}
-            })?;
+            }
+            (Some(id), Some(body), None) => {
+                self.rpc("replyToThread", json!({"threadId":id,"body":body}))
+                    .await?;
+            }
+            (Some(id), None, Some(resolved)) => {
+                self.rpc(
+                    "setThreadResolution",
+                    json!({"threadId":id,"resolved":resolved}),
+                )
+                .await?;
+            }
+            (None, Some(body), None) => {
+                self.rpc("comment", json!({"body":body})).await?;
+            }
+            _ => return Err("Pass body, or reviewThreadId with resolved.".into()),
         }
         let mut result = self.identity.clone();
         result["replied"] = json!(args.get("body").is_some());
@@ -147,7 +167,7 @@ impl<S: McpHost> Pr<'_, S> {
             let stack = self.rpc("stack", json!({"bypassCache":true})).await?;
             let layers = rows(&stack["layers"]);
             let number = &self.identity["number"];
-            let end=layers.iter().position(|l|l["number"]==*number).ok_or_else(||format!("PR #{number} is not in a stack this host can merge. Merge it without stack."))?;
+            let end=layers.iter().position(|l|l["number"]==*number).ok_or_else(||format!("PR #{number} has no open PR below it to stack with, or this host has no native stacks. Merge it without stack."))?;
             let mut pins = Vec::new();
             for l in layers[..=end].iter().filter(|l| l["state"] != "merged") {
                 let actual = l["headSha"].as_str();
@@ -171,9 +191,30 @@ impl<S: McpHost> Pr<'_, S> {
             op["stackNumber"] = stack["number"].clone();
             op["expectedStackHeads"] = json!(pins);
         }
-        self.rpc("runAction", op).await?;
+        op["replyWithSummary"] = json!(true);
+        let summary = self.rpc("runAction", op).await?;
         let mut result = self.identity.clone();
-        result["state"] = self.rpc("summary", json!({"allowStale":false})).await?["state"].clone();
+        if summary["state"] == "merged" {
+            result["state"] = summary["state"].clone();
+        } else {
+            // Once the host accepted the mutation, a failed status read must not
+            // invite the agent to submit another merge.
+            match self.rpc("summary", json!({"allowStale":false})).await {
+                Ok(fresh) => result["state"] = fresh["state"].clone(),
+                Err(error) => {
+                    let (action, retry) = if args["auto"] == true {
+                        ("Auto-merge is on", "enable it")
+                    } else {
+                        ("The host accepted the merge", "merge")
+                    };
+                    result["state"] = Value::Null;
+                    result["note"] = json!(format!("{action}, but reading the PR afterwards failed: {error} Do not {retry} again. pull_request_read shows its state."));
+                }
+            }
+        }
+        if result["state"] == "merged" {
+            result["next"] = json!("A merged or closed PR can settle this thread when your turn ends. If you leave work unfinished or need the user's answer, first call t3_thread_organize with action unsettle to keep it open. A later wake clears that, so call it again if that turn also leaves something open.");
+        }
         Ok(result)
     }
 }
@@ -332,6 +373,21 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         .await;
         draft.map_err(|e|tagged("PullRequestForgeError", format!("Git manager failed in createPullRequest: Opened the pull request, but could not make it a draft: {e}")))?;
     }
+    let mut stack = Value::Null;
+    let mut note = None;
+    if args["stack"] != false && result["host"] == "github.com" {
+        let mut reference = fields(&result, &["host", "repository", "number"]);
+        reference["projectId"] = row["projectId"].clone();
+        let pr = Pr {
+            host,
+            identity: result.clone(),
+            reference,
+        };
+        match pr.rpc("linkStack", json!({})).await {
+            Ok(value) => stack = value,
+            Err(e) => note = Some(format!("It is open, but not in a native stack: {e}")),
+        }
+    }
     if !visible(row).iter().any(|l| same(l, &result)) {
         let mut command = result.clone();
         command["source"] = json!("created");
@@ -352,6 +408,12 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         result["headBranch"] = branch.clone();
     }
     result["created"] = created["created"].clone();
+    if !stack.is_null() {
+        result["stack"] = stack;
+    }
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
     if row["lineage"]["relationshipToParent"] == "subagent" {
         result["next"] = json!(REPORT)
     }

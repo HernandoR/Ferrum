@@ -207,8 +207,9 @@ fn azure_repository_selector(identity: &Value) -> Option<String> {
 
 /// `canonicalRepositoryKey` for the host aliases the reference normalizes:
 /// every spelling of an Azure DevOps repository on `dev.azure.com`, GitLab's
-/// alternate SSH host, Bitbucket Cloud's SSH hosts and TanStack Source's owner
-/// mark. Everything else is lower-case repository path segments.
+/// alternate SSH host, Bitbucket Cloud's SSH hosts, Data Center browser and
+/// HTTP clone paths, and TanStack Source's owner mark. Everything else is
+/// lower-case repository path segments.
 pub(crate) fn canonical_repository_key(key: &str) -> String {
     let key = match key.split_once('/') {
         Some((host, path)) => format!("{host}/{}", canonical_repository_path(path)),
@@ -229,6 +230,11 @@ pub(crate) fn canonical_repository_key(key: &str) -> String {
         let segments = rest.split('/').collect::<Vec<_>>();
         if segments.len() == 2 && segments.iter().all(|segment| !segment.is_empty()) {
             return format!("bitbucket.org/{rest}");
+        }
+    }
+    if let Some((host, path)) = key.split_once('/') {
+        if let Some(repository) = crate::bitbucket_data_center::canonical_path(host, path) {
+            return format!("{host}/{repository}");
         }
     }
     if let Some(rest) = key.strip_prefix("source.tanstack.com/") {

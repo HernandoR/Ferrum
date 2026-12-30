@@ -62,7 +62,18 @@ fn upload_size(params: &Value, limit: u64) -> Result<u64, String> {
     Ok(size as u64)
 }
 
+pub(crate) const MAX_FILE_BYTES: u64 = 50 << 20;
+pub(crate) const MAX_DIRECT_FILE_BYTES: u64 = 2 << 30;
+
 pub(crate) fn upload_url(state: &AppState, params: &Value) -> Reply {
+    upload_url_with_limit(state, params, MAX_DIRECT_FILE_BYTES)
+}
+
+pub(crate) fn upload_url_agent(state: &AppState, params: &Value) -> Reply {
+    upload_url_with_limit(state, params, MAX_FILE_BYTES)
+}
+
+fn upload_url_with_limit(state: &AppState, params: &Value, max_file_bytes: u64) -> Reply {
     let file = params["type"] == "file";
     let ty = if file { "file" } else { "image" };
     if !file && params.get("type").is_some_and(|t| t != "image") {
@@ -99,7 +110,7 @@ pub(crate) fn upload_url(state: &AppState, params: &Value) -> Reply {
                 },
             }
         };
-    let size = match upload_size(params, if file { 50 << 20 } else { 10 << 20 }) {
+    let size = match upload_size(params, if file { max_file_bytes } else { 10 << 20 }) {
         Ok(size) => size,
         Err(e) => return defect("sizeBytes", e),
     };
@@ -319,11 +330,27 @@ pub(crate) fn prepare(paths: &ServerPaths, params: &Value) -> Result<AssetGrant,
     if tag == "attachment" {
         return attachment_grant(paths, &params["resource"], expires);
     }
+    if matches!(tag, "draft-workspace-file" | "media-file")
+        && params["resource"]["disposition"] == "attachment"
+    {
+        return file_download(paths, &params["resource"], tag, path, expires);
+    }
     if tag == "draft-workspace-file"
         && Path::new(path).is_relative()
         && is_draft_image(Path::new(path))
     {
         return draft_image_grant(paths, &params["resource"], expires);
+    }
+    // Legacy inline grants may name a file before it exists. Refuse protected
+    // targets now and check the resolved file again when the grant is used.
+    if let Some(file) = file_path.as_deref() {
+        let resolved = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+        if crate::local_services::files::internal_path(&resolved, paths) {
+            return Err(asset_error(
+                "AssetWorkspaceAssetNotFoundError",
+                &params["resource"],
+            ));
+        }
     }
     let claims = json!({"version":1,"kind":tag,"filePath":file_path.as_ref().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default(),"expiresAt":expires});
     let name = Path::new(path)
@@ -353,6 +380,82 @@ pub(crate) fn prepare(paths: &ServerPaths, params: &Value) -> Result<AssetGrant,
     })
 }
 
+/// A download can be a file of any MIME type. Bind its grant to the approved
+/// regular file, not to whatever a path or symlink might resolve to later.
+fn file_download(
+    paths: &ServerPaths,
+    resource: &Value,
+    tag: &str,
+    path: &str,
+    expires: u64,
+) -> Result<AssetGrant, Value> {
+    let missing = || asset_error("AssetWorkspaceAssetNotFoundError", resource);
+    let requested = crate::rpc::expand_user_path(path);
+    if path.starts_with("//") || path.starts_with(r"\") {
+        return Err(missing());
+    }
+    let file = if requested.is_absolute() {
+        let file = requested.canonicalize().map_err(|_| missing())?;
+        if !allowed_file(paths, &file) {
+            return Err(missing());
+        }
+        file
+    } else {
+        let cwd = resource["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(missing)?;
+        if tag != "draft-workspace-file" || cwd.starts_with("//") || cwd.starts_with(r"\") {
+            return Err(missing());
+        }
+        workspace_image(paths, &crate::rpc::expand_user_path(cwd), &requested)
+            .ok_or_else(missing)?
+    };
+    let metadata = file.metadata().map_err(|_| missing())?;
+    let name = file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(missing)?
+        .to_owned();
+    let revision = download_identity(&metadata);
+    let claims = json!({
+        "version":1, "kind":tag, "filePath":file, "expiresAt":expires,
+        "download":true, "fileName":name, "fileIdentity":revision,
+    });
+    Ok(AssetGrant {
+        claims,
+        name,
+        source_path: Some(file),
+        revision: Some(revision),
+        dimensions: None,
+    })
+}
+
+pub(super) fn download_identity(metadata: &std::fs::Metadata) -> String {
+    let len = metadata.len();
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|t| t.as_nanos())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{len}:{modified}", metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|t| t.as_nanos())
+            .unwrap_or_default();
+        format!("{created}:{len}:{modified}")
+    }
+}
+
 fn asset_error(tag: &str, resource: &Value) -> Value {
     json!({"_tag":"Fail","error":{"_tag":tag,"resource":resource}})
 }
@@ -369,7 +472,10 @@ fn attachment_grant(
     let Some(id) = resource["attachmentId"].as_str().filter(|s| !s.is_empty()) else {
         return Err(defect("Missing key\n  at [\"resource\"][\"attachmentId\"]"));
     };
-    let Some(path) = attachment_path(paths, id) else {
+    let Some(path) = attachment_path(paths, id)
+        .and_then(|file| file.canonicalize().ok())
+        .filter(|file| allowed_file(paths, file))
+    else {
         return Err(asset_error("AssetAttachmentNotFoundError", resource));
     };
     let ext = id_extension(id);
@@ -383,7 +489,9 @@ fn attachment_grant(
         .filter(|_| resource["disposition"] == "inline")
         .and_then(inline_mime);
     let mut claims = json!({"version":1,"kind":"attachment","attachmentId":id});
-    if ext.is_some() && inline.is_none() && video.is_none() {
+    if resource["disposition"] == "attachment"
+        || (ext.is_some() && inline.is_none() && video.is_none())
+    {
         claims["download"] = json!(true);
     }
     if let Some(name) = resource["fileName"].as_str() {
@@ -431,24 +539,11 @@ pub(super) fn workspace_image(
 ) -> Option<PathBuf> {
     let root = root.canonicalize().ok()?;
     let file = root.join(relative).canonicalize().ok()?;
-    let secrets = paths
-        .secrets
-        .canonicalize()
-        .unwrap_or_else(|_| paths.secrets.clone());
-    let state_dir = paths
-        .state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| paths.state_dir.clone());
-    let database = file.parent() == Some(&state_dir)
-        && file
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().contains(".sqlite"));
-    (file.starts_with(root)
-        && !file.starts_with(secrets)
-        && !file.starts_with("/dev/fd")
-        && !database
-        && file.is_file())
-    .then_some(file)
+    (file.starts_with(root) && allowed_file(paths, &file)).then_some(file)
+}
+
+pub(super) fn allowed_file(paths: &ServerPaths, file: &Path) -> bool {
+    !crate::local_services::files::internal_path(file, paths) && file.is_file()
 }
 
 fn draft_image_grant(
@@ -476,4 +571,243 @@ fn draft_image_grant(
         source_path: None,
         revision: None,
     })
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, Method, StatusCode};
+
+    #[tokio::test]
+    async fn a_video_download_is_an_attachment_while_a_player_can_request_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::from_base(tmp.path().join("app"));
+        std::fs::create_dir_all(&paths.attachments).unwrap();
+        let id = "thread-34b44439-86e3-49f3-b2e5-bf4e2a86e45b-mp4";
+        std::fs::write(paths.attachments.join(format!("{id}.mp4")), b"video").unwrap();
+        for (disposition, download) in [("attachment", true), ("inline", false)] {
+            let grant = prepare(
+                &paths,
+                &json!({"resource": {
+                    "_tag": "attachment", "attachmentId": id, "fileName": "clip.mp4",
+                    "mimeType": "video/mp4", "disposition": disposition
+                }}),
+            )
+            .unwrap();
+            assert_eq!(grant.claims["download"] == true, download);
+            let response = crate::asset_http::serve(
+                &paths,
+                &grant.claims,
+                &grant.name,
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await;
+            let header = response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(header.starts_with("attachment"), download, "{header}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attachments_use_safe_headers_and_reject_a_replaced_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::from_base(tmp.path().join("app"));
+        let file = tmp.path().join("page.html");
+        std::fs::write(&file, "<p>file</p>").unwrap();
+        for resource in [
+            json!({"_tag":"draft-workspace-file","cwd":tmp.path(),"path":"page.html","disposition":"attachment"}),
+            json!({"_tag":"media-file","path":file,"disposition":"attachment"}),
+        ] {
+            let grant = prepare(&paths, &json!({"resource":resource})).unwrap();
+            assert_eq!(grant.name, "page.html");
+            let response = crate::asset_http::serve(
+                &paths,
+                &grant.claims,
+                &grant.name,
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/octet-stream"
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_DISPOSITION],
+                "attachment; filename=\"page.html\""
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"<p>file</p>");
+        }
+        let resource = json!({"_tag":"media-file","path":file,"disposition":"attachment"});
+        let grant = prepare(&paths, &json!({"resource":resource})).unwrap();
+        std::fs::write(&file, "replacement").unwrap();
+        let response = crate::asset_http::serve(
+            &paths,
+            &grant.claims,
+            &grant.name,
+            &Method::GET,
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn protected_databases_and_backups_cannot_be_granted_or_served_from_old_claims() {
+        let home = tempfile::tempdir().unwrap();
+        let mut paths = ServerPaths::from_base(home.path().join("app"))
+            .with_database_dir(Some(home.path().join("database")));
+        let live = home.path().join("custom-live");
+        paths.live_backup_dir = Some(live.clone());
+        for file in [
+            paths.secrets.join("session-key"),
+            paths.state_dir.join("state.sqlite"),
+            paths.statev2_database(),
+            paths.private_database(),
+            paths.database_dir.join("statev2.sqlite-wal"),
+            paths.database_dir.join("ferrum-private.sqlite-shm"),
+            paths
+                .database_backups()
+                .join("statev2-before-migration-133-to-185.sqlite"),
+            paths.state_dir.join("backups/live/statev2.sqlite"),
+            live.join("statev2.sqlite.partial"),
+            live.join("ferrum-private.sqlite"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"internal").unwrap();
+            for resource in [
+                json!({"_tag":"media-file","path":file}),
+                json!({"_tag":"media-file","path":file,"disposition":"attachment"}),
+                json!({"_tag":"workspace-file","path":file}),
+                json!({"_tag":"draft-workspace-file","cwd":file.parent(),"path":file.file_name().unwrap().to_str(),"disposition":"attachment"}),
+            ] {
+                assert!(prepare(&paths, &json!({"resource":resource})).is_err());
+                let old = json!({"kind":resource["_tag"], "filePath":file});
+                let result = crate::asset_http::serve(
+                    &paths,
+                    &old,
+                    "asset",
+                    &Method::GET,
+                    &HeaderMap::new(),
+                )
+                .await;
+                assert_eq!(result.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        // Names alone do not make a user's own project file or attachment private state.
+        let project_database = home.path().join("statev2.sqlite");
+        std::fs::write(&project_database, b"project").unwrap();
+        let grant = prepare(&paths, &json!({"resource":{"_tag":"media-file","path":project_database,"disposition":"attachment"}})).unwrap();
+        let result = crate::asset_http::serve(
+            &paths,
+            &grant.claims,
+            &grant.name,
+            &Method::GET,
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        std::fs::create_dir_all(&paths.attachments).unwrap();
+        let id = "thread-34b44439-86e3-49f3-b2e5-bf4e2a86e45b-sqlite";
+        std::fs::write(paths.attachments.join(format!("{id}.sqlite")), b"attached").unwrap();
+        let grant = prepare(
+            &paths,
+            &json!({"resource":{"_tag":"attachment","attachmentId":id,"disposition":"attachment"}}),
+        )
+        .unwrap();
+        let result = crate::asset_http::serve(
+            &paths,
+            &grant.claims,
+            &grant.name,
+            &Method::GET,
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_database_is_blocked_at_issue_and_after_a_valid_image_grant() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::from_base(home.path().join("app"))
+            .with_database_dir(Some(home.path().join("database")));
+        std::fs::create_dir_all(&paths.database_dir).unwrap();
+        std::fs::write(paths.private_database(), b"internal").unwrap();
+        let image = home.path().join("image.gif");
+        std::fs::write(&image, b"GIF89a\x01\x00\x02\x00").unwrap();
+        let link = home.path().join("link.gif");
+        symlink(&image, &link).unwrap();
+        let media = json!({"resource":{"_tag":"media-file","path":link}});
+        let draft =
+            json!({"resource":{"_tag":"draft-workspace-file","cwd":home.path(),"path":"link.gif"}});
+        let grants = [
+            prepare(&paths, &media).unwrap(),
+            prepare(&paths, &draft).unwrap(),
+        ];
+        assert_eq!(grants[1].dimensions.as_ref().unwrap()["height"], 2);
+        for grant in &grants {
+            let result = crate::asset_http::serve(
+                &paths,
+                &grant.claims,
+                &grant.name,
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::OK);
+        }
+        std::fs::remove_file(&link).unwrap();
+        symlink(paths.private_database(), &link).unwrap();
+        for grant in &grants {
+            let result = crate::asset_http::serve(
+                &paths,
+                &grant.claims,
+                &grant.name,
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::NOT_FOUND);
+        }
+        assert!(prepare(&paths, &media).is_err());
+        assert!(prepare(&paths, &draft).is_err());
+    }
+
+    #[test]
+    fn download_requires_a_regular_file_and_respects_workspace_and_state_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::from_base(tmp.path().join("app"));
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&paths.secrets).unwrap();
+        let secret = paths.secrets.join("key");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::write(tmp.path().join("other.txt"), "other").unwrap();
+        for path in [
+            Path::new("../other.txt"),
+            workspace.as_path(),
+            &secret,
+            Path::new("absent"),
+        ] {
+            let resource = json!({"_tag":"draft-workspace-file","cwd":workspace,"path":path,"disposition":"attachment"});
+            assert_eq!(
+                prepare(&paths, &json!({"resource": resource}))
+                    .err()
+                    .unwrap()["error"]["_tag"],
+                "AssetWorkspaceAssetNotFoundError"
+            );
+        }
+        let inline = json!({"resource":{"_tag":"media-file","path":tmp.path().join("other.txt")}});
+        assert!(prepare(&paths, &inline).unwrap().claims["download"].is_null());
+    }
 }

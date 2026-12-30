@@ -184,9 +184,9 @@ fn the_ported_migrations_are_the_reference_ledger_after_the_oldest_migratable() 
 }
 
 #[test]
-fn a_home_at_119_120_or_121_migrates_to_what_the_reference_leaves() {
+fn released_homes_migrate_to_what_the_reference_leaves() {
     let expected: Value = serde_json::from_str(&fixture("expected.json")).unwrap();
-    for start in [119, 120, 121] {
+    for start in [119, 120, 121, 133, 135, 164, 180, 184] {
         let home = home_at(start);
         let conn = open_with(home.path(), &migrate_on_open()).unwrap();
         let ours = dump(&conn);
@@ -274,14 +274,14 @@ fn a_backup_is_taken_first_and_holds_the_database_as_it_was() {
     assert_eq!(taken.len(), 1);
     let name = taken[0].file_name().unwrap().to_string_lossy().into_owned();
     assert!(
-        name.starts_with("statev2-before-migration-120-to-133-") && name.ends_with(".sqlite"),
+        name.starts_with("statev2-before-migration-120-to-185-") && name.ends_with(".sqlite"),
         "{name}"
     );
     assert_eq!(dump(&Connection::open(&taken[0]).unwrap()), before);
 }
 
 #[test]
-fn a_backup_the_caller_took_is_used_and_must_exist() {
+fn a_caller_copy_must_exist_and_match_the_database() {
     let home = home_at(121);
     let caller = home.path().join("caller-backup.sqlite");
     let missing = OlderDatabase::Migrate {
@@ -293,9 +293,123 @@ fn a_backup_the_caller_took_is_used_and_must_exist() {
     assert_eq!(checkpointed_bytes(home.path()), before);
 
     std::fs::write(&caller, b"the caller's copy").unwrap();
+    let error = open_with(home.path(), &missing).unwrap_err();
+    assert!(matches!(error, OpenError::BackupFailed { .. }), "{error}");
+    assert_eq!(checkpointed_bytes(home.path()), before);
+
+    std::fs::copy(home.path().join(FILE_NAME), &caller).unwrap();
     let conn = open_with(home.path(), &missing).unwrap();
     assert_eq!(ledger(&conn), reference_migrations());
     assert!(backups(home.path()).is_empty());
+}
+
+#[test]
+fn a_database_cannot_back_itself_up_even_through_a_hard_link() {
+    let home = home_at(133);
+    let path = home.path().join(FILE_NAME);
+    let linked = home.path().join("linked.sqlite");
+    std::fs::hard_link(&path, &linked).unwrap();
+    let before = checkpointed_bytes(home.path());
+    for copy in [&path, &linked] {
+        let supplied = OlderDatabase::Migrate {
+            backup: Some(copy.to_owned()),
+        };
+        let error = open_with(home.path(), &supplied).unwrap_err();
+        assert!(matches!(error, OpenError::BackupFailed { .. }), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_healthy_database_with_the_same_ledger_but_different_rows_is_not_a_backup() {
+    let home = home_at(133);
+    let path = home.path().join(FILE_NAME);
+    let source = Connection::open(&path).unwrap();
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=DELETE;
+         CREATE TABLE payload (k TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;
+         INSERT INTO payload VALUES ('one', x'00FF');",
+        )
+        .unwrap();
+    let caller = home.path().join("caller.sqlite");
+    source.backup(rusqlite::MAIN_DB, &caller, None).unwrap();
+    drop(source);
+    Connection::open(&caller)
+        .unwrap()
+        .execute_batch("UPDATE payload SET value=x'00FE'")
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let error = open_with(
+        home.path(),
+        &OlderDatabase::Migrate {
+            backup: Some(caller.clone()),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, OpenError::BackupFailed { .. }), "{error}");
+    assert!(error.to_string().contains("payload"), "{error}");
+    // No switch to WAL or write to the database before this validation.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let conn = Connection::open(&path).unwrap();
+    let db = back_up(&conn, &path, home.path(), 133, 185).unwrap();
+    std::fs::copy(&caller, &db).unwrap();
+    let fresh = back_up(&conn, &path, home.path(), 133, 185).unwrap();
+    assert_ne!(db, fresh);
+    verify_copy(&conn, &path, &fresh).unwrap();
+}
+
+#[test]
+fn a_remote_copy_needs_all_committed_wal_frames() {
+    let home = home_at(133);
+    let path = home.path().join(FILE_NAME);
+    let copy = home.path().join("remote.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE after_checkpoint (n INTEGER);
+         INSERT INTO after_checkpoint VALUES (1);",
+    )
+    .unwrap();
+    std::fs::copy(&path, &copy).unwrap();
+    assert!(verify_copy(&conn, &path, &copy).is_err());
+    // The remote launcher copies the database and both sidecars.
+    for suffix in ["-wal", "-shm"] {
+        std::fs::copy(
+            home.path().join(format!("{FILE_NAME}{suffix}")),
+            home.path().join(format!("remote.sqlite{suffix}")),
+        )
+        .unwrap();
+    }
+    verify_copy(&conn, &path, &copy).unwrap();
+}
+
+#[test]
+fn a_133_home_can_move_and_migrate_with_the_launchers_original_copy() {
+    let home = home_at(133);
+    let path = home.path().join(FILE_NAME);
+    let paths = crate::config::ServerPaths::from_state_dir(home.path())
+        .with_database_dir(Some(home.path().join("separate")));
+    let copy = home.path().join("original.sqlite");
+    let older = OlderDatabase::Migrate {
+        backup: Some(copy.clone()),
+    };
+    let before = checkpointed_bytes(home.path());
+    assert!(crate::database_location::prepare_with(&paths, None, &older).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!paths.statev2_database().exists());
+    let source = Connection::open(&path).unwrap();
+    source.backup(rusqlite::MAIN_DB, &copy, None).unwrap();
+    drop(source);
+    crate::database_location::prepare_with(&paths, None, &older).unwrap();
+    let conn = open_with(&paths.database_dir, &older).unwrap();
+    assert_eq!(ledger(&conn), reference_migrations());
+    assert_eq!(
+        ledger(&Connection::open(&copy).unwrap()).last().unwrap().0,
+        133
+    );
+    assert!(backups(&paths.database_dir).is_empty());
 }
 
 #[test]
@@ -411,8 +525,8 @@ fn a_migration_that_fails_at_every_start_leaves_one_copy() {
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
-    assert!(names[0].starts_with("statev2-before-migration-121-to-133-"));
-    assert!(names[1].starts_with("statev2-before-migration-128-to-133-"));
+    assert!(names[0].starts_with("statev2-before-migration-121-to-185-"));
+    assert!(names[1].starts_with("statev2-before-migration-128-to-185-"));
 }
 
 #[test]

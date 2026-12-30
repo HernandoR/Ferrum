@@ -312,7 +312,11 @@ mod service {
                 attachments: &attachments,
                 selection,
                 project_id,
-                output: runner::OutputKind::Title,
+                output: if effect.kind["type"] == "regenerate" {
+                    runner::OutputKind::RegenerateTitle
+                } else {
+                    runner::OutputKind::Title
+                },
             },
         )
         .await?;

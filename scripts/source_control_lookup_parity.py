@@ -142,6 +142,10 @@ def main():
             "glab api projects/org%2Frepo": {"stdout": json.dumps({
                 "path_with_namespace": "org/repo", "web_url": remote, "http_url_to_repo": remote, "ssh_url_to_repo": remote})},
             "glab api projects/org%2Fmissing": {"stderr": "glab: 404 Project Not Found (HTTP 404)\n", "code": 1},
+            "glab api projects/org%2Fbare": {"stderr": "HTTP 404\n", "code": 1},
+            "glab api projects/org%2Fproject404": {"stderr": "connection failed for /projects/org/project404\n", "code": 1},
+            "glab api projects/org%2Fprivate": {"stderr": "invalid_grant\n", "code": 1},
+            "glab api projects/org%2Flimit": {"stderr": "Too many times. Try again later.\n", "code": 1},
             "az repos show --detect true --repository=repo --project=project --only-show-errors --output json": {"stdout": json.dumps({
                 "name": "repo", "remoteUrl": remote, "sshUrl": remote, "webUrl": remote, "project": {"name": "project"}})},
             "az devops project show --detect true --project=@- --only-show-errors --output json": {
@@ -206,6 +210,10 @@ def main():
                 lookup("github not owner/name", "github", "a/b/c/d")
                 lookup("gitlab", "gitlab", "org/repo")
                 lookup("gitlab missing", "gitlab", "org/missing")
+                lookup("gitlab status only", "gitlab", "org/bare")
+                lookup("gitlab digits in path", "gitlab", "org/project404")
+                lookup("gitlab expired", "gitlab", "org/private")
+                lookup("gitlab endpoint limit", "gitlab", "org/limit")
                 lookup("bitbucket", "bitbucket", "org/repo")
                 lookup("bitbucket missing", "bitbucket", "org/missing")
                 lookup("azure devops", "azure-devops", "org/project/repo")

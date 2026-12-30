@@ -51,7 +51,15 @@ class Actions(gh.Provider):
             repository = deepcopy(gh.REPOSITORY)
             if "PullRequestHeads" in data["query"]:
                 return self.reply(200, {"data": gh.head_connection(data, repository["pullRequest"])})
-            checks = repository["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+            commit = repository["pullRequest"]["commits"]["nodes"][0]["commit"]
+            if self.server.mode == "complete suites" and data["variables"].get("workflowRuns"):
+                commit["checkSuites"] = {"totalCount": 2, "nodes": [
+                    {"status": "COMPLETED", "conclusion": status, "workflowRun": {
+                        "id": f"WR{run}", "url": f"{URL}/actions/runs/{run}", "workflow": {"name": "CI"}}}
+                    for run, status in [(10, "FAILURE"), (20, "SUCCESS")]]}
+            if self.server.mode == "moving head" and "query PullRequestMergeState(" in data["query"]:
+                repository["pullRequest"]["headRefOid"] = "f" * 40
+            checks = commit["statusCheckRollup"]["contexts"]
             sample = checks["nodes"][0]
             checks["nodes"] = [
                 {**sample, "name": name, "conclusion": status if self.server.mode != "green" else "SUCCESS",
@@ -112,9 +120,10 @@ def run(command, root, github):
         seed = seed_turn(url, cookie, root, scenario, remote=remote)
         rpc(url, cookie, "orchestration.dispatchCommand", seed["dispatch"])
         client = connect(url, log)
-        cases = [("branch default", {}), ("unsupported", {"number":7})]
+        cases = [("branch default", {}), ("external statuses", {"number":7}), ("pipeline", {"number":8})]
         if github:
             cases = [("branch default", {}), ("green", {}), ("all", {}), ("subset", {}), ("paged", {}),
+                     ("complete suites", {}), ("moving head", {}),
                      ("named", {"check":" OtHeR "}), ("unknown", {"check":"absent"}),
                      ("external", {"check":"external"}), ("missing job", {"check":"one"}),
                      ("malformed job", {"check":"one"}), ("refusal", {"check":"one"}),
@@ -141,9 +150,19 @@ def run(command, root, github):
 
 
 def comparable(requests):
+    # The lightweight check probe is serial. Only its fallback's three reads
+    # fan out. Keep every selection and variable, the probe and all writes in order.
+    ordered = github_requests(requests)
+    def operation(request):
+        method, path, body = request
+        return body["operationName"] if method == "POST" and path == "/graphql" else ""
+    if (ordered and operation(ordered[0]) == "PullRequestCheckContexts"
+            and sorted(map(operation, ordered[1:4])) ==
+            ["PullRequestCheckContexts", "PullRequestMergeState", "PullRequestOverview"]):
+        ordered[1:4] = sorted(ordered[1:4], key=operation)
     # Job lookups may complete in either order. Keep every read and all write boundaries.
     result, reads = [], []
-    for request in github_requests(requests):
+    for request in ordered:
         method, path, _ = request
         if method == "GET" and re.fullmatch(ROOT + r"/jobs/\d+", path):
             reads.append(request)
@@ -152,6 +171,11 @@ def comparable(requests):
             reads.clear()
             result.append(request)
     return result + sorted(reads)
+
+
+def bitbucket_requests(requests):
+    # The PR and its statuses are read concurrently before looking up any pipeline.
+    return sorted(requests[:2], key=lambda r: r["path"]) + requests[2:]
 
 
 def main():
@@ -170,14 +194,32 @@ def main():
                 args.dump.mkdir(exist_ok=True, parents=True)
                 (args.dump / (forge + ".json")).write_text(json.dumps(rows, indent=2))
             for (label, a, ar, aw), (_, b, br, bw) in zip(*rows, strict=True):
-                requests_match = comparable(ar) == comparable(br) if github else ar == br == []
+                requests_match = comparable(ar) == comparable(br) if github else bitbucket_requests(ar) == bitbucket_requests(br)
                 ok = a == b and aw == bw and requests_match
+                if not github:
+                    if label == "branch default":
+                        ok = ok and not ar and not br
+                    else:
+                        ok = ok and [r["method"] for r in ar[:2]] == ["GET", "GET"]
+                if label in ("complete suites", "moving head"):
+                    for requests in (ar, br):
+                        names = [body.get("operationName", body["query"].split("(")[0].split()[1])
+                                 for _, path, body in requests if path == "/graphql"]
+                        if label == "complete suites":
+                            ok = ok and names == ["PullRequestCheckContexts"]
+                        else:
+                            ok = ok and names[-1:] == ["PullRequestCore"]
+                        ok = ok and sum(method == "POST" and path.endswith("/rerun-failed-jobs")
+                                        for method, path, _ in requests) == 1
+                if label == "pipeline":
+                    ok = ok and [r["method"] for r in ar].count("POST") == 1
+                    ok = ok and [c["rerun"] for c in a["text"]["checks"]] == [True, True, False, False]
                 if label in ("refusal", "watched"):
                     ok = ok and aw == (True if label == "refusal" else "reopened")
                 print("PASS" if ok else "FAIL", forge, label, flush=True)
                 if not ok:
                     print("  answers", a, b, "watch", aw, bw)
-                    print("  requests", [[r[:2] for r in side] for side in (ar, br)])
+                    print("  requests", [[r[:2] if github else r["path"] for r in side] for side in (ar, br)])
                 failed += not ok
     harness.assert_nothing_escaped()
     return int(bool(failed))

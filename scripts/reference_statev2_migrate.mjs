@@ -3,7 +3,7 @@
 // Usage: node scripts/reference_statev2_migrate.mjs <reference checkout> <empty dir> <out.json>
 //
 // The fixture (schema_119.sql and seed.sql) is a home at migration 119. It is migrated from 119,
-// and from 120 and 121 after the reference first migrates it that far; the three results must be
+// and from intermediate ledgers after the reference first migrates it that far. All results must be
 // the same, and are written as one dump (see `dump`, which src/statev2/migrate_tests.rs mirrors).
 import { pathToFileURL } from "node:url";
 import * as NodeFS from "node:fs";
@@ -85,7 +85,7 @@ function dump(dbPath) {
 }
 
 const dumps = [];
-for (const start of [119, 120, 121]) {
+for (const start of [119, 120, 121, 133, 135, 164, 180, 184]) {
   const dbPath = NodePath.join(directory, `from-${start}.sqlite`);
   create(dbPath);
   if (start > 119) await migrate(dbPath, start);
@@ -93,6 +93,6 @@ for (const start of [119, 120, 121]) {
   dumps.push(dump(dbPath));
 }
 if (!dumps.every((other) => isDeepStrictEqual(other, dumps[0]))) {
-  throw new Error("the reference left different databases from 119, 120 and 121");
+  throw new Error("the reference left different databases depending on the starting migration");
 }
 NodeFS.writeFileSync(output, JSON.stringify(dumps[0], null, 1) + "\n");

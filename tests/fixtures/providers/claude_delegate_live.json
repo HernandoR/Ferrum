@@ -282,7 +282,7 @@
          "mcp": {
           "tool": "task_status",
           "arguments": {
-           "taskId": "$match:Delegated task (\\S+)"
+           "taskId": "$deliveredTaskId"
           }
          }
         },
@@ -537,6 +537,7 @@
           "tool": "delegate_task",
           "as": "task",
           "arguments": {
+           "clientRequestId": "00000000-0000-4000-8000-00000000d001",
            "task": "Count to ten.",
            "title": "Counter"
           }
@@ -792,7 +793,7 @@
              "mcp": {
               "tool": "task_status",
               "arguments": {
-               "taskId": "$match:Delegated task (\\S+)"
+               "taskId": "$deliveredTaskId"
               }
              }
             },

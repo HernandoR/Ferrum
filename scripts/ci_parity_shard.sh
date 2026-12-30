@@ -42,8 +42,6 @@ case "$shard" in
       run python3 scripts/peer_forwarding_parity.py "${both[@]}" --reference-root "$checkout"
     elif [ "$index" = 5 ]; then
       run python3 scripts/worktree_launch_parity.py "${both[@]}"
-    elif [ "$index" = 7 ]; then
-      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     elif [ "$index" = 8 ]; then
       run python3 scripts/attachment_tools_parity.py "${both[@]}"
     fi
@@ -72,6 +70,8 @@ case "$shard" in
     run python3 scripts/thread_launch_shutdown_parity.py "${both[@]}"
     run python3 scripts/swap_back_kill_parity.py "${both[@]}"
     run python3 scripts/login_shell_refresh_parity.py "${both[@]}"
+    run python3 scripts/v0116_features_parity.py "${both[@]}"
+    run python3 scripts/v0117_features_parity.py "${both[@]}"
     ;;
   integrations)
     # The shard with a browser (Playwright, whose install can take minutes when its apt mirror is
@@ -101,6 +101,7 @@ case "$shard" in
     ;;
   integrations-2)
     # Settings, storage, source control hosts and projects, then the relay and client call suites.
+    # The two long checkpoint suites (rollback, rewind: about 7 minutes) run on status-2-2.
     run python3 scripts/storage_cleanup_parity.py "${both[@]}"
     run python3 scripts/config_parity.py "${both[@]}"
     run python3 scripts/device_eas_parity.py "${both[@]}"
@@ -131,11 +132,14 @@ case "$shard" in
     # out the providers' status timeouts, so the suite mostly waits on the servers' timers.
     IFS=- read -r _ index count <<<"$shard"
     run python3 scripts/provider_status_parity.py "${both[@]}" --shard "$index/$count"
-    # Pair each status shard with one long suite. Rewind runs on thread-7-8.
+    # The status shards wait on timers more than they work, so each also takes long suites: the
+    # first the long thread windows, which spend minutes on fake turns; the second the checkpoint
+    # rollback and rewind suites (about 4 and 3 minutes), which kept integrations-2 the slowest shard.
     if [ "$index" = 1 ]; then
       run python3 scripts/long_thread_parity.py "${both[@]}"
     elif [ "$index" = 2 ]; then
       run python3 scripts/checkpoint_rollback_parity.py "${both[@]}"
+      run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     fi
     ;;
   *)

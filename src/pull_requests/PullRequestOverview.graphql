@@ -1,0 +1,175 @@
+query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $headRef: String!, $requestedReviewers: Int!, $mergeQueue: Boolean!) {
+  rateLimit {
+    cost
+  }
+  repository(owner: $owner, name: $name) {
+    ...RepositoryMergeMethods
+    autoMergeAllowed
+    viewerPermission
+    defaultBranchRef {
+      name
+      rules(first: 100) {
+        ...PullRequestMergeRules
+      }
+      ...PullRequestLinearHistory
+    }
+    pullRequest(number: $number) {
+      ...PullRequestOverviewFields
+      stack {
+        baseRefName
+      }
+      baseRef {
+        compare(headRef: $headRef) {
+          behindBy
+        }
+        rules(first: 100) {
+          ...PullRequestMergeRules
+        }
+        ...PullRequestLinearHistory
+      }
+    }
+  }
+}
+
+fragment RepositoryMergeMethods on Repository {
+  mergeCommitAllowed
+  squashMergeAllowed
+  rebaseMergeAllowed
+}
+
+fragment PullRequestMergeRules on RepositoryRuleConnection {
+  nodes {
+    type
+    parameters {
+      __typename
+      ... on PullRequestParameters {
+        allowedMergeMethods
+      }
+    }
+  }
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+}
+
+fragment PullRequestLinearHistory on Ref {
+  refUpdateRule {
+    requiresLinearHistory
+  }
+}
+
+fragment PullRequestOverviewFields on PullRequest {
+  ...PullRequestCoreFieldsBase
+  mergeQueueRemovals: timelineItems(
+    last: 1
+    itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]
+  ) @include(if: $mergeQueue) {
+    nodes {
+      __typename
+      ... on RemovedFromMergeQueueEvent {
+        id
+        createdAt
+        reason
+      }
+    }
+  }
+  isInMergeQueue
+  mergeQueueEntry {
+    state
+    position
+  }
+  reviewRequests(first: $requestedReviewers) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on Bot {
+          login
+        }
+      }
+    }
+  }
+}
+
+fragment PullRequestCoreFieldsBase on PullRequest {
+  number
+  title
+  url
+  body
+  state
+  isDraft
+  mergeable
+  reviewDecision
+  additions
+  deletions
+  changedFiles
+  createdAt
+  updatedAt
+  mergedAt
+  mergeCommit {
+    oid
+  }
+  mergedBy {
+    __typename
+    login
+    avatarUrl
+    ... on User {
+      name
+    }
+  }
+  closedAt
+  headRefName
+  baseRefName
+  headRefOid
+  isCrossRepository
+  maintainerCanModify
+  headRepositoryOwner {
+    __typename
+    login
+  }
+  headRepository {
+    nameWithOwner
+    viewerPermission
+  }
+  headRef {
+    id
+  }
+  author {
+    __typename
+    login
+    avatarUrl
+    ... on User {
+      id
+      name
+    }
+  }
+  autoMergeRequest {
+    mergeMethod
+  }
+  viewerCanUpdate
+  viewerDidAuthor
+  reviewRequests(first: $requestedReviewers) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on User {
+          login
+          name
+        }
+        ... on Team {
+          slug
+          combinedSlug
+          teamName: name
+          teamAvatarUrl: avatarUrl
+        }
+      }
+    }
+  }
+  labels(first: 100) {
+    nodes {
+      name
+      color
+      description
+    }
+  }
+}

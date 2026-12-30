@@ -43,6 +43,8 @@ pub(crate) struct WindowRecords {
     pub projection: Value,
     /// The pending request cards outside the window, which a window keeps too.
     pub cards: Vec<Value>,
+    /// A long turn’s prompt outside the window, and whether earlier rows exist.
+    pub prompt: Option<(Value, bool)>,
     /// The ordinal of each message's first timeline row, for the messages' order.
     pub message_ordinals: HashMap<String, i64>,
     /// What the window keeps besides its rows' cohort.

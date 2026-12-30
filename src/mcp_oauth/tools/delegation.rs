@@ -143,6 +143,35 @@ pub(super) fn provider_constraints(provider: &Value) -> Vec<String> {
     out
 }
 
+// ACP applies its synthetic session mode even when a probe omits it.
+fn agent_mode(provider: &Value, option: &Value) -> bool {
+    option["id"] == "_t3/session-mode"
+        || provider["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|m| {
+                m["capabilities"]["optionDescriptors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .any(|d| d["role"] == "mode" && d["id"] == option["id"])
+}
+
+fn requested_options(target: &Value) -> Option<Vec<Value>> {
+    match &target["options"] {
+        Value::Array(options) => Some(options.clone()),
+        Value::Object(options) => Some(
+            options
+                .iter()
+                .map(|(id, value)| json!({"id": id, "value": value}))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// `resolveTarget`: the model selection a child runs on, inheriting the
 /// parent's where the target leaves it out.
 fn resolve_target(providers: &[Value], parent: &Value, target: &Value) -> Result<Value, Refusal> {
@@ -225,16 +254,25 @@ fn resolve_target(providers: &[Value], parent: &Value, target: &Value) -> Result
             )
         })?;
     let mut selection = json!({"instanceId": instance, "model": model});
-    let requested: Option<Vec<Value>> = match &target["options"] {
-        Value::Array(options) => Some(options.clone()),
-        Value::Object(options) => Some(
-            options
-                .iter()
-                .map(|(id, value)| json!({"id": id, "value": value}))
-                .collect(),
-        ),
-        _ => None,
-    };
+    let requested = requested_options(target);
+    if parent["runtimeMode"] != "full-access" {
+        let held = if same_instance {
+            records(inherited, "options")
+        } else {
+            Vec::new()
+        };
+        for pick in requested.iter().flatten() {
+            if agent_mode(provider, pick)
+                && !held
+                    .iter()
+                    .any(|entry| entry["id"] == pick["id"] && entry["value"] == pick["value"])
+            {
+                let id = pick["id"].as_str().unwrap_or_default();
+                let mode = parent["runtimeMode"].as_str().unwrap_or_default();
+                return Err(failure("runtime_mode_escalation_denied", format!("Option {id} sets the agent's own mode, which T3 cannot hold to {mode}. Only a full-access caller may set it; leave it out.")));
+            }
+        }
+    }
     let mut options = (same_instance && inherited["model"] == model.as_str())
         .then(|| records(inherited, "options"))
         .filter(|o| !o.is_empty());
@@ -888,6 +926,9 @@ pub(super) async fn create_threads<S: McpHost>(
                 format!("Unable to create thread {number}: {}", reason(&error)),
             )
         })?;
+        if committed.is_none() {
+            super::group_spawned_thread(host, &scope.thread_id, &thread_id).await;
+        }
         // A receipt can appear after target resolution; use the committed thread's selection.
         let (resolved, has_run) = {
             let store = host.control_state().store.read().await;
@@ -1547,6 +1588,20 @@ fn task_not_found(task_id: &str, thread_id: &str, open: &[Value]) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_modes_require_explicit_authority_even_when_not_advertised() {
+        let provider = json!({"models":[{"capabilities":{"optionDescriptors":[{"id":"agent","role":"mode"}]}}]});
+        assert!(agent_mode(&provider, &json!({"id":"agent"})));
+        assert!(agent_mode(&Value::Null, &json!({"id":"_t3/session-mode"})));
+        assert!(!agent_mode(&provider, &json!({"id":"effort"})));
+        assert_eq!(
+            requested_options(&json!({"options":{"agent":"x"}})),
+            Some(vec![json!({"id":"agent","value":"x"})])
+        );
+        assert_eq!(requested_options(&json!({"options":{}})), Some(vec![]));
+        assert_eq!(requested_options(&json!({})), None);
+    }
 
     #[test]
     fn a_created_thread_is_named_by_its_title_prompt_or_place() {

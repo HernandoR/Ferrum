@@ -53,7 +53,7 @@ impl Auth {
         let gcp = !self.gcp_project.is_empty() && !self.gcp_location.is_empty();
         match self.method.as_str() {
             "oauth-business" if !gcp => Some(
-                "Gemini Enterprise needs a GCP project and location in the Antigravity provider settings.",
+                "Gemini Enterprise needs a Google Cloud project and region in the Antigravity provider settings.",
             ),
             "gemini-api-key" if self.api_key.is_empty() => {
                 Some("Enter a Gemini API key in the Antigravity provider settings.")

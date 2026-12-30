@@ -23,9 +23,10 @@ fn regex(pattern: &str) -> Regex {
 
 static SCHEME: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^(?:ssh|https?|git)://"));
 static SCP_REPOSITORY: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)^(?:[a-zA-Z0-9._-]+@)?(\[[0-9a-f:.]+\]|[^@:/\\\s\[\]]+):/?([^/\s]+(?:/[^/\s]+)+)$")
+    regex(
+        r"(?i)^(?:[^-@/\\:\s][^/\\:\s]*@)?(\[[0-9a-f:.]+\]|[^@:/\\\s\[\]]+):/?([^/\s]+(?:/[^/\s]+)+)$",
+    )
 });
-static SCP_REMOTE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[a-zA-Z0-9._-]+@([^:/]+):"));
 static USERLESS_SCP: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^([^@:/\\\s]{2,}):(/?[^/\s]+(?:/[^/\s]+)*/?)$"));
 static PATH_AFTER_USER_HOST: LazyLock<Regex> =
@@ -149,9 +150,22 @@ pub(crate) fn parse_git_remote_host(remote_url: &str) -> Option<(String, String)
     if trimmed.is_empty() {
         return None;
     }
-    let scp_host = SCP_REMOTE
-        .captures(trimmed)
-        .map(|c| c[1].to_owned())
+    // Match the registry's SCP split. A colon inside a bracketed IPv6
+    // address is not a path separator. URL-form SSH remotes use the URL parser.
+    let scp_host = trimmed
+        .split_once(':')
+        .filter(|(user_host, path)| {
+            !trimmed.contains("://")
+                && !user_host.contains('/')
+                && !user_host.starts_with('-')
+                && !path.starts_with('-')
+                && !trimmed
+                    .split_once("@[")
+                    .is_some_and(|(_, rest)| rest.contains(']'))
+        })
+        .and_then(|(user_host, _)| user_host.rsplit_once('@'))
+        .filter(|(user, host)| !user.is_empty() && !host.trim().is_empty())
+        .map(|(_, host)| host.to_owned())
         .or_else(|| {
             USERLESS_SCP
                 .captures(trimmed)
@@ -189,7 +203,7 @@ pub(crate) fn parse_git_remote_host(remote_url: &str) -> Option<(String, String)
 /// The source control host a remote is on, in the reference's recognition order, or
 /// `unknown` for a host no definition claims.
 pub fn recognize_remote(remote_url: &str) -> Option<&'static str> {
-    let (_, hostname) = parse_git_remote_host(remote_url)?;
+    let (host, hostname) = parse_git_remote_host(remote_url)?;
     let labels: Vec<&str> = hostname.split('.').collect();
     let kind = if matches!(hostname.as_str(), "git.cafe" | "staging.git.cafe") {
         "gitcafe"
@@ -207,6 +221,8 @@ pub fn recognize_remote(remote_url: &str) -> Option<&'static str> {
         "gitlab"
     } else if is_azure_hostname(&hostname) {
         "azure-devops"
+    } else if crate::bitbucket_data_center::remote_base(remote_url, &host, &hostname).is_some() {
+        crate::bitbucket_data_center::KIND
     } else if hostname == "bitbucket.org"
         || hostname.ends_with(".bitbucket.org")
         || labels.contains(&"bitbucket")

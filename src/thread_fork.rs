@@ -147,6 +147,11 @@ pub(crate) fn thread_row(
         "createdBy": created_by,
         "creationSource": creation_source,
         "titleRegeneration": Value::Null,
+        "lastTitleRegeneration": Value::Null,
+        "limitRecovery": Value::Null,
+        "rollbackFailure": Value::Null,
+        "rollbackUnrestored": Value::Null,
+        "unsettledAt": Value::Null,
         "titleRenamed": false,
         "activeProviderThreadId": Value::Null,
         "lineage": lineage,
@@ -174,12 +179,26 @@ pub(crate) fn thread_row(
     for (key, value) in fields.as_object().into_iter().flatten() {
         row[key.as_str()] = value.clone();
     }
-    for key in ["appTurnItems", "pullRequests"] {
-        if let Some(fields) = row.as_object_mut() {
+    if let Some(fields) = row.as_object_mut() {
+        for key in [
+            "appTurnItems",
+            "delegatedFrom",
+            "workflowRun",
+            "handoff",
+            "group",
+        ] {
             fields.remove(key);
         }
     }
-    row["pullRequests"] = json!([]);
+    // Links follow the conversation. Only the source watches or owns a review.
+    if let Some(links) = row["pullRequests"].as_array_mut() {
+        for link in links.iter_mut().filter_map(Value::as_object_mut) {
+            link.remove("watch");
+            link.remove("reviewTarget");
+        }
+    } else {
+        row["pullRequests"] = json!([]);
+    }
     row
 }
 
@@ -382,7 +401,8 @@ mod tests {
         let source = thread(
             "thread:s",
             "Thread",
-            json!({"id": "thread:s", "title": "Thread", "pinnedAt": "x",
+            json!({"id": "thread:s", "title": "Thread", "pinnedAt": "x", "pullRequests":[{"number":7,"watch":{},"reviewTarget":true},{"number":9}],
+                "rollbackFailure": {"message": "prior error"}, "limitRecovery": {"autoResume": true},
                 "lineage": {"rootThreadId": "thread:root"}}),
         );
         let row = thread_row(
@@ -395,9 +415,20 @@ mod tests {
             &json!("web"),
             "t",
         );
+        assert_eq!(row["pullRequests"], json!([{"number":7},{"number":9}]));
+        assert_eq!(source.row["pullRequests"][0]["reviewTarget"], true);
         assert_eq!(row["title"], "Thread fork");
         assert_eq!(row["pinnedAt"], Value::Null);
         assert_eq!(row["titleRenamed"], false);
+        for key in [
+            "lastTitleRegeneration",
+            "limitRecovery",
+            "rollbackFailure",
+            "rollbackUnrestored",
+            "unsettledAt",
+        ] {
+            assert_eq!(row.get(key), Some(&Value::Null), "{key}");
+        }
         assert_eq!(
             row["lineage"],
             json!({"parentThreadId": "thread:s", "relationshipToParent": "fork",

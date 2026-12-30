@@ -372,40 +372,54 @@ async fn sync_link<S: McpHost>(host: &Arc<S>, thread: &Value, target: &Value) {
         return;
     }
     let runtime = Arc::clone(host);
+    let (Some(thread_id), Some(project_id)) = (thread["id"].as_str(), thread["projectId"].as_str())
+    else {
+        return;
+    };
+    let mut command = fields(target, &["host", "repository", "number"]);
+    {
+        let store = host.control_state().store.read().await;
+        let Some(current) = store.threads.get(thread_id) else {
+            return;
+        };
+        let Some(link) =
+            crate::thread_projection::active_pull_request_link(current, project_id, target)
+        else {
+            return;
+        };
+        command["expectedProjectId"] = json!(project_id);
+        command["expectedLinkedAt"] = link["linkedAt"].clone();
+        command["expectedSyncedAt"] = link["snapshot"]["syncedAt"].clone();
+        command["stack"] = link["stack"].clone();
+    }
     let mut query = fields(target, &["host", "repository", "number"]);
-    query["projectId"] = thread["projectId"].clone();
+    query["projectId"] = json!(project_id);
     query["allowStale"] = json!(false);
     let Some(Ok(summary)) = runtime
-        .provider_dispatch("pullRequests.summary".into(), query)
+        .provider_dispatch("pullRequests.summary".into(), query.clone())
         .await
     else {
         return;
     };
-    let mut snapshot = fields(
-        &summary,
-        &[
-            "state",
-            "title",
-            "headBranch",
-            "baseBranch",
-            "isDraft",
-            "updatedAt",
-            "closedAt",
-            "mergedAt",
-            "author",
-            "additions",
-            "deletions",
-            "changedFiles",
-            "reviewDecision",
-            "checksState",
-            "mergeability",
-            "rebaseRequired",
-        ],
-    );
-    snapshot["syncedAt"] = json!(crate::auth_service::iso(crate::auth_service::now()));
-    let mut command = fields(target, &["host", "repository", "number"]);
-    command["snapshot"] = snapshot;
-    command["stack"] = summary.get("stack").cloned().unwrap_or(Value::Null);
+    command["snapshot"] = crate::thread_projection::pull_request_snapshot(&summary);
+    if let Some(badge) = summary.get("stack") {
+        command["stack"] = if badge.is_null() {
+            Value::Null
+        } else {
+            // Use this host's existing provider route with precisely the
+            // original project, repository and pull request number.
+            let Some(Ok(stack)) = runtime
+                .provider_dispatch("pullRequests.stack".into(), query)
+                .await
+            else {
+                return;
+            };
+            let Some(stack) = crate::thread_projection::pull_request_stack(&stack) else {
+                return;
+            };
+            stack
+        };
+    }
     let _ = dispatch(
         &runtime,
         thread,

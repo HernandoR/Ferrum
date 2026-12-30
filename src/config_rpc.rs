@@ -108,6 +108,15 @@ pub(crate) async fn snapshot(
     references: bool,
     options: &Value,
 ) -> Result<Value, Value> {
+    snapshot_with_discovery(state, references, options, None).await
+}
+
+async fn snapshot_with_discovery(
+    state: &Arc<AppState>,
+    references: bool,
+    options: &Value,
+    pending: Option<&mut discovery::Pending>,
+) -> Result<Value, Value> {
     let mut settings = state.settings.client(references)?;
     let project_rows = state.store.read().await.settings_project_rows();
     crate::rpc::fold_project_rows_into_settings(&mut settings, &project_rows);
@@ -116,15 +125,14 @@ pub(crate) async fn snapshot(
         .unwrap_or_default();
     let (keybindings, issues) =
         keybindings::read(state.documents.as_ref(), &state.paths.keybindings);
-    let ((editors, reveal), targets, direct) = tokio::join!(
-        state.config_discovery.editors(),
-        state.config_discovery.targets(&hostname),
+    let (((editors, reveal), targets), direct) = tokio::join!(
+        state.config_discovery.open(&hostname, pending),
         discovery::direct(state)
     );
     let environment = crate::environment_http::descriptor(axum::extract::State(state.clone()))
         .await
         .0;
-    let mut config = json!({"environment":environment,"auth":state.auth.descriptor(),"cwd":env::current_dir().unwrap_or_else(|_|state.paths.base_dir.clone()),"hostname":hostname,
+    let mut config = json!({"environment":environment,"auth":state.auth.descriptor(),"cwd":env::current_dir().unwrap_or_else(|_|state.paths.base_dir.clone()),"hostname":hostname,"homeDirectory":crate::config::dirs_home(),
         "keybindingsConfigPath":state.paths.keybindings,"keybindings":keybindings,"issues":issues,"providers":providers::list(state,&settings,options),"availableEditors":editors,"remoteOpenTargets":targets,"directEndpoints":direct,
         "observability":observability(state,&settings),"settings":settings});
     if let Some(policy) = state.settings.policy.summary() {
@@ -150,10 +158,13 @@ pub(crate) async fn snapshot(
         "threadFindServerSkills",
         "secretProviderSettings",
         "secretReferences",
+        "pastedSecretFiles",
+        "pastedSecretReferences",
         "secretRequestReferences",
     ] {
         config[key] = true.into();
     }
+    config["telemetry"] = crate::environment::telemetry_status();
     config["featureFlags"] = crate::feature_flags::server_feature_flags();
     if !state
         .config_discovery
@@ -219,6 +230,7 @@ fn revision(path: &Path) -> Option<(SystemTime, u64)> {
 
 pub(crate) struct Subscription {
     pub config: Value,
+    discovery: discovery::Pending,
     changes: broadcast::Receiver<(Value, Value)>,
     settings_file: Option<(SystemTime, u64)>,
     bindings_file: Option<(SystemTime, u64)>,
@@ -271,13 +283,16 @@ impl Subscription {
         let provider_checks = state.provider_status.subscribe();
         let settings_file = revision(&state.paths.settings);
         let bindings_file = revision(&state.paths.keybindings);
-        let config = snapshot(state, references, options).await?;
+        let mut discovery = discovery::Pending::default();
+        let pending = (options["discoveryDeltas"] == true).then_some(&mut discovery);
+        let config = snapshot_with_discovery(state, references, options, pending).await?;
         let themes_dir = themes_revision(&state.paths.themes);
         let themes = json!(crate::environment_theme::published(&state.paths.themes));
         let initial_events = initial_events(&themes, &config, options);
         Ok(Self {
             initial_events,
             config,
+            discovery,
             changes,
             settings_file,
             bindings_file,
@@ -350,6 +365,12 @@ impl Subscription {
                     Err(broadcast::error::RecvError::Lagged(_))=>state.settings.client(references)?,
                     Err(broadcast::error::RecvError::Closed)=>return Err(json!({"_tag":"ServerSettingsError","settingsPath":state.paths.settings,"operation":"read-file"})),
                 },
+                found=self.discovery.next()=>{
+                    if let Some(event) = found.and_then(|item| item.apply(&mut self.config)) {
+                        return Ok(event);
+                    }
+                    continue;
+                }
                 received=self.provider_checks.recv()=>{
                     if !matches!(received, Err(broadcast::error::RecvError::Closed)) {
                         // `PROVIDER_STATUS_DEBOUNCE_MS`.

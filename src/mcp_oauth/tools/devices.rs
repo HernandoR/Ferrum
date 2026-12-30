@@ -167,6 +167,17 @@ pub(super) async fn open<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Valu
         .map_err(|error| Refusal::Text(format_device_error(&error)))
 }
 
+fn screenshot_failure_message(error: &Value) -> String {
+    let mut message = format_device_error(error);
+    if error["_tag"] == "DeviceOperationError" && error["operation"] == "screenshot" {
+        if error["reason"] == "hub_rejected" {
+            message.push_str(" Call device_list to check the device state, and device_open if it needs to be reopened.");
+        }
+        message.push_str(" If the device is still open, try once with the agent-device command device_open returned: screenshot <path> (after open <app>), then read the file. If that fails too, report both failures and stop.");
+    }
+    message
+}
+
 /// `device_screenshot` (`readsAsCaller`, an image tool): the screen of a
 /// device open in the calling thread, as image content.
 pub(super) async fn screenshot<S: McpHost>(
@@ -176,11 +187,7 @@ pub(super) async fn screenshot<S: McpHost>(
 ) -> Outcome {
     let failed = |error: &Value| {
         let tag = error["_tag"].as_str().unwrap_or("device_screenshotError");
-        let mut message = format_device_error(error);
-        if error["_tag"] == "DeviceOperationError" && error["reason"] == "hub_rejected" {
-            message.push_str(" Call device_list to check the device state, and device_open if it needs to be reopened.");
-        }
-        html::image_failure_in(tag, "screenshot", message)
+        html::image_failure_in(tag, "screenshot", screenshot_failure_message(error))
     };
     let thread_id = match require_device_access(&**host, caller) {
         Ok(thread_id) => thread_id,
@@ -221,6 +228,23 @@ pub(super) async fn screenshot<S: McpHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_recovery_is_limited_to_a_failed_capture() {
+        let mut error =
+            json!({"_tag":"DeviceOperationError","operation":"screenshot","reason":"hub_rejected"});
+        let message = screenshot_failure_message(&error);
+        assert!(message.contains("Call device_list"));
+        assert!(message.contains("screenshot <path>"));
+        error["reason"] = json!("request_failed");
+        assert!(!screenshot_failure_message(&error).contains("Call device_list"));
+        assert!(screenshot_failure_message(&error).contains("report both failures and stop."));
+        error["operation"] = json!("open");
+        assert_eq!(
+            screenshot_failure_message(&error),
+            format_device_error(&error)
+        );
+    }
 
     #[test]
     fn formats_contract_device_errors() {

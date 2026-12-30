@@ -12,7 +12,26 @@ use std::collections::HashMap;
 /// The newest migration head this server opens, reported where the reference
 /// reports its own head: the pinned reference's head or a later migration this
 /// server accepts. The native build checks it against `statev2::supported_head`.
-pub const DATABASE_MIGRATION: i64 = 133;
+pub const DATABASE_MIGRATION: i64 = 185;
+
+/// Version of the tagged T3 release. Its build replaces the package version
+/// in the source archive, which may still name the preceding release.
+pub const SERVER_VERSION: &str = "0.1.18";
+
+/// This server has no telemetry sink. Clients must not queue exception reports.
+pub(crate) fn telemetry_status() -> Value {
+    json!({"configuredTier":"off","effectiveTier":"off","lockedBy":"environment","lockDetail":"Ferrum"})
+}
+
+pub(crate) fn set_telemetry_tier(params: &Value) -> Result<Value, Value> {
+    if params["tier"] == "off" {
+        Ok(telemetry_status())
+    } else {
+        Err(
+            json!({"_tag":"TelemetryLockedError","effectiveTier":"off","lockedBy":"environment","lockDetail":"Ferrum"}),
+        )
+    }
+}
 
 pub fn descriptor(
     environment_id: &str,
@@ -47,6 +66,7 @@ pub fn descriptor_with_link_routes(
     capability!("repositoryIdentity", true);
     capability!("connectionProbe", true);
     capability!("accessTokenRenewal", true);
+    capability!("sessionKeyPairing", true);
     capability!("attachmentUploads", true);
     capability!("questionAttachments", true);
     capabilities.insert("fileAttachments".into(), json!({"maxUploadBytes":52428800}));
@@ -54,6 +74,12 @@ pub fn descriptor_with_link_routes(
     capability!("pullRequestChecks", true);
     capability!("issues", true);
     capability!("sideChats", true);
+    capability!("gitLabIssueSummaries", true);
+    capability!("worktreeLaunchWithoutBaseRef", true);
+    capability!("agentMcpServerUpdates", true);
+    capability!("windowsDrivePaths", os == "win32");
+    capability!("scheduledTaskSendMode", true);
+    capability!("threadHandoffBlocked", true);
     capability!("vcsBranchStatus", true);
     capability!("inlineMessageContext", true);
     capability!("requiredWorktreeBootstrap", true);
@@ -63,6 +89,7 @@ pub fn descriptor_with_link_routes(
     capability!("storageCleanupRun", true);
     capability!("databaseStorage", true);
     capability!("otlpEndpointCheck", true);
+    capability!("textGeneratorUpdates", true);
     capability!("secretSourceCheck", true);
     capability!("projectWorktreeCleanup", true);
     capability!("settledWorktreeCleanup", true);
@@ -114,6 +141,7 @@ pub fn descriptor_with_link_routes(
     capability!("commandOutputStreaming", true);
     capability!("serverBrowser", true);
     capability!("peerLinks", true);
+    capability!("threadGroups", true);
     capability!("mcpModeLimitHeader", true);
     capability!("linkFence", true);
     // Served by the native server's `/api/links/thread/*` and `/api/peer-link/client-pairing`.
@@ -123,6 +151,7 @@ pub fn descriptor_with_link_routes(
         capability!("linkPairingForLink", true);
         capability!("threadImport", true);
     }
+    capability!("runScopedThreadWait", true);
     capability!("mcpApprovalCodes", true);
     capability!("peerLinkPairingCodes", true);
     capability!("mcpHostedApproval", true);
@@ -130,8 +159,10 @@ pub fn descriptor_with_link_routes(
     capability!("oneTimeSchedules", true);
     capability!("freshContext", true);
     capability!("scheduledTaskThreadModes", true);
+    capability!("scheduledTaskGateScripts", true);
     capability!("voiceTranscription", true);
     capability!("cloudVoiceTranscription", true);
+    capability!("voicePcm16", true);
     capability!("shellThreadFamilies", true);
     capability!("shellOlderSettled", true);
     capability!("htmlPreviewTheme", true);
@@ -139,6 +170,11 @@ pub fn descriptor_with_link_routes(
     // `agentFeedback` setting (#35871); the control plane has no feedback.
     if link_routes {
         capability!("agentFeedback", true);
+        capability!("wrappedHistory", true);
+        capability!("projectMcpServerEdits", true);
+        capability!("voiceM4a", "passthrough");
+        capability!("reviewFileGroups", true);
+        capability!("base64FileTransfer", true);
     }
     capability!("linkedThreadRefreshes", true);
     capability!("issueLinkedThreads", true);
@@ -148,7 +184,7 @@ pub fn descriptor_with_link_routes(
         capability!("issueTrackerAccounts", true);
     }
     capability!("wsAckWindow", 4);
-    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.15","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
+    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":SERVER_VERSION,"orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
 }
 
 pub(crate) fn project_shell(row: &Value) -> Value {
@@ -184,14 +220,14 @@ pub(crate) fn project_shell(row: &Value) -> Value {
     Value::Object(out)
 }
 
-pub(crate) fn shell(store: &Store, sequence: u64) -> Value {
+pub(crate) fn shell(store: &Store, sequence: u64, event_log_id: &str) -> Value {
     let projects = store
         .project_rows
         .values()
         .filter(|r| r["deletedAt"].is_null())
         .map(project_shell)
         .collect::<Vec<_>>();
-    json!({"schemaVersion":2,"snapshotSequence":sequence,"threads":store.threads.values().filter(|t|!t.archived).map(|t|t.shell()).collect::<Vec<_>>(),"archivedThreads":[],"projects":projects})
+    json!({"schemaVersion":2,"snapshotSequence":sequence,"threads":store.threads.values().filter(|t|!t.archived).map(|t|t.shell()).collect::<Vec<_>>(),"archivedThreads":[],"eventLogId":event_log_id,"projects":projects})
 }
 
 /// `GET /api/orchestration/shell` for a store at `sequence`, without the
@@ -200,9 +236,10 @@ pub(crate) fn shell_snapshot(
     store: &Store,
     sequence: u64,
     query: &HashMap<String, String>,
+    event_log_id: &str,
 ) -> Value {
     let seq = sequence;
-    let mut snapshot = shell(store, seq);
+    let mut snapshot = shell(store, seq, event_log_id);
     let identities = project_identities(&snapshot["projects"]);
     if query.get("omitOlderSettled").is_some_and(|v| v == "1") {
         snapshot["olderSettled"] = json!({"before":crate::auth_service::iso(crate::auth_service::now()),"asOfSequence":seq,"counts":[]});

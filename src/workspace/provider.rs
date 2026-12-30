@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 /// The drivers whose CLI the workspace can run as a provider turn.
 pub const CODEX: &str = "codex";
 pub const CLAUDE_AGENT: &str = "claudeAgent";
+/// Agent SDK used by both Claude discovery and interactive sessions.
+pub const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.326";
 /// Grok's CLI, whose turns run over ACP (`grok agent stdio`).
 pub const GROK: &str = "grok";
 
@@ -37,12 +39,24 @@ pub const KIRO: &str = "kiro";
 pub const FX: &str = "fx";
 /// Muse Code, whose turns run over its own protocol (MSP) on `muse serve`.
 pub const MUSE: &str = "muse";
+/// GitHub Copilot CLI, using native stdio JSON-RPC.
+pub const COPILOT: &str = "githubCopilot";
 
 /// Whether the workspace runs turns of `driver`'s CLI.
 pub fn runs_turns(driver: &str) -> bool {
     matches!(
         driver,
-        CODEX | CLAUDE_AGENT | GROK | ACP_REGISTRY | PI | OPENCODE | ANTIGRAVITY | KIRO | FX | MUSE
+        CODEX
+            | CLAUDE_AGENT
+            | GROK
+            | ACP_REGISTRY
+            | PI
+            | OPENCODE
+            | ANTIGRAVITY
+            | KIRO
+            | FX
+            | MUSE
+            | COPILOT
     )
 }
 
@@ -62,7 +76,7 @@ pub fn failed_turn_keeps_tools_running(driver: &str) -> bool {
 /// session of its own, named after the thread and a random id (the ACP
 /// agents, Pi, OpenCode 1.x and Muse).
 pub fn thread_session(driver: &str) -> bool {
-    is_acp(driver) || driver == PI || driver == OPENCODE || driver == MUSE
+    is_acp(driver) || matches!(driver, PI | OPENCODE | MUSE | COPILOT)
 }
 
 /// Whether `driver`'s adapter resolves the requests it asks itself, with no
@@ -70,6 +84,18 @@ pub fn thread_session(driver: &str) -> bool {
 /// (Pi's dialogs, OpenCode's permissions).
 pub fn resolves_own_requests(driver: &str) -> bool {
     driver == PI || driver == OPENCODE
+}
+
+/// Digests of the ACP instruction blocks confirmed by this native session.
+/// Only the digests are persisted, never the prompt or a user's request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpInstructionDelivery {
+    pub native_thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instructions: Option<String>,
 }
 
 /// How to run one turn of a provider instance.
@@ -103,6 +129,16 @@ pub struct ProviderTurn {
     /// Opt in to a next-message suggestion for this user turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_suggestions: bool,
+    /// True when this run is a server-restart continuation (`restartContinuationOfRunId`).
+    /// Codex passes `codexLoadPermissions` on `thread/resume` only for continuations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_continuation: bool,
+    /// Whether the selected Codex model advertises native audio input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_audio_input: bool,
+    /// Who initiated the Codex prompt. Absent for continuations and older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_trigger: Option<String>,
     /// The native thread (Codex) or session (Claude) to continue, from the
     /// last [`ProviderEvent::ProviderThread`] of the thread's previous turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +171,15 @@ pub struct ProviderTurn {
     /// The T3 MCP server the CLI is given, acting as the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpServer>,
+    /// Effective feedback policy. Omitted on older control planes and when feedback is off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_feedback: String,
+    /// ACP can resume an existing native session across agent and server restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_instructions: Option<AcpInstructionDelivery>,
+    /// Delegated children do not need their own Claude artifact tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     /// The user's effective MCP servers for this session, next to
     /// [`Self::mcp`] (`McpProviderSessionTools.servers` in the reference).
     /// Optional and omitted when empty, so an agentd or control plane that
@@ -163,6 +208,9 @@ pub struct ProviderTurn {
     /// predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_method: String,
+    /// Registry identity survives resolving a distribution to node, a shim or a local override.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acp_agent_id: String,
     /// The prompt to send instead when [`ProviderTurn::resume`] names a
     /// session the CLI cannot resume and a fresh one starts: the turn's prompt
     /// with the thread's recovered context ahead of it (the reference's
@@ -178,6 +226,14 @@ pub struct ProviderTurn {
     /// control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_session: Option<String>,
+    /// A local Copilot agent id, never a file path or its authored prompt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copilot_agent: String,
+    /// Copilot forks stop at the first subsequent prompt. An absent list
+    /// means the source could not be identified, so use portable history.
+    /// An empty list identifies the end of the source thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_later_turns: Option<Vec<Option<String>>>,
     /// Claude: the message the resumed conversation goes on from, after a rollback cut it
     /// there (`resumeSessionAt`). Optional and omitted when unset, so an agentd or control
     /// plane that predates it sees the same wire bytes.
@@ -365,6 +421,10 @@ pub struct McpServer {
     /// agentd or control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_tools: bool,
+    /// Whether the credential carries the `"preview"` capability, so Claude
+    /// is told about the preview browser tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_tools: bool,
 }
 
 /// One user-configured MCP server a provider session is given next to T3's
@@ -631,6 +691,9 @@ pub enum ProviderEvent {
     /// against the session's attachment budget (Claude).
     #[serde(rename = "prompt.delivered")]
     PromptDelivered { bytes: u64, pages: u64 },
+    /// A non-command ACP prompt landed with new instructions. Compaction clears both digests.
+    #[serde(rename = "acp.instructions_delivered")]
+    AcpInstructionsDelivered { delivery: AcpInstructionDelivery },
     /// Where a message that steered the turn stands (the reference's
     /// `steer.updated`): `pending` once it was written to the CLI, then
     /// `completed` once the CLI took it or its turn completed (Claude then
@@ -898,6 +961,12 @@ impl ProviderItem {
     }
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.fields.insert(key.into(), value.into());
+        self
+    }
+    pub fn command_description(mut self, description: Option<&str>) -> Self {
+        if let Some(text) = description.filter(|s| !s.trim().is_empty()) {
+            self.fields.insert("description".into(), text.into());
+        }
         self
     }
     pub fn titled(mut self, title: impl Into<String>) -> Self {

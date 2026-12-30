@@ -52,15 +52,21 @@ pub(crate) fn transcript_only(event: &str, item: Option<&str>) -> bool {
     }
 }
 
-fn snapshot(store: &Store, sequence: u64, cursor: &mut Value) -> Value {
+fn snapshot(store: &Store, sequence: u64, cursor: &mut Value, event_log_id: &str) -> Value {
     *cursor = json!({"sequence":sequence,"sent":{}});
-    json!({"kind":"snapshot","snapshot":environment::shell(store,sequence)})
+    let shell = environment::shell(store, sequence, event_log_id);
+    json!({"kind":"snapshot","snapshot":shell})
 }
 
 pub(crate) async fn resync(control: &ControlState, cursor: &mut Value) -> Vec<Value> {
     let store = control.store.read().await;
     let head = *control.next_event_id.lock().await;
-    vec![json!([snapshot(&store, head, cursor)])]
+    vec![json!([snapshot(
+        &store,
+        head,
+        cursor,
+        &control.event_run.id
+    )])]
 }
 
 pub(crate) async fn replay(
@@ -94,7 +100,12 @@ pub(crate) async fn open(
     let head = *control.next_event_id.lock().await;
     let after = sub.params["afterSequence"].as_u64();
     let mut items = Vec::new();
-    let replay = replay(control, &store, after, head)
+    let valid = after.filter(|&seq| {
+        control
+            .event_run
+            .holds(sub.params["eventLogId"].as_str(), seq)
+    });
+    let replay = replay(control, &store, valid, head)
         .await
         .map_err(|error| {
             tracing::error!(%error, "could not read shell replay");
@@ -118,7 +129,7 @@ pub(crate) async fn open(
                 .collect(),
         )
     } else {
-        let first = snapshot(&store, head, &mut sub.cursor);
+        let first = snapshot(&store, head, &mut sub.cursor, &control.event_run.id);
         let projects = first["snapshot"]["projects"].clone();
         items.push(first);
         projects
@@ -149,11 +160,11 @@ pub(crate) async fn open(
         sub.cursor["sent"] = json!({});
     }
     if sub.params["requestCompletionMarker"] == true {
-        items.push(if resumed {
-            json!({"kind":"synchronized","throughSequence":head})
-        } else {
-            json!({"kind":"synchronized"})
-        });
+        let mut marker = control.event_run.marker(&sub.params);
+        if resumed {
+            marker["throughSequence"] = json!(head);
+        }
+        items.push(marker);
     }
     Ok(if items.is_empty() {
         vec![]

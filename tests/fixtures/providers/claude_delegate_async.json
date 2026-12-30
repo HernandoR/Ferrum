@@ -285,7 +285,7 @@
          "mcp": {
           "tool": "task_status",
           "arguments": {
-           "taskId": "$match:Delegated task (\\S+)"
+           "taskId": "$deliveredTaskId"
           }
          }
         },
@@ -795,7 +795,7 @@
              "mcp": {
               "tool": "task_status",
               "arguments": {
-               "taskId": "$match:Delegated task (\\S+)"
+               "taskId": "$deliveredTaskId"
               }
              }
             },

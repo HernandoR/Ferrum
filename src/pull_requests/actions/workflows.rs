@@ -134,8 +134,7 @@ async fn matched_runs(
     number: u64,
     head: &Head,
 ) -> Result<Vec<Value>, Value> {
-    let (_, mut rows) =
-        tokio::try_join!(verify_head(gh, repo, number, head), runs(gh, repo, head))?;
+    let mut rows = runs(gh, repo, head).await?;
     if !head.cross_repository
         && rows
             .iter()
@@ -150,6 +149,9 @@ async fn matched_runs(
         Some(prs) if !prs.is_empty() => prs.iter().any(|pr| pr["number"] == number),
         _ => head.cross_repository,
     });
+    if !rows.is_empty() {
+        verify_head(gh, repo, number, head).await?;
+    }
     Ok(rows)
 }
 

@@ -22,6 +22,8 @@ pub(crate) const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
 const HANDOFF_BYTE_CAP: usize = 64_000;
 const MIN_HANDOFF_TOKEN_CAP: usize = 1_024;
 const MAX_LISTED_OMITTED_ITEMS: usize = 20;
+const HANDOFF_COMMAND_CHARS: usize = 2_000;
+const HANDOFF_TOOL_ITEMS_READ: usize = 256;
 
 /// Configured token cap (`T3CODE_CONTEXT_HANDOFF_TOKEN_CAP`), clamped to
 /// `1_024..=64_000`.
@@ -312,6 +314,28 @@ fn json_byte_length<T: Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map_or(0, |encoded| encoded.len())
 }
 
+/// The wire limits count UTF-16 units. Stop on a character boundary without
+/// collecting a large command or search result into an intermediate buffer.
+fn handoff_prefix(text: &str, mut units: usize) -> &str {
+    for (offset, ch) in text.char_indices() {
+        let Some(left) = units.checked_sub(ch.len_utf16()) else {
+            return &text[..offset];
+        };
+        units = left;
+    }
+    text
+}
+
+fn handoff_suffix(text: &str, mut units: usize) -> &str {
+    for (offset, ch) in text.char_indices().rev() {
+        let Some(left) = units.checked_sub(ch.len_utf16()) else {
+            return &text[offset + ch.len_utf8()..];
+        };
+        units = left;
+    }
+    text
+}
+
 /// `historicalMessage` from `handoffBudget.ts`.
 pub(crate) fn historical_message(
     item: &Value,
@@ -328,7 +352,51 @@ pub(crate) fn historical_message(
                 _ => "unknown".to_owned(),
             };
             let output = item["output"].as_str().unwrap_or_default();
-            format!("Command: {input}\nExit code: {exit_code}\n{output}")
+            let head = handoff_prefix(input, HANDOFF_COMMAND_CHARS);
+            let tail = handoff_suffix(output, HANDOFF_COMMAND_CHARS);
+            let after = if head.len() < input.len() {
+                "\n[truncated]"
+            } else {
+                ""
+            };
+            let before = if tail.len() < output.len() {
+                "[truncated]\n"
+            } else {
+                ""
+            };
+            format!("Command: {head}{after}\nExit code: {exit_code}\n{before}{tail}")
+        }
+        // The item id is enough to read more later. Never inline the tool's
+        // arguments or result, or a web search's page bodies.
+        "dynamic_tool" => {
+            let name = item["toolName"].as_str().unwrap_or("unknown");
+            format!("Tool call: {name} (arguments and result not included)")
+        }
+        "web_search" => {
+            let patterns = item["patterns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let urls = item["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["url"].as_str());
+            let mut seen = HashSet::new();
+            let listed = patterns
+                .chain(urls)
+                .filter(|reference| seen.insert(*reference))
+                .take(5)
+                .map(|reference| handoff_prefix(reference, 300))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = if listed.is_empty() {
+                item["title"].as_str().unwrap_or("null")
+            } else {
+                &listed
+            };
+            format!("Web search: {label} (results not included)")
         }
         "error" => item["failure"]["message"]
             .as_str()
@@ -372,7 +440,10 @@ pub(crate) fn historical_message(
 }
 
 /// `renderHistoricalMessage` from `handoffBudget.ts`.
-pub(crate) fn render_historical_message(message: &HistoricalMessage) -> String {
+fn render_historical_message(
+    message: &HistoricalMessage,
+    previous: Option<&HistoricalMessage>,
+) -> String {
     let run = message.run_id.as_deref().unwrap_or("imported");
     let provider_thread = message.provider_thread_id.as_deref().unwrap_or("none");
     let run_status = message
@@ -380,17 +451,22 @@ pub(crate) fn render_historical_message(message: &HistoricalMessage) -> String {
         .as_deref()
         .map(|status| format!("; run-status={status}"))
         .unwrap_or_default();
+    let source = if message.run_id.is_some()
+        && previous.is_some_and(|p| {
+            p.run_id == message.run_id
+                && p.thread_id == message.thread_id
+                && p.provider_thread_id == message.provider_thread_id
+        }) {
+        "same thread and run".to_owned()
+    } else {
+        format!(
+            "thread={}; run={run}; provider-thread={provider_thread}",
+            message.thread_id
+        )
+    };
     format!(
-        "[Historical {}; {}; thread={}; run={}; item={}; provider-thread={}; status={}{}]\n{}",
-        message.role,
-        message.kind,
-        message.thread_id,
-        run,
-        message.item_id,
-        provider_thread,
-        message.status,
-        run_status,
-        message.text
+        "[Historical {}; {}; {source}; item={}; status={}{run_status}]\n{}",
+        message.role, message.kind, message.item_id, message.status, message.text
     )
 }
 
@@ -402,13 +478,16 @@ fn history_response_items(messages: &[HistoricalMessage], context: &str) -> Valu
         "role": "user",
         "content": [{"type": "input_text", "text": context}],
     }));
-    for message in messages {
-        items.push(history_response_item(message));
+    for (i, message) in messages.iter().enumerate() {
+        items.push(history_response_item(message, messages[..i].last()));
     }
     Value::Array(items)
 }
 
-fn history_response_item(message: &HistoricalMessage) -> Value {
+fn history_response_item(
+    message: &HistoricalMessage,
+    previous: Option<&HistoricalMessage>,
+) -> Value {
     let content_type = if message.role == "user" {
         "input_text"
     } else {
@@ -419,7 +498,7 @@ fn history_response_item(message: &HistoricalMessage) -> Value {
         "role": message.role,
         "content": [{
             "type": content_type,
-            "text": render_historical_message(message),
+            "text": render_historical_message(message, previous),
         }],
     })
 }
@@ -428,8 +507,8 @@ fn history_response_item(message: &HistoricalMessage) -> Value {
 pub(crate) fn render_history(messages: &[HistoricalMessage], context: &str) -> String {
     let mut parts = Vec::with_capacity(1 + messages.len());
     parts.push(context.to_owned());
-    for message in messages {
-        parts.push(render_historical_message(message));
+    for (i, message) in messages.iter().enumerate() {
+        parts.push(render_historical_message(message, messages[..i].last()));
     }
     parts.join("\n\n")
 }
@@ -545,8 +624,8 @@ pub(crate) fn select_history(
         if selected.contains(&index) || message.text.encode_utf16().count() as isize > remaining {
             return;
         }
-        let cost = (json_byte_length(&history_response_item(message)) + 1)
-            .max(json_byte_length(&render_historical_message(message)) + 4);
+        let cost = (json_byte_length(&history_response_item(message, None)) + 1)
+            .max(json_byte_length(&render_historical_message(message, None)) + 4);
         if cost as isize > remaining {
             return;
         }
@@ -562,7 +641,13 @@ pub(crate) fn select_history(
     try_add(messages.iter().rposition(|m| m.kind == "user_message"));
     try_add(messages.iter().rposition(|m| m.kind == "assistant_message"));
     try_add(messages.iter().position(|m| m.kind == "user_message"));
-    try_add(messages.iter().rposition(|m| !is_turn(m)));
+    // A tool or search reference cannot displace the latest command result.
+    try_add(
+        messages.iter().rposition(|m| {
+            !is_turn(m) && !matches!(m.kind.as_str(), "dynamic_tool" | "web_search")
+        }),
+    );
+    try_add(messages.iter().rposition(|m| m.kind == "file_change"));
     for index in (0..messages.len()).rev() {
         if is_turn(&messages[index]) {
             try_add(Some(index));
@@ -748,6 +833,35 @@ fn allocate_handoff_id(thread_id: &str, from_instance: &str, to_instance: &str) 
     )
 }
 
+/// Keep the newest rows of each tool kind. Even their metadata can exceed
+/// the history budget on a long thread. Count older rows as omitted.
+fn handoff_messages(
+    items: &[&Value],
+    statuses: &HashMap<&str, &str>,
+) -> (Vec<HistoricalMessage>, usize) {
+    let mut counts = HashMap::new();
+    let mut unread = 0;
+    let mut messages = Vec::new();
+    for item in items.iter().rev() {
+        if let Some(kind @ ("command_execution" | "dynamic_tool" | "web_search" | "file_change")) =
+            item["type"].as_str()
+        {
+            let seen = counts.entry(kind).or_insert(0);
+            if *seen >= HANDOFF_TOOL_ITEMS_READ {
+                unread += 1;
+                continue;
+            }
+            *seen += 1;
+        }
+        let status = item["runId"]
+            .as_str()
+            .and_then(|id| statuses.get(id).copied());
+        messages.extend(historical_message(item, status));
+    }
+    messages.reverse();
+    (messages, unread)
+}
+
 /// `prepareProviderHandoff` (`strategy: "delta_since_target_last_seen"`).
 #[allow(clippy::too_many_arguments)]
 fn prepare_provider_handoff(
@@ -771,16 +885,8 @@ fn prepare_provider_handoff(
         .filter_map(|run| Some((run["id"].as_str()?, run["status"].as_str()?)))
         .collect();
     let coverage = handoff_coverage(thread_id, covered_from, covered_to, items);
-    let messages: Vec<HistoricalMessage> = items
-        .iter()
-        .filter_map(|item| {
-            let status = item["runId"]
-                .as_str()
-                .and_then(|run_id| run_statuses.get(run_id).copied());
-            historical_message(item, status)
-        })
-        .collect();
-    let selected = select_history(&messages, &coverage, 0, &[], token_cap);
+    let (messages, unread) = handoff_messages(items, &run_statuses);
+    let selected = select_history(&messages, &coverage, unread, &[], token_cap);
     let summary_text = render_history(&selected.messages, &selected.context);
     json!({
         "id": handoff_id,
@@ -811,10 +917,12 @@ fn prepare_provider_handoff(
 
 /// The types of turn item a provider turn start reads as history
 /// (`ProjectionStore.getTurnStartHistory`).
-const TURN_START_HISTORY_TYPES: [&str; 7] = [
+const TURN_START_HISTORY_TYPES: [&str; 9] = [
     "user_message",
     "assistant_message",
     "command_execution",
+    "dynamic_tool",
+    "web_search",
     "error",
     "run_interrupt_result",
     "file_change",
@@ -863,6 +971,8 @@ pub(crate) struct Recovery {
     /// The native session the turn asks to resume, which a fresh one
     /// replaces (empty for a fork).
     pub resumes: String,
+    /// The native thread would replay a rejected input even if resume succeeded.
+    pub rejected_history: bool,
 }
 
 impl Recovery {
@@ -870,6 +980,63 @@ impl Recovery {
     pub(crate) fn prompt(&self, user_text: &str) -> String {
         self.delivery.prompt(user_text)
     }
+}
+
+/// Only the last delivered run on this native thread can poison its history.
+/// A successful replacement, including one made for a legacy attempt without a
+/// native ID, must not cause another recovery.
+fn rejected_codex_history(projection: &Value, run: &Value, native: &str) -> Option<bool> {
+    let delivered: HashSet<_> = projection["providerTurns"]
+        .as_array()?
+        .iter()
+        .filter_map(|turn| turn["runAttemptId"].as_str())
+        .collect();
+    let ordinal = run["ordinal"].as_u64()?;
+    let previous = projection["runs"].as_array()?.iter().rev().find(|source| {
+        source["providerThreadId"] == run["providerThreadId"]
+            && source["ordinal"].as_u64().is_some_and(|o| o < ordinal)
+            && source["activeAttemptId"]
+                .as_str()
+                .is_some_and(|id| delivered.contains(id))
+    })?;
+    if !matches!(
+        previous["status"].as_str(),
+        Some("failed" | "interrupted" | "cancelled")
+    ) {
+        return Some(false);
+    }
+    let attempt = projection["attempts"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == previous["activeAttemptId"])?;
+    if let Some(id) = attempt["nativeThreadId"].as_str() {
+        if id != native {
+            return Some(false);
+        }
+    } else if projection["contextHandoffs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|handoff| {
+            handoff["toProviderThreadId"] == run["providerThreadId"]
+                && handoff["strategy"] == "full_thread_summary"
+                && handoff["delivery"]["nativeThreadId"] == native
+                && handoff["coveredRunOrdinals"]["to"].as_u64() >= previous["ordinal"].as_u64()
+        })
+    {
+        return Some(false);
+    }
+    Some(projection["turnItems"].as_array()?.iter().any(|item| {
+        let failure = &item["failure"];
+        item["type"] == "error"
+            && item["runId"] == previous["id"]
+            && item["nodeId"] == previous["rootNodeId"]
+            && (failure["code"] == "invalid_encrypted_content"
+                || (failure["code"] == "badRequest"
+                    && failure["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("The audio input is too long"))))
+    }))
 }
 
 /// Prepare the resume fallback of `run`, whose provider turn resumes a native
@@ -1020,6 +1187,12 @@ pub(crate) fn prepare_recovery(
         native_transfer: None,
         delivery,
         resumes: provider.resume.clone().unwrap_or_default(),
+        rejected_history: provider.driver == crate::workspace::provider::CODEX
+            && provider
+                .resume
+                .as_deref()
+                .and_then(|native| rejected_codex_history(&projection, run_row, native))
+                .unwrap_or(false),
     })
 }
 
@@ -1282,11 +1455,8 @@ pub(crate) fn prepare_merge_back(
         })
         .unwrap_or((1, 1));
     let coverage = handoff_coverage(&source.id, from, to, &items);
-    let messages: Vec<HistoricalMessage> = items
-        .iter()
-        .filter_map(|item| historical_message(item, None))
-        .collect();
-    let selected = select_history(&messages, &coverage, 0, &[], handoff_token_cap());
+    let (messages, unread) = handoff_messages(&items, &HashMap::new());
+    let selected = select_history(&messages, &coverage, unread, &[], handoff_token_cap());
     let created_at = iso(now_ms);
     let source_instance = source_run["providerInstanceId"]
         .as_str()
@@ -1364,6 +1534,7 @@ pub(crate) fn prepare_merge_back(
         native_transfer: None,
         delivery: PreparedHandoff::empty(None),
         resumes: String::new(),
+        rejected_history: false,
     })
 }
 
@@ -1580,6 +1751,7 @@ pub(crate) fn prepare_provider_switch(
         native_transfer: None,
         delivery: PreparedHandoff::empty(None),
         resumes: String::new(),
+        rejected_history: false,
     })
 }
 
@@ -1594,7 +1766,7 @@ pub(crate) fn prepare_fork(
     source: &Thread,
     run: &Run,
     user_text: &str,
-    provider: &ProviderTurn,
+    provider: &mut ProviderTurn,
     now_ms: u64,
 ) -> Option<(Recovery, Option<String>)> {
     let transfer = thread.context_transfers.iter().find(|transfer| {
@@ -1718,6 +1890,38 @@ pub(crate) fn prepare_fork(
         .find(|candidate| candidate["id"] == source_provider_thread)
         .and_then(|candidate| candidate["nativeThreadRef"]["nativeId"].as_str())
         .map(str::to_owned);
+    if provider.driver == crate::workspace::provider::COPILOT && source_instance == to_instance {
+        // A native fork may copy the source only through the selected run.
+        // Preserve unknown turn boundaries to let the adapter fail closed.
+        provider.fork_later_turns = source_native.as_deref().and_then(|native| {
+            let position = source
+                .runs
+                .iter()
+                .position(|r| source_run["id"] == r.wire_id())?;
+            let selected = source.provider.runs.get(&source.runs[position].id)?;
+            if selected.driver != provider.driver
+                || selected.native_thread_id.as_deref() != Some(native)
+            {
+                return None;
+            }
+            Some(
+                source
+                    .runs
+                    .iter()
+                    .skip(position + 1)
+                    .filter(|r| r.status != "rolled_back")
+                    .filter_map(|r| source.provider.runs.get(&r.id))
+                    .filter(|r| r.native_thread_id.as_deref() == Some(native))
+                    .map(|r| {
+                        r.native_turn_ref
+                            .as_ref()
+                            .and_then(|v| v["nativeId"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect(),
+            )
+        });
+    }
     Some((
         Recovery {
             handoff,
@@ -1727,6 +1931,7 @@ pub(crate) fn prepare_fork(
             native_transfer: Some(native),
             delivery,
             resumes: String::new(),
+            rejected_history: false,
         },
         source_native,
     ))
@@ -1957,18 +2162,9 @@ fn prepare(
                 item["runId"]
                     .as_str()
                     .is_some_and(|id| missed_run_ids.contains(id))
-                    && matches!(
-                        item["type"].as_str(),
-                        Some(
-                            "user_message"
-                                | "assistant_message"
-                                | "command_execution"
-                                | "error"
-                                | "run_interrupt_result"
-                                | "file_change"
-                                | "proposed_plan"
-                        )
-                    )
+                    && item["type"]
+                        .as_str()
+                        .is_some_and(|kind| TURN_START_HISTORY_TYPES.contains(&kind))
             })
             .collect()
     };
@@ -2408,6 +2604,133 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn handoffs_keep_tool_names_and_search_references_without_payloads() {
+        let read = json!({
+            "id":"tool","type":"dynamic_tool","runId":"r","toolName":"Read",
+            "input":{"path":"private"},"output":"private data","status":"completed"
+        });
+        let search = json!({
+            "id":"web","type":"web_search","runId":"r","patterns":["query","query"],
+            "results":[{"url":"https://example.com","snippet":"private data"},
+                       {"url":"query"},{"url":"b"},{"url":"c"},{"url":"d"},{"url":"e"}]
+        });
+        let (messages, unread) =
+            handoff_messages(&[&read, &search], &HashMap::from([("r", "completed")]));
+        assert_eq!(unread, 0);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].text,
+            "Tool call: Read (arguments and result not included)"
+        );
+        assert_eq!(messages[0].item_id, "tool");
+        assert_eq!(messages[0].run_status.as_deref(), Some("completed"));
+        assert_eq!(
+            messages[1].text,
+            "Web search: query, https://example.com, b, c, d (results not included)"
+        );
+        assert!(messages
+            .iter()
+            .all(|m| TURN_START_HISTORY_TYPES.contains(&m.kind.as_str())));
+        assert!(!render_history(&messages, "").contains("private"));
+    }
+
+    #[test]
+    fn command_history_bounds_each_end_without_splitting_utf16_pairs() {
+        let part = "a".repeat(HANDOFF_COMMAND_CHARS - 1);
+        let command = json!({
+            "type":"command_execution","input":format!("{part}🛠extra"),
+            "output":format!("old🛠{part}"),"exitCode":1
+        });
+        let message = historical_message(&command, None).unwrap();
+        assert_eq!(
+            message.text,
+            format!("Command: {part}\n[truncated]\nExit code: 1\n[truncated]\n{part}")
+        );
+        let query = "x".repeat(299);
+        let search = json!({"type":"web_search","patterns":[format!("{query}🛠")]});
+        assert_eq!(
+            historical_message(&search, None).unwrap().text,
+            format!("Web search: {query} (results not included)")
+        );
+    }
+
+    #[test]
+    fn a_command_outcome_takes_priority_over_a_later_tool_reference() {
+        let items = [
+            json!({"id":"u","type":"user_message","text":"Run the tests."}),
+            json!({"id":"a","type":"assistant_message","text":"a".repeat(3_200)}),
+            json!({"id":"cmd","type":"command_execution","input":"vp test",
+                   "exitCode":0,"output":"ok\n".repeat(330)}),
+            json!({"id":"tool","type":"dynamic_tool","toolName":"Read"}),
+            json!({"id":"answer","type":"assistant_message","text":"Tests pass."}),
+        ];
+        let (messages, unread) =
+            handoff_messages(&items.iter().collect::<Vec<_>>(), &HashMap::new());
+        let selected = select_history(&messages, "thread:handoff runs 1-2", unread, &[], 5_000);
+        assert!(selected.messages.iter().any(|m| m.item_id == "cmd"));
+        assert!(selected.omitted_items > 0);
+    }
+
+    #[test]
+    fn long_handoffs_count_old_tool_rows_per_kind_before_budgeting() {
+        let items = (0..=HANDOFF_TOOL_ITEMS_READ)
+            .map(|i| json!({"id":i.to_string(),"type":"dynamic_tool","toolName":"Read"}))
+            .chain([json!({"id":"last","type":"web_search","title":"Look up reference"})])
+            .collect::<Vec<_>>();
+        let (messages, unread) =
+            handoff_messages(&items.iter().collect::<Vec<_>>(), &HashMap::new());
+        assert_eq!(unread, 1);
+        assert_eq!(messages[0].item_id, "1");
+        assert_eq!(
+            messages.last().unwrap().text,
+            "Web search: Look up reference (results not included)"
+        );
+        let selected = select_history(&messages, "history", unread, &[], HANDOFF_BYTE_CAP);
+        assert_eq!(
+            selected.messages.len() + selected.omitted_items,
+            items.len()
+        );
+    }
+
+    #[test]
+    fn rejected_audio_applies_only_to_the_failed_native_session() {
+        let run = json!({"ordinal":2,"providerThreadId":"pt"});
+        let mut projection = json!({
+            "runs":[{"id":"r","rootNodeId":"root","ordinal":1,"providerThreadId":"pt",
+                     "activeAttemptId":"a","status":"failed"}],
+            "providerTurns":[{"runAttemptId":"a"}],
+            "attempts":[{"id":"a","nativeThreadId":"original"}],
+            "turnItems":[{"runId":"r","nodeId":"root","type":"error",
+                "failure":{"code":"badRequest","message":"The audio input is too long"}}]
+        });
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(true)
+        );
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "replacement"),
+            Some(false)
+        );
+        projection["turnItems"][0]["failure"]["message"] = json!("Other bad request");
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(false)
+        );
+        projection["turnItems"][0]["failure"]["code"] = json!("invalid_encrypted_content");
+        projection["attempts"][0]["nativeThreadId"] = Value::Null;
+        projection["contextHandoffs"] = json!([{"toProviderThreadId":"pt","strategy":"full_thread_summary",
+            "delivery":{"nativeThreadId":"replacement"},"coveredRunOrdinals":{"to":1}}]);
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(true)
+        );
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "replacement"),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn retry_handoff_matches_reference_prompt_and_claude_budget_bytes() {
         let thread_id = "thread:client-thread";
         let run1_wire = Run::reference_id(thread_id, 1);
@@ -2596,8 +2919,8 @@ mod tests {
 
         let prompt = with_inline_context(&prepared.inline_context, continue_prompt);
         let prompt_bytes = json!(prompt).to_string().len() as u64;
-        // Exact match with the reference's claudeAttachmentBudget.bytesUsed: 33 + 2153 = 2186.
-        assert_eq!(33 + prompt_bytes, 2186);
+        // The compact record ids count toward the serialized attachment budget.
+        assert_eq!(33 + prompt_bytes, 1897);
 
         // Wire projection clears summaryText, strips history, and projects delivery with empty itemIds.
         let delivered = prepared.into_delivered_as("inline", Some("sess-saved"), 73);

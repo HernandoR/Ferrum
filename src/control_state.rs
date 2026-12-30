@@ -79,6 +79,7 @@ pub struct ControlInner {
     /// The orchestration database shared with the reference, when this host
     /// has one: each commit is written there first (docs/shared-store.md).
     pub(crate) shared: Mutex<Option<Box<dyn crate::shared_store::SharedStore + Send>>>,
+    pub(crate) event_run: crate::event_log_run::EventLogRun,
     pub(crate) next_event_id: Mutex<u64>,
     pub(crate) pull_request_linked_refresh: Mutex<u64>,
     pub(crate) pull_request_linked_events: broadcast::Sender<u64>,
@@ -189,6 +190,7 @@ impl ControlState {
             shell_events: broadcast::channel(2048).0,
             log: Mutex::new(log),
             shared: Mutex::new(None),
+            event_run: Default::default(),
             next_event_id: Mutex::new(next_event_id),
             pull_request_linked_refresh: Mutex::new(0),
             pull_request_linked_events: broadcast::channel(64).0,
@@ -493,6 +495,38 @@ impl ControlState {
         self.commit_with(event, receipt, &[]).await
     }
 
+    /// Records an idempotency receipt for a no-op command without appending an
+    /// event or advancing `snapshotSequence`, persisting it when a shared store
+    /// is attached.
+    pub(crate) async fn record_noop_receipt(&self, receipt: CommandReceipt) -> anyhow::Result<u64> {
+        // Use the same writer and lock order as commit_one. A no-op still
+        // persists a receipt and must observe the published sequence.
+        let writer = self.commit_gate.lock().await;
+        writer.ensure_ready()?;
+        let mut shared = self.shared.lock().await;
+        let mut store = self.store.write().await;
+        let next_event_id = self.next_event_id.lock().await;
+        let sequence = *next_event_id;
+        if let Some(db) = shared.as_mut() {
+            let commit = crate::shared_store::SharedCommit {
+                receipt: Some(crate::shared_store::ReceiptWrite {
+                    command_id: receipt.command_id.clone(),
+                    aggregate: "thread",
+                    aggregate_id: receipt.thread_id.clone(),
+                    command_type: receipt.command_type.clone(),
+                }),
+                sequence,
+                occurred_at: crate::auth_service::iso(crate::now() as i64),
+                ..Default::default()
+            };
+            db.write(&commit)?;
+        }
+        store
+            .command_receipts
+            .insert(receipt.command_id, (receipt.thread_id, sequence));
+        Ok(sequence)
+    }
+
     /// Reads whole, on a blocking thread and without holding the store, each
     /// of `thread_ids` whose slim records alone are loaded
     /// (`stored_projection`), so no lock is held for the seconds a long
@@ -641,10 +675,7 @@ impl ControlState {
         suppress: &[String],
         inline: bool,
     ) -> anyhow::Result<ServerEvent> {
-        anyhow::ensure!(
-            !writer.needs_restart,
-            "commit interrupted after persistence began; restart required"
-        );
+        writer.ensure_ready()?;
         let _commit = crate::commit_timing::phase("commit");
         // Eviction takes the same gate, so these projections stay resident
         // from hydration through publication. No store guard spans the read.
@@ -997,6 +1028,14 @@ pub(crate) fn coalesce(batch: &[Vec<String>]) -> Vec<Vec<String>> {
 const HOLD_IDLE_SNAPSHOTS: &str = "hold-idle-snapshots";
 
 impl CommitWriter {
+    fn ensure_ready(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.needs_restart,
+            "commit interrupted after persistence began; restart required"
+        );
+        Ok(())
+    }
+
     /// An idle provider event's turn item updates wait for the thread's next provider event,
     /// which streams them first.
     fn plan_idle_snapshots(
@@ -1043,7 +1082,8 @@ fn thread_events(
     suppress: &[String],
 ) -> Option<crate::thread_events::ThreadEvents> {
     let thread_id = record.event.thread_id()?.to_owned();
-    let revision = store.threads.get(&thread_id)?.revision;
+    let live_thread = store.threads.get(&thread_id)?;
+    let revision = live_thread.revision;
     let at = crate::thread_projection::iso(record.at);
     let order = crate::thread_events::Order::of(&record.event);
     let command_type = record
@@ -1068,6 +1108,18 @@ fn thread_events(
     let after = revision + u64::from(!matches!(record.event, Event::RunOutput { .. }));
     let finish = |items: Option<Vec<Value>>| {
         let items = items.map(|mut items| {
+            if let Event::RunProvider {
+                run_id,
+                event: crate::workspace::ProviderEvent::TurnTerminal { .. },
+                ..
+            } = &record.event
+            {
+                if let Some(session) = live_thread.detached_claude_stop(run_id, &at) {
+                    items.extend(crate::thread_events::session_stop_events(
+                        &thread_id, &session, &at,
+                    ));
+                }
+            }
             if !suppress.is_empty() {
                 items.retain(|item| snapshot_key(item).is_none_or(|key| !suppress.contains(&key)));
             }
@@ -1159,6 +1211,46 @@ fn read_by_id(documents: &dyn DocumentStore, path: &std::path::Path) -> IndexMap
 mod tests {
     use super::{coalesce, hold_or_release, RunSignal};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn noop_receipts_wait_for_publication_and_stop_after_an_interrupted_commit() {
+        let documents = std::sync::Arc::new(crate::persistence::MemoryStore::new());
+        let dir = std::path::Path::new("/state");
+        let auth = crate::auth_service::AuthService::with_bootstrap("test")
+            .open_in(documents.clone(), dir)
+            .unwrap();
+        let state = super::ControlState::open(
+            auth,
+            documents,
+            Box::new(crate::event_log::MemoryLog::default()),
+            dir,
+        )
+        .unwrap();
+        let receipt = |id: &str| super::CommandReceipt {
+            command_id: id.into(),
+            thread_id: "thread".into(),
+            command_type: "thread.group.set".into(),
+        };
+        let writer = state.commit_gate.lock().await;
+        let pending = state.record_noop_receipt(receipt("one"));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("no-op bypassed the active writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // A waiting receipt must leave both resources available to the writer.
+        assert!(state.store.try_write().is_ok());
+        assert!(state.shared.try_lock().is_ok());
+        *state.next_event_id.lock().await = 9;
+        drop(writer);
+        assert_eq!(pending.await.unwrap(), 9);
+        state.commit_gate.lock().await.needs_restart = true;
+        assert!(state.record_noop_receipt(receipt("two")).await.is_err());
+        let store = state.store.read().await;
+        assert_eq!(store.command_receipts["one"].1, 9);
+        assert!(!store.command_receipts.contains_key("two"));
+    }
 
     #[test]
     fn an_idle_turn_item_update_streams_with_the_threads_next_provider_event() {

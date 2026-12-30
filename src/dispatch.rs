@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 const PROJECTS_MUTATE_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "project.create", ... } | { readonly "type": "project.update", ... } | { readonly "type": "project.delete", ... }"#;
 const DEVICE_ACTION_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "setAppearance", ... } | { readonly "type": "setTextSize", ... } | { readonly "type": "setToggle", ... } | { readonly "type": "setLiquidGlass", ... } | { readonly "type": "setColorFilter", ... } | { readonly "type": "setOrientation", ... } | { readonly "type": "setLocation", ... } | { readonly "type": "clearLocation", ... } | { readonly "type": "setPermission", ... } | { readonly "type": "openUrl", ... } | { readonly "type": "launchApp", ... } | { readonly "type": "terminateApp", ... } | { readonly "type": "shake", ... } | { readonly "type": "sendPush", ... }"#;
-const ORCHESTRATION_DISPATCH_COMMAND_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "thread.stop", ... } | { readonly "type": "thread.create", ... } | { readonly "type": "thread.archive", ... } | { readonly "type": "thread.guest-share.close", ... } | { readonly "type": "thread.guest-message.dismiss", ... } | { readonly "type": "thread.unarchive", ... } | { readonly "type": "thread.delete", ... } | { readonly "type": "thread.settle", ... } | { readonly "type": "thread.auto-settle", ... } | { readonly "type": "thread.unsettle", readonly "reason": "user", ... } | { readonly "type": "thread.snooze", ... } | { readonly "type": "thread.unsnooze", readonly "reason": "user", ... } | { readonly "type": "thread.auto-settle.set", ... } | { readonly "type": "thread.pin", ... } | { readonly "type": "thread.unpin", ... } | { readonly "type": "thread.tag.set", ... } | { readonly "type": "thread.tool-overrides.set", ... } | { readonly "type": "thread.pin.reorder", ... } | { readonly "type": "thread.active.reorder", ... } | { readonly "type": "thread.visit", ... } | { readonly "type": "thread.mark-unread", ... } | { readonly "type": "thread.metadata.update", ... } | { readonly "type": "thread.pull-request.link", ... } | { readonly "type": "thread.pull-request.unlink", ... } | { readonly "type": "thread.pull-request-link.sync", ... } | { readonly "type": "thread.issue.link", ... } | { readonly "type": "thread.issue.unlink", ... } | { readonly "type": "thread.pull-request.watch", ... } | { readonly "type": "thread.pull-request.sync", ... } | { readonly "type": "thread.title.regeneration.complete", ... } | { readonly "type": "thread.runtime-mode.set", ... } | { readonly "type": "thread.interaction-mode.set", ... } | { readonly "type": "thread.model-selection.set", ... } | { readonly "type": "provider-session.detach", ... } | { readonly "type": "message.dispatch", ... } | { readonly "type": "prepared-run.release", ... } | { readonly "type": "notification.delivery.accept", ... } | { readonly "type": "prepared-run.progress", ... } | { readonly "type": "prepared-run.fail", ... } | { readonly "type": "prepared-run.retry", ... } | { readonly "type": "subagent.stop", ... } | { readonly "type": "run.interrupt", ... } | { readonly "type": "queued-message.promote-to-steer", ... } | { readonly "type": "queue.resume", ... } | { readonly "type": "queued-run.start", ... } | { readonly "type": "queued-run.reorder", ... } | { readonly "type": "queued-run.cancel", ... } | { readonly "type": "queued-run.edit", ... } | { readonly "type": "runtime-request.respond", ... } | { readonly "type": "thread.user-input.dismiss", ... } | { readonly "type": "checkpoint.rollback", ... } | { readonly "type": "thread.fork", ... } | { readonly "type": "thread.merge_back", ... } | { readonly "type": "delegated_task.request", ... } | { readonly "type": "delegated_task.wake-policy", ... } | { readonly "type": "delegated_task.completion-delivery.acknowledge", ... } | { readonly "type": "delegated_task.completion-delivery.dispose", ... } | { readonly "type": "thread.created.record", ... } | { readonly "type": "provider.switch", ... }"#;
+const ORCHESTRATION_DISPATCH_COMMAND_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "thread.stop", ... } | { readonly "type": "thread.create", ... } | { readonly "type": "thread.archive", ... } | { readonly "type": "thread.guest-share.close", ... } | { readonly "type": "thread.guest-message.dismiss", ... } | { readonly "type": "thread.unarchive", ... } | { readonly "type": "thread.delete", ... } | { readonly "type": "thread.settle", ... } | { readonly "type": "thread.auto-settle", ... } | { readonly "type": "thread.unsettle", readonly "reason": "user", ... } | { readonly "type": "thread.snooze", ... } | { readonly "type": "thread.unsnooze", readonly "reason": "user", ... } | { readonly "type": "thread.auto-settle.set", ... } | { readonly "type": "thread.pin", ... } | { readonly "type": "thread.unpin", ... } | { readonly "type": "thread.tag.set", ... } | { readonly "type": "thread.group.set", ... } | { readonly "type": "thread.tool-overrides.set", ... } | { readonly "type": "thread.pin.reorder", ... } | { readonly "type": "thread.active.reorder", ... } | { readonly "type": "thread.visit", ... } | { readonly "type": "thread.mark-unread", ... } | { readonly "type": "thread.metadata.update", ... } | { readonly "type": "thread.pull-request.link", ... } | { readonly "type": "thread.pull-request.unlink", ... } | { readonly "type": "thread.pull-request-link.sync", ... } | { readonly "type": "thread.issue.link", ... } | { readonly "type": "thread.issue.unlink", ... } | { readonly "type": "thread.pull-request.watch", ... } | { readonly "type": "thread.pull-request.sync", ... } | { readonly "type": "thread.title.regeneration.complete", ... } | { readonly "type": "thread.runtime-mode.set", ... } | { readonly "type": "thread.interaction-mode.set", ... } | { readonly "type": "thread.model-selection.set", ... } | { readonly "type": "provider-session.detach", ... } | { readonly "type": "message.dispatch", ... } | { readonly "type": "prepared-run.release", ... } | { readonly "type": "notification.delivery.accept", ... } | { readonly "type": "prepared-run.progress", ... } | { readonly "type": "prepared-run.fail", ... } | { readonly "type": "prepared-run.retry", ... } | { readonly "type": "subagent.stop", ... } | { readonly "type": "run.interrupt", ... } | { readonly "type": "queued-message.promote-to-steer", ... } | { readonly "type": "queue.resume", ... } | { readonly "type": "queued-run.start", ... } | { readonly "type": "queued-run.reorder", ... } | { readonly "type": "queued-run.cancel", ... } | { readonly "type": "queued-run.edit", ... } | { readonly "type": "runtime-request.respond", ... } | { readonly "type": "thread.user-input.dismiss", ... } | { readonly "type": "checkpoint.rollback", ... } | { readonly "type": "thread.fork", ... } | { readonly "type": "thread.merge_back", ... } | { readonly "type": "delegated_task.request", ... } | { readonly "type": "delegated_task.wake-policy", ... } | { readonly "type": "delegated_task.completion-delivery.acknowledge", ... } | { readonly "type": "delegated_task.completion-delivery.dispose", ... } | { readonly "type": "thread.created.record", ... } | { readonly "type": "provider.switch", ... }"#;
 
 const EXTRA_RPC_CONTRACTS: &[crate::contracts::RpcContract] = &[
     crate::contracts::RpcContract {
@@ -79,6 +79,84 @@ fn trimmed_non_blank_defect(value: &Value, field: &str, max_len: Option<usize>) 
         }
     }
     None
+}
+
+pub(crate) fn validate_pasted_secret(params: &Value) -> Result<(), Reply> {
+    if let Some(defect) = trimmed_non_blank_defect(&params["threadId"], "threadId", None) {
+        return Err(Reply::defect(defect));
+    }
+    match (params.get("value"), params.get("reference")) {
+        (Some(value), None) => {
+            if let Some(defect) = trimmed_non_blank_defect(value, "value", Some(4096)) {
+                return Err(Reply::defect(format!(
+                    "{defect}\nMissing key\n  at [\"reference\"]"
+                )));
+            }
+        }
+        (None, Some(reference)) if crate::settings::secrets::reference(reference) => {}
+        _ => {
+            return Err(Reply::defect(
+                "Expected a value or secret provider reference.".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn missing_scope(scope: &'static str) -> Reply {
+    let legacy = crate::auth_service::permissions::legacy_scope(scope);
+    Reply::Failure(json!({"_tag":"Fail","error":{
+        "_tag":"EnvironmentAuthorizationError",
+        "message":format!("The authenticated token is missing required scope: {scope}."),
+        "requiredScope":legacy,"requiredPermission":scope,
+    }}))
+}
+
+/// Both socket implementations pass through this check. An omitted attachment
+/// list on a queued edit inherits the existing files. Capture those files with
+/// the decision so a racing edit cannot change plain text into a sign-out.
+pub(crate) async fn check_with_state(
+    state: &crate::control_state::ControlState,
+    principal: &Session,
+    method: &str,
+    params: &Value,
+) -> Result<Option<Value>, Reply> {
+    let decoded = check(principal, method, params)?;
+    if method != "orchestration.dispatchCommand"
+        || params["type"] != "queued-run.edit"
+        || params.get("attachments").is_some()
+        || principal.has("providers:manage")
+        || !crate::auth_service::permissions::is_logout_text(&params["text"])
+    {
+        return Ok(decoded);
+    }
+    let store = state.store.read().await;
+    // Dispatch replays an accepted receipt even after the run left the queue.
+    if store
+        .command_receipts
+        .contains_key(params["commandId"].as_str().unwrap_or_default())
+    {
+        return Ok(decoded);
+    }
+    let attachments = store
+        .threads
+        .get(params["threadId"].as_str().unwrap_or_default())
+        .and_then(|thread| {
+            let run_id = params["runId"].as_str()?;
+            let message_id = thread
+                .runs
+                .iter()
+                .find(|run| run.status == "queued" && run.wire_id() == run_id)?
+                .user_message_id
+                .as_ref()?;
+            let message = thread.messages.iter().find(|m| &m.id == message_id)?;
+            message.wire.as_ref()?["attachments"].as_array()
+        })
+        .filter(|attachments| !attachments.is_empty())
+        .ok_or_else(|| missing_scope("providers:manage"))?;
+    let mut command = decoded.unwrap_or_else(|| params.clone());
+    command["attachments"] = Value::Array(attachments.clone());
+    Ok(Some(command))
 }
 
 /// Checks a request before dispatch. On success returns the decoded
@@ -184,13 +262,58 @@ pub(crate) fn check(
         {
             return Err(Reply::defect(format!("Missing key\n  at [{key:?}]")));
         }
+        if method == "issues.summaries"
+            && !params["keys"].as_array().is_some_and(|keys| {
+                (1..=64).contains(&keys.len())
+                    && keys
+                        .iter()
+                        .all(|key| trimmed_non_blank_defect(key, "keys", Some(128)).is_none())
+            })
+        {
+            return Err(Reply::defect("Expected 1 to 64 issue keys".into()));
+        }
+        if method == "homeWidgets.applyEdits" {
+            for field in ["items", "counters"] {
+                let Some(edits) = params[field].as_array() else {
+                    return Err(Reply::defect(format!(
+                        "Expected an array\n  at [{field:?}]"
+                    )));
+                };
+                for (i, edit) in edits.iter().enumerate() {
+                    if !edit["element"].is_i64()
+                        || if field == "items" {
+                            !edit["item"].is_i64()
+                                || !edit["text"].is_string()
+                                || !edit["done"].is_boolean()
+                        } else {
+                            !edit["label"].is_string() || !edit["value"].is_i64()
+                        }
+                    {
+                        return Err(Reply::defect(format!(
+                            "Invalid widget edit\n  at [{field:?}][{i}]"
+                        )));
+                    }
+                }
+            }
+        }
+        let strings: &[(&str, Option<usize>)] = match method {
+            "sourceControl.publishHost" => &[("cwd", None), ("provider", None)],
+            "secrets.storePasted" => {
+                validate_pasted_secret(params)?;
+                &[]
+            }
+            "homeWidgets.delete" | "homeWidgets.applyEdits" => &[("id", None)],
+            _ => &[],
+        };
+        for &(field, limit) in strings {
+            if let Some(defect) = trimmed_non_blank_defect(&params[field], field, limit) {
+                return Err(Reply::defect(defect));
+            }
+        }
         if let Some(scope) =
             crate::auth_service::permissions::missing_rpc(principal, contract, params)
         {
-            let legacy = crate::auth_service::permissions::legacy_scope(scope);
-            return Err(Reply::Failure(
-                json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {scope}."),"requiredScope":legacy,"requiredPermission":scope}}),
-            ));
+            return Err(missing_scope(scope));
         }
     } else if let Some(required_scope) = match method {
         "threadHandoff.options" | "subscribeHtmlPreviewTheme" => Some("orchestration:read"),
@@ -201,10 +324,7 @@ pub(crate) fn check(
         _ => None,
     } {
         if !principal.has(required_scope) {
-            let legacy = crate::auth_service::permissions::legacy_scope(required_scope);
-            return Err(Reply::Failure(
-                json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {required_scope}."),"requiredScope":legacy,"requiredPermission":required_scope}}),
-            ));
+            return Err(missing_scope(required_scope));
         }
     }
     if method == "orchestration.dispatchCommand"
@@ -212,6 +332,31 @@ pub(crate) fn check(
             || (params["type"] == "thread.create" && params.get("toolOverrides").is_some()))
     {
         if let Err(defect) = crate::mcp_gateway::validate_tool_overrides(&params["toolOverrides"]) {
+            return Err(Reply::defect(defect));
+        }
+    }
+    if method == "orchestration.dispatchCommand" && params["type"] == "thread.group.set" {
+        if let Err(defect) =
+            crate::orchestration::validate_thread_group_nullable_at(&params["group"], Some("group"))
+        {
+            return Err(Reply::defect(defect));
+        }
+        if let Some(expected) = params.get("expectedGroup") {
+            if let Err(defect) = crate::orchestration::validate_thread_group_nullable_at(
+                expected,
+                Some("expectedGroup"),
+            ) {
+                return Err(Reply::defect(defect));
+            }
+        }
+    }
+    if ((method == "orchestration.dispatchCommand" && params["type"] == "thread.create")
+        || method == "orchestration.launchThread")
+        && params.get("group").is_some()
+    {
+        if let Err(defect) =
+            crate::orchestration::validate_thread_group_at(&params["group"], Some("group"))
+        {
             return Err(Reply::defect(defect));
         }
     }
@@ -235,6 +380,20 @@ pub(crate) fn check(
     ) {
         if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
             return Err(Reply::defect(defect));
+        }
+    }
+    if method.starts_with("mcpGateway.") && method != "mcpGateway.serverIcons" {
+        if let Some(id) = params.get("projectId") {
+            if let Some(defect) = trimmed_non_blank_defect(id, "projectId", None) {
+                return Err(Reply::defect(defect));
+            }
+        }
+        if method == "mcpGateway.signOut" && !params["removingFrom"].is_null() {
+            if let Some(defect) =
+                trimmed_non_blank_defect(&params["removingFrom"], "removingFrom", None)
+            {
+                return Err(Reply::defect(defect));
+            }
         }
     }
     if matches!(

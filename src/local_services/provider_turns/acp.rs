@@ -22,8 +22,8 @@ use super::{
 };
 use crate::thread_projection::uri_component;
 use crate::workspace::provider::{
-    mcp_variable_entries, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
-    ThreadDisposition, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
+    mcp_variable_entries, AcpInstructionDelivery, ProviderFailure, ProviderItem, ProviderTurn,
+    RuntimeResponse, ThreadDisposition, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use changed_paths::ChangedPaths;
@@ -168,10 +168,47 @@ pub(crate) struct Sessions {
     stopped: Mutex<HashMap<String, Stopped>>,
 }
 
+/// How long a continuation turn waits for more idle ACP frames after the last
+/// one before settling.
+const IDLE_CONTINUATION_QUIET: Duration = Duration::from_millis(500);
+
+/// Each reported ACP idle wake's token, so retiring a stale one leaves a newer alone.
+static WAKE_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// An agent kept for its thread's next turn.
 struct Live {
-    agent: Agent,
+    /// Reads the agent's stdout while it is idle; told to stop, it hands the
+    /// agent back with any buffered lines still to be handled.
+    reader: tokio::task::JoinHandle<Agent>,
+    control: mpsc::UnboundedSender<Control>,
+    session: String,
     idle: tokio::task::JoinHandle<()>,
+}
+
+enum Control {
+    /// Stop reading and hand the agent back.
+    Stop,
+    /// The continuation run reported for wake `token` ended without starting.
+    Retire(u64),
+}
+
+impl Live {
+    async fn hand_back(self) -> Option<Agent> {
+        let _ = self.control.send(Control::Stop);
+        self.reader.await.ok()
+    }
+
+    async fn stop(self) {
+        if let Some(agent) = self.hand_back().await {
+            agent.stop().await;
+        }
+    }
+
+    async fn close(self) {
+        if let Some(agent) = self.hand_back().await {
+            agent.close().await;
+        }
+    }
 }
 
 /// What a Stop leaves of a thread's agent for its next turn.
@@ -194,7 +231,7 @@ impl Sessions {
     async fn take(&self, thread: &str, launch: &str, session: Option<&str>) -> Option<Agent> {
         let live = self.live().remove(thread)?;
         live.idle.abort();
-        let mut agent = live.agent;
+        let mut agent = live.hand_back().await?;
         if agent.launch == launch
             && agent.cli.alive()
             && session.is_none_or(|session| session == agent.session)
@@ -205,9 +242,28 @@ impl Sessions {
         None
     }
 
-    /// Keep `agent` for the thread's next turn; it closes after
+    /// Keep `agent` for the thread's next turn, reading its stdout while idle
+    /// for Antigravity so unsolicited updates (e.g. a background task finishing
+    /// after `end_turn`) trigger a wake continuation. Closes after
     /// [`IDLE_RELEASE_DELAY`] without one.
-    fn keep(self: &Arc<Self>, thread: String, agent: Agent) {
+    fn keep(
+        self: &Arc<Self>,
+        thread: String,
+        driver: String,
+        agent: Agent,
+        wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
+    ) {
+        let session = agent.session.clone();
+        let (control, commands) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_idle(
+            agent,
+            commands,
+            ready_rx,
+            thread.clone(),
+            driver,
+            wakes,
+        ));
         let sessions: Weak<Self> = Arc::downgrade(self);
         let key = thread.clone();
         let idle = tokio::spawn(async move {
@@ -215,13 +271,33 @@ impl Sessions {
             if let Some(sessions) = sessions.upgrade() {
                 let live = sessions.live().remove(&key);
                 if let Some(live) = live {
-                    live.agent.close().await;
+                    live.close().await;
                 }
             }
         });
-        if let Some(previous) = self.live().insert(thread, Live { agent, idle }) {
+        let previous = self.live().insert(
+            thread,
+            Live {
+                reader,
+                control,
+                session,
+                idle,
+            },
+        );
+        // Allow the reader to emit wakes only after `Live` is registered so an
+        // immediate `retire_wake` cannot miss it.
+        let _ = ready_tx.send(());
+        if let Some(previous) = previous {
             previous.idle.abort();
-            tokio::spawn(previous.agent.stop());
+            tokio::spawn(previous.stop());
+        }
+    }
+
+    /// The continuation run reported for `thread`'s wake `token` ended without
+    /// starting: drop the buffered wake so a later one can report.
+    pub(crate) fn retire_wake(&self, thread: &str, token: u64) {
+        if let Some(live) = self.live().get(thread) {
+            let _ = live.control.send(Control::Retire(token));
         }
     }
 
@@ -233,13 +309,13 @@ impl Sessions {
         let mut live = self.live();
         let threads: Vec<String> = live
             .iter()
-            .filter(|(_, live)| live.agent.session == session)
+            .filter(|(_, live)| live.session == session)
             .map(|(thread, _)| thread.clone())
             .collect();
         for thread in threads {
             if let Some(live) = live.remove(&thread) {
                 live.idle.abort();
-                tokio::spawn(live.agent.stop());
+                tokio::spawn(live.stop());
             }
         }
     }
@@ -249,18 +325,173 @@ impl Sessions {
         let all: Vec<Live> = self.live().drain().map(|(_, live)| live).collect();
         for live in all {
             live.idle.abort();
-            live.agent.close().await;
+            live.close().await;
         }
     }
 }
 
-/// What the instructions a prompt carries were last given for, the
-/// reference's `T3AcpInstructionState`.
-#[derive(Clone, PartialEq)]
-struct InstructionState {
-    interaction_mode: String,
-    has_mcp: bool,
-    has_device_tools: bool,
+/// Whether a JSON-RPC message an idle Antigravity ACP agent wrote signals
+/// background work finishing, an unsolicited agent response, or an incoming
+/// request (`session/request_permission`, `fs/read_text_file`) that should
+/// wake a continuation turn.
+fn is_idle_wake_message(message: &Value, session: &str) -> bool {
+    if message["params"]["update"]["_meta"]["isReplay"] == true {
+        return false;
+    }
+    if let Some(sid) = message["params"]["sessionId"].as_str() {
+        if sid != session {
+            return false;
+        }
+    }
+    match message["method"].as_str() {
+        Some("session/request_permission" | "fs/read_text_file") => true,
+        Some("session/update") => {
+            let update = &message["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("tool_call" | "tool_call_update") => {
+                    matches!(update["status"].as_str(), Some("completed" | "failed"))
+                }
+                Some("agent_message_chunk" | "agent_thought_chunk") => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Read an idle ACP agent's stdout until it is taken back for the next turn.
+/// Only Antigravity enables post-settle wake continuations; other flavors wait
+/// quietly for `Control::Stop`.
+async fn read_idle(
+    mut agent: Agent,
+    mut commands: mpsc::UnboundedReceiver<Control>,
+    ready: oneshot::Receiver<()>,
+    thread: String,
+    driver: String,
+    wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
+) -> Agent {
+    let _ = ready.await;
+    let watch_wakes = agent.flavor == Flavor::Antigravity;
+    let mut reported: Option<u64> = None;
+    let mut open = watch_wakes;
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(Control::Stop) | None => return agent,
+                Some(Control::Retire(token)) if reported == Some(token) => {
+                    // Refuse any buffered JSON-RPC requests before clearing so
+                    // the agent is never left blocked on a retired wake.
+                    let requests: Vec<Value> = agent
+                        .cli
+                        .buffered_lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|msg| msg.get("id").is_some() && msg.get("method").is_some())
+                        .collect();
+                    for req in requests {
+                        agent.refuse(&req).await;
+                    }
+                    agent.cli.drop_buffered_acp_updates();
+                    reported = None;
+                }
+                Some(Control::Retire(_)) => {}
+            },
+            line = agent.cli.read_line(), if open => match line {
+                Some(line) => {
+                    let parsed = serde_json::from_str::<Value>(&line).ok();
+                    if let Some(ref message) = parsed {
+                        // Refuse unsupported JSON-RPC requests arriving while
+                        // idle so the agent does not block waiting on a reply.
+                        if message.get("id").is_some()
+                            && message.get("method").is_some()
+                            && !matches!(
+                                message["method"].as_str(),
+                                Some("session/request_permission" | "fs/read_text_file")
+                            )
+                        {
+                            agent.refuse(message).await;
+                            continue;
+                        }
+                    }
+                    let wake = parsed
+                        .as_ref()
+                        .is_some_and(|msg| is_idle_wake_message(msg, &agent.session));
+                    agent.cli.buffer_line(line);
+                    if wake && reported.is_none() {
+                        let token = WAKE_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if wakes
+                            .send(crate::workspace::provider::ProviderWake {
+                                driver: driver.clone(),
+                                app_thread_id: thread.clone(),
+                                native_thread_id: agent.session.clone(),
+                                token,
+                                detail: None,
+                                notification: None,
+                                delivery: None,
+                            })
+                            .is_ok()
+                        {
+                            reported = Some(token);
+                        }
+                    }
+                }
+                None => open = false,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_wake_tests {
+    use super::is_idle_wake_message;
+    use serde_json::json;
+
+    #[test]
+    fn idle_wake_message_matches_completed_tool_chunks_and_permissions() {
+        let completed = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}});
+        let failed = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","status":"failed"}}});
+        let in_progress = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}});
+        let chunk = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
+        let perm = json!({"jsonrpc":"2.0","id":"1","method":"session/request_permission","params":{"sessionId":"s1"}});
+        let read_file = json!({"jsonrpc":"2.0","id":"2","method":"fs/read_text_file","params":{"sessionId":"s1","path":"/tmp/a"}});
+        let usage = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}});
+        let wrong_session = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}});
+        let replay = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","_meta":{"isReplay":true},"content":{"type":"text","text":"old"}}}});
+
+        assert!(is_idle_wake_message(&completed, "s1"));
+        assert!(is_idle_wake_message(&failed, "s1"));
+        assert!(is_idle_wake_message(&chunk, "s1"));
+        assert!(is_idle_wake_message(&perm, "s1"));
+        assert!(is_idle_wake_message(&read_file, "s1"));
+        assert!(!is_idle_wake_message(&in_progress, "s1"));
+        assert!(!is_idle_wake_message(&usage, "s1"));
+        assert!(!is_idle_wake_message(&wrong_session, "s1"));
+        assert!(!is_idle_wake_message(&replay, "s1"));
+    }
+}
+
+/// Hash only the instructions, excluding prompt delimiters and the user's message.
+fn instruction_digest(block: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(block.as_bytes()))
+}
+
+/// Native commands are slash-prefixed words. Absolute paths still carry instructions.
+fn native_command(prompt: &str) -> Option<&str> {
+    let command = prompt.split_whitespace().next()?.strip_prefix('/')?;
+    (!command.is_empty() && !command.contains('/')).then_some(command)
+}
+
+/// A completed compaction may be patched again after the next prompt has landed.
+fn new_compaction(params: &Value, session: &str, seen: &mut HashSet<String>) -> bool {
+    let update = &params["update"];
+    params["sessionId"] == session
+        && update["_meta"]["isReplay"] != true
+        && update["sessionUpdate"] == "compaction_update"
+        && update["status"] == "completed"
+        && update["compactionId"]
+            .as_str()
+            .is_none_or(|id| seen.insert(id.to_owned()))
 }
 
 /// One agent process and its ACP session.
@@ -293,9 +524,8 @@ struct Agent {
     /// Prompts sent by this process (`t3-xai-prompt-<n>`).
     prompts: u64,
     /// The instructions the session has, once a turn delivered them.
-    instructions: Option<InstructionState>,
-    /// The runtime notes the session has.
-    notes: Option<String>,
+    instructions: Option<AcpInstructionDelivery>,
+    completed_compactions: HashSet<String>,
     /// The session's mode (`modes.currentModeId`) and its modes' ids.
     current_mode: Option<String>,
     modes: Vec<String>,
@@ -387,7 +617,7 @@ impl Agent {
             config_options: Vec::new(),
             prompts: 0,
             instructions: None,
-            notes: None,
+            completed_compactions: HashSet::new(),
             current_mode: None,
             modes: Vec::new(),
             _run_temp: run_temp,
@@ -1361,23 +1591,86 @@ impl AcpError {
     }
 }
 
+/// T3's transport and tool discovery policy is specific to the ACP agent.
+/// User-supplied servers must never inherit T3's tool exposure setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct McpProfile {
+    exposure: Option<&'static str>,
+    prefer_http: bool,
+}
+
+impl McpProfile {
+    fn for_provider(provider: &ProviderTurn) -> Self {
+        const PROXY: McpProfile = McpProfile {
+            exposure: Some("deferred-proxy"),
+            prefer_http: false,
+        };
+        const HTTP: McpProfile = McpProfile {
+            prefer_http: true,
+            ..PROXY
+        };
+        const COPILOT: McpProfile = McpProfile {
+            exposure: Some("deferred"),
+            prefer_http: true,
+        };
+        const FULL: McpProfile = McpProfile {
+            exposure: None,
+            prefer_http: false,
+        };
+        match Flavor::of(provider) {
+            Flavor::Grok => FULL,
+            Flavor::Fx | Flavor::Kiro => PROXY,
+            Flavor::Antigravity => HTTP,
+            Flavor::Registry => match provider.acp_agent_id.as_str() {
+                "claude-acp" => FULL,
+                "github-copilot-cli" => COPILOT,
+                "" => {
+                    let name = provider
+                        .binary_path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let name = name.strip_suffix(".exe").unwrap_or(&name);
+                    match name {
+                        "claude-agent-acp" | "claude-agent-acp.cmd" => FULL,
+                        "copilot" | "copilot.cmd" => COPILOT,
+                        "cmdc" | "command-code" | "commandcode" => HTTP,
+                        _ if provider.launch_args.iter().any(|arg| {
+                            let path = format!("/{}", arg.replace('\\', "/").to_ascii_lowercase());
+                            path.contains("/node_modules/command-code/")
+                                || path.ends_with("/command-code/dist/index.mjs")
+                                || path.ends_with("/command-code/dist/cli.mjs")
+                        }) =>
+                        {
+                            HTTP
+                        }
+                        _ => PROXY,
+                    }
+                }
+                _ => PROXY,
+            },
+        }
+    }
+}
+
 /// The MCP servers the agent is given: T3's own endpoint through this
 /// executable's stdio bridge (`acp-mcp-bridge`), or over HTTP for an agent
 /// that advertises it, next to the user's effective servers.
-fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
+fn mcp_servers(provider: &ProviderTurn, supports_http: bool) -> Value {
     let exe = || {
         std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "t3code-server".into())
     };
-    let exposure = Flavor::of(provider) == Flavor::Antigravity;
+    let profile = McpProfile::for_provider(provider);
     let bridge = |name: &str, endpoint: &str, authorization: &str| {
         let mut env = vec![
             json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
             json!({"name": "T3_ACP_MCP_ENDPOINT", "value": endpoint}),
             json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": authorization}),
         ];
-        if exposure {
+        if name == "t3-code" && profile.exposure == Some("deferred-proxy") {
             env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
         }
         json!({
@@ -1407,11 +1700,14 @@ fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
         None
     };
     let mut servers = Vec::new();
-    if mcp_http {
+    if supports_http && profile.prefer_http {
         if let Some(mcp) = &provider.mcp {
+            let mut headers = vec![json!({"name": "Authorization", "value": mcp.authorization})];
+            if let Some(exposure) = profile.exposure {
+                headers.push(json!({"name":"t3-tool-exposure", "value":exposure}));
+            }
             servers.push(json!({
-                "type": "http", "name": "t3-code", "url": mcp.url,
-                "headers": [{"name": "Authorization", "value": mcp.authorization}],
+                "type": "http", "name": "t3-code", "url": mcp.url, "headers": headers,
             }));
         }
         servers.extend(provider.mcp_servers.iter().filter_map(user_entry));
@@ -1439,6 +1735,7 @@ fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
                         .unwrap_or_default();
                     servers.push(bridge(&server.name, url, authorization));
                 }
+                "http" if supports_http => servers.extend(user_entry(server)),
                 _ => {}
             }
         }
@@ -1467,9 +1764,16 @@ fn process_environment(provider: &ProviderTurn) -> Vec<(String, String)> {
 
 /// What a launch is keyed by: a turn launched otherwise needs a new agent.
 fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
+    let flavor = Flavor::of(provider);
+    let mut args = flavor.args(provider);
+    // The generated log filename belongs to the process. A new filename on
+    // the next turn must not discard the running Antigravity session.
+    if flavor == Flavor::Antigravity && matches!(&args[..], [.., flag, _] if flag == "--log-file") {
+        args.pop();
+    }
     json!([
         provider.binary_path,
-        Flavor::of(provider).args(provider),
+        args,
         provider.home_path,
         spec.env,
         spec.cwd,
@@ -1479,6 +1783,7 @@ fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
             .map(|mcp| (&mcp.url, &mcp.authorization)),
         provider.mcp_servers,
         provider.mcp_fingerprint,
+        provider.acp_agent_id,
     ])
     .to_string()
 }
@@ -1490,38 +1795,67 @@ pub(super) async fn run(
     mut responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     sessions: Arc<Sessions>,
+    wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
 ) {
     let mut cancel = Some(cancel);
     let thread = provider.app_thread_id.clone();
     let launch = launch_key(&spec, &provider);
     let resume = provider.resume.clone().filter(|id| !id.is_empty());
-    let agent = tokio::select! {
-        agent = open(&spec, &provider, &sessions, &thread, launch, resume.as_deref(),
-            sink.protocol_log(Protocol::Acp { provider: provider.driver.clone() }, &thread)) => agent,
-        _ = cancelled(&mut cancel) => {
-            return sink.finish(TurnEnd::interrupted(true));
+    let (mut agent, resumed) = if provider.continuation {
+        // A continuation run shows buffered idle activity on the thread's
+        // already-running agent without starting a new process or prompting it.
+        let Some(agent) = sessions.take(&thread, &launch, resume.as_deref()).await else {
+            return sink.finish(TurnEnd::completed());
+        };
+        if agent.cli.buffered_lines().next().is_none() {
+            sessions.keep(thread, provider.driver, agent, wakes);
+            return sink.finish(TurnEnd::completed());
+        }
+        (agent, false)
+    } else {
+        let agent = tokio::select! {
+            agent = open(&spec, &provider, &sessions, &thread, launch, resume.as_deref(),
+                sink.protocol_log(Protocol::Acp { provider: provider.driver.clone() }, &thread)) => agent,
+            _ = cancelled(&mut cancel) => {
+                return sink.finish(TurnEnd::interrupted(true));
+            }
+        };
+        match agent {
+            Ok(opened) => opened,
+            Err(error) => {
+                // fx has no failure text of its own: an agent's refusal says the
+                // generic one (`makeProviderFailure`).
+                let failure = match &error {
+                    AcpError::Rpc { .. } if Flavor::of(&provider) == Flavor::Fx => {
+                        antigravity_prompt_failure(&error)
+                    }
+                    _ => error.failure(),
+                };
+                return sink.finish(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+            }
         }
     };
-    let (mut agent, resumed) = match agent {
-        Ok(opened) => opened,
-        Err(error) => {
-            // fx has no failure text of its own: an agent's refusal says the
-            // generic one (`makeProviderFailure`).
-            let failure = match &error {
-                AcpError::Rpc { .. } if Flavor::of(&provider) == Flavor::Fx => {
-                    antigravity_prompt_failure(&error)
-                }
-                _ => error.failure(),
-            };
-            return sink.finish(TurnEnd::failed(failure, ThreadDisposition::Reusable));
-        }
-    };
+    if resumed && agent.instructions.is_none() {
+        agent.instructions = provider
+            .delivered_instructions
+            .as_ref()
+            .filter(|record| record.native_thread_id == agent.session)
+            .cloned();
+    }
     let mut turn = Turn::new(&spec, &provider, &sink, &agent, &mut responses);
-    let outcome = turn.run(&mut agent, &mut cancel, resumed).await;
+    let outcome = turn
+        .run(&mut agent, &mut cancel, resumed, provider.continuation)
+        .await;
     match outcome {
+        Ended::Settled(end) if agent.flavor == Flavor::Fx && turn.interrupting => {
+            // Cancelling the prompt only stops waiting for child jobs. Close
+            // the session on explicit Stop so those jobs cannot outlive it.
+            agent.close().await;
+            sink.finish(end);
+        }
         Ended::Settled(end) => {
             sink.finish(end);
-            sessions.keep(thread, agent);
+            sessions.keep(thread, provider.driver, agent, wakes);
         }
         Ended::Stopped => {
             sessions.stopped().insert(
@@ -1532,7 +1866,11 @@ pub(super) async fn run(
                 },
             );
             sink.finish(TurnEnd::interrupted(true));
-            agent.stop().await;
+            if agent.flavor == Flavor::Fx {
+                agent.close().await;
+            } else {
+                agent.stop().await;
+            }
         }
         Ended::Detached => {
             sink.finish(TurnEnd::failed(
@@ -1605,8 +1943,7 @@ async fn start(
     resume: Option<&str>,
 ) -> Result<bool, AcpError> {
     agent.initialize().await?;
-    let use_http_mcp = agent.flavor == Flavor::Antigravity && agent.mcp_http;
-    let mcp = mcp_servers(provider, use_http_mcp);
+    let mcp = mcp_servers(provider, agent.mcp_http);
     // The session's setup carries T3's pull request instructions for an
     // agent that takes them in its system prompt (`antigravitySessionMeta`).
     let mut meta = None;
@@ -1641,6 +1978,15 @@ async fn start(
         if agent.system_prompt_append {
             meta = Some(json!({"antigravity": {"systemPrompt": {
                 "append": crate::agent_instructions::pull_request_linking()}}}));
+        }
+        if agent
+            .agent_version
+            .as_deref()
+            .and_then(crate::provider_status::antigravity_text::runtime_version)
+            .is_some_and(|version| version >= (1, 5, 26))
+        {
+            meta.get_or_insert_with(|| json!({}))["antigravity"]["eagerMcpServers"] =
+                json!(["t3-code"]);
         }
     }
     let with_meta = |mut params: Value| {
@@ -1762,6 +2108,14 @@ async fn fx_default_choice(spec: &TurnSpec, provider: &ProviderTurn) -> Option<(
         return None;
     }
     crate::provider_status::fx::default_choice(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The ACP reasoning level, after applying session options.
+fn thought_level(options: &[Value]) -> Option<&str> {
+    options
+        .iter()
+        .find(|option| option["type"] == "select" && option["category"] == "thought_level")
+        .and_then(|option| option["currentValue"].as_str())
 }
 
 /// A select option's values, its groups' included.
@@ -1960,6 +2314,63 @@ struct Pending {
     offered: Vec<&'static str>,
 }
 
+/// ACP may split an unnamed Markdown code block or inline span across a tool.
+fn inside_code(text: &str) -> bool {
+    let mut fence = None;
+    let mut ticks = 0;
+    for line in text.lines() {
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() <= 3 {
+            if let Some(marker @ (b'~' | b'`')) = body.bytes().next() {
+                let width = body.bytes().take_while(|b| *b == marker).count();
+                let rest = &body[width..];
+                match fence {
+                    Some((ch, min))
+                        if marker == ch
+                            && width >= min
+                            && rest.trim_matches([' ', '\t']).is_empty() =>
+                    {
+                        fence = None;
+                        continue;
+                    }
+                    None if width >= 3 && (marker == b'~' || !rest.contains('`')) => {
+                        fence = Some((marker, width));
+                        ticks = 0;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if line.trim().is_empty() {
+            ticks = 0;
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && ticks == 0 {
+                chars.next();
+            }
+            if ch != '`' {
+                continue;
+            }
+            let mut width = 1;
+            while chars.next_if_eq(&'`').is_some() {
+                width += 1;
+            }
+            if ticks == 0 {
+                ticks = width;
+            } else if ticks == width {
+                ticks = 0;
+            }
+        }
+    }
+    fence.is_some() || ticks != 0
+}
+
 /// First-person progress notes such as "Let me check" or "I'm running"
 /// (`looksLikeInterimNarration` in `orchestrationV2Timeline.ts`).
 fn looks_like_interim_narration(text: &str) -> bool {
@@ -1991,7 +2402,10 @@ struct Turn<'a> {
     runtime_mode: String,
     interaction_mode: String,
     model: String,
+    feedback: String,
     has_mcp: bool,
+    has_browser_tools: bool,
+    deferred_proxy: bool,
     /// The thread's MCP credential may use the device tools.
     has_device_tools: bool,
     /// `<session>:turn:<ordinal>`.
@@ -2016,6 +2430,7 @@ struct Turn<'a> {
     session: String,
     /// Whether the prompt's instructions and notes reached the session.
     delivered: bool,
+    compacted: bool,
     /// The user stopped the turn (the generic flavor's `session/cancel`).
     interrupting: bool,
     /// Antigravity: where the agent may read files through T3 (the turn's
@@ -2116,7 +2531,10 @@ impl<'a> Turn<'a> {
             runtime_mode: provider.runtime_mode().to_owned(),
             interaction_mode: provider.interaction_mode().to_owned(),
             model: provider.model.clone(),
+            feedback: provider.agent_feedback.clone(),
             has_mcp: provider.mcp.is_some(),
+            has_browser_tools: provider.mcp.as_ref().is_some_and(|mcp| mcp.browser_tools),
+            deferred_proxy: McpProfile::for_provider(provider).exposure == Some("deferred-proxy"),
             has_device_tools: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             native_turn: format!("{}:turn:{ordinal}", agent.session),
             prompt_rpc: 0,
@@ -2133,6 +2551,7 @@ impl<'a> Turn<'a> {
             scoped: agent.scoped,
             session: agent.session.clone(),
             delivered: false,
+            compacted: false,
             interrupting: false,
             read_roots: std::iter::once(spec.cwd.clone())
                 .chain(provider.extra_dirs.iter().cloned())
@@ -2176,6 +2595,7 @@ impl<'a> Turn<'a> {
         agent: &mut Agent,
         cancel: &mut Option<oneshot::Receiver<()>>,
         resumed: bool,
+        continuation: bool,
     ) -> Ended {
         self.resumed = resumed;
         // The thread first, as the turn's records hang from it (the
@@ -2204,7 +2624,10 @@ impl<'a> Turn<'a> {
             session: None,
             history_injected: false,
         });
-        let (prompt, state, notes) = self.prompt(agent);
+        if continuation {
+            return self.run_continuation(agent, cancel).await;
+        }
+        let (prompt, delivery) = self.prompt(agent);
         agent.prompts += 1;
         self.prompt_label = format!("t3-xai-prompt-{}", agent.prompts);
         let mut params = json!({"sessionId": agent.session, "prompt": prompt});
@@ -2218,7 +2641,7 @@ impl<'a> Turn<'a> {
         };
         self.prompt_rpc = prompt_rpc;
         self.prompt_at = Instant::now();
-        let ended = loop {
+        let mut ended = loop {
             // Kiro's held steers go once the prompt started, or at the bound.
             let steer_due =
                 (!self.pending_steers.is_empty()).then_some(self.prompt_at + KIRO_START_HOLD_BOUND);
@@ -2278,13 +2701,32 @@ impl<'a> Turn<'a> {
                 self.send_steers(agent).await;
             }
         };
-        if self.delivered {
-            agent.instructions = Some(state);
-            agent.notes = Some(notes);
-        } else if !matches!(ended, Ended::Settled(_)) {
-            // A new process starts over.
-            agent.instructions = None;
-            agent.notes = None;
+        // The provider publishes the delivery alongside the settled turn, so a
+        // change to the digests does not send a second thread update.
+        if let Ended::Settled(end) = &mut ended {
+            let compact_command = end.status == TurnStatus::Completed
+                && matches!(
+                    self.flavor,
+                    Flavor::Registry | Flavor::Antigravity | Flavor::Kiro
+                )
+                && self.attachments.is_empty()
+                && native_command(&self.prompt_text) == Some("compact");
+            if self.compacted || compact_command {
+                // The compacted session needs both blocks again even if this prompt succeeded.
+                agent.instructions = None;
+                end.closing.push(ProviderEvent::AcpInstructionsDelivered {
+                    delivery: AcpInstructionDelivery {
+                        native_thread_id: agent.session.clone(),
+                        instructions: None,
+                        runtime_instructions: None,
+                    },
+                });
+            } else if let Some(delivery) = delivery.filter(|_| self.delivered) {
+                end.closing.push(ProviderEvent::AcpInstructionsDelivered {
+                    delivery: delivery.clone(),
+                });
+                agent.instructions = Some(delivery);
+            }
         }
         ended
     }
@@ -2315,6 +2757,82 @@ impl<'a> Turn<'a> {
         None
     }
 
+    /// Drain buffered idle ACP frames (and any immediately following burst)
+    /// without sending a new `session/prompt`. Settles once a `usage_update`
+    /// arrives after assistant output or the stream goes quiet for
+    /// [`IDLE_CONTINUATION_QUIET`].
+    async fn run_continuation(
+        &mut self,
+        agent: &mut Agent,
+        cancel: &mut Option<oneshot::Receiver<()>>,
+    ) -> Ended {
+        let mut saw_assistant = false;
+        let mut quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+        loop {
+            let settle_at = if self.pending.is_empty() && self.questions.is_empty() {
+                quiet_at
+            } else {
+                None
+            };
+            let line = tokio::select! {
+                line = agent.cli.next_line() => line,
+                _ = cancelled(cancel) => {
+                    self.cancel_pending(agent).await;
+                    if super::take_detached(&self.sink.turn_id) {
+                        return Ended::Detached;
+                    }
+                    self.finalize(TurnStatus::Interrupted);
+                    return Ended::Settled(TurnEnd::interrupted(true));
+                }
+                response = next_response(self.responses) => {
+                    self.respond(agent, response).await;
+                    quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+                    continue;
+                }
+                _ = super::sleep_until(self.flush_at) => {
+                    self.flush();
+                    continue;
+                }
+                _ = super::sleep_until(settle_at) => {
+                    self.finalize(TurnStatus::Completed);
+                    return Ended::Settled(TurnEnd::completed());
+                }
+            };
+            let Some(line) = line else {
+                let status = agent.cli.exit_status().await;
+                self.cancel_pending(agent).await;
+                self.close_streams();
+                return Ended::Crashed(super::acp_crashed(status));
+            };
+            quiet_at = Some(Instant::now() + IDLE_CONTINUATION_QUIET);
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let kind = (message["method"] == "session/update")
+                .then(|| message["params"]["update"]["sessionUpdate"].as_str())
+                .flatten()
+                .map(str::to_owned);
+            if matches!(
+                kind.as_deref(),
+                Some("agent_message_chunk" | "agent_thought_chunk")
+            ) {
+                saw_assistant = true;
+            }
+            if let Some(end) = self.handle(agent, message).await {
+                return end;
+            }
+            if saw_assistant
+                && kind.as_deref() == Some("usage_update")
+                && self.pending.is_empty()
+                && self.questions.is_empty()
+                && agent.cli.buffered_lines().next().is_none()
+            {
+                self.finalize(TurnStatus::Completed);
+                return Ended::Settled(TurnEnd::completed());
+            }
+        }
+    }
+
     /// Send Kiro the steering messages held for the prompt's start
     /// (`_session/steer`, which queues each for the model's next step).
     async fn send_steers(&mut self, agent: &mut Agent) {
@@ -2322,6 +2840,20 @@ impl<'a> Turn<'a> {
             let params = json!({"sessionId": self.session, "message": text});
             let _ = agent.send("_session/steer", params).await;
         }
+    }
+
+    fn finish_cancel(&mut self, agent: &mut Agent, last_usage: Option<Value>) {
+        if matches!(self.flavor, Flavor::Antigravity | Flavor::Fx) {
+            self.sink.send(ProviderEvent::SessionStartup {
+                phase: Some("launch".into()),
+            });
+        }
+        // fx reports its final context window after the session enters
+        // restart, before the provider turn completes.
+        if let Some(params) = last_usage {
+            self.fx_update(agent, &params);
+        }
+        self.finalize(TurnStatus::Interrupted);
     }
 
     /// The generic flavor's Stop: `session/cancel`, then the prompt's answer
@@ -2341,20 +2873,21 @@ impl<'a> Turn<'a> {
             STOP_CONFIRM_TIMEOUT
         };
         let deadline = Instant::now() + timeout;
+        let mut last_usage = None;
         loop {
             let line = tokio::select! {
                 line = agent.cli.next_line() => line,
                 _ = tokio::time::sleep_until(deadline) => None,
             };
             let Some(line) = line else {
-                self.finalize(TurnStatus::Interrupted);
+                self.finish_cancel(agent, last_usage);
                 return Ended::Stopped;
             };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if message.get("method").is_none() && message["id"].as_u64() == Some(self.prompt_rpc) {
-                self.finalize(TurnStatus::Interrupted);
+                self.finish_cancel(agent, last_usage);
                 return Ended::Settled(TurnEnd::interrupted(true));
             }
             if message.get("id").is_some() && message.get("method").is_some() {
@@ -2363,7 +2896,15 @@ impl<'a> Turn<'a> {
                 if self.flavor == Flavor::Kiro {
                     self.kiro_update(agent, &message["params"]);
                 } else if self.flavor == Flavor::Fx {
-                    self.fx_update(agent, &message["params"]);
+                    let params = &message["params"];
+                    if params["update"]["sessionUpdate"] == "usage_update"
+                        && params["sessionId"] == self.session
+                        && params["update"]["_meta"]["isReplay"] != true
+                    {
+                        last_usage = Some(params.clone());
+                    } else {
+                        self.fx_update(agent, params);
+                    }
                 } else {
                     let update = message["params"]["update"].clone();
                     self.update(&update);
@@ -2374,43 +2915,34 @@ impl<'a> Turn<'a> {
 
     /// The prompt's content blocks (`resolvePromptParts`): the text, with
     /// the T3 instructions when the session lacks them, its images, then the
-    /// runtime notes when they changed. With the state and notes it gives.
-    fn prompt(&self, agent: &Agent) -> (Value, InstructionState, String) {
-        let state = InstructionState {
-            interaction_mode: self.interaction_mode.clone(),
-            has_mcp: self.has_mcp,
-            has_device_tools: self.has_device_tools,
-        };
-        let slash = self.prompt_text.trim_start().starts_with('/');
-        let text = if slash || agent.instructions.as_ref() == Some(&state) {
-            self.prompt_text.clone()
+    /// runtime notes when they changed. A slash command carries neither.
+    fn prompt(&self, agent: &Agent) -> (Value, Option<AcpInstructionDelivery>) {
+        let previous = agent.instructions.as_ref();
+        let instructions = crate::agent_instructions::acp_instructions(
+            &self.interaction_mode,
+            self.has_mcp,
+            self.has_browser_tools,
+            self.has_device_tools,
+            self.deferred_proxy,
+        );
+        let digest = instruction_digest(&instructions);
+        let slash = native_command(&self.prompt_text).is_some();
+        let send_instructions =
+            !slash && previous.and_then(|p| p.instructions.as_ref()) != Some(&digest);
+        let text = if send_instructions {
+            crate::agent_instructions::acp_prompt(&self.prompt_text, &instructions)
         } else {
-            crate::agent_instructions::acp_prompt(
-                &self.prompt_text,
-                &state.interaction_mode,
-                self.has_mcp,
-                self.has_device_tools,
-                self.flavor == Flavor::Antigravity,
-            )
+            self.prompt_text.clone()
         };
-        // Antigravity's prompt (`buildAttachmentPrompt`): its text trimmed,
-        // with each attachment's path, and only the images it takes.
+        let text = crate::workspace::attachment_prompt::text_with_paths(&text, &self.attachments);
         let text = if self.flavor == Flavor::Antigravity {
-            crate::workspace::attachment_prompt::text_with_paths(&text, &self.attachments)
-                .trim()
-                .to_owned()
+            text.trim().to_owned()
         } else {
             text
         };
         let mut blocks = vec![json!({"type": "text", "text": text})];
         for attachment in &self.attachments {
             let mime = attachment["mimeType"].as_str().unwrap_or_default();
-            let Some(path) = attachment["path"].as_str() else {
-                continue;
-            };
-            if !mime.starts_with("image/") {
-                continue;
-            }
             if self.flavor == Flavor::Antigravity
                 && !matches!(
                     mime,
@@ -2419,11 +2951,8 @@ impl<'a> Turn<'a> {
             {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(path) {
-                use base64::Engine;
-                blocks.push(json!({"type": "image",
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                    "mimeType": mime}));
+            if let Ok(data) = crate::workspace::attachment_prompt::image_base64(attachment) {
+                blocks.push(json!({"type": "image", "data": data, "mimeType": mime}));
             }
         }
         // The selection's model ("default", the agent's own, says none).
@@ -2434,20 +2963,42 @@ impl<'a> Turn<'a> {
         };
         // An agent whose session took the pull request text has notes
         // without it.
+        // Include the live selection, which may be a provider default.
+        let effort = thought_level(&agent.config_options);
         let notes = if self.system_prompt_append {
-            crate::agent_instructions::runtime_info(self.flavor.harness(), model, None)
+            crate::agent_instructions::with_feedback(
+                crate::agent_instructions::runtime_info(self.flavor.harness(), model, effort),
+                &self.feedback,
+            )
         } else {
-            crate::agent_instructions::runtime(self.flavor.harness(), model, None)
+            crate::agent_instructions::runtime(self.flavor.harness(), model, effort, &self.feedback)
         };
-        if !slash && agent.notes.as_deref() != Some(notes.as_str()) {
+        let runtime_digest = instruction_digest(&notes);
+        let send_runtime = !slash
+            && previous.and_then(|p| p.runtime_instructions.as_ref()) != Some(&runtime_digest);
+        if send_runtime {
             blocks.push(json!({"type": "text", "text": notes}));
         }
-        (Value::Array(blocks), state, notes)
+        let delivery = (send_instructions || send_runtime).then(|| AcpInstructionDelivery {
+            native_thread_id: agent.session.clone(),
+            instructions: Some(digest),
+            runtime_instructions: Some(runtime_digest),
+        });
+        (Value::Array(blocks), delivery)
     }
 
     /// Handle one message from the agent; the turn's end once it ended.
     async fn handle(&mut self, agent: &mut Agent, message: Value) -> Option<Ended> {
         let method = message["method"].as_str().map(str::to_owned);
+        if method.as_deref() == Some("session/update")
+            && new_compaction(
+                &message["params"],
+                &agent.session,
+                &mut agent.completed_compactions,
+            )
+        {
+            self.compacted = true;
+        }
         match (method.as_deref(), message.get("id")) {
             (Some("session/request_permission"), Some(_)) => {
                 self.permission(agent, &message).await;
@@ -2484,10 +3035,18 @@ impl<'a> Turn<'a> {
             }
             (Some(method), None) => self.extension(method, &message["params"]),
             (None, Some(id)) if id.as_u64() == Some(self.prompt_rpc) => {
-                if let Some(error) = message.get("error") {
+                // ACP v2 can report a failed prompt in a successful JSON-RPC reply.
+                let reply = &message["result"];
+                let failure = message
+                    .get("error")
+                    .or_else(|| (reply["stopReason"] == "error").then_some(&reply["error"]));
+                if let Some(error) = failure {
                     let error = AcpError::Rpc {
                         code: error["code"].as_i64().unwrap_or(-32603),
-                        message: error["message"].as_str().unwrap_or_default().to_owned(),
+                        message: error["message"]
+                            .as_str()
+                            .unwrap_or("Provider turn failed.")
+                            .to_owned(),
                         data: error.get("data").cloned().unwrap_or(Value::Null),
                     };
                     let failure = match self.flavor {
@@ -3059,14 +3618,13 @@ impl<'a> Turn<'a> {
         };
         let id = id.to_owned();
         let first = !self.tools.contains_key(&id);
-        // A new tool call closes only the text that names no message
-        // (`closeTextStreamsForNewTool`); a named message stays open across it.
+        // Only an unnamed stream in the middle of code spans a tool call.
         if first {
-            for stream in STREAMS {
+            for stream in ["assistant", "reasoning"] {
                 if self
                     .segments
                     .get(stream)
-                    .is_some_and(|s| s.source.is_none())
+                    .is_some_and(|s| s.source.is_some() || !inside_code(&s.text))
                 {
                     self.close_stream(stream);
                 }
@@ -3171,6 +3729,7 @@ impl<'a> Turn<'a> {
             "execute" => {
                 item.kind = "command_execution".into();
                 item.title = Some("Ran command".into());
+                item = item.command_description(tool.raw_input["description"].as_str());
                 item.fields
                     .insert("input".into(), json!(command.clone().unwrap_or_default()));
                 if let Some(output) = output.filter(|text| !text.is_empty()) {
@@ -3187,14 +3746,13 @@ impl<'a> Turn<'a> {
             "edit" | "delete" | "move" => {
                 item.kind = "file_change".into();
                 item.title = Some("Changed files".into());
-                let path = tool_path(tool);
-                item.fields.insert(
-                    "fileName".into(),
-                    json!(path
-                        .clone()
-                        .or_else(|| tool.title.clone())
-                        .unwrap_or_else(|| "File change".into())),
-                );
+                let name = tool_path(tool)
+                    .or_else(|| tool.title.clone())
+                    .unwrap_or_else(|| "File change".into());
+                if let Some(operation) = file_operation(tool, kind, &name) {
+                    item = item.with("operation", operation);
+                }
+                item.fields.insert("fileName".into(), json!(name));
                 if let Some(diff) = unified_diff(tool) {
                     item.fields.insert("diffStr".into(), json!(diff));
                 }
@@ -3770,6 +4328,37 @@ fn tool_command(tool: &Tool) -> Option<String> {
         })
 }
 
+fn file_operation<'a>(tool: &Tool, kind: &'a str, name: &str) -> Option<&'a str> {
+    if !tool.changed_paths.only_target(name) {
+        return None;
+    }
+    let mut diffs = tool
+        .content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["type"] == "diff");
+    let first = diffs.next();
+    if diffs.next().is_some() {
+        return None;
+    }
+    if kind != "edit" {
+        return Some(kind);
+    }
+    let diff = first?;
+    if diff["path"].as_str()?.trim() != name
+        || !diff["newText"].is_string()
+        || !diff["patch"].is_null()
+    {
+        return None;
+    }
+    Some(if diff["oldText"].is_null() {
+        "create"
+    } else {
+        "edit"
+    })
+}
+
 fn tool_path(tool: &Tool) -> Option<String> {
     for source in [&tool.raw_input, &tool.raw_output] {
         for key in ["path", "filePath", "file_path"] {
@@ -4013,6 +4602,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_effort_uses_the_live_select_category_only() {
+        let options = [
+            json!({"id": "effort", "type": "select", "currentValue": "low"}),
+            json!({"type": "boolean", "category": "thought_level", "currentValue": "yes"}),
+            json!({"type": "select", "category": "thought_level", "currentValue": "medium"}),
+        ];
+        assert_eq!(thought_level(&options[..2]), None);
+        assert_eq!(thought_level(&options), Some("medium"));
+    }
+
+    #[test]
+    fn unnamed_text_only_continues_across_tools_inside_code() {
+        assert!(inside_code("  ~~~rust\nfn f() {}\n~~"));
+        assert!(!inside_code("```rust\na\n````"));
+        assert!(inside_code("a `` b `"));
+        assert!(!inside_code("a `` b ` c ``"));
+        assert!(!inside_code("a ` b\n\nplain"));
+        assert!(!inside_code(r"escaped \`"));
+    }
+
+    #[test]
+    fn operations_require_a_single_target_and_distinguish_empty_files() {
+        let mut tool = Tool {
+            content: json!([{"type":"diff","path":"a","newText":"x"}]),
+            ..Default::default()
+        };
+        tool.changed_paths.observe_content(&tool.content[0]);
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("create"));
+        tool.content[0]["oldText"] = json!("");
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("edit"));
+        tool.changed_paths
+            .observe_content(&json!({"type":"diff","path":"b"}));
+        assert_eq!(file_operation(&tool, "edit", "a"), None);
+    }
+
+    #[test]
     fn a_permission_names_its_command_from_the_request_or_its_call() {
         let tool = |command: &str| Tool {
             raw_input: json!({"CommandLine": command, "command": command}),
@@ -4046,6 +4671,7 @@ mod tests {
             mcp: Some(crate::workspace::provider::McpServer {
                 url: "https://t3.example/mcp".into(),
                 authorization: "Bearer t3-session".into(),
+                browser_tools: false,
                 device_tools: false,
             }),
             mcp_servers: vec![
@@ -4103,6 +4729,8 @@ mod tests {
             "https://t3.example/mcp/up/linear"
         );
         assert_eq!(env["T3_ACP_MCP_AUTHORIZATION"], "Bearer t3-session");
+        assert!(!env.contains_key("T3_ACP_MCP_TOOL_EXPOSURE"));
+        assert!(servers[0].to_string().contains("deferred-proxy"));
         assert!(!linear.to_string().contains("configured"));
         assert_eq!(
             servers[2]["env"],
@@ -4114,8 +4742,13 @@ mod tests {
 
     #[test]
     fn http_agents_get_user_http_servers_directly() {
-        let provider = mcp_provider();
+        let mut provider = mcp_provider();
+        provider.driver = ANTIGRAVITY.into();
         let servers = mcp_servers(&provider, true);
+        assert_eq!(
+            servers[0]["headers"][1],
+            json!({"name":"t3-tool-exposure", "value":"deferred-proxy"})
+        );
         let servers = servers.as_array().unwrap();
         let names: Vec<&str> = servers
             .iter()
@@ -4133,6 +4766,54 @@ mod tests {
             json!({"type": "http", "name": "direct", "url": "https://api.example/mcp",
                 "headers": [{"name": "X-Key", "value": "configured"}]})
         );
+    }
+
+    #[test]
+    fn registry_tool_discovery_matches_the_agent_and_transport() {
+        let mut provider = mcp_provider();
+        provider.binary_path = r"C:\Programs\Copilot.EXE".into();
+        let http = mcp_servers(&provider, true);
+        assert_eq!(
+            http[0]["headers"][1],
+            json!({"name":"t3-tool-exposure","value":"deferred"})
+        );
+        assert_eq!(http[1]["headers"].as_array().unwrap().len(), 1);
+        let stdio = mcp_servers(&provider, false);
+        assert_eq!(stdio[0]["args"][0], "acp-mcp-bridge");
+        assert!(!stdio.to_string().contains("T3_ACP_MCP_TOOL_EXPOSURE"));
+        provider.acp_agent_id = "claude-acp".into();
+        let claude = mcp_servers(&provider, true);
+        assert!(!claude.to_string().contains("T3_ACP_MCP_TOOL_EXPOSURE"));
+        assert_eq!(claude[0]["args"][0], "acp-mcp-bridge");
+        provider.acp_agent_id = "github-copilot-cli".into();
+        provider.binary_path = "node".into();
+        assert_eq!(mcp_servers(&provider, true), http);
+        provider.acp_agent_id.clear();
+        provider.launch_args = vec!["/app/node_modules/command-code/dist/cli.mjs".into()];
+        assert_eq!(
+            mcp_servers(&provider, true)[0]["headers"][1]["value"],
+            "deferred-proxy"
+        );
+        provider.launch_args = vec!["/app/node_modules/another-command-code/dist/cli.mjs".into()];
+        assert_eq!(mcp_servers(&provider, true)[0]["args"][0], "acp-mcp-bridge");
+    }
+
+    #[test]
+    fn native_commands_and_compaction_are_scoped_to_the_current_session() {
+        assert_eq!(native_command(" /compact keep changelog"), Some("compact"));
+        assert_eq!(native_command("/tmp/notes.txt"), None);
+        assert_eq!(native_command("/"), None);
+        let mut seen = HashSet::new();
+        let mut notification = json!({"sessionId":"s1","update":{
+            "sessionUpdate":"compaction_update","compactionId":"c1","status":"in_progress"}});
+        assert!(!new_compaction(&notification, "s1", &mut seen));
+        notification["update"]["status"] = json!("completed");
+        assert!(!new_compaction(&notification, "s2", &mut seen));
+        notification["update"]["_meta"] = json!({"isReplay":true});
+        assert!(!new_compaction(&notification, "s1", &mut seen));
+        notification["update"]["_meta"] = Value::Null;
+        assert!(new_compaction(&notification, "s1", &mut seen));
+        assert!(!new_compaction(&notification, "s1", &mut seen));
     }
 
     #[test]

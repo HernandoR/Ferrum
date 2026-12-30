@@ -153,13 +153,26 @@ fn byte_range(header: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
 }
 
 pub(super) async fn serve_file(
+    paths: &crate::config::ServerPaths,
     path: &Path,
     claims: &Value,
     method: &Method,
     request: &HeaderMap,
 ) -> io::Result<Response> {
-    let mut file = tokio::fs::File::open(path).await?;
+    // Also covers older signed claims and links that changed after authorization.
+    let Ok(resolved) = tokio::fs::canonicalize(path).await else {
+        return Ok(super::not_found().await);
+    };
+    if !super::grants::allowed_file(paths, &resolved) {
+        return Ok(super::not_found().await);
+    }
+    let mut file = tokio::fs::File::open(&resolved).await?;
     let metadata = file.metadata().await?;
+    if let Some(identity) = claims["fileIdentity"].as_str() {
+        if !metadata.is_file() || super::grants::download_identity(&metadata) != identity {
+            return Ok(super::not_found().await);
+        }
+    }
     let size = metadata.len();
     let mut headers = response_headers(path, claims);
     if claims["renderIntent"] == "mcp-app"
@@ -286,7 +299,7 @@ fn mcp_html(bytes: &[u8]) -> String {
     // Bind the host's private port to this document before application scripts execute.
     html.insert_str(
         index,
-        "<script>(function(){\nvar host=window.parent,channel=new MessageChannel(),port=channel.port1,live=true;\nvar post=port.postMessage.bind(port),close=port.close.bind(port);\n// document.open() clears document listeners even when the Document object survives.\nvar check=new Event(\"t3-mcp-app-document-check\"),confirmed=false;\nvar checkDocument=document.dispatchEvent.bind(document);\ndocument.addEventListener(check.type,function(event){if(event===check)confirmed=true;},true);\ndocument.currentScript.remove();\nfunction stop(){\n  if(!live)return;\n  live=false;\n  post({closed:true});\n  close();\n}\nwindow.addEventListener(\"pagehide\",function(event){\n  if(event.isTrusted)stop();\n},true);\nport.onmessage=function(event){\n  var data=event.data;\n  if(!live||!data)return;\n  confirmed=false;\n  checkDocument(check);\n  if(!confirmed){stop();return;}\n  if(\"alive\" in data)post({alive:data.alive});\n  else window.dispatchEvent(new MessageEvent(\"message\",{data:data.message,origin:data.origin,source:host}));\n};\nhost.postMessage({t3:\"t3-mcp-app-document\",proof:null},\"*\",[channel.port2]);\n})();</script>",
+        "<script>(function(){\nvar host=window.parent,channel=new MessageChannel(),port=channel.port1,live=true;\nvar post=port.postMessage.bind(port),close=port.close.bind(port);\n// document.open() clears document listeners even when the Document object survives.\nvar check=new Event(\"t3-mcp-app-document-check\"),confirmed=false;\nvar checkDocument=document.dispatchEvent.bind(document);\ndocument.addEventListener(check.type,function(event){if(event===check)confirmed=true;},true);\ndocument.currentScript.remove();\nfunction stop(){\n  if(!live)return;\n  live=false;\n  post({closed:true});\n  close();\n}\nwindow.addEventListener(\"pagehide\",function(event){\n  if(event.isTrusted)stop();\n},true);\nport.onmessage=function(event){\n  var data=event.data;\n  if(!live||!data)return;\n  confirmed=false;\n  checkDocument(check);\n  if(!confirmed){stop();return;}\n  if(\"alive\" in data)post({alive:data.alive});\n  else{\n    // Firefox rejects the opaque-origin frame's cross-origin parent in MessageEventInit.\n    var relayed=new MessageEvent(\"message\",{data:data.message,origin:data.origin});\n    Object.defineProperty(relayed,\"source\",{value:host});\n    window.dispatchEvent(relayed);\n  }\n};\nhost.postMessage({t3:\"t3-mcp-app-document\",proof:null},\"*\",[channel.port2]);\n})();</script>",
     );
     html
 }

@@ -24,7 +24,7 @@ use std::{
 use tokio::{process::Child, sync::broadcast};
 
 const HUB: (&str, &str, &str) = ("expo-device-hub", "0.26.1", "dist/server/cli.mjs");
-const AGENT: (&str, &str, &str) = ("agent-device", "0.21.41", "bin/agent-device.mjs");
+const AGENT: (&str, &str, &str) = ("agent-device", "0.22.0", "bin/agent-device.mjs");
 const HUB_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_TIMEOUT: Duration = Duration::from_secs(40);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -86,7 +86,28 @@ struct SshReady {
     agent: Option<AgentEndpoint>,
 }
 
+#[derive(Default)]
+struct HubListings {
+    next: u64,
+    published: HashMap<String, u64>,
+    refreshes: tokio::task::JoinSet<()>,
+}
+
+struct ListingStart {
+    sequence: u64,
+    devices: Vec<Value>,
+}
+
+struct BoundLauncher {
+    path: PathBuf,
+    host_id: String,
+    device_id: String,
+    // The pool ends a shared lease, even if one thread retires its claim.
+    host_session: bool,
+}
+
 pub struct DeviceService {
+    listings: Mutex<HubListings>,
     settings: Arc<Settings>,
     state: Mutex<Value>,
     events: broadcast::Sender<Value>,
@@ -94,7 +115,7 @@ pub struct DeviceService {
     /// This machine's agent-device daemon, once started (`RunningHost.agentDevice`).
     agent: Mutex<Option<AgentEndpoint>>,
     /// Launchers bound since startup, by agent-device session.
-    launchers: tokio::sync::Mutex<HashMap<String, PathBuf>>,
+    launchers: tokio::sync::Mutex<HashMap<String, BoundLauncher>>,
     /// The SSH device hosts from settings (`deviceHosts`) that are not this
     /// machine, in settings order, with each one's latest summary.
     ssh_hosts: Mutex<Vec<(SshConfig, Value)>>,
@@ -108,11 +129,8 @@ pub struct DeviceService {
     eas_hosts: Mutex<Vec<EasState>>,
     /// Serializes the Expo hosts' session ledgers (`ledgerLock`).
     eas_ledger_lock: tokio::sync::Mutex<()>,
-    /// The Simlock hosts from settings (`simlockDeviceHosts`, when the alpha is on).
+    /// The Simlock hosts from settings (`simlockDeviceHosts`).
     simlock_hosts: Mutex<Vec<SimlockState>>,
-    /// Launchers on a session a host leases to every thread (a Simlock
-    /// lease's); the host ends it, not a retiring thread.
-    host_session_launchers: Mutex<HashSet<String>>,
     /// Serializes host reconciles (the reference's lifecycle lock).
     reconcile_lock: tokio::sync::Mutex<()>,
 }
@@ -134,6 +152,7 @@ impl DeviceService {
         Ok(Self {
             settings,
             state: Mutex::new(state),
+            listings: Default::default(),
             events: broadcast::channel(128).0,
             runtime: Default::default(),
             agent: Mutex::new(None),
@@ -145,7 +164,6 @@ impl DeviceService {
             eas_hosts: Default::default(),
             eas_ledger_lock: Default::default(),
             simlock_hosts: Default::default(),
-            host_session_launchers: Default::default(),
             reconcile_lock: Default::default(),
         })
     }
@@ -431,8 +449,8 @@ fn ordered(state: &Value) -> Value {
         "easHosts",
         "simlockHosts",
     ] {
-        if let Some(v) = state.get(k) {
-            ordered[k] = v.clone();
+        if state.get(k).is_some() || state["hostStatus"] != "disabled" {
+            ordered[k] = state[k].clone();
         }
     }
     ordered
@@ -526,18 +544,23 @@ async fn hub_environment(sdk: Option<&Path>) -> (Vec<(OsString, OsString)>, Opti
         .ok()
         .filter(|s| !s.is_empty());
     if let Some(root) = sdk {
-        let mut camera_overrides = Vec::new();
+        // The headless emulator otherwise selects software rendering on
+        // Macs and PCs. Keep the user's flags last so they can override it.
+        let mut overrides = Vec::new();
+        if cfg!(any(target_os = "macos", windows)) {
+            overrides.push("-gpu host".to_owned());
+        }
         for facing in ["front", "back"] {
             let flag = format!("-help-camera-{facing}");
             let (stdout, stderr, code) =
                 run_host_command("emulator", &[&flag], Some(root), Duration::from_secs(5)).await;
             let help = format!("{stdout}\n{stderr}");
             if code == 0 && has_word(&help, "emulated") && !has_word(&help, "imagefile") {
-                camera_overrides.push(format!("-camera-{facing} emulated"));
+                overrides.push(format!("-camera-{facing} emulated"));
             }
         }
-        if !camera_overrides.is_empty() {
-            let mut combined = camera_overrides.join(" ");
+        if !overrides.is_empty() {
+            let mut combined = overrides.join(" ");
             if let Some(existing) = extra_args.as_deref() {
                 combined.push(' ');
                 combined.push_str(existing);
@@ -740,7 +763,11 @@ async fn read_hub_output(
     }
 }
 
-async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubEndpoint, Value> {
+async fn ensure_hub(
+    service: &DeviceService,
+    runtime: &mut Option<HubRuntime>,
+    dir: &Path,
+) -> Result<HubEndpoint, Value> {
     let sdk = sdk_root();
     let stamp = emulator_stamp(sdk.as_deref());
     let mut computed_env: Option<HubEnv> = None;
@@ -758,23 +785,43 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
             runtime.take();
         }
     }
+    // Host startup reports its own phase and failure. A listing that cannot
+    // obtain a ready host then publishes the caller-facing failure separately.
+    let failed = |step: &str, reason: Option<String>| {
+        let detail = reason
+            .clone()
+            .unwrap_or_else(|| format!("Device host {LOCAL_HOST_ID} failed while {step}."));
+        service.set_host_status("failed", Some(detail));
+        host_err(step, reason)
+    };
+    let inventory = host(dir, false);
+    if inventory["hubInstalled"] != true {
+        service.set_host_status(
+            "installing",
+            Some(ssh_host::install_message(
+                "device hub",
+                &inventory["tools"]["hub"],
+            )),
+        );
+    }
     let entry = install(dir, HUB).await.map_err(|err| {
         if err["reason"] == "package_manager_missing" {
-            host_err(
+            failed(
                 "installing device support",
                 Some("Device support needs npm, which is not on the T3 server's PATH. Install npm (it comes with Node.js from nodejs.org), restart T3 Code, then retry.".into()),
             )
         } else {
-            host_err("installing device support", None)
+            failed("installing device support", None)
         }
     })?;
+    service.set_host_status("starting", None);
+    agent_device::ensure_directory(dir, &agent_device::state_dir(dir))
+        .await
+        .map_err(|_| failed("preparing the device state directory", None))?;
     reap_stale_hub(dir).await;
     let state_file = hub_state_path(dir);
-    if let Some(parent) = state_file.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|_| host_err("reserving a port for the device hub", None))?;
+        .map_err(|_| failed("reserving a port for the device hub", None))?;
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let (vars, extra_args) = match computed_env {
@@ -804,7 +851,7 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .create(&hub_dir)
-        .map_err(|_| host_err("starting the device hub", None))?;
+        .map_err(|_| failed("starting the device hub", None))?;
     cmd.env("EXPO_DEVICE_HUB_STATE_DIR", hub_dir);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -812,7 +859,7 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| host_err("starting the device hub", None))?;
+        .map_err(|_| failed("starting the device hub", None))?;
     let (tokens, mut announced) = tokio::sync::mpsc::channel(1);
     tokio::spawn(read_hub_output(
         child.stdout.take().unwrap(),
@@ -833,7 +880,7 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
                     .await
                     .ok()
                     .flatten()
-                    .ok_or_else(|| host_err("reading the device hub's session token", None))?;
+                    .ok_or_else(|| failed("reading the device hub's session token", None))?;
                 let endpoint = HubEndpoint { origin, token };
                 if let Some(pid) = child.id() {
                     record_hub_state(dir, pid, port, &entry).await;
@@ -851,7 +898,7 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = child.kill().await;
-    Err(host_err("waiting for the device hub to answer", None))
+    Err(failed("waiting for the device hub to answer", None))
 }
 
 fn bound_diagnostics(text: &str) -> String {
@@ -1429,6 +1476,54 @@ fn host_display_name(hosts: &[Value], host_id: &str) -> String {
     }
 }
 
+/// A booted device's actual id takes precedence over the AVD or pool model
+/// used to open it. Two different leases on one host make that alias unsafe.
+fn sessions_opened_by<'a>(
+    state: &'a Value,
+    thread_id: &str,
+    host_id: Option<&str>,
+    device_id: Option<&str>,
+) -> Vec<&'a Value> {
+    let scoped = state["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["threadId"] == thread_id && host_id.is_none_or(|h| s["hostId"] == h));
+    let Some(id) = device_id else {
+        return scoped.collect();
+    };
+    let exact: Vec<_> = scoped.clone().filter(|s| s["deviceId"] == id).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let aliases: Vec<_> = scoped.filter(|s| s["openedAs"] == id).collect();
+    aliases
+        .iter()
+        .copied()
+        .filter(|s| {
+            aliases
+                .iter()
+                .all(|other| other["hostId"] != s["hostId"] || other["deviceId"] == s["deviceId"])
+        })
+        .collect()
+}
+
+fn record_session(state: &mut Value, mut session: Value) {
+    let sessions = state["sessions"].as_array_mut().unwrap();
+    if let Some(index) = sessions.iter().position(|s| {
+        s["threadId"] == session["threadId"]
+            && s["hostId"] == session["hostId"]
+            && s["deviceId"] == session["deviceId"]
+    }) {
+        let previous = sessions.remove(index);
+        // Reopening by the booted id retains the original selector for close.
+        if session.get("openedAs").is_none() && previous["openedAs"].is_string() {
+            session["openedAs"] = previous["openedAs"].clone();
+        }
+    }
+    sessions.push(session);
+}
+
 fn locate_session(
     state: &Value,
     thread_id: &str,
@@ -1436,12 +1531,7 @@ fn locate_session(
     host_id: Option<&str>,
 ) -> Result<Option<Value>, Value> {
     let hosts = state["hosts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let matches: Vec<&Value> = state["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["threadId"] == thread_id && s["deviceId"] == device_id)
-        .collect();
+    let matches = sessions_opened_by(state, thread_id, None, Some(device_id));
     locate(hosts, matches, device_id, host_id)
 }
 
@@ -1482,11 +1572,12 @@ impl DeviceService {
                 .map(SimlockState::summary),
         );
         state["hosts"] = Value::Array(hosts);
-        state["revision"] = json!(state["revision"].as_u64().unwrap_or(0) + 1);
-        *self.state.lock().unwrap() = state.clone();
+        let mut current = self.state.lock().unwrap();
+        state["revision"] = json!(current["revision"].as_u64().unwrap_or(0) + 1);
+        *current = state.clone();
         let _ = self.events.send(wire(state));
     }
-    pub async fn call(&self, name: &str, input: &Value, dir: &Path) -> Option<Reply> {
+    pub async fn call(self: &Arc<Self>, name: &str, input: &Value, dir: &Path) -> Option<Reply> {
         if !matches!(
             name,
             "list"
@@ -1512,7 +1603,7 @@ impl DeviceService {
         })
     }
 
-    pub async fn tool_call(&self, operation: &str, input: &Value, dir: &Path) -> Reply {
+    pub async fn tool_call(self: &Arc<Self>, operation: &str, input: &Value, dir: &Path) -> Reply {
         match operation {
             "list" => {
                 let thread_id = input["threadId"].as_str().unwrap_or("");
@@ -1560,7 +1651,10 @@ impl DeviceService {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|s| s["threadId"] == thread_id)
+                    .filter(|s| {
+                        s["threadId"] == thread_id
+                            && host_id.as_deref().is_none_or(|host| s["hostId"] == host)
+                    })
                     .map(|s| json!({"hostId": s["hostId"], "deviceId": s["deviceId"]}))
                     .collect();
                 Ok(json!({
@@ -1611,7 +1705,7 @@ impl DeviceService {
         }
     }
 
-    async fn apply(&self, name: &str, input: &Value, dir: &Path) -> Reply {
+    async fn apply(self: &Arc<Self>, name: &str, input: &Value, dir: &Path) -> Reply {
         match name {
             "simlockIdentity" => {
                 let settings = self.settings.internal().map_err(|_| json!({"_tag":"DeviceSimlockIdentityError","reason":"Could not read the saved token."}))?;
@@ -1663,13 +1757,22 @@ impl DeviceService {
             }
             let settings = self.settings.update(&json!({"patch":patch}), true)
                 .map_err(|cause| json!({"_tag":"DeviceOperationError","operation":"configure","reason":"settings_failed","cause":cause}))?;
+            let was_enabled = enabled;
             enabled = settings["enableDeviceSupport"] == true;
-            state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
-            state["hostStatusDetail"] = Value::Null;
-            state["hostStatuses"] = json!({});
+            let changed = was_enabled != enabled
+                || state["agentAccessEnabled"] != settings["enableAgentDeviceAccess"]
+                || state["onboardingCompleted"] != settings["deviceOnboardingCompleted"];
+            if was_enabled != enabled {
+                state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
+                state["hostStatusDetail"] = Value::Null;
+                state["hostStatuses"] = json!({});
+            }
             state["agentAccessEnabled"] = settings["enableAgentDeviceAccess"].clone();
             state["onboardingCompleted"] = settings["deviceOnboardingCompleted"].clone();
-            if !enabled || input["agentAccessEnabled"] == false {
+            if (was_enabled && !enabled)
+                || (preferences["enableAgentDeviceAccess"] == true
+                    && input["agentAccessEnabled"] == false)
+            {
                 self.stop_agent_locked(dir).await;
             }
             if enabled && input["agentAccessEnabled"] == false {
@@ -1684,7 +1787,7 @@ impl DeviceService {
                     self.ssh_stop_agent(config, dir).await;
                 }
             }
-            if !enabled {
+            if was_enabled && !enabled {
                 let hosts: Vec<SshConfig> = self
                     .ssh_hosts
                     .lock()
@@ -1719,10 +1822,10 @@ impl DeviceService {
                 state["sessions"] = json!([]);
                 state["devices"] = json!([]);
                 state["bootingDevices"] = json!([]);
-            } else if state.get("bootingDevices").is_none() {
-                state["bootingDevices"] = Value::Null;
             }
-            self.publish(&mut state);
+            if changed {
+                self.publish(&mut state);
+            }
             if enabled
                 && settings["enableAgentDeviceAccess"] == true
                 && input["agentAccessEnabled"] == true
@@ -1738,6 +1841,13 @@ impl DeviceService {
                         drop(runtime);
                         if enabled {
                             self.list_simlock_host(id, dir).await;
+                        }
+                        return Ok(self.current());
+                    }
+                    if self.eas_config(id).is_some() {
+                        drop(runtime);
+                        if enabled {
+                            self.list_eas_host(id, dir).await;
                         }
                         return Ok(self.current());
                     }
@@ -1794,42 +1904,28 @@ impl DeviceService {
                 self.inspect_ssh_hosts(dir).await;
                 return Ok(self.current());
             }
-            if enabled
-                && input["inspectOnly"] != true
-                && fresh_host["platforms"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p["available"] == true)
-            {
-                match ensure_hub(&mut runtime, dir).await {
-                    Ok(origin) => match list_hub(&HostCtx::local(origin)).await {
-                        Ok(listed) => {
-                            apply_list_result(&mut state, dir, LOCAL_HOST_ID, listed);
-                            self.publish(&mut state);
-                        }
-                        Err(error) => {
-                            let detail = error_detail(&error);
-                            state["hostStatus"] = json!("failed");
-                            state["hostStatusDetail"] = json!(detail);
-                            state["hostStatuses"][LOCAL_HOST_ID] =
-                                json!({"status": "failed", "detail": detail});
-                            self.publish(&mut state);
-                        }
-                    },
-                    Err(error) => {
-                        let detail = error_detail(&error);
-                        state["hostStatus"] = json!("failed");
-                        state["hostStatusDetail"] = json!(detail);
-                        state["hostStatuses"][LOCAL_HOST_ID] =
-                            json!({"status": "failed", "detail": detail});
-                        self.publish(&mut state);
-                    }
-                }
-            }
             if enabled && input["inspectOnly"] != true {
+                let local = async {
+                    if !fresh_host["platforms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["available"] == true)
+                    {
+                        return;
+                    }
+                    let listing = async {
+                        let ctx = self.local_readiness(&mut runtime, dir).await?;
+                        self.refresh_hub(&ctx, dir).await
+                    }
+                    .await;
+                    if let Err(error) = listing {
+                        self.set_host_status("failed", Some(error_detail(&error)));
+                    }
+                };
+                // Discovery on one machine need not wait for another to install its tools.
+                tokio::join!(local, self.list_ssh_hosts(dir));
                 drop(runtime);
-                self.list_ssh_hosts(dir).await;
                 let eas_hosts: Vec<String> = self
                     .eas_hosts
                     .lock()
@@ -1858,17 +1954,25 @@ impl DeviceService {
             let thread = string(input, "threadId")?;
             let id = input["deviceId"].as_str();
             let do_shutdown = input["shutdown"] == true;
-            let closing: Vec<Value> = state["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|s| {
-                    s["threadId"] == thread
-                        && input["hostId"].as_str().is_none_or(|h| s["hostId"] == h)
-                        && id.is_none_or(|id| s["deviceId"] == id)
-                })
-                .cloned()
-                .collect();
+            let closing: Vec<Value> =
+                sessions_opened_by(&state, thread, input["hostId"].as_str(), id)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            if do_shutdown && closing.is_empty() {
+                let mut cause = json!({});
+                for key in ["hostId", "deviceId"] {
+                    if let Some(value) = input[key].as_str() {
+                        cause[key] = json!(value);
+                    }
+                }
+                return Err(json!({
+                    "_tag": "DeviceOperationError",
+                    "operation": "session lookup (no matching session in this thread, so no shutdown was attempted)",
+                    "reason": "command_failed",
+                    "cause": cause,
+                }));
+            }
             let ending: Vec<Value> = if do_shutdown {
                 state["sessions"]
                     .as_array()
@@ -1897,157 +2001,104 @@ impl DeviceService {
                         "reason": "Device host is reconnecting. Retry close after it reconnects.",
                     }));
                 }
-            }
-            for s in ending.iter().filter(|s| s["hostId"] != LOCAL_HOST_ID) {
-                let session_host = s["hostId"].as_str().unwrap_or_default();
-                // Each Expo session runs its own daemon, so one that has ended holds no agent sessions.
-                let eas_endpoint = self
-                    .with_eas(session_host, |host| {
-                        host.sessions
-                            .get(s["deviceId"].as_str().unwrap_or_default())
-                            .map(|session| AgentEndpoint {
-                                base_url: session.agent_url.clone(),
-                                token: session.agent_token.clone(),
-                                entry: PathBuf::new(),
-                                state_dir: None,
-                            })
-                    })
-                    .flatten();
-                let endpoint = match eas_endpoint {
-                    Some(endpoint) => Some(endpoint),
-                    None => self.ssh_agent_endpoint(session_host).await,
-                };
-                if let Some(endpoint) = endpoint {
-                    let session = agent_device::session_name(
-                        s["threadId"].as_str().unwrap_or(""),
-                        session_host,
-                        s["deviceId"].as_str().unwrap_or(""),
-                    );
-                    if agent_device::release_session(&endpoint, &session)
-                        .await
-                        .is_err()
+                if do_shutdown {
+                    let ready = if session_host == LOCAL_HOST_ID {
+                        running_hub(&mut runtime).is_some()
+                    } else if let Some(ready) = self.with_eas(session_host, |host| host.ready) {
+                        ready
+                    } else if let Some(ready) =
+                        self.with_simlock(session_host, |host| host.cli.is_some())
                     {
-                        return Err(op_err("close", "request_failed"));
-                    }
-                }
-            }
-            // Open publishes under the same lock; an old close must not release a reopened claim.
-            let agent = self.agent.lock().unwrap().clone();
-            if let (Some(endpoint), true) = (agent, runtime.is_some()) {
-                for s in ending.iter().filter(|s| s["hostId"] == LOCAL_HOST_ID) {
-                    let session = agent_device::session_name(
-                        s["threadId"].as_str().unwrap_or(""),
-                        s["hostId"].as_str().unwrap_or(""),
-                        s["deviceId"].as_str().unwrap_or(""),
-                    );
-                    if agent_device::release_session(&endpoint, &session)
-                        .await
-                        .is_err()
-                    {
-                        return Err(op_err("close", "request_failed"));
-                    }
-                }
-            }
-            if do_shutdown {
-                self.release_launchers(&ending).await;
-            }
-            if do_shutdown {
-                for s in &closing {
-                    let session_host = s["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
-                    let dev_id = s["deviceId"].as_str().unwrap_or("");
-                    if let Some(config) = self.eas_config(session_host) {
-                        if self.with_eas(session_host, |host| host.ready) != Some(true) {
-                            return Err(json!({
-                                "_tag": "DeviceHostUnavailableError",
-                                "hostId": session_host,
-                                "reason": "Device host is not running. Reconnect before retrying close.",
-                            }));
-                        }
-                        self.eas_shutdown(&config, dir, dev_id).await?;
-                        if let Some(devices) = state["devices"].as_array_mut() {
-                            for d in devices.iter_mut() {
-                                if d["hostId"] == s["hostId"] && d["id"] == dev_id {
-                                    d["booted"] = json!(false);
-                                }
-                            }
-                        }
-                        self.publish(&mut state);
-                        continue;
-                    }
-                    if self.simlock_config(session_host).is_some() {
-                        // A Simlock host's readiness is its CLI; its shutdown returns the lease.
-                        if self.with_simlock(session_host, |host| host.cli.is_some()) != Some(true)
-                        {
-                            return Err(json!({
-                                "_tag": "DeviceHostUnavailableError",
-                                "hostId": session_host,
-                                "reason": "Device host is not running. Reconnect before retrying close.",
-                            }));
-                        }
-                        self.simlock_shutdown(session_host, dev_id).await;
-                        if let Some(devices) = state["devices"].as_array_mut() {
-                            for d in devices.iter_mut() {
-                                if d["hostId"] == s["hostId"] && d["id"] == dev_id {
-                                    d["booted"] = json!(false);
-                                }
-                            }
-                        }
-                        self.publish(&mut state);
-                        continue;
-                    }
-                    let current = if session_host == LOCAL_HOST_ID {
-                        running_hub(&mut runtime).map(HostCtx::local)
+                        ready
                     } else {
-                        self.ssh_current(session_host).await
+                        self.ssh_config(session_host).is_some()
                     };
-                    let Some(ctx) = current else {
+                    if !ready {
                         return Err(json!({
                             "_tag": "DeviceHostUnavailableError",
                             "hostId": session_host,
+                            "hostLabel": self.host_label(session_host),
                             "reason": "Device host is not running. Reconnect before retrying close.",
                         }));
-                    };
-                    let dev_id = s["deviceId"].as_str().unwrap_or("");
-                    let platform = s["platform"].as_str().unwrap_or("");
-                    shutdown(&ctx, platform, dev_id).await?;
-                    if let Some(devices) = state["devices"].as_array_mut() {
-                        for d in devices.iter_mut() {
-                            if d["hostId"] == s["hostId"] && d["id"] == dev_id {
-                                d["booted"] = json!(false);
-                            }
-                        }
                     }
-                    self.publish(&mut state);
                 }
             }
-            state["sessions"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|s| !ending.iter().any(|e| e == s));
-            self.publish(&mut state);
-            if do_shutdown {
-                for s in &closing {
-                    let session_host = s["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
-                    if self.simlock_config(session_host).is_some() {
-                        let _ = self.simlock_refresh(session_host, dir).await;
-                        continue;
-                    }
+            // Open publishes under the same lock. An old close must not release a reopened claim.
+            for s in &ending {
+                let session_host = s["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
+                let device_id = s["deviceId"].as_str().unwrap_or_default();
+                if session_host == LOCAL_HOST_ID && runtime.is_none() {
+                    continue;
+                }
+                if let Some(endpoint) = self.release_endpoint(session_host, device_id).await {
+                    let session = agent_device::session_name(
+                        s["threadId"].as_str().unwrap_or(""),
+                        session_host,
+                        device_id,
+                    );
+                    agent_device::release_session(&endpoint, &session)
+                        .await
+                        .map_err(|_| op_err("close", "request_failed"))?;
+                }
+            }
+            if !do_shutdown {
+                state["sessions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|s| !ending.contains(s));
+                self.publish(&mut state);
+                return Ok(Value::Null);
+            }
+            for session in &closing {
+                let session_host = session["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
+                let dev_id = session["deviceId"].as_str().unwrap_or("");
+                let platform = session["platform"].as_str().unwrap_or("");
+                let power_off = async {
                     if let Some(config) = self.eas_config(session_host) {
-                        self.eas_refresh(&config, dir).await;
-                        continue;
-                    }
-                    let current = if session_host == LOCAL_HOST_ID {
-                        running_hub(&mut runtime).map(HostCtx::local)
+                        self.eas_shutdown(&config, dir, dev_id).await?;
+                    } else if self.simlock_config(session_host).is_some() {
+                        self.simlock_shutdown(session_host, dev_id).await;
                     } else {
-                        self.ssh_current(session_host).await
-                    };
-                    if let Some(ctx) = current {
-                        if let Ok(listed) = list_hub(&ctx).await {
-                            state = self.current();
-                            apply_list_result(&mut state, dir, &ctx.id, listed);
-                            self.publish(&mut state);
-                        }
+                        let current = if session_host == LOCAL_HOST_ID {
+                            running_hub(&mut runtime).map(HostCtx::local)
+                        } else {
+                            self.ssh_current(session_host).await
+                        };
+                        let Some(ctx) = current else {
+                            return Err(json!({
+                                "_tag": "DeviceHostUnavailableError",
+                                "hostId": session_host,
+                                "reason": "Device host is not running. Reconnect before retrying close.",
+                            }));
+                        };
+                        shutdown(&ctx, platform, dev_id).await?;
                     }
+                    Ok(())
+                };
+                self.shutdown_with_launchers(session, &ending, power_off)
+                    .await?;
+            }
+            for s in &closing {
+                let session_host = s["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
+                if self.simlock_config(session_host).is_some() {
+                    let _ = self.simlock_refresh(session_host, dir).await;
+                    continue;
+                }
+                if let Some(config) = self.eas_config(session_host) {
+                    self.eas_refresh(&config, dir).await;
+                    continue;
+                }
+                // Local and SSH hubs keep the same iOS id after power-off.
+                if s["platform"] == "ios" {
+                    continue;
+                }
+                let current = if session_host == LOCAL_HOST_ID {
+                    running_hub(&mut runtime).map(HostCtx::local)
+                } else {
+                    self.ssh_current(session_host).await
+                };
+                if let Some(ctx) = current {
+                    self.refresh_after_shutdown(ctx, dir);
                 }
             }
             return Ok(Value::Null);
@@ -2070,13 +2121,12 @@ impl DeviceService {
             return Err(self.disabled_for(host_id));
         }
         let ctx = if host_id == LOCAL_HOST_ID {
-            HostCtx::local(ensure_hub(&mut runtime, dir).await?)
+            self.local_readiness(&mut runtime, dir).await?
         } else {
-            let ctx = self.ssh_readiness(host_id, dir).await?;
-            // Readiness published the host's status.
-            state = self.current();
-            ctx
+            self.ssh_readiness(host_id, dir).await?
         };
+        // Readiness may have published a new status.
+        state = self.current();
         let origin = ctx.hub.origin.clone();
         if name == "shutdown" {
             let result = shutdown(&ctx, string(input, "platform")?, id).await?;
@@ -2243,18 +2293,17 @@ impl DeviceService {
                 }));
             }
             let active_id = active_device["id"].as_str().unwrap_or(id);
-            let session = json!({
+            let mut session = json!({
                 "threadId": thread,
                 "hostId": host_id,
                 "deviceId": active_id,
-                "platform": active_device["platform"],
-                "openedAt": timestamp(),
             });
-            let sessions = state["sessions"].as_array_mut().unwrap();
-            sessions.retain(|s| {
-                s["threadId"] != thread || s["hostId"] != host_id || s["deviceId"] != active_id
-            });
-            sessions.push(session.clone());
+            if active_id != id {
+                session["openedAs"] = json!(id);
+            }
+            session["platform"] = active_device["platform"].clone();
+            session["openedAt"] = json!(timestamp());
+            record_session(&mut state, session.clone());
             self.publish(&mut state);
             return Ok(session);
         }
@@ -2359,6 +2408,17 @@ fn failed_detail<'a>(state: &'a Value, host_id: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+fn listed_tool_target(state: &Value, input: &Value) -> bool {
+    let (Some(host), Some(device)) = (input["hostId"].as_str(), input["deviceId"].as_str()) else {
+        return false;
+    };
+    state["devices"].as_array().is_some_and(|devices| {
+        devices
+            .iter()
+            .any(|listed| listed["hostId"] == host && listed["id"] == device)
+    })
 }
 
 /// `pickDevice`: the device `device_open` opens.
@@ -2555,6 +2615,44 @@ impl DeviceService {
             .collect()
     }
 
+    // Read the live daemon on release. A reconnect can replace its token
+    // and forwarded port after the launcher was bound.
+    async fn release_endpoint(&self, host: &str, device: &str) -> Option<AgentEndpoint> {
+        if host == LOCAL_HOST_ID {
+            return self.agent.lock().unwrap().clone();
+        }
+        if let Some(endpoint) = self.with_eas(host, |host| {
+            host.sessions.get(device).map(|session| AgentEndpoint {
+                base_url: session.agent_url.clone(),
+                token: session.agent_token.clone(),
+                entry: PathBuf::new(),
+                state_dir: None,
+            })
+        }) {
+            return endpoint;
+        }
+        self.ssh_agent_endpoint(host).await
+    }
+
+    async fn release_launcher(&self, session: &str, bound: &BoundLauncher) {
+        if bound.host_session {
+            return;
+        }
+        if let Some(endpoint) = self
+            .release_endpoint(&bound.host_id, &bound.device_id)
+            .await
+        {
+            if agent_device::release_session(&endpoint, session)
+                .await
+                .is_err()
+            {
+                tracing::warn!(launcher = %bound.path.display(), "Could not end the agent-device session");
+            }
+        } else {
+            agent_device::release_launcher(&bound.path).await;
+        }
+    }
+
     /// `pruneLaunchers`: ends the agent-device sessions of retired device
     /// sessions, then removes their launchers.
     pub(super) async fn prune_launchers(&self, dir: &Path) {
@@ -2565,37 +2663,58 @@ impl DeviceService {
             .filter(|session| !live.contains(*session))
             .cloned()
             .collect();
-        let mut ending = Vec::new();
-        for session in retired {
-            if let Some(launcher) = launchers.remove(&session) {
-                // A session the host leases ends with the host's own release, not here.
-                if !self.host_session_launchers.lock().unwrap().remove(&session) {
-                    ending.push(launcher);
-                }
-            }
-        }
-        futures_util::future::join_all(ending.iter().map(|l| agent_device::release_launcher(l)))
-            .await;
+        let ending: Vec<_> = retired
+            .into_iter()
+            .filter_map(|session| launchers.remove(&session).map(|bound| (session, bound)))
+            .collect();
+        futures_util::future::join_all(
+            ending
+                .iter()
+                .map(|(session, bound)| self.release_launcher(session, bound)),
+        )
+        .await;
         agent_device::prune_launchers(dir, &live).await;
     }
 
-    /// `releaseLaunchers`: ends the agent-device sessions behind `sessions`' launchers.
-    async fn release_launchers(&self, sessions: &[Value]) {
+    /// Release the app while the device is still running. Only a successful
+    /// shutdown retires its bindings and all claims on this device, in one event.
+    async fn shutdown_with_launchers(
+        &self,
+        closing: &Value,
+        ending: &[Value],
+        power_off: impl std::future::Future<Output = Result<(), Value>>,
+    ) -> Result<(), Value> {
+        let matches =
+            |s: &Value| s["hostId"] == closing["hostId"] && s["deviceId"] == closing["deviceId"];
         let mut launchers = self.launchers.lock().await;
-        for session in sessions {
+        let mut released = Vec::new();
+        for session in ending.iter().filter(|s| matches(s)) {
             let name = agent_device::session_name(
                 session["threadId"].as_str().unwrap_or(""),
                 session["hostId"].as_str().unwrap_or(""),
                 session["deviceId"].as_str().unwrap_or(""),
             );
-            if self.host_session_launchers.lock().unwrap().contains(&name) {
-                continue;
-            }
-            if let Some(launcher) = launchers.get(&name).cloned() {
-                agent_device::release_launcher(&launcher).await;
-                launchers.remove(&name);
+            if let Some(bound) = launchers.get(&name).filter(|bound| !bound.host_session) {
+                self.release_launcher(&name, bound).await;
+                released.push(name);
             }
         }
+        power_off.await?;
+        for name in released {
+            launchers.remove(&name);
+        }
+        let mut state = self.current();
+        state["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| !matches(s) || !ending.contains(s));
+        for device in state["devices"].as_array_mut().unwrap() {
+            if device["hostId"] == closing["hostId"] && device["id"] == closing["deviceId"] {
+                device["booted"] = json!(false);
+            }
+        }
+        self.publish(&mut state);
+        Ok(())
     }
 
     /// `setHostStatus` for the local host.
@@ -2624,6 +2743,18 @@ impl DeviceService {
         }
         state["hostStatuses"][host_id] = next;
         self.publish(&mut state);
+    }
+
+    async fn local_readiness(
+        &self,
+        runtime: &mut Option<HubRuntime>,
+        dir: &Path,
+    ) -> Result<HostCtx, Value> {
+        let hub = ensure_hub(self, runtime, dir).await?;
+        if self.current()["hostStatus"] != "ready" {
+            self.set_host_status("ready", None);
+        }
+        Ok(HostCtx::local(hub))
     }
 
     /// `agentReadinessIfSupported`: the agent-device daemon, started if
@@ -2655,8 +2786,8 @@ impl DeviceService {
         {
             return Ok(None);
         }
+        ensure_hub(self, runtime, dir).await?;
         let started: Result<AgentEndpoint, Value> = async {
-            ensure_hub(runtime, dir).await?;
             let existing = self.agent.lock().unwrap().clone();
             let entry = match existing {
                 Some(endpoint) => endpoint.entry,
@@ -2727,10 +2858,18 @@ impl DeviceService {
     }
 
     /// `device_open` (the reference's handler, `agentTarget` and `agentLauncher`).
-    pub(super) async fn tool_open(&self, input: &Value, dir: &Path) -> Reply {
+    pub(super) async fn tool_open(self: &Arc<Self>, input: &Value, dir: &Path) -> Reply {
         let thread_id = input["threadId"].as_str().unwrap_or("").to_owned();
-        let state = self.apply("list", &json!({}), dir).await?;
-        self.prune_launchers(dir).await;
+        // An exact target needs no full inventory. The open operation
+        // checks the target host again before it boots or binds anything.
+        let known = self.current();
+        let state = if listed_tool_target(&known, input) {
+            known
+        } else {
+            let state = self.apply("list", &json!({}), dir).await?;
+            self.prune_launchers(dir).await;
+            state
+        };
         if state["hostStatus"] == "disabled" {
             return Err(tool_unavailable(
                 "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
@@ -2807,6 +2946,7 @@ impl DeviceService {
             Some((lease, url)) => {
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: url.clone(),
@@ -2817,10 +2957,6 @@ impl DeviceService {
                 )
                 .await
                 .map_err(|_| op_err("configure agent", "settings_failed"))?;
-                self.host_session_launchers
-                    .lock()
-                    .unwrap()
-                    .insert(own_session.clone());
                 (
                     vec![
                         "--config".to_owned(),
@@ -2837,6 +2973,7 @@ impl DeviceService {
                 let session = eas_session.as_ref().unwrap();
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: session.agent_url.clone(),
@@ -2861,7 +2998,7 @@ impl DeviceService {
             }
             None => {
                 let config = agent_device::config_path(dir, &session_host);
-                agent_device::write_config(&config, &endpoint)
+                agent_device::write_config(dir, &config, &endpoint)
                     .await
                     .map_err(|_| op_err("configure agent", "settings_failed"))?;
                 let mut target_args = agent_device::target_args(
@@ -2908,7 +3045,15 @@ impl DeviceService {
                     .map_err(|_| {
                         local_unavailable("Could not prepare the agent-device launcher.")
                     })?;
-            launchers.insert(own_session.clone(), launcher.clone());
+            launchers.insert(
+                own_session.clone(),
+                BoundLauncher {
+                    path: launcher.clone(),
+                    host_id: session_host.clone(),
+                    device_id: session_device.clone(),
+                    host_session: simlock_lease.is_some(),
+                },
+            );
             launcher.to_string_lossy().into_owned()
         };
         Ok(json!({
@@ -3024,14 +3169,7 @@ impl DeviceService {
         }
         let mut runtime = self.runtime.lock().await;
         let ctx = if target_host == LOCAL_HOST_ID {
-            match ensure_hub(&mut runtime, dir).await {
-                Ok(origin) => HostCtx::local(origin),
-                Err(error) => {
-                    drop(runtime);
-                    self.set_host_status("failed", Some(error_detail(&error)));
-                    return Err(error);
-                }
-            }
+            self.local_readiness(&mut runtime, dir).await?
         } else {
             self.ssh_readiness(target_host, dir).await?
         };
@@ -3389,6 +3527,7 @@ impl DeviceService {
                     // onReady: agents reach the host's daemon through this tunnel.
                     if let Some(endpoint) = &endpoint {
                         agent_device::write_config(
+                            dir,
                             &agent_device::config_path(dir, &config.id),
                             endpoint,
                         )
@@ -3685,39 +3824,112 @@ impl DeviceService {
         }
     }
 
-    /// One SSH host made ready and listed, or its failure as its status.
-    async fn list_ssh_host(&self, host_id: &str, dir: &Path) {
-        let Some(config) = self.ssh_config(host_id) else {
-            return;
-        };
+    fn begin_listing(&self, id: &str) -> ListingStart {
+        let mut listings = self.listings.lock().unwrap();
+        listings.next += 1;
+        let devices = self.state.lock().unwrap()["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|device| device["hostId"] == id)
+            .cloned()
+            .collect();
+        ListingStart {
+            sequence: listings.next,
+            devices,
+        }
+    }
+
+    fn finish_listing(
+        &self,
+        ctx: &HostCtx,
+        dir: &Path,
+        start: ListingStart,
+        mut listed: HubListResult,
+    ) {
+        let mut listings = self.listings.lock().unwrap();
+        if listings
+            .published
+            .get(&ctx.id)
+            .is_some_and(|last| *last > start.sequence)
         {
-            {
-                let listed = match self.ssh_readiness(&config.id, dir).await {
-                    Ok(ctx) => list_hub(&ctx).await,
-                    Err(error) => Err(error),
-                };
-                match listed {
-                    Ok(listed) => {
-                        if self.ssh_config(&config.id).as_ref() != Some(&config) {
-                            return;
-                        }
-                        let mut state = self.current();
-                        if state["hostStatus"] == "disabled" {
-                            return;
-                        }
-                        apply_list_result(&mut state, dir, &config.id, listed);
-                        self.publish(&mut state);
-                    }
-                    Err(error) => {
-                        let detail = if error["_tag"] == "DeviceHostUnavailableError" {
-                            error["reason"].as_str().unwrap_or_default().to_owned()
-                        } else {
-                            crate::mcp_oauth::format_device_error(&error)
-                        };
-                        self.set_host_status_for(&config.id, "failed", Some(detail));
-                    }
+            return;
+        }
+        if let HostRun::Ssh { config, .. } = &ctx.run {
+            if self.ssh_config(&ctx.id).as_ref() != Some(config) {
+                return;
+            }
+        }
+        let mut state = self.current();
+        if state["hostStatus"] == "disabled" {
+            return;
+        }
+        // Discovery may have read a device just before a boot or shutdown.
+        for device in &mut listed.devices {
+            let id = &device["id"];
+            let previous = start.devices.iter().find(|old| &old["id"] == id);
+            let current = state["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|d| d["hostId"] == ctx.id && &d["id"] == id);
+            if let Some(current) = current {
+                if previous.is_none_or(|old| old["booted"] != current["booted"]) {
+                    device["booted"] = current["booted"].clone();
                 }
             }
+        }
+        listings.published.insert(ctx.id.clone(), start.sequence);
+        apply_list_result(&mut state, dir, &ctx.id, listed);
+        self.publish(&mut state);
+    }
+
+    async fn refresh_hub(&self, ctx: &HostCtx, dir: &Path) -> Result<(), Value> {
+        let start = self.begin_listing(&ctx.id);
+        let listed = list_hub(ctx).await?;
+        self.finish_listing(ctx, dir, start, listed);
+        Ok(())
+    }
+
+    /// Only the device panel needs the rediscovered id. Do not keep close
+    /// waiting on an Android SDK or hold the service open for a lost host.
+    fn refresh_after_shutdown(self: &Arc<Self>, ctx: HostCtx, dir: &Path) {
+        let start = self.begin_listing(&ctx.id);
+        let service = Arc::downgrade(self);
+        let dir = dir.to_owned();
+        let mut listings = self.listings.lock().unwrap();
+        while listings.refreshes.try_join_next().is_some() {}
+        listings.refreshes.spawn(async move {
+            match list_hub(&ctx).await {
+                Ok(listed) => {
+                    if let Some(service) = service.upgrade() {
+                        service.finish_listing(&ctx, &dir, start, listed);
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(host_id = %ctx.id, "Device discovery unavailable after shutdown")
+                }
+            }
+        });
+    }
+
+    /// One SSH host made ready and listed, or its failure as its status.
+    async fn list_ssh_host(&self, host_id: &str, dir: &Path) {
+        if self.ssh_config(host_id).is_none() {
+            return;
+        }
+        let listing = async {
+            let ctx = self.ssh_readiness(host_id, dir).await?;
+            self.refresh_hub(&ctx, dir).await
+        }
+        .await;
+        if let Err(error) = listing {
+            let detail = if error["_tag"] == "DeviceHostUnavailableError" {
+                error["reason"].as_str().unwrap_or_default().to_owned()
+            } else {
+                crate::mcp_oauth::format_device_error(&error)
+            };
+            self.set_host_status_for(host_id, "failed", Some(detail));
         }
     }
 
@@ -4657,21 +4869,18 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
-        let sessions = state["sessions"].as_array_mut().unwrap();
-        sessions.retain(|s| {
-            s["threadId"] != thread.as_str()
-                || s["hostId"] != host_id.as_str()
-                || s["deviceId"] != active_id.as_str()
-        });
-        sessions.push(session.clone());
+        record_session(&mut state, session.clone());
         self.publish(&mut state);
         Ok(session)
     }
@@ -5124,6 +5333,7 @@ impl DeviceService {
             let config_path = lease_dir.join("agent-device.json");
             let token = self.simlock_token(&config).await?;
             agent_device::write_config(
+                dir,
                 &config_path,
                 &AgentEndpoint {
                     base_url: config.agent_device_url(),
@@ -5337,7 +5547,7 @@ impl DeviceService {
 
     /// The renewals due, as each lease's keep-alive does: renewed every two
     /// minutes until Simlock ends it (404) or it reaches its maximum age.
-    async fn renew_simlock_leases(&self) {
+    async fn renew_simlock_leases(&self, dir: &Path) {
         let now = Instant::now();
         let due: Vec<(SimlockConfig, Lease)> = self
             .simlock_hosts
@@ -5356,6 +5566,7 @@ impl DeviceService {
             if Instant::now() >= lease.deadline {
                 tracing::info!(lease = %lease.lease_id, "Releasing Simlock lease at its maximum age");
                 self.simlock_release_with(&config, lease).await;
+                self.list_simlock_host(&config.id, dir).await;
                 continue;
             }
             let route = format!(
@@ -5367,6 +5578,7 @@ impl DeviceService {
                     // Simlock ended it (lease_lost, an agent's close, or its TTL): stop listing it.
                     self.with_simlock(&config.id, |host| host.leases.shift_remove(&lease.lease_id));
                     let _ = tokio::fs::remove_dir_all(&lease.dir).await;
+                    self.list_simlock_host(&config.id, dir).await;
                     continue;
                 }
                 Err(error) => {
@@ -5485,21 +5697,18 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
-        let sessions = state["sessions"].as_array_mut().unwrap();
-        sessions.retain(|s| {
-            s["threadId"] != thread.as_str()
-                || s["hostId"] != host_id.as_str()
-                || s["deviceId"] != active_id.as_str()
-        });
-        sessions.push(session.clone());
+        record_session(&mut state, session.clone());
         self.publish(&mut state);
         Ok(session)
     }
@@ -5604,8 +5813,7 @@ impl DeviceService {
             }
             added
         };
-        // Expo hosts, then Simlock hosts (alpha), follow the SSH hosts; an id two lists share
-        // stays the first one's.
+        // Host IDs belong to the first list that configured them, in SSH, Expo and Simlock order.
         let mut ssh_ids: HashSet<String> = self
             .ssh_hosts
             .lock()
@@ -5664,17 +5872,16 @@ impl DeviceService {
         self.refresh_eas_platforms().await;
         ssh_ids.extend(next_eas.iter().map(|config| config.id.clone()));
         let mut next_simlock: Vec<SimlockConfig> = Vec::new();
-        if settings["simlockDeviceHostsEnabled"] == true {
-            for config in settings["simlockDeviceHosts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(SimlockConfig::from_settings)
-            {
-                if !ssh_ids.contains(&config.id) && !next_simlock.iter().any(|c| c.id == config.id)
-                {
-                    next_simlock.push(config);
-                }
+        // v0.1.18 configures pools directly. A policy that locked the old
+        // Labs switch off is a lock on the empty host list.
+        for config in settings["simlockDeviceHosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(SimlockConfig::from_settings)
+        {
+            if !ssh_ids.contains(&config.id) && !next_simlock.iter().any(|c| c.id == config.id) {
+                next_simlock.push(config);
             }
         }
         let removed_simlock: Vec<SimlockConfig> = {
@@ -5770,7 +5977,7 @@ impl DeviceService {
 
     /// One second of SSH host supervision.
     async fn supervise_ssh_hosts(&self, dir: &Path, supervision: &mut Supervision) {
-        self.renew_simlock_leases().await;
+        self.renew_simlock_leases(dir).await;
         supervision.ticks += 1;
         let probe = supervision.ticks.is_multiple_of(10);
         let mut lost = Vec::new();
@@ -6026,6 +6233,19 @@ impl DeviceService {
     /// the headers that authorize it. `None` for a host whose hub takes every
     /// request; `Some(None)` for a request it does not route (answered 404).
     /// A Simlock lease's stream and input go to the gateway's routes for it.
+    /// Refresh a host that ends devices itself (Expo cloud or Simlock) after
+    /// the hub proxy gets a missing upstream route (`DeviceHubProxy` `retryHost`).
+    pub async fn refresh_missing_upstream(&self, host: Option<&str>, dir: &Path) {
+        let Some(host_id) = host else {
+            return;
+        };
+        if self.simlock_config(host_id).is_some() {
+            self.list_simlock_host(host_id, dir).await;
+        } else if self.eas_config(host_id).is_some() {
+            self.list_eas_host(host_id, dir).await;
+        }
+    }
+
     pub fn hub_upstream(
         &self,
         host: Option<&str>,
@@ -6260,6 +6480,301 @@ mod tests {
         assert!(locate_session(&state, "t1", "missing", None)
             .unwrap()
             .is_none());
+    }
+
+    fn test_service(dir: &Path) -> Arc<DeviceService> {
+        let documents = Arc::new(crate::persistence::MemoryStore::new());
+        let settings = Settings::open_plane(dir, documents, None).unwrap();
+        Arc::new(DeviceService::new(Arc::new(settings), dir).unwrap())
+    }
+
+    #[test]
+    fn only_an_exact_open_target_avoids_a_full_host_listing() {
+        let state = json!({"devices":[{"hostId":"remote","id":"pixel"}]});
+        assert!(listed_tool_target(
+            &state,
+            &json!({"hostId":"remote","deviceId":"pixel"})
+        ));
+        for input in [
+            json!({"deviceId":"pixel"}),
+            json!({"hostId":"remote"}),
+            json!({"hostId":"other","deviceId":"pixel"}),
+            json!({"hostId":"remote","deviceId":"missing"}),
+        ] {
+            assert!(!listed_tool_target(&state, &input));
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_launchers_use_the_running_daemon_and_preserve_shared_leases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *service.agent.lock().unwrap() = Some(AgentEndpoint {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test-token".into(),
+            entry: PathBuf::new(),
+            state_dir: None,
+        });
+        for (session, host_session) in [("own", false), ("shared", true)] {
+            service.launchers.lock().await.insert(
+                session.into(),
+                BoundLauncher {
+                    path: dir.path().join(session),
+                    host_id: LOCAL_HOST_ID.to_owned(),
+                    device_id: "pixel".into(),
+                    host_session,
+                },
+            );
+        }
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 2048];
+                let bytes = stream.read(&mut chunk).await.unwrap();
+                assert!(bytes > 0);
+                req.extend_from_slice(&chunk[..bytes]);
+                let Some(split) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_slice::<Value>(&req[split + 4..]) {
+                    let header = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+                    assert!(header.starts_with("post /rpc "));
+                    assert!(header.contains("authorization: bearer test-token"));
+                    assert_eq!(body["params"]["command"], "close");
+                    assert_eq!(body["params"]["session"], "own");
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"result\":{\"ok\":true}}").await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, service.prune_launchers(dir.path()));
+        })
+        .await
+        .unwrap();
+        assert!(service.launchers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn simlock_hosts_follow_the_list_without_a_labs_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let host = json!({
+            "id": "pool", "kind": "simlock", "label": "Lab",
+            "gatewayUrl": "https://gateway.invalid"
+        });
+        service
+            .settings
+            .update(&json!({"patch": {"simlockDeviceHosts": [host]}}), true)
+            .unwrap();
+        service.reconcile_hosts(dir.path()).await;
+        let state = service.snapshot(dir.path());
+        assert_eq!(state["simlockHosts"][0]["id"], "pool");
+        assert_eq!(state["hosts"].as_array().unwrap().len(), 1);
+        assert_eq!(state["hosts"][0]["id"], "local");
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("gateway.invalid"));
+
+        service
+            .settings
+            .update(&json!({"patch": {"simlockDeviceHosts": []}}), true)
+            .unwrap();
+        service.reconcile_hosts(dir.path()).await;
+        assert_eq!(service.snapshot(dir.path())["simlockHosts"], json!([]));
+        assert!(service.simlock_config("pool").is_none());
+    }
+
+    #[test]
+    fn discovery_does_not_replace_newer_results_or_an_intervening_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let ctx = HostCtx::local(HubEndpoint {
+            origin: String::new(),
+            token: String::new(),
+        });
+        let listed = |name| HubListResult {
+            devices: vec![json!({"hostId":"local","id":"one","name":name,"booted":false})],
+            detail: None,
+            android_discovery_incomplete: false,
+            incomplete_platforms: Vec::new(),
+        };
+        let mut state = service.current();
+        state["hostStatus"] = json!("ready");
+        state["devices"] = json!(listed("initial").devices);
+        service.publish(&mut state);
+        let earlier = service.begin_listing("local");
+        let latest = service.begin_listing("local");
+        state["devices"][0]["booted"] = json!(true);
+        service.publish(&mut state);
+        let mut events = service.subscribe();
+        service.finish_listing(&ctx, dir.path(), latest, listed("latest"));
+        let updated = events.try_recv().unwrap();
+        assert_eq!(updated["devices"][0]["booted"], true);
+        assert_eq!(updated["devices"][0]["name"], "latest");
+        service.finish_listing(&ctx, dir.path(), earlier, listed("earlier"));
+        assert!(events.is_empty());
+        let pending = service.begin_listing("local");
+        let mut state = service.current();
+        state["hostStatus"] = json!("disabled");
+        state["devices"] = json!([]);
+        service.publish(&mut state);
+        service.finish_listing(&ctx, dir.path(), pending, listed("late"));
+        assert_eq!(service.current()["devices"], json!([]));
+        assert_eq!(service.current()["hostStatus"], "disabled");
+    }
+
+    #[tokio::test]
+    async fn shutdown_refresh_returns_before_the_hub_and_is_cancelled_with_the_service() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = HostCtx::local(HubEndpoint {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        });
+        service.refresh_after_shutdown(ctx, dir.path());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 512];
+            assert!(connection.read(&mut request).await.unwrap() > 0);
+            drop(service);
+            let mut remaining = Vec::new();
+            let _ = connection.read_to_end(&mut remaining).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_readiness_reports_installation_before_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        // Block creation of the install directory before any external command.
+        fs::write(dir.path().join("tools"), b"").unwrap();
+        let mut events = service.subscribe();
+        let mut runtime = None;
+        let result = service.local_readiness(&mut runtime, dir.path()).await;
+        assert_eq!(
+            result.err().unwrap()["reason"],
+            "Device support failed during installing device support."
+        );
+        let installing = events.try_recv().unwrap();
+        let failed = events.try_recv().unwrap();
+        assert_eq!(installing["hostStatus"], "installing");
+        assert_eq!(failed["hostStatus"], "failed");
+        assert_eq!(
+            failed["hostStatusDetail"],
+            "Device host local failed while installing device support."
+        );
+        assert_eq!(failed["revision"], 2);
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_without_a_matching_claim_refuses_shutdown_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let claim = json!({"threadId":"owner", "hostId":"local","deviceId":"one"});
+        let mut state = service.current();
+        state["sessions"] = json!([claim]);
+        service.publish(&mut state);
+        let events = service.subscribe();
+        for (input, cause) in [
+            (json!({"threadId":"other","shutdown":true}), json!({})),
+            (
+                json!({"threadId":"owner","hostId":"other","deviceId":"one","shutdown":true}),
+                json!({"hostId":"other","deviceId":"one"}),
+            ),
+        ] {
+            let error = service
+                .apply("close", &input, dir.path())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                json!({
+                    "_tag":"DeviceOperationError",
+                    "operation":"session lookup (no matching session in this thread, so no shutdown was attempted)",
+                    "reason":"command_failed",
+                    "cause":cause,
+                })
+            );
+        }
+        assert_eq!(service.current()["revision"], 1);
+        assert!(events.is_empty());
+        // An ordinary close remains idempotent and only releases this thread.
+        for _ in 0..2 {
+            service
+                .apply("close", &json!({"threadId":"other"}), dir.path())
+                .await
+                .unwrap();
+        }
+        assert_eq!(service.current()["sessions"], json!([claim]));
+    }
+
+    #[tokio::test]
+    async fn shutdown_only_retires_the_powered_off_device_in_one_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let mut state = service.current();
+        state["devices"] = json!([
+            {"hostId":"local","id":"one","booted":true},
+            {"hostId":"other","id":"one","booted":true}
+        ]);
+        let claims = vec![
+            json!({"threadId":"owner","hostId":"local","deviceId":"one"}),
+            json!({"threadId":"other","hostId":"local","deviceId":"one"}),
+            json!({"threadId":"owner","hostId":"other","deviceId":"one"}),
+        ];
+        state["sessions"] = json!(claims);
+        service.publish(&mut state);
+        let mut events = service.subscribe();
+        let fail = async { Err(op_err("shutdown", "request_failed")) };
+        service
+            .shutdown_with_launchers(&claims[0], &claims, fail)
+            .await
+            .unwrap_err();
+        assert!(events.is_empty());
+        assert_eq!(service.current()["sessions"], json!(claims));
+        service
+            .shutdown_with_launchers(&claims[0], &claims, async { Ok(()) })
+            .await
+            .unwrap();
+        let event = events.try_recv().unwrap();
+        assert!(events.is_empty());
+        assert_eq!(event["revision"], 2);
+        assert_eq!(event["sessions"], json!([claims[2]]));
+        assert_eq!(event["devices"][0]["booted"], false);
+        assert_eq!(event["devices"][1]["booted"], true);
+    }
+
+    #[test]
+    fn an_opened_as_id_must_be_unambiguous_and_survives_reopening() {
+        let mut state = json!({"hosts":[{"id":"pool"}],"sessions":[]});
+        let lease = |id| json!({"threadId":"t","hostId":"pool","deviceId":id,"openedAs":"phone"});
+        record_session(&mut state, lease("one"));
+        record_session(
+            &mut state,
+            json!({"threadId":"t","hostId":"pool","deviceId":"one"}),
+        );
+        assert_eq!(
+            locate_session(&state, "t", "phone", None).unwrap(),
+            Some(lease("one"))
+        );
+        record_session(&mut state, lease("two"));
+        assert_eq!(locate_session(&state, "t", "phone", None).unwrap(), None);
+        assert!(sessions_opened_by(&state, "t", Some("pool"), Some("phone")).is_empty());
+        let exact = json!({"threadId":"t","hostId":"pool","deviceId":"phone"});
+        record_session(&mut state, exact.clone());
+        assert_eq!(
+            locate_session(&state, "t", "phone", None).unwrap(),
+            Some(exact)
+        );
     }
 
     #[test]

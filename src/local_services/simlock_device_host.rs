@@ -1,9 +1,7 @@
-//! Simlock device hosts (the reference's `SimlockDeviceHost.ts`, alpha):
-//! devices leased from a Simlock gateway the user runs. Opening a device
-//! takes a lease through the gateway's agent-device front with this machine's
-//! agent-device CLI, so agents drive it with the same session; closing it
-//! returns the device to the pool, wiped. A lease left by a server that
-//! stopped ends one TTL after its last renewal.
+//! Simlock hosts (`SimlockDeviceHost.ts`) lease devices from the user's
+//! gateway through this machine's agent-device CLI. Agents share the lease
+//! session. Physical devices retain user data after the lease ends. If the
+//! server stops renewing a lease, the gateway reclaims it after its TTL.
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,

@@ -53,11 +53,28 @@ async fn editors() -> (Value, Option<&'static str>) {
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let zed_bundle = env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join("Applications"))
+        .into_iter()
+        .chain([std::path::PathBuf::from("/Applications")])
+        .any(|root| {
+            ["Zed", "Zed Preview", "Zed Nightly", "Zed Dev"]
+                .into_iter()
+                .any(|name| {
+                    root.join(format!("{name}.app/Contents/MacOS/cli"))
+                        .is_file()
+                })
+        });
     let available = DEFAULTS["editors"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|v| {
+            #[cfg(target_os = "macos")]
+            if v["id"] == "zed" && zed_bundle {
+                return true;
+            }
             if v["id"] == "file-manager" {
                 return reveal.is_some();
             }
@@ -248,7 +265,7 @@ enum Entry<T> {
     Ready {
         value: T,
         expires: std::time::Instant,
-        refreshing: bool,
+        refresh: Option<Scan<T>>,
     },
 }
 
@@ -279,31 +296,44 @@ impl<T: Clone + Send + Sync + 'static> StaleWhileRevalidate<T> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
+        match self.begin(discover) {
+            (Some(cached), _) => Some(cached),
+            (None, Some(scan)) => scan.await,
+            (None, None) => None,
+        }
+    }
+
+    /// Delta-aware subscribers get both the current snapshot and the lookup
+    /// that can supersede it. Concurrent clients share even a stale refresh.
+    fn begin<F, Fut>(&self, discover: F) -> (Option<T>, Option<Scan<T>>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
         use futures_util::FutureExt;
-        let scan = {
-            let mut entry = self.entry.lock().unwrap();
-            match &mut *entry {
-                Entry::Empty => {
-                    let task = tokio::spawn(self.settle_after(discover(), None));
-                    let scan: Scan<T> = async move { task.await.ok().flatten() }.boxed().shared();
-                    *entry = Entry::Scanning(scan.clone());
-                    scan
-                }
-                Entry::Scanning(scan) => scan.clone(),
-                Entry::Ready {
-                    value,
-                    expires,
-                    refreshing,
-                } => {
-                    if !*refreshing && *expires <= std::time::Instant::now() {
-                        *refreshing = true;
-                        tokio::spawn(self.settle_after(discover(), Some(REFRESH_TIMEOUT)));
-                    }
-                    return Some(value.clone());
-                }
-            }
+        let start = |limit| {
+            let task = tokio::spawn(self.settle_after(discover(), limit));
+            async move { task.await.ok().flatten() }.boxed().shared()
         };
-        scan.await
+        let mut entry = self.entry.lock().unwrap();
+        match &mut *entry {
+            Entry::Empty => {
+                let scan = start(None);
+                *entry = Entry::Scanning(scan.clone());
+                (None, Some(scan))
+            }
+            Entry::Scanning(scan) => (None, Some(scan.clone())),
+            Entry::Ready {
+                value,
+                expires,
+                refresh,
+            } => {
+                if refresh.is_none() && *expires <= std::time::Instant::now() {
+                    *refresh = Some(start(Some(REFRESH_TIMEOUT)));
+                }
+                (Some(value.clone()), refresh.clone())
+            }
+        }
     }
 
     /// Run a lookup and record what it found, within `limit` if given.
@@ -330,12 +360,12 @@ impl<T: Clone + Send + Sync + 'static> StaleWhileRevalidate<T> {
                 (Some(value), _) => Entry::Ready {
                     value,
                     expires: std::time::Instant::now() + ttl,
-                    refreshing: false,
+                    refresh: None,
                 },
                 (None, Entry::Ready { value, expires, .. }) => Entry::Ready {
                     value,
                     expires,
-                    refreshing: false,
+                    refresh: None,
                 },
                 (None, _) => Entry::Empty,
             };
@@ -344,12 +374,74 @@ impl<T: Clone + Send + Sync + 'static> StaleWhileRevalidate<T> {
     }
 }
 
+type Editors = (Value, Option<&'static str>);
+
+#[derive(Default)]
+pub(super) struct Pending {
+    editors: Option<Scan<Editors>>,
+    targets: Option<Scan<Value>>,
+}
+
+impl Pending {
+    /// Keep the shared futures in place across cancellation by another
+    /// subscription branch. With neither scan active the branch stays idle.
+    pub(super) async fn next(&mut self) -> Option<Resolved> {
+        tokio::select! {
+            found = async { self.editors.as_mut()?.await }, if self.editors.is_some() => {
+                self.editors = None;
+                found.map(Resolved::Editors)
+            }
+            found = async { self.targets.as_mut()?.await }, if self.targets.is_some() => {
+                self.targets = None;
+                found.map(Resolved::Targets)
+            }
+            else => std::future::pending().await,
+        }
+    }
+}
+
+pub(super) enum Resolved {
+    Editors(Editors),
+    Targets(Value),
+}
+
+impl Resolved {
+    pub(super) fn apply(self, config: &mut Value) -> Option<Value> {
+        let payload = match self {
+            Self::Editors((editors, kind)) => {
+                if config["availableEditors"] == editors
+                    && config["shellRevealInFileManagerKind"].as_str() == kind
+                {
+                    return None;
+                }
+                let object = config.as_object_mut()?;
+                object.shift_remove("shellRevealInFileManager");
+                object.shift_remove("shellRevealInFileManagerKind");
+                let mut editor = json!({"availableEditors":editors});
+                if let Some(kind) = kind {
+                    editor["shellRevealInFileManager"] = true.into();
+                    editor["shellRevealInFileManagerKind"] = kind.into();
+                }
+                editor
+            }
+            Self::Targets(targets) => {
+                if config["remoteOpenTargets"] == targets {
+                    return None;
+                }
+                json!({"remoteOpenTargets":targets})
+            }
+        };
+        config.as_object_mut()?.extend(payload.as_object()?.clone());
+        Some(json!({"version":1,"type":"discoveryUpdated","payload":payload}))
+    }
+}
+
 /// What `server.getConfig` looks up on the host, kept between calls as the
 /// reference keeps it: the editors (with the file manager's reveal kind) and
 /// the remote open targets for a minute each, and whether the base directory
 /// is inside a git work tree once git has answered.
 pub(crate) struct Discovery {
-    editors: StaleWhileRevalidate<(Value, Option<&'static str>)>,
+    editors: StaleWhileRevalidate<Editors>,
     targets: StaleWhileRevalidate<Value>,
     in_work_tree: tokio::sync::OnceCell<bool>,
 }
@@ -365,19 +457,28 @@ impl Default for Discovery {
 }
 
 impl Discovery {
-    pub(super) async fn editors(&self) -> (Value, Option<&'static str>) {
-        self.editors
-            .get(editors)
-            .await
-            .unwrap_or_else(|| (json!([]), None))
-    }
-
-    pub(super) async fn targets(&self, hostname: &str) -> Value {
+    pub(super) async fn open(
+        &self,
+        hostname: &str,
+        pending: Option<&mut Pending>,
+    ) -> (Editors, Value) {
         let hostname = hostname.to_owned();
-        self.targets
-            .get(move || async move { targets(&hostname).await })
-            .await
-            .unwrap_or_else(|| json!([]))
+        let lookup_targets = move || async move { targets(&hostname).await };
+        let (editors, targets) = if let Some(pending) = pending {
+            let (ready, scanning) = self.editors.begin(editors);
+            pending.editors = scanning;
+            let (targets, scanning) = self.targets.begin(lookup_targets);
+            pending.targets = scanning;
+            (ready, targets)
+        } else {
+            // server.getConfig and old subscribers require the complete
+            // snapshot. They cannot consume discoveryUpdated.
+            tokio::join!(self.editors.get(editors), self.targets.get(lookup_targets))
+        };
+        (
+            editors.unwrap_or_else(|| (json!([]), None)),
+            targets.unwrap_or_else(|| json!([])),
+        )
     }
 
     /// Whether `dir` is inside a git work tree, asked once: the reference
@@ -399,7 +500,8 @@ impl Discovery {
 
 #[cfg(test)]
 mod tests {
-    use super::StaleWhileRevalidate;
+    use super::{Pending, Resolved, StaleWhileRevalidate};
+    use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -419,6 +521,61 @@ mod tests {
             }
             .boxed()
         }
+    }
+
+    #[tokio::test]
+    async fn two_subscribers_get_the_same_refresh_without_blocking_their_snapshots() {
+        let cache = StaleWhileRevalidate::new(Duration::ZERO);
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let (initial, cold) = cache.begin(|| async { 1usize });
+        assert_eq!(initial, None);
+        assert_eq!(cold.unwrap().await, Some(1));
+        let (first, refresh) = cache.begin(move || async move { ready.await.unwrap() });
+        let (second, shared) = cache.begin(|| async { panic!("duplicate probe") });
+        assert_eq!((first, second), (Some(1), Some(1)));
+        release.send(2).unwrap();
+        assert_eq!(
+            tokio::join!(refresh.unwrap(), shared.unwrap()),
+            (Some(2), Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn late_discovery_publishes_only_changes_and_drops_stale_reveal_state() {
+        let cache = StaleWhileRevalidate::new(Duration::from_secs(60));
+        let mut pending = Pending {
+            editors: cache
+                .begin(|| async { (json!(["file-manager"]), Some("finder")) })
+                .1,
+            targets: None,
+        };
+        let mut config =
+            json!({"availableEditors":[],"remoteOpenTargets":[],"settings":{"theme":"new"}});
+        let found = pending.next().await.unwrap();
+        let payload = json!({"availableEditors":["file-manager"],"shellRevealInFileManager":true,"shellRevealInFileManagerKind":"finder"});
+        assert_eq!(
+            found.apply(&mut config),
+            Some(json!({"version":1,"type":"discoveryUpdated","payload":payload}))
+        );
+        assert!(pending.editors.is_none());
+        assert_eq!(config["shellRevealInFileManagerKind"], "finder");
+        assert!(Resolved::Editors((json!(["file-manager"]), Some("finder")))
+            .apply(&mut config)
+            .is_none());
+        assert!(Resolved::Targets(json!([])).apply(&mut config).is_none());
+        let targets = json!([{"kind":"ssh","host":"local"}]);
+        let event = Resolved::Targets(targets.clone())
+            .apply(&mut config)
+            .unwrap();
+        assert_eq!(event["payload"], json!({"remoteOpenTargets":targets}));
+        assert_eq!(config["remoteOpenTargets"], targets);
+        let event = Resolved::Editors((json!([]), None))
+            .apply(&mut config)
+            .unwrap();
+        assert_eq!(event["payload"], json!({"availableEditors":[]}));
+        assert!(config.get("shellRevealInFileManagerKind").is_none());
+        assert!(config.get("shellRevealInFileManager").is_none());
+        assert_eq!(config["settings"]["theme"], "new");
     }
 
     #[tokio::test]

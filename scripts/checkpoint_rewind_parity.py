@@ -30,6 +30,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -400,6 +401,13 @@ def mask(value, tmp):
         home = f"{tmp}/{side}"
         once = quote(home, safe="-_.!~*'()")
         text = text.replace(quote(once, safe="-_.!~*'()"), "<home>").replace(once, "<home>").replace(home, "<home>")
+    # OpenCode 2 includes the sending time in its prompt id, both in the URL
+    # and the revert body. Keep the id prefix and compare the repeated stamp.
+    stamps = {}
+    def sent_at(match):
+        stamp = stamps.setdefault(match[2], len(stamps))
+        return f"{match[1]}<sent-{stamp}>"
+    text = re.sub(r'(msg_t3_turn_[A-Za-z0-9_%:-]+?(?::|%3A))(\d{13})(?=")', sent_at, text)
     return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 

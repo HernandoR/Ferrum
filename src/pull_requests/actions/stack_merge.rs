@@ -30,13 +30,13 @@ fn unsupported() -> Value {
     )
 }
 
-async fn pinned_stack_head(
+async fn pinned_stack(
     gh: &Github<'_>,
     repo: &str,
     number: u64,
     stack_number: u64,
     input: &Value,
-) -> Result<String, Value> {
+) -> Result<(String, String), Value> {
     let stacks = gh
         .json(
             "GET",
@@ -89,10 +89,14 @@ async fn pinned_stack_head(
     {
         return Err(unsupported());
     }
-    target["headSha"]
+    let branch = stack["base"]["ref"]
         .as_str()
-        .map(str::to_owned)
-        .ok_or_else(changed)
+        .or_else(|| stack["base"].as_str())
+        .ok_or_else(invalid)?;
+    Ok((
+        target["headSha"].as_str().ok_or_else(changed)?.to_owned(),
+        branch.to_owned(),
+    ))
 }
 
 async fn stack_node_id(
@@ -124,14 +128,9 @@ pub(super) async fn run(
             .map_err(provider_error)?;
         return Ok(data["disablePullRequestAutoMerge"]["pullRequest"].clone());
     }
-    let mut head = pinned_stack_head(gh, repo, number, stack_number, input).await?;
-    let method = input["mergeMethod"].as_str().unwrap_or("merge");
-    if !matches!(method, "merge" | "squash" | "rebase") {
-        return Err(error(
-            OP,
-            &format!("This host cannot merge with the {method} strategy."),
-        ));
-    }
+    let (mut head, branch) = pinned_stack(gh, repo, number, stack_number, input).await?;
+    let capabilities = super::super::merge_rules::capabilities(gh, repo, OP, &branch, None).await?;
+    let method = super::super::merge_rules::select(&branch, &capabilities, input)?;
     if input["action"] == "enable-auto-merge" {
         let node_id = stack_node_id(service, gh, repo, number).await?;
         let query = format!("mutation EnablePullRequestAutoMerge($input:EnablePullRequestAutoMergeInput!){{enablePullRequestAutoMerge(input:$input){{pullRequest{{...PullRequestActionSummary}}}}}}\n{}", super::SUMMARY);
@@ -149,7 +148,11 @@ pub(super) async fn run(
                 return Err(provider_error(super::Failure::Refused));
             }
             // The layers may have moved since auto-merge was requested.
-            head = pinned_stack_head(gh, repo, number, stack_number, input).await?;
+            let refreshed = pinned_stack(gh, repo, number, stack_number, input).await?;
+            if refreshed.1 != branch {
+                return Err(changed());
+            }
+            head = refreshed.0;
         } else {
             return Ok(result["data"]["enablePullRequestAutoMerge"]["pullRequest"].clone());
         }

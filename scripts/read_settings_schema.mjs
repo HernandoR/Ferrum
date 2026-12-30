@@ -94,6 +94,11 @@ function describe(ast) {
   try {
     const probe = S.decodeUnknownSync(field)({ x: "__invalid value__" });
     if (probe.x === undefined && ast._tag !== "Unknown") node.fallback = "omit";
+    // SavedTelemetryTier maps every unrecognized opt-out to "off". Distinguish
+    // that fallback from both the missing-field default and the strict patch.
+    if (probe.x === "off" && S.decodeUnknownSync(field)({ x: {} }).x === "off") {
+      node.fallbackValue = probe.x;
+    }
   } catch {}
   const errors = {};
   for (const [type, x] of Object.entries({

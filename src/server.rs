@@ -29,6 +29,7 @@ pub struct AppState {
     /// The event log, store, auth and state documents; AppState dereferences
     /// to it.
     pub control: crate::control_state::ControlState,
+    pub(crate) widget_changes: tokio::sync::watch::Sender<()>,
     pub(crate) scheduled_database: Arc<Mutex<crate::statev2::scheduled_tasks::Database>>,
     pub(crate) config_started_at: String,
     /// What `server.getConfig` looked up on the host (editors, remote open
@@ -106,6 +107,26 @@ pub struct AppState {
     /// Set once the server stops serving its clients: their RPC sockets
     /// close.
     pub(crate) closing: tokio::sync::watch::Sender<bool>,
+    // Drop this after the stores. A second home must not take over an active database.
+    _database_owner: Option<std::sync::Mutex<server_runtime::ServerOwnership>>,
+}
+impl AppState {
+    pub(crate) async fn widget_operation(
+        &self,
+        operation: &str,
+        args: &serde_json::Value,
+        thread: Option<&str>,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let result = self
+            .scheduled_database
+            .lock()
+            .await
+            .widgets(operation, args, thread)?;
+        if operation != "list" && result["applied"] != 0 {
+            self.widget_changes.send_replace(());
+        }
+        Ok(result)
+    }
 }
 impl AppState {
     /// Do not check the provider CLIs (`claude`, `codex`) on PATH, for a
@@ -314,16 +335,23 @@ impl AppState {
                 database_dir.display()
             );
         }
-        let paths = config::ServerPaths::from_state_dir(dir.clone())
+        let mut paths = config::ServerPaths::from_state_dir(dir.clone())
             .with_database_dir(runtime_config.database_dir.clone());
         paths.ensure()?;
-        // Before the database is opened or its ledger checked: move the state directory's
-        // databases into a separate database directory, or restore the live backup's.
+        // Check the source ledger before moving either database or restoring a live copy.
         let live_backup_dir = runtime_config.live_backup.resolve_dir(&paths);
-        {
+        paths.live_backup_dir = live_backup_dir.clone();
+        let database_owner = {
             let (moving, live_backup_dir) = (paths.clone(), live_backup_dir.clone());
-            let prepared = tokio::task::spawn_blocking(move || {
-                crate::database_location::prepare(&moving, live_backup_dir.as_deref())
+            let older = runtime_config.older_database.clone();
+            let (prepared, owner) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let owner = crate::database_location::claim_database_dir(&moving)?;
+                let result = crate::database_location::prepare_with(
+                    &moving,
+                    live_backup_dir.as_deref(),
+                    &older,
+                )?;
+                Ok((result, owner))
             })
             .await??;
             match prepared {
@@ -334,7 +362,8 @@ impl AppState {
                     "prepared the database directory"
                 ),
             }
-        }
+            owner
+        };
         let interval = runtime_config.live_backup.interval_seconds;
         let live_backup = live_backup_dir.filter(|_| interval > 0).map(|backup_dir| {
             Arc::new(crate::database_location::LiveBackup::new(
@@ -443,6 +472,8 @@ impl AppState {
                 let store = control.store.read().await;
                 crate::statev2::missing_from_database(&shared_store, &store).map_err(read_error)?
             };
+            control.event_run =
+                crate::event_log_run::EventLogRun::start(&mut shared_store).map_err(read_error)?;
             // Every later commit is written to the shared database first.
             control.attach_shared_store(
                 Box::new(crate::statev2::write::Writer::new(shared_store)),
@@ -511,9 +542,9 @@ impl AppState {
         if let Err(error) = control.adopt_continuations().await {
             tracing::warn!(%error, "could not take over restart continuations from the outbox");
         }
-        crate::bitbucket_credential::install(settings.clone());
+        crate::provider_rpc::install_settings(settings.clone());
         let local = Arc::new(crate::workspace::LocalWorkspace::new(
-            dir.clone(),
+            paths.clone(),
             settings.clone(),
             local_services::TerminalService::with_logs(dir.join("logs/terminals")),
             local_services::PreviewService::default(),
@@ -521,9 +552,10 @@ impl AppState {
         ));
         let provider_status = crate::provider_status::ProviderStatus::new(&paths);
         local.share_opencode_servers(provider_status.opencode().clone());
-        local.share_gateway_sign_in(relay.gateway_sign_in());
+        local.share_gateway(relay.clone());
         Ok(Arc::new(Self {
             control,
+            widget_changes: tokio::sync::watch::Sender::new(()),
             scheduled_database,
             config_started_at: auth_service::iso(auth_service::now()),
             config_discovery: Default::default(),
@@ -572,6 +604,7 @@ impl AppState {
             runtime: Arc::default(),
             stopping: Default::default(),
             closing: tokio::sync::watch::Sender::new(false),
+            _database_owner: database_owner.map(std::sync::Mutex::new),
         }))
     }
 }
@@ -633,6 +666,21 @@ impl crate::orchestration::CommandHost for AppState {
         crate::runtime::Runtime::spawn(
             &*runtime,
             Box::pin(async move {
+                // Preparation can fail before launch. Run the same end hooks
+                // exactly once so the next queued message is not stranded.
+                let host = self.clone();
+                let thread_id = run.thread_id.clone();
+                let continuation = run.restart_continuation_of.is_some();
+                let after_run = async move {
+                    if host.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    crate::provider_continuation::after_run(&*host, &thread_id).await;
+                    crate::orchestration::after_run(host.clone(), &thread_id).await;
+                    if continuation {
+                        host.continue_restarted_runs().await;
+                    }
+                };
                 // A thread whose provider instance runs Codex or Claude runs
                 // that CLI, as the control plane does; any other runs the
                 // configured command.
@@ -673,6 +721,41 @@ impl crate::orchestration::CommandHost for AppState {
                 // its install reused) and launched as its distribution says.
                 let mut provider = provider;
                 if let Ok(Some((turn, env))) = provider.as_mut() {
+                    turn.restart_continuation = run.restart_continuation_of.is_some();
+                    if turn.driver == crate::workspace::provider::CODEX {
+                        // Loading Claude's SDK for discovery sets its version in the
+                        // environment inherited by subsequent Codex app-servers.
+                        if self
+                            .provider_status
+                            .latest_row("claudeAgent")
+                            .is_some_and(|r| r["installed"] == true)
+                            && !env
+                                .iter()
+                                .any(|(name, _)| name == "CLAUDE_AGENT_SDK_VERSION")
+                        {
+                            env.push((
+                                "CLAUDE_AGENT_SDK_VERSION".into(),
+                                crate::provider_status::claude::SDK_VERSION.into(),
+                            ));
+                        }
+                        let row = self.provider_status.latest_row(&turn.instance_id);
+                        if let Some(model) = row
+                            .as_ref()
+                            .and_then(|r| r["models"].as_array())
+                            .and_then(|models| models.iter().find(|m| m["slug"] == turn.model))
+                        {
+                            turn.supports_audio_input = model["supportsAudioInput"] == true;
+                            if turn.reasoning_effort.is_none() {
+                                turn.reasoning_effort = model["capabilities"]["optionDescriptors"]
+                                    .as_array()
+                                    .and_then(|options| {
+                                        options.iter().find(|o| o["id"] == "reasoningEffort")
+                                    })
+                                    .and_then(|o| o["currentValue"].as_str())
+                                    .map(str::to_owned);
+                            }
+                        }
+                    }
                     if turn.driver == crate::workspace::provider::ACP_REGISTRY {
                         let roots = crate::acp_install::Roots {
                             caches: self.paths.caches.clone(),
@@ -683,7 +766,7 @@ impl crate::orchestration::CommandHost for AppState {
                             crate::acp_registry::resolve_turn(&roots, &settings, turn, env).await
                         {
                             crate::turn::fail(&*self, &run, anyhow::anyhow!(detail)).await;
-                            return;
+                            return after_run.await;
                         }
                     }
                     // A Pi turn loads the reference's extension (T3's tools,
@@ -697,7 +780,7 @@ impl crate::orchestration::CommandHost for AppState {
                                 .push((pi::EXTENSION_PATH_ENV.into(), path.display().to_string())),
                             Err(error) => {
                                 crate::turn::fail(&*self, &run, error.into()).await;
-                                return;
+                                return after_run.await;
                             }
                         }
                         let store = self.store.read().await;
@@ -878,11 +961,24 @@ impl crate::orchestration::CommandHost for AppState {
                         // it (`withMessageSenderNote`), ahead of its text.
                         let message = {
                             let store = self.store.read().await;
-                            crate::attachment_claims::run_message(&store, &run)
+                            let message = store.run_message(&run);
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                provider.turn_trigger =
+                                    store.codex_turn_trigger(&run, message.as_ref());
+                            }
+                            message
                         };
                         if let Some(message) =
                             message.filter(|message| message["text"] == spec.prompt.as_str())
                         {
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                if let Some(ids) =
+                                    message["delegatedCompletion"]["taskIds"].as_array()
+                                {
+                                    spec.prompt =
+                                        crate::orchestration::delegation::completion_text(ids);
+                                }
+                            }
                             spec.prompt = crate::thread_projection::with_message_sender_note(
                                 &message,
                                 &spec.prompt,
@@ -902,9 +998,11 @@ impl crate::orchestration::CommandHost for AppState {
                     }
                     Err(error) => {
                         crate::turn::fail(&*self, &run, error.into()).await;
-                        return;
+                        return after_run.await;
                     }
                     Ok(None) => {
+                        spec.prompt =
+                            crate::composer_context::for_run(&self, &run, spec.prompt).await;
                         spec.command = if self.provider_command.is_empty() {
                             crate::turn::echo_command()
                         } else {
@@ -912,17 +1010,8 @@ impl crate::orchestration::CommandHost for AppState {
                         };
                     }
                 }
-                // A continuation that failed to start may be owed a retry.
-                let continues = run.restart_continuation_of.is_some().then(|| self.clone());
-                let (host, thread_id) = (self.clone(), run.thread_id.clone());
                 crate::turn::launch(self, run, spec, cancel).await;
-                // A continuation that ended retires its wake.
-                crate::provider_continuation::after_run(&*host, &thread_id).await;
-                // A delegated child's end settles its task; an idle parent gets its results.
-                crate::orchestration::after_run(host, &thread_id).await;
-                if let Some(state) = continues {
-                    state.continue_restarted_runs().await;
-                }
+                after_run.await;
             }),
         );
     }
@@ -1072,6 +1161,7 @@ impl std::ops::Deref for AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(provider_http::routes())
+        .route("/api/preview/open", post(environment_http::preview_open))
         .route("/api/preview/tunnel", get(crate::preview_tunnel::handler))
         .route("/api/projects", get(projects::snapshot))
         .route("/api/projects/mutate", post(projects::mutate_http))
@@ -1608,6 +1698,11 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
             .body(body.to_string().into())
             .expect("valid response");
     }
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let direct_file_attachments = direct_file_attachments_capability(peer_ip, request.headers());
     let auth = authorize_upgrade(&state, request.headers(), request.uri(), "rpc").await;
     let principal = match auth {
         Ok(s) => s,
@@ -1623,10 +1718,117 @@ pub(crate) async fn websocket(State(state): State<Arc<AppState>>, request: Reque
                     references,
                     frame_parts,
                     ack_window,
+                    direct_file_attachments,
                 )
             })
             .into_response(),
         Err(rejection) => rejection.into_response(),
+    }
+}
+
+fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0xc0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            a == 0xfd7a && b == 0x115c && c == 0xa1e0
+        }
+    }
+}
+
+fn parse_forwarded_for_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let bracketed = rest.split(']').next()?;
+        return bracketed.parse::<std::net::IpAddr>().ok();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|sa| sa.ip())
+}
+
+fn resolve_client_ip(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer = peer?.to_canonical();
+    if !peer.is_loopback() && !peer.is_unspecified() {
+        return Some(peer);
+    }
+    // A loopback peer is a local reverse proxy (e.g. Tailscale Serve); trust only the last entry it appended,
+    // including across duplicate header lines (RFC 9110 §5.3).
+    if let Some(header) = headers.get_all("x-forwarded-for").iter().next_back() {
+        if let Ok(xff) = header.to_str() {
+            if let Some(last) = xff.split(',').next_back().map(str::trim) {
+                if let Some(ip) = parse_forwarded_for_ip(last) {
+                    return Some(ip.to_canonical());
+                }
+            }
+        }
+    }
+    for header in headers.get_all("forwarded").iter().rev() {
+        if let Ok(fwd) = header.to_str() {
+            for element in fwd.rsplit(',') {
+                for param in element.split(';') {
+                    let trimmed = param.trim();
+                    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("for=") {
+                        if let Some(ip) = parse_forwarded_for_ip(&trimmed[4..]) {
+                            return Some(ip.to_canonical());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(peer)
+}
+
+pub(crate) fn is_direct_route_request(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
+    if headers.contains_key("cf-ray") {
+        return false;
+    }
+    let Some(resolved) = resolve_client_ip(peer, headers) else {
+        return false;
+    };
+    // A local proxy can be carrying public traffic. Only a Tailscale peer, including the
+    // last hop reported by a loopback Tailscale Serve proxy, may use the larger limit then.
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
+        return is_tailscale_ip(resolved);
+    }
+    resolved.is_loopback()
+        || is_tailscale_ip(resolved)
+        || match resolved {
+            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        }
+}
+
+fn direct_file_attachments_capability(
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<serde_json::Value> {
+    if !is_direct_route_request(peer, headers) {
+        return None;
+    }
+    let tailscale_peer = peer.is_some_and(is_tailscale_ip)
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded");
+    if tailscale_peer {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES,
+            "tailscalePeer": true
+        }))
+    } else {
+        Some(serde_json::json!({
+            "maxUploadBytes": crate::asset_http::grants::MAX_DIRECT_FILE_BYTES
+        }))
     }
 }
 pub async fn run_server(state: Arc<AppState>, listen: std::net::SocketAddr) -> anyhow::Result<()> {
@@ -1751,6 +1953,8 @@ where
     let sampler = tokio::spawn(crate::process_telemetry::Telemetry::run(Arc::downgrade(
         &state,
     )));
+    #[cfg(target_os = "linux")]
+    let _terminal_browser = crate::terminal_browser::listen(&state).ok();
     let cleanup = tokio::spawn(crate::storage_cleanup::automatic_runs(state.clone()));
     let live_backup = state
         .live_backup
@@ -1997,9 +2201,15 @@ impl mcp_oauth::McpHost for AppState {
         &self.environment_id
     }
     fn linked_environments_enabled(&self) -> bool {
+        self.settings.policy.allows_linked_environments()
+    }
+    fn linked_environments_denial(&self) -> Option<String> {
+        self.settings.policy.linked_environments_denial()
+    }
+    fn thread_groups_enabled(&self) -> bool {
         self.settings
             .internal()
-            .is_ok_and(|settings| settings["linkedEnvironmentsEnabled"] == true)
+            .is_ok_and(|settings| settings["threadGroupsEnabled"] == true)
     }
     fn control_state(&self) -> &crate::control_state::ControlState {
         &self.control
@@ -2021,7 +2231,7 @@ impl mcp_oauth::McpHost for AppState {
                 )
             };
             match operation {
-                "prepare" => match crate::asset_http::upload_url(&state, &input) {
+                "prepare" => match crate::asset_http::upload_url_agent(&state, &input) {
                     crate::rpc_protocol::Reply::Success(result) => Ok(result),
                     // The input the upload's schema refuses, as its decoder words it.
                     crate::rpc_protocol::Reply::Failure(failure)
@@ -2080,6 +2290,20 @@ impl mcp_oauth::McpHost for AppState {
                 thread_id,
             };
             crate::feedback::submit(&state, &input, caller).await
+        })
+    }
+    fn home_widget(
+        self: &Arc<Self>,
+        op: String,
+        args: serde_json::Value,
+        thread: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let state = self.clone();
+        Box::pin(async move {
+            state
+                .widget_operation(&op, &args, thread.as_deref())
+                .await
+                .map_err(|e| e["message"].as_str().unwrap_or_default().to_owned())
         })
     }
     fn workflow_tool(
@@ -2183,8 +2407,22 @@ impl mcp_oauth::McpHost for AppState {
             async move { crate::delegated_worktree::check_base(&root, &title, &strategy).await },
         )
     }
+    fn default_worktree_base(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<String> {
+        Box::pin(async move { crate::delegated_worktree::default_base(&root).await })
+    }
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
+    }
+    fn apply_scratch_handoff(
+        self: &Arc<Self>,
+        thread_id: String,
+        title: String,
+        attachment_id: String,
+    ) -> mcp_oauth::HostFuture<Result<tempfile::TempDir, String>> {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::thread_handoff::apply_scratch(&state, thread_id, title, attachment_id).await
+        })
     }
     fn apply_handoff_bundle(
         self: &Arc<Self>,
@@ -2219,10 +2457,11 @@ impl mcp_oauth::McpHost for AppState {
         self: &Arc<Self>,
         input: serde_json::Value,
     ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let settings = self.settings.clone();
         Box::pin(async move {
             // Agents' MCP calls have their own long budget, and an aborted
             // call stops git, so the clone runs without a deadline.
-            crate::source_control_clone::clone_json(&input, None)
+            crate::source_control_clone::clone_json(&settings, &input, None)
                 .await
                 .map_err(|refusal| match refusal {
                     crate::source_control_clone::CloneRefusal::Defect(defect) => defect,
@@ -2286,8 +2525,7 @@ impl mcp_oauth::McpHost for AppState {
         environment_id: String,
         tool: String,
         arguments: serde_json::Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<mcp_oauth::HostFuture<Result<serde_json::Value, (&'static str, String)>>> {
         let state = self.clone();
         Some(Box::pin(async move {
@@ -2298,8 +2536,7 @@ impl mcp_oauth::McpHost for AppState {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))
@@ -2326,6 +2563,17 @@ impl mcp_oauth::McpHost for AppState {
     ) -> mcp_oauth::HostFuture<Result<u64, serde_json::Value>> {
         Box::pin(crate::dispatch_orchestration_command(self.clone(), command))
     }
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, crate::orchestration::ForceStopError>>
+    {
+        let state = self.clone();
+        Box::pin(async move {
+            crate::orchestration::force_stop_thread(&state, &thread_id, run_id.as_deref()).await
+        })
+    }
     fn run_scheduled_task_now(
         self: &Arc<Self>,
         task_id: String,
@@ -2344,22 +2592,31 @@ impl mcp_oauth::McpHost for AppState {
             crate::orchestration::cancel_task(state, &parent_thread_id, &task_id, stop).await
         })
     }
-    fn scan_workspace(self: &Arc<Self>, cwd: String) -> mcp_oauth::HostFuture<()> {
+    fn scan_workspace(
+        self: &Arc<Self>,
+        cwd: String,
+        ids: Vec<String>,
+        fresh: bool,
+    ) -> mcp_oauth::HostFuture<()> {
         let state = self.clone();
         Box::pin(async move {
-            let Ok(settings) = state.settings.internal() else {
-                return;
-            };
-            let scans = crate::provider_status::instance_ids(&state, &settings)
-                .into_iter()
-                .map(|id| {
-                    let state = state.clone();
-                    let cwd = cwd.clone();
-                    async move {
-                        crate::provider_status::refresh_workspace_snapshot(&state, &id, &cwd, false)
-                            .await
-                    }
-                });
+            let mut ids = ids.into_iter();
+            // A fresh scan invalidates sibling snapshots. Do it once before
+            // running the remaining scans so they cannot clear one another.
+            if fresh {
+                if let Some(first) = ids.next() {
+                    crate::provider_status::refresh_workspace_snapshot(&state, &first, &cwd, true)
+                        .await;
+                }
+            }
+            let scans = ids.map(|id| {
+                let state = state.clone();
+                let cwd = cwd.clone();
+                async move {
+                    crate::provider_status::refresh_workspace_snapshot(&state, &id, &cwd, false)
+                        .await
+                }
+            });
             futures_util::future::join_all(scans).await;
         })
     }
@@ -2385,9 +2642,20 @@ impl mcp_oauth::McpHost for AppState {
                     crate::pull_requests::review_guide::generate_request(&state, &params).await,
                 );
             }
-            if method == "pullRequests.diff" {
+            if matches!(
+                method.as_str(),
+                "pullRequests.diff" | "pullRequests.linkStack"
+            ) {
                 let cli = state.issues.lock().await.gh.clone();
-                return Some(crate::pull_requests::read(&state, &cli, "diff", &params).await);
+                return Some(
+                    crate::pull_requests::read(
+                        &state,
+                        &cli,
+                        &method["pullRequests.".len()..],
+                        &params,
+                    )
+                    .await,
+                );
             }
             if method == "issues.projectScopes" {
                 return Some(crate::issues::project_scopes(&state).await);
@@ -2556,6 +2824,7 @@ impl mcp_oauth::McpHost for AppState {
         theme_id: Option<String>,
         theme: Option<serde_json::Value>,
         appearance: Option<String>,
+        layout: Option<serde_json::Value>,
     ) -> mcp_oauth::HostFuture<Result<(), mcp_oauth::ThemeRefusal>> {
         let state = self.clone();
         Box::pin(async move {
@@ -2565,6 +2834,7 @@ impl mcp_oauth::McpHost for AppState {
                     theme_id.as_deref(),
                     theme.as_ref(),
                     appearance.as_deref(),
+                    layout.as_ref(),
                     |patch| {
                         state
                             .settings
@@ -2677,5 +2947,105 @@ impl access_http::AuthHost for AppState {
     }
     fn pairing_refusal(&self) -> Option<String> {
         self.settings.policy.pairing_refusal()
+    }
+}
+
+#[cfg(test)]
+mod direct_route_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn large_uploads_need_a_direct_socket_or_tailnet_peer() {
+        let empty = HeaderMap::new();
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "10.1.2.3",
+            "172.31.1.2",
+            "192.168.1.2",
+            "::ffff:192.168.1.2",
+            "169.254.1.2",
+            "fd12::1",
+            "fe80::2",
+        ] {
+            let peer = Some(address.parse().unwrap());
+            let capability = direct_file_attachments_capability(peer, &empty).unwrap();
+            assert_eq!(
+                capability["maxUploadBytes"],
+                crate::asset_http::grants::MAX_DIRECT_FILE_BYTES,
+                "{address}"
+            );
+            assert!(capability.get("tailscalePeer").is_none(), "{address}");
+            for proxy in [
+                headers(&[("cf-ray", "test")]),
+                headers(&[("x-forwarded-for", "192.168.1.1")]),
+                headers(&[("forwarded", "for=127.0.0.1")]),
+                headers(&[("x-forwarded-for", "unknown")]),
+            ] {
+                assert!(!is_direct_route_request(peer, &proxy), "{address}");
+            }
+        }
+        for address in ["100.64.1.2", "fd7a:115c:a1e0::1"] {
+            let peer = Some(address.parse().unwrap());
+            let capability = direct_file_attachments_capability(peer, &empty).unwrap();
+            assert_eq!(capability["tailscalePeer"], true);
+        }
+        for address in ["203.0.113.12", "2001:db8::1", "172.32.0.1", "100.128.0.1"] {
+            let peer = Some(address.parse().unwrap());
+            assert!(direct_file_attachments_capability(peer, &empty).is_none());
+            let spoofed = headers(&[("x-forwarded-for", "100.64.0.1")]);
+            assert!(!is_direct_route_request(peer, &spoofed));
+        }
+        assert!(!is_direct_route_request(None, &empty));
+    }
+
+    #[test]
+    fn xff_trusts_last_entry_and_forwarded_parses_ipv6_case_insensitively() {
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Spoofed leading loopback + public proxy-appended IP is NOT direct.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "127.0.0.1, 203.0.113.9")])
+        ));
+        // Public leading entry + Tailscale CGNAT proxy-appended IP IS direct.
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("x-forwarded-for", "203.0.113.9, 100.64.0.1")])
+        ));
+        // A reverse proxy forwarding a loopback address cannot authorize a direct upload.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[::1]:443\"")])
+        ));
+        assert!(is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[fd7a:115c:a1e0::1]\"")])
+        ));
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("forwarded", "For=\"[2001:db8::1]:443\"")])
+        ));
+        // CF-Ray always fails direct-route check.
+        assert!(!is_direct_route_request(
+            loopback,
+            &headers(&[("cf-ray", "12345-SJC")])
+        ));
+        // Duplicate X-Forwarded-For header lines must trust the last appended header.
+        let mut dup = HeaderMap::new();
+        dup.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        dup.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert!(!is_direct_route_request(loopback, &dup));
     }
 }

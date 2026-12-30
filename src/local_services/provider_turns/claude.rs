@@ -25,17 +25,6 @@ fn has_mcp(provider: &ProviderTurn) -> bool {
     provider.mcp.is_some() || !provider.mcp_servers.is_empty()
 }
 
-/// The PATH a Claude CLI starts with: the login-shell and instance
-/// environment, with Claude's vendor install directory appended so a CLI
-/// installed after the server started resolves without a shell restart.
-fn vendor_path(spec: &TurnSpec, extra_env: &[(String, String)]) -> Option<(String, String)> {
-    let mut env = crate::provider_status::base_env(&spec.env);
-    env.extend(extra_env.iter().cloned());
-    crate::provider_install::claude::with_vendor_path(&env)
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-}
-
 /// What the thread's kept CLI was launched with, as far as MCP servers go: a
 /// changed route must start a new CLI, since `setMcpServers` runs once per
 /// CLI.
@@ -44,6 +33,7 @@ fn claude_mcp_launch_key(provider: &ProviderTurn) -> Value {
         "endpoint": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
         "servers": provider.mcp_servers,
         "fingerprint": provider.mcp_fingerprint,
+        "feedback": provider.agent_feedback,
     })
 }
 
@@ -111,17 +101,28 @@ fn claude_mcp_server_entry(transport: &Value) -> Value {
     }
     entry
 }
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The Claude Agent SDK release the reference runs Claude Code through.
-const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.321";
+const CLAUDE_AGENT_SDK_VERSION: &str = crate::workspace::provider::CLAUDE_AGENT_SDK_VERSION;
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// What Claude Code prints when `--resume` names a session it does not have.
 const CONVERSATION_NOT_FOUND: &str = "No conversation found with session ID:";
+
+/// The PATH a Claude CLI starts with: the login-shell and instance
+/// environment, with Claude's vendor install directory appended so a CLI
+/// installed after the server started resolves without a shell restart.
+fn vendor_path(spec: &TurnSpec, extra_env: &[(String, String)]) -> Option<(String, String)> {
+    let mut env = crate::provider_status::base_env(&spec.env);
+    env.extend(extra_env.iter().cloned());
+    crate::provider_install::claude::with_vendor_path(&env)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+}
 
 pub(super) async fn run(
     spec: TurnSpec,
@@ -143,7 +144,11 @@ pub(super) async fn run(
         // CLI holds its session even before saving it.
         if !sessions.holds(&id)
             && (sessions.is_missing(&id)
-                || transcript_state(&spec, &provider, &id).await == Transcript::Empty)
+                || !sessions.take_retained_context(&id)
+                    && matches!(
+                        transcript_state(&spec, &provider, &id).await,
+                        Transcript::Empty | Transcript::Missing
+                    ))
         {
             resume = None;
             if let Some(prompt) = provider.recovery_prompt.clone() {
@@ -189,15 +194,6 @@ pub(super) async fn run(
             ))
         }
         Outcome::Ended(end) => sink.finish(end),
-        Outcome::SpawnFailed(end) => {
-            let exit = sink.terminate(end);
-            if provider.report_startup_phase {
-                sink.send(ProviderEvent::SessionStartup {
-                    phase: Some("launch".into()),
-                });
-            }
-            sink.exited(exit);
-        }
     }
 }
 
@@ -213,20 +209,21 @@ enum Transcript {
     /// Only transcripts holding no conversation (metadata), which can be
     /// neither resumed nor recreated.
     Empty,
-    /// No transcript, or one that could not be read: the CLI decides.
     Missing,
+    /// An I/O error leaves the resume decision to Claude.
+    Unreadable,
 }
 
 /// The transcript state of `session` under Claude Code's projects directory:
 /// `CLAUDE_CONFIG_DIR` (relative to the turn's folder) or `~/.claude`.
 async fn transcript_state(spec: &TurnSpec, provider: &ProviderTurn, session: &str) -> Transcript {
     let Some(projects) = projects_dir(spec, provider) else {
-        return Transcript::Missing;
+        return Transcript::Unreadable;
     };
     let file = format!("{session}.jsonl");
     tokio::task::spawn_blocking(move || transcript_in(&projects, &file))
         .await
-        .unwrap_or(Transcript::Missing)
+        .unwrap_or(Transcript::Unreadable)
 }
 
 /// Claude Code's projects directory: under `CLAUDE_CONFIG_DIR` (relative to the turn's folder)
@@ -249,14 +246,25 @@ fn projects_dir(spec: &TurnSpec, provider: &ProviderTurn) -> Option<std::path::P
 
 fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
     use std::io::BufRead;
-    let Ok(entries) = std::fs::read_dir(projects) else {
-        return Transcript::Missing;
+    let entries = match std::fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Transcript::Missing,
+        Err(_) => return Transcript::Unreadable,
     };
     let (mut found, mut unreadable) = (false, false);
-    for entry in entries.flatten() {
-        let path = entry.path().join(file);
-        if !path.is_file() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable = true;
             continue;
+        };
+        let path = entry.path().join(file);
+        match path.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                unreadable = true;
+                continue;
+            }
+            Ok(true) => {}
         }
         let Ok(handle) = std::fs::File::open(&path) else {
             unreadable = true;
@@ -281,7 +289,9 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
         }
         found = true;
     }
-    if found && !unreadable {
+    if unreadable {
+        Transcript::Unreadable
+    } else if found {
         Transcript::Empty
     } else {
         Transcript::Missing
@@ -290,8 +300,6 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
 
 enum Outcome {
     Ended(TurnEnd),
-    /// The CLI could not be spawned (missing binary): `reportStartupPhase("launch")` follows turn end.
-    SpawnFailed(TurnEnd),
     /// The CLI refused `--resume` before it started the turn.
     ConversationMissing,
 }
@@ -366,6 +374,8 @@ struct Attempt<'a> {
     block_counts: HashMap<(String, &'static str, bool), u64>,
     /// Tool calls still waiting for a result, in the order they started.
     tools: IndexMap<String, ProviderItem>,
+    streamed_tools: HashSet<String>,
+    tool_blocks: HashMap<u64, StreamedTool>,
     /// The turn's model, which a subagent runs unless its call names another.
     model: Option<String>,
     next_control: u64,
@@ -394,8 +404,9 @@ struct Attempt<'a> {
     /// Lines read while holding the result for `mcp_status`, kept in order
     /// for the CLI's handover to its next turn or idle reader.
     deferred_lines: Vec<String>,
-    /// Whether the CLI was given the SubagentStart hook that adds the device
-    /// text (the thread may use devices), which also numbers its Stop hook.
+    /// Whether the CLI was given the SubagentStart hook that adds browser/device
+    /// text, which also numbers its Stop hook.
+    browser_hook: bool,
     device_hook: bool,
     runtime_mode: String,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
@@ -541,11 +552,23 @@ impl<'a> Attempt<'a> {
         let mut extra_env = vec![
             ("CLAUDE_CODE_ENTRYPOINT".into(), "t3-code".into()),
             ("CLAUDE_CODE_SDK_READS_SESSION_STATE".into(), "1".into()),
+            ("CLAUDE_CODE_MCP_APPS_HOST".into(), "1".into()),
+            ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS".into(), "1".into()),
             (
                 "CLAUDE_AGENT_SDK_VERSION".into(),
                 CLAUDE_AGENT_SDK_VERSION.into(),
             ),
         ];
+        if provider.delegated
+            && !spec
+                .env
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_ARTIFACT"))
+            && !std::env::vars_os()
+                .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_ARTIFACT"))
+        {
+            extra_env.push(("CLAUDE_CODE_ARTIFACT".into(), "0".into()));
+        }
         if !provider.app_thread_id.is_empty() {
             if !spec
                 .env
@@ -703,18 +726,26 @@ impl<'a> Attempt<'a> {
                 // The reference's SDK starts Claude Code through a shell, which
                 // reports a missing one as exit 127 (upstream #39299).
                 tracing::warn!(%binary, "Claude Code could not be started");
-                // The SDK still enters and leaves MCP registration after a rejected initialization.
-                if provider.report_startup_phase && has_mcp(provider) {
-                    sink.send(ProviderEvent::SessionStartup {
-                        phase: Some("mcp".into()),
-                    });
-                    sink.send(ProviderEvent::SessionStartup { phase: None });
+                // ClaudeAdapter reports the open phase around MCP registration even
+                // when initialization fails. Restore it before ending the turn.
+                if provider.report_startup_phase {
+                    let open = if resume.is_some() { "resume" } else { "launch" };
+                    let report = |phase: &str| {
+                        sink.send(ProviderEvent::SessionStartup {
+                            phase: Some(phase.into()),
+                        });
+                    };
+                    // The opening session already carries the initial phase.
+                    if has_mcp(provider) {
+                        report("mcp");
+                        report(open);
+                    }
                 }
                 let failure = ProviderFailure::new(
                     "transport_error",
                     "Claude Code process exited with code 127 before it started. Check the server logs for the provider's output, then retry the turn.",
                 );
-                return Outcome::SpawnFailed(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+                return Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable));
             }
         };
         cli.subagents.begin_turn();
@@ -754,12 +785,15 @@ impl<'a> Attempt<'a> {
             open_items: vec![],
             block_counts: HashMap::new(),
             tools: IndexMap::new(),
+            streamed_tools: HashSet::new(),
+            tool_blocks: HashMap::new(),
             model: Some(provider.model.clone()).filter(|model| !model.trim().is_empty()),
             next_control: 1,
             report_startup: provider.report_startup_phase,
             open_phase: if resume.is_some() { "resume" } else { "launch" },
             startup_phase: None,
             mcp_registration: None,
+            browser_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.browser_tools),
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             runtime_mode: provider.runtime_mode().to_owned(),
             responses,
@@ -809,6 +843,11 @@ impl<'a> Attempt<'a> {
         // thread's next turn; Stop closes it, as the reference's interrupt
         // does, and a CLI that stopped (or was stopped) is gone.
         let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
+        if !keep {
+            if let Some(id) = &attempt.session {
+                sessions.retain_context(id);
+            }
+        }
         let cli_gone = attempt.session.is_none() || !keep || !attempt.cli.alive();
         if cli_gone && attempt.report_startup {
             attempt.sink.send(ProviderEvent::SessionStartup {
@@ -866,6 +905,7 @@ impl<'a> Attempt<'a> {
         // prompt as the reference's query initializes it, once per CLI.
         if !self.reused {
             let mcp = spec.provider.as_ref().and_then(|p| p.mcp.as_ref());
+            let browser = mcp.is_some_and(|mcp| mcp.browser_tools);
             let device = mcp.is_some_and(|mcp| mcp.device_tools);
             let request_id = format!("t3-initialize-{}", self.next_control);
             self.next_control += 1;
@@ -873,9 +913,9 @@ impl<'a> Attempt<'a> {
             if spec.provider.as_ref().is_some_and(|p| p.prompt_suggestions) {
                 init["promptSuggestions"] = json!(true);
             }
-            let (subagent, stop) = hook_ids(device);
+            let (subagent, stop) = hook_ids(browser || device);
             // Native subagents start from their task, not this session's
-            // system prompt, so a SubagentStart hook gives them the device text.
+            // system prompt, so a SubagentStart hook gives them browser/device text.
             if let Some(subagent) = subagent {
                 init["hooks"]["SubagentStart"] = json!([{"hookCallbackIds": [subagent]}]);
             }
@@ -883,7 +923,11 @@ impl<'a> Attempt<'a> {
             init["hooks"]["Stop"] = json!([{"hookCallbackIds": [stop]}]);
             init["appendSystemPrompt"] = json!(crate::agent_instructions::claude_append(
                 mcp.is_some(),
-                device
+                browser,
+                device,
+                spec.provider
+                    .as_ref()
+                    .map_or("", |p| p.agent_feedback.as_str()),
             ));
             let request = json!({"type": "control_request", "request_id": request_id,
                 "request": init});
@@ -1096,15 +1140,23 @@ impl<'a> Attempt<'a> {
             match message["type"].as_str() {
                 Some("stream_event" | "assistant") => queued.push(message),
                 Some("control_request" | "control_cancel_request") => {
-                    // The reference's adapter has taken the new model call's
-                    // start (and its usage) off the queue by the time the
-                    // SDK fires the callback; the call's blocks wait.
-                    if queued.first().is_some_and(|first: &Value| {
-                        first["type"] == "stream_event" && first["event"]["type"] == "message_start"
-                    }) {
-                        let start = queued.remove(0);
-                        if let Some(end) = self.handle(start).await {
-                            return Some(end);
+                    // Streamed tools become visible as soon as the block
+                    // opens. Preserve the causal order before a permission
+                    // callback, without processing the entire queued turn.
+                    let visible = queued.iter().rposition(|frame: &Value| {
+                        frame["type"] == "stream_event"
+                            && (frame["event"]["type"] == "message_start"
+                                || (frame["event"]["type"] == "content_block_start"
+                                    && matches!(
+                                        frame["event"]["content_block"]["type"].as_str(),
+                                        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                                    )))
+                    });
+                    if let Some(last) = visible {
+                        for frame in queued.drain(..=last) {
+                            if let Some(end) = self.handle(frame).await {
+                                return Some(end);
+                            }
                         }
                     }
                     self.handle(message).await;
@@ -1549,6 +1601,7 @@ impl<'a> Attempt<'a> {
             Some("message_start") => {
                 self.message_id = event["message"]["id"].as_str().map(str::to_owned);
                 self.blocks.clear();
+                self.tool_blocks.clear();
                 let usage = &event["message"]["usage"];
                 if usage.is_object() {
                     self.stream_usage = Some(StreamUsage {
@@ -1578,7 +1631,28 @@ impl<'a> Attempt<'a> {
             }
             Some("content_block_start") => {
                 let index = event["index"].as_u64().unwrap_or_default();
-                let kind = match event["content_block"]["type"].as_str() {
+                let block = &event["content_block"];
+                let kind = match block["type"].as_str() {
+                    Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+                        let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                        else {
+                            return;
+                        };
+                        if matches!(name, "Agent" | "TodoWrite") || self.tools.contains_key(id) {
+                            return;
+                        }
+                        self.tool_blocks.insert(
+                            index,
+                            StreamedTool {
+                                id: id.to_owned(),
+                                name: name.to_owned(),
+                                partial: String::new(),
+                            },
+                        );
+                        self.streamed_tools.insert(id.to_owned());
+                        self.publish_tool(tool_item(id, name, &block["input"]));
+                        return;
+                    }
                     Some("text") => "assistant_message",
                     Some("thinking") => "reasoning",
                     _ => return,
@@ -1603,6 +1677,25 @@ impl<'a> Attempt<'a> {
             }
             Some("content_block_delta") => {
                 let index = event["index"].as_u64().unwrap_or_default();
+                if event["delta"]["type"] == "input_json_delta" {
+                    let Some(chunk) = event["delta"]["partial_json"].as_str() else {
+                        return;
+                    };
+                    if let Some(block) = self.tool_blocks.get_mut(&index) {
+                        let item = block.append(chunk);
+                        if item.is_some()
+                            || block.partial.encode_utf16().count() >= STREAMED_TOOL_LIMIT
+                        {
+                            self.tool_blocks.remove(&index);
+                        }
+                        if let Some(item) = item {
+                            if self.streamed_tools.contains(&item.id) {
+                                self.publish_tool(item);
+                            }
+                        }
+                    }
+                    return;
+                }
                 let Some((id, _)) = self.blocks.get(&index) else {
                     return;
                 };
@@ -1724,7 +1817,7 @@ impl<'a> Attempt<'a> {
                             .with("streaming", false),
                     });
                 }
-                Some("tool_use") => self.tool_use(block),
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use") => self.tool_use(block),
                 _ => {}
             }
         }
@@ -1745,8 +1838,9 @@ impl<'a> Attempt<'a> {
         let Some(id) = block["id"].as_str() else {
             return;
         };
-        // A permission callback may already have started this native call.
-        if self.tools.contains_key(id) {
+        // A complete frame replaces a streaming preview. Permissions and
+        // repeated non-streamed frames must not start the same call twice.
+        if !self.streamed_tools.remove(id) && self.tools.contains_key(id) {
             return;
         }
         let name = block["name"].as_str().unwrap_or_default();
@@ -1779,10 +1873,22 @@ impl<'a> Attempt<'a> {
             });
             return;
         }
-        let item = tool_item(id, name, input);
-        self.sink
-            .send(ProviderEvent::TurnItem { item: item.clone() });
-        self.tools.insert(id.into(), item);
+        self.publish_tool(tool_item(id, name, input));
+    }
+
+    fn publish_tool(&mut self, item: ProviderItem) {
+        // Keep the complete edit for the final result, while streaming only
+        // changes of file name to the client.
+        let unchanged = item.kind == "file_change"
+            && self
+                .tools
+                .get(&item.id)
+                .is_some_and(|old| old.fields.get("fileName") == item.fields.get("fileName"));
+        if !unchanged {
+            self.sink
+                .send(ProviderEvent::TurnItem { item: item.clone() });
+        }
+        self.tools.insert(item.id.clone(), item);
     }
 
     fn tool_results(&mut self, message: &Value) {
@@ -1819,6 +1925,7 @@ impl<'a> Attempt<'a> {
             else {
                 continue;
             };
+            self.streamed_tools.remove(&item.id);
             let item = settle_tool(item, block, message);
             self.sink.send(ProviderEvent::TurnItem { item });
         }
@@ -1830,21 +1937,25 @@ impl<'a> Attempt<'a> {
     async fn answer(&mut self, message: &Value) {
         let request = &message["request"];
         let request_id = message["request_id"].clone();
+        let has_subagent_hook = self.browser_hook || self.device_hook;
         let response = match request["subtype"].as_str() {
             Some("hook_callback")
-                if hook_ids(self.device_hook).0 == request["callback_id"].as_str() =>
+                if hook_ids(has_subagent_hook).0 == request["callback_id"].as_str() =>
             {
                 json!({"subtype": "success", "request_id": request_id, "response": {
                     "hookSpecificOutput": {
                         "hookEventName": "SubagentStart",
-                        "additionalContext": crate::agent_instructions::claude_subagent_device_context(),
+                        "additionalContext": crate::agent_instructions::claude_subagent_context(
+                            self.browser_hook,
+                            self.device_hook,
+                        ),
                     },
                 }})
             }
             // The reference's Stop hook keeps a Claude goal from re-prompting while T3
             // work that will wake the thread runs; Rust runs no Claude goals, so it
             // answers as the reference does without an active goal.
-            Some("hook_callback") if request["callback_id"] == hook_ids(self.device_hook).1 => {
+            Some("hook_callback") if request["callback_id"] == hook_ids(has_subagent_hook).1 => {
                 json!({"subtype": "success", "request_id": request_id, "response": {}})
             }
             Some("can_use_tool") => match self.can_use_tool(&request_id, request) {
@@ -2194,7 +2305,7 @@ impl<'a> Attempt<'a> {
             _ if text.contains("usage limit") || text.contains("limit reached") => "usage_limit",
             _ => "provider_error",
         };
-        let mut failure = ProviderFailure::new(class, text);
+        let mut failure = ProviderFailure::new(class, claude_failure_message(&text));
         failure.code = message["subtype"].as_str().map(str::to_owned);
         Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable))
     }
@@ -2265,6 +2376,13 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
                     .insert("outputIndicatesFailure".into(), true.into());
             }
         }
+        "file_change" if !item.fields.contains_key("operation") => {
+            match message["tool_use_result"]["type"].as_str() {
+                Some("create") => item = item.with("operation", "create"),
+                Some("update") => item = item.with("operation", "edit"),
+                _ => {}
+            }
+        }
         "file_change" => {}
         _ => {
             // The reference keeps a lone result's structured
@@ -2295,17 +2413,107 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
     item
 }
 
+fn claude_failure_message(text: &str) -> String {
+    static TOO_LARGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i:^(?:(?:API Error|Error|HTTP|status)\s*:?\s*)?413\b)|\b(?:Request Entity|Payload|Content) Too Large\b").unwrap()
+    });
+    let text = text.trim();
+    if TOO_LARGE.is_match(text) {
+        return "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.".to_owned();
+    }
+    if text.is_empty() {
+        return "Claude turn failed.".into();
+    }
+    let named = text
+        .strip_prefix("Claude")
+        .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'));
+    let prefix = if named { "" } else { "Claude Code: " };
+    prefix.chars().chain(text.chars()).take(4096).collect()
+}
+
+const STREAMED_TOOL_LIMIT: usize = 2048;
+
+struct StreamedTool {
+    id: String,
+    name: String,
+    partial: String,
+}
+
+impl StreamedTool {
+    fn append(&mut self, chunk: &str) -> Option<ProviderItem> {
+        // Input can include an entire file. Scan only a bounded prefix and
+        // rely on the complete tool call for everything outside the preview.
+        let mut left = STREAMED_TOOL_LIMIT.saturating_sub(self.partial.encode_utf16().count());
+        for ch in chunk.chars() {
+            if ch.len_utf16() > left {
+                break;
+            }
+            left -= ch.len_utf16();
+            self.partial.push(ch);
+        }
+        if !chunk.contains('"') {
+            return None;
+        }
+        let field = streamed_tool_field(&self.partial)?;
+        Some(tool_item(&self.id, &self.name, &field))
+    }
+}
+
+/// Decode complete top-level fields even when the rest of the object is still
+/// arriving. JSON decoding skips nested fields and string literals containing
+/// text that only looks like a command or path.
+fn streamed_tool_field(source: &str) -> Option<Value> {
+    let mut rest = source.trim_start().strip_prefix('{')?;
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        rest = rest[keys.byte_offset()..].trim_start().strip_prefix(':')?;
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let value = values.next()?.ok()?;
+        if matches!(
+            key.as_str(),
+            "file_path"
+                | "notebook_path"
+                | "path"
+                | "filename"
+                | "fileName"
+                | "command"
+                | "cmd"
+                | "script"
+                | "pattern"
+                | "glob"
+                | "query"
+                | "url"
+        ) && value.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some(json!({(key): value}));
+        }
+        rest = rest[values.byte_offset()..]
+            .trim_start()
+            .strip_prefix(',')?;
+    }
+}
+
 fn tool_item(id: &str, name: &str, input: &Value) -> ProviderItem {
     match name {
         "Bash" => ProviderItem::new(id, "command_execution", "running")
-            .with("input", input["command"].as_str().unwrap_or_default()),
+            .with(
+                "input",
+                ["command", "cmd", "script"]
+                    .iter()
+                    .find_map(|key| input[*key].as_str())
+                    .unwrap_or_default(),
+            )
+            .command_description(input["description"].as_str()),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            let path = input["file_path"]
-                .as_str()
-                .or(input["notebook_path"].as_str())
-                .unwrap_or_default();
-            // The reference's Claude file changes name the file only.
+            let path = ["file_path", "notebook_path", "path", "filename", "fileName"]
+                .iter()
+                .find_map(|key| input[*key].as_str())
+                .unwrap_or("file");
             let mut item = ProviderItem::new(id, "file_change", "running").with("fileName", path);
+            if name != "Write" {
+                item = item.with("operation", "edit");
+            }
             if let Some(old) = input["old_string"].as_str() {
                 item = item.with("oldStr", old);
             }
@@ -2673,6 +2881,7 @@ mod mcp_config_tests {
             mcp: Some(McpServer {
                 url: "https://t3.example/mcp".into(),
                 authorization: "Bearer t3-session".into(),
+                browser_tools: false,
                 device_tools: false,
             }),
             mcp_servers: vec![
@@ -2743,6 +2952,45 @@ mod mcp_config_tests {
 #[cfg(test)]
 mod search_title_tests {
     use super::*;
+
+    #[test]
+    fn result_failures_identify_the_cli_without_repeating_its_name() {
+        assert_eq!(
+            claude_failure_message(" fixture API error "),
+            "Claude Code: fixture API error"
+        );
+        assert_eq!(
+            claude_failure_message("Claude Code could not start"),
+            "Claude Code could not start"
+        );
+        assert!(claude_failure_message("API Error: 413 Payload Too Large").contains("/clear"));
+        assert_eq!(
+            claude_failure_message("4130 tokens"),
+            "Claude Code: 4130 tokens"
+        );
+    }
+
+    #[test]
+    fn streamed_tool_previews_ignore_nested_fields_and_wait_for_complete_strings() {
+        let mut block = StreamedTool {
+            id: "bash".into(),
+            name: "Bash".into(),
+            partial: String::new(),
+        };
+        assert!(block
+            .append(r#"{"nested":{"command":"hidden"},"command":"echo \""#)
+            .is_none());
+        let item = block.append(r#"hi\"","more":"#).unwrap();
+        assert_eq!(item.fields["input"], "echo \"hi\"");
+        assert!(streamed_tool_field(r#"{"notes":"{\"command\":\"x\"}","cmd":""}"#).is_none());
+        assert_eq!(
+            streamed_tool_field(r#"{"query":"hello""#),
+            Some(json!({"query":"hello"}))
+        );
+        block.partial.clear();
+        assert!(block.append(&"x".repeat(32_000)).is_none());
+        assert_eq!(block.partial.len(), STREAMED_TOOL_LIMIT);
+    }
 
     #[test]
     fn search_tools_are_titled_as_the_reference_titles_them() {

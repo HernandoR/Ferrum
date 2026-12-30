@@ -107,7 +107,10 @@ fn main() -> anyhow::Result<()> {
             if rest.first().map(String::as_str) == Some("setup") {
                 std::process::exit(t3code_server::browser_setup::run(&rest[1..]));
             }
-            eprintln!("Usage: t3code-server browser setup [--base-dir <dir>]");
+            if rest.first().is_some_and(|v| v == "open") {
+                std::process::exit(t3code_server::terminal_browser::open(&rest[1..]));
+            }
+            eprintln!("Usage: t3code-server browser setup | open <url> [--base-dir <dir>]");
             std::process::exit(2);
         }
         _ => {}
