@@ -357,7 +357,7 @@ fn effort_label(id: &str) -> String {
 /// `claudeReportedModels`: models Claude Code lists that the catalog and
 /// the custom models do not.
 fn reported_models(catalog: &[CatalogModel], custom: &Value, reported: &[Value]) -> Vec<Value> {
-    let mut known: Vec<String> = catalog
+    let mut known: std::collections::HashSet<String> = catalog
         .iter()
         .flat_map(|entry| {
             let mut ids = vec![entry.model["slug"].as_str().unwrap_or("").to_owned()];
@@ -382,19 +382,22 @@ fn reported_models(catalog: &[CatalogModel], custom: &Value, reported: &[Value])
         .collect();
     let mut models = vec![];
     for info in reported {
-        let slug = info["value"].as_str().unwrap_or("").trim().to_owned();
-        if slug.is_empty() || slug == "default" {
+        let value = info["value"].as_str().unwrap_or("").trim();
+        if value.is_empty() || value == "default" {
             continue;
         }
-        let ids: Vec<String> = [slug.as_str(), info["resolvedModel"].as_str().unwrap_or("")]
-            .iter()
-            .map(|id| strip_context_suffix(id))
-            .filter(|id| !id.is_empty())
-            .collect();
-        if ids.iter().any(|id| known.contains(id)) {
+        // A rolling alias can now point past the bundled catalog. Deduplicate
+        // by the concrete selection, keeping the alias for older CLI responses.
+        let slug = info["resolvedModel"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "default")
+            .unwrap_or(value);
+        let is_new = known.insert(strip_context_suffix(slug));
+        known.insert(strip_context_suffix(value));
+        if !is_new {
             continue;
         }
-        known.extend(ids);
         let efforts: Vec<String> = if info["supportsEffort"] == true {
             info["supportedEffortLevels"]
                 .as_array()
@@ -407,6 +410,13 @@ fn reported_models(catalog: &[CatalogModel], custom: &Value, reported: &[Value])
             vec![]
         };
         let name = info["displayName"].as_str().unwrap_or("").trim();
+        let name = if name.is_empty() {
+            slug.to_owned()
+        } else if slug != value && name.eq_ignore_ascii_case(value) {
+            format!("{name} ({slug})")
+        } else {
+            name.to_owned()
+        };
         let descriptors = if efforts.is_empty() {
             json!([])
         } else {
@@ -420,7 +430,7 @@ fn reported_models(catalog: &[CatalogModel], custom: &Value, reported: &[Value])
         };
         models.push(json!({
             "slug": slug,
-            "name": if name.is_empty() { slug.as_str() } else { name },
+            "name": name,
             "isCustom": false,
             "capabilities": {"optionDescriptors": descriptors},
         }));
@@ -1426,6 +1436,58 @@ pub(super) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_models_keep_new_resolutions_of_catalog_aliases() {
+        let opus = CatalogModel {
+            model: json!({"slug": "claude-opus-5-5", "aliases": ["opus"]}),
+            min_version: None,
+            max_version_exclusive: None,
+            effort_map: Value::Null,
+        };
+        let reported = reported_models(
+            std::slice::from_ref(&opus),
+            &json!([]),
+            &[
+                json!({"value": "default", "resolvedModel": "claude-opus-5-6"}),
+                json!({"value": "opus", "displayName": "Opus", "resolvedModel": "claude-opus-5-6",
+                       "supportsEffort": true, "supportedEffortLevels": ["high"]}),
+                json!({"value": "opus[1m]", "resolvedModel": "claude-opus-5-6[1m]"}),
+                json!({"value": "old", "resolvedModel": "claude-opus-5-5"}),
+            ],
+        );
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0]["slug"], "claude-opus-5-6");
+        assert_eq!(reported[0]["name"], "Opus (claude-opus-5-6)");
+        assert_eq!(
+            reported[0]["capabilities"]["optionDescriptors"][0]["options"][1]["id"],
+            "high"
+        );
+        assert!(reported_models(&[opus], &json!([]), &[]).is_empty());
+    }
+
+    #[test]
+    fn reported_models_deduplicate_future_ids_and_preserve_custom_and_legacy_rows() {
+        let custom = json!(["private", {"slug": "claude-custom", "name": "Mine"}]);
+        let reported = reported_models(
+            &[],
+            &custom,
+            &[
+                json!({"value": "future", "resolvedModel": " claude-future-99 "}),
+                json!({"value": "preview", "resolvedModel": "CLAUDE-FUTURE-99"}),
+                json!({"value": "claude-future-99"}),
+                json!({"value": "future"}),
+                json!({"value": "other", "resolvedModel": "private"}),
+                json!({"value": "custom", "resolvedModel": "claude-custom"}),
+                json!({"value": "legacy", "resolvedModel": " ", "displayName": "Legacy"}),
+                json!({"value": "default"}),
+            ],
+        );
+        assert_eq!(reported.len(), 2);
+        assert_eq!(reported[0]["slug"], "claude-future-99");
+        assert_eq!(reported[1]["slug"], "legacy");
+        assert_eq!(reported[1]["name"], "Legacy");
+    }
 
     #[cfg(unix)]
     fn write_script(path: &Path, body: &str) {
