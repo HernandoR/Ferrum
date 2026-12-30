@@ -112,12 +112,6 @@ impl Flavor {
             _ => Self::Grok,
         }
     }
-    fn deferred_proxy(self) -> bool {
-        matches!(
-            self,
-            Self::Registry | Self::Antigravity | Self::Kiro | Self::Fx
-        )
-    }
     fn driver(self) -> &'static str {
         match self {
             Self::Grok => GROK,
@@ -482,6 +476,24 @@ fn instruction_digest(block: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(block.as_bytes()))
 }
 
+/// Native commands are slash-prefixed words. Absolute paths still carry instructions.
+fn native_command(prompt: &str) -> Option<&str> {
+    let command = prompt.split_whitespace().next()?.strip_prefix('/')?;
+    (!command.is_empty() && !command.contains('/')).then_some(command)
+}
+
+/// A completed compaction may be patched again after the next prompt has landed.
+fn new_compaction(params: &Value, session: &str, seen: &mut HashSet<String>) -> bool {
+    let update = &params["update"];
+    params["sessionId"] == session
+        && update["_meta"]["isReplay"] != true
+        && update["sessionUpdate"] == "compaction_update"
+        && update["status"] == "completed"
+        && update["compactionId"]
+            .as_str()
+            .is_none_or(|id| seen.insert(id.to_owned()))
+}
+
 /// One agent process and its ACP session.
 struct Agent {
     cli: Cli,
@@ -513,6 +525,7 @@ struct Agent {
     prompts: u64,
     /// The instructions the session has, once a turn delivered them.
     instructions: Option<AcpInstructionDelivery>,
+    completed_compactions: HashSet<String>,
     /// The session's mode (`modes.currentModeId`) and its modes' ids.
     current_mode: Option<String>,
     modes: Vec<String>,
@@ -604,6 +617,7 @@ impl Agent {
             config_options: Vec::new(),
             prompts: 0,
             instructions: None,
+            completed_compactions: HashSet::new(),
             current_mode: None,
             modes: Vec::new(),
             _run_temp: run_temp,
@@ -1577,23 +1591,86 @@ impl AcpError {
     }
 }
 
+/// T3's transport and tool discovery policy is specific to the ACP agent.
+/// User-supplied servers must never inherit T3's tool exposure setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct McpProfile {
+    exposure: Option<&'static str>,
+    prefer_http: bool,
+}
+
+impl McpProfile {
+    fn for_provider(provider: &ProviderTurn) -> Self {
+        const PROXY: McpProfile = McpProfile {
+            exposure: Some("deferred-proxy"),
+            prefer_http: false,
+        };
+        const HTTP: McpProfile = McpProfile {
+            prefer_http: true,
+            ..PROXY
+        };
+        const COPILOT: McpProfile = McpProfile {
+            exposure: Some("deferred"),
+            prefer_http: true,
+        };
+        const FULL: McpProfile = McpProfile {
+            exposure: None,
+            prefer_http: false,
+        };
+        match Flavor::of(provider) {
+            Flavor::Grok => FULL,
+            Flavor::Fx | Flavor::Kiro => PROXY,
+            Flavor::Antigravity => HTTP,
+            Flavor::Registry => match provider.acp_agent_id.as_str() {
+                "claude-acp" => FULL,
+                "github-copilot-cli" => COPILOT,
+                "" => {
+                    let name = provider
+                        .binary_path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let name = name.strip_suffix(".exe").unwrap_or(&name);
+                    match name {
+                        "claude-agent-acp" | "claude-agent-acp.cmd" => FULL,
+                        "copilot" | "copilot.cmd" => COPILOT,
+                        "cmdc" | "command-code" | "commandcode" => HTTP,
+                        _ if provider.launch_args.iter().any(|arg| {
+                            let path = format!("/{}", arg.replace('\\', "/").to_ascii_lowercase());
+                            path.contains("/node_modules/command-code/")
+                                || path.ends_with("/command-code/dist/index.mjs")
+                                || path.ends_with("/command-code/dist/cli.mjs")
+                        }) =>
+                        {
+                            HTTP
+                        }
+                        _ => PROXY,
+                    }
+                }
+                _ => PROXY,
+            },
+        }
+    }
+}
+
 /// The MCP servers the agent is given: T3's own endpoint through this
 /// executable's stdio bridge (`acp-mcp-bridge`), or over HTTP for an agent
 /// that advertises it, next to the user's effective servers.
-fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
+fn mcp_servers(provider: &ProviderTurn, supports_http: bool) -> Value {
     let exe = || {
         std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "t3code-server".into())
     };
-    let exposure = Flavor::of(provider).deferred_proxy();
+    let profile = McpProfile::for_provider(provider);
     let bridge = |name: &str, endpoint: &str, authorization: &str| {
         let mut env = vec![
             json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
             json!({"name": "T3_ACP_MCP_ENDPOINT", "value": endpoint}),
             json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": authorization}),
         ];
-        if exposure {
+        if name == "t3-code" && profile.exposure == Some("deferred-proxy") {
             env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": "deferred-proxy"}));
         }
         json!({
@@ -1623,11 +1700,14 @@ fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
         None
     };
     let mut servers = Vec::new();
-    if mcp_http {
+    if supports_http && profile.prefer_http {
         if let Some(mcp) = &provider.mcp {
+            let mut headers = vec![json!({"name": "Authorization", "value": mcp.authorization})];
+            if let Some(exposure) = profile.exposure {
+                headers.push(json!({"name":"t3-tool-exposure", "value":exposure}));
+            }
             servers.push(json!({
-                "type": "http", "name": "t3-code", "url": mcp.url,
-                "headers": [{"name": "Authorization", "value": mcp.authorization}],
+                "type": "http", "name": "t3-code", "url": mcp.url, "headers": headers,
             }));
         }
         servers.extend(provider.mcp_servers.iter().filter_map(user_entry));
@@ -1655,6 +1735,7 @@ fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
                         .unwrap_or_default();
                     servers.push(bridge(&server.name, url, authorization));
                 }
+                "http" if supports_http => servers.extend(user_entry(server)),
                 _ => {}
             }
         }
@@ -1702,6 +1783,7 @@ fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
             .map(|mcp| (&mcp.url, &mcp.authorization)),
         provider.mcp_servers,
         provider.mcp_fingerprint,
+        provider.acp_agent_id,
     ])
     .to_string()
 }
@@ -1851,8 +1933,7 @@ async fn start(
     resume: Option<&str>,
 ) -> Result<bool, AcpError> {
     agent.initialize().await?;
-    let use_http_mcp = agent.flavor == Flavor::Antigravity && agent.mcp_http;
-    let mcp = mcp_servers(provider, use_http_mcp);
+    let mcp = mcp_servers(provider, agent.mcp_http);
     // The session's setup carries T3's pull request instructions for an
     // agent that takes them in its system prompt (`antigravitySessionMeta`).
     let mut meta = None;
@@ -2305,6 +2386,8 @@ struct Turn<'a> {
     model: String,
     feedback: String,
     has_mcp: bool,
+    has_browser_tools: bool,
+    deferred_proxy: bool,
     /// The thread's MCP credential may use the device tools.
     has_device_tools: bool,
     /// `<session>:turn:<ordinal>`.
@@ -2329,6 +2412,7 @@ struct Turn<'a> {
     session: String,
     /// Whether the prompt's instructions and notes reached the session.
     delivered: bool,
+    compacted: bool,
     /// The user stopped the turn (the generic flavor's `session/cancel`).
     interrupting: bool,
     /// Antigravity: where the agent may read files through T3 (the turn's
@@ -2431,6 +2515,8 @@ impl<'a> Turn<'a> {
             model: provider.model.clone(),
             feedback: provider.agent_feedback.clone(),
             has_mcp: provider.mcp.is_some(),
+            has_browser_tools: provider.mcp.as_ref().is_some_and(|mcp| mcp.browser_tools),
+            deferred_proxy: McpProfile::for_provider(provider).exposure == Some("deferred-proxy"),
             has_device_tools: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             native_turn: format!("{}:turn:{ordinal}", agent.session),
             prompt_rpc: 0,
@@ -2447,6 +2533,7 @@ impl<'a> Turn<'a> {
             scoped: agent.scoped,
             session: agent.session.clone(),
             delivered: false,
+            compacted: false,
             interrupting: false,
             read_roots: std::iter::once(spec.cwd.clone())
                 .chain(provider.extra_dirs.iter().cloned())
@@ -2598,8 +2685,25 @@ impl<'a> Turn<'a> {
         };
         // The provider publishes the delivery alongside the settled turn, so a
         // change to the digests does not send a second thread update.
-        if self.delivered {
-            if let (Some(delivery), Ended::Settled(end)) = (delivery, &mut ended) {
+        if let Ended::Settled(end) = &mut ended {
+            let compact_command = end.status == TurnStatus::Completed
+                && matches!(
+                    self.flavor,
+                    Flavor::Registry | Flavor::Antigravity | Flavor::Kiro
+                )
+                && self.attachments.is_empty()
+                && native_command(&self.prompt_text) == Some("compact");
+            if self.compacted || compact_command {
+                // The compacted session needs both blocks again even if this prompt succeeded.
+                agent.instructions = None;
+                end.closing.push(ProviderEvent::AcpInstructionsDelivered {
+                    delivery: AcpInstructionDelivery {
+                        native_thread_id: agent.session.clone(),
+                        instructions: None,
+                        runtime_instructions: None,
+                    },
+                });
+            } else if let Some(delivery) = delivery.filter(|_| self.delivered) {
                 end.closing.push(ProviderEvent::AcpInstructionsDelivered {
                     delivery: delivery.clone(),
                 });
@@ -2786,11 +2890,12 @@ impl<'a> Turn<'a> {
         let instructions = crate::agent_instructions::acp_instructions(
             &self.interaction_mode,
             self.has_mcp,
+            self.has_browser_tools,
             self.has_device_tools,
-            self.flavor.deferred_proxy(),
+            self.deferred_proxy,
         );
         let digest = instruction_digest(&instructions);
-        let slash = self.prompt_text.trim_start().starts_with('/');
+        let slash = native_command(&self.prompt_text).is_some();
         let send_instructions =
             !slash && previous.and_then(|p| p.instructions.as_ref()) != Some(&digest);
         let text = if send_instructions {
@@ -2852,6 +2957,15 @@ impl<'a> Turn<'a> {
     /// Handle one message from the agent; the turn's end once it ended.
     async fn handle(&mut self, agent: &mut Agent, message: Value) -> Option<Ended> {
         let method = message["method"].as_str().map(str::to_owned);
+        if method.as_deref() == Some("session/update")
+            && new_compaction(
+                &message["params"],
+                &agent.session,
+                &mut agent.completed_compactions,
+            )
+        {
+            self.compacted = true;
+        }
         match (method.as_deref(), message.get("id")) {
             (Some("session/request_permission"), Some(_)) => {
                 self.permission(agent, &message).await;
@@ -2888,10 +3002,18 @@ impl<'a> Turn<'a> {
             }
             (Some(method), None) => self.extension(method, &message["params"]),
             (None, Some(id)) if id.as_u64() == Some(self.prompt_rpc) => {
-                if let Some(error) = message.get("error") {
+                // ACP v2 can report a failed prompt in a successful JSON-RPC reply.
+                let reply = &message["result"];
+                let failure = message
+                    .get("error")
+                    .or_else(|| (reply["stopReason"] == "error").then_some(&reply["error"]));
+                if let Some(error) = failure {
                     let error = AcpError::Rpc {
                         code: error["code"].as_i64().unwrap_or(-32603),
-                        message: error["message"].as_str().unwrap_or_default().to_owned(),
+                        message: error["message"]
+                            .as_str()
+                            .unwrap_or("Provider turn failed.")
+                            .to_owned(),
                         data: error.get("data").cloned().unwrap_or(Value::Null),
                     };
                     let failure = match self.flavor {
@@ -4563,6 +4685,8 @@ mod tests {
             "https://t3.example/mcp/up/linear"
         );
         assert_eq!(env["T3_ACP_MCP_AUTHORIZATION"], "Bearer t3-session");
+        assert!(!env.contains_key("T3_ACP_MCP_TOOL_EXPOSURE"));
+        assert!(servers[0].to_string().contains("deferred-proxy"));
         assert!(!linear.to_string().contains("configured"));
         assert_eq!(
             servers[2]["env"],
@@ -4574,8 +4698,13 @@ mod tests {
 
     #[test]
     fn http_agents_get_user_http_servers_directly() {
-        let provider = mcp_provider();
+        let mut provider = mcp_provider();
+        provider.driver = ANTIGRAVITY.into();
         let servers = mcp_servers(&provider, true);
+        assert_eq!(
+            servers[0]["headers"][1],
+            json!({"name":"t3-tool-exposure", "value":"deferred-proxy"})
+        );
         let servers = servers.as_array().unwrap();
         let names: Vec<&str> = servers
             .iter()
@@ -4593,6 +4722,54 @@ mod tests {
             json!({"type": "http", "name": "direct", "url": "https://api.example/mcp",
                 "headers": [{"name": "X-Key", "value": "configured"}]})
         );
+    }
+
+    #[test]
+    fn registry_tool_discovery_matches_the_agent_and_transport() {
+        let mut provider = mcp_provider();
+        provider.binary_path = r"C:\Programs\Copilot.EXE".into();
+        let http = mcp_servers(&provider, true);
+        assert_eq!(
+            http[0]["headers"][1],
+            json!({"name":"t3-tool-exposure","value":"deferred"})
+        );
+        assert_eq!(http[1]["headers"].as_array().unwrap().len(), 1);
+        let stdio = mcp_servers(&provider, false);
+        assert_eq!(stdio[0]["args"][0], "acp-mcp-bridge");
+        assert!(!stdio.to_string().contains("T3_ACP_MCP_TOOL_EXPOSURE"));
+        provider.acp_agent_id = "claude-acp".into();
+        let claude = mcp_servers(&provider, true);
+        assert!(!claude.to_string().contains("T3_ACP_MCP_TOOL_EXPOSURE"));
+        assert_eq!(claude[0]["args"][0], "acp-mcp-bridge");
+        provider.acp_agent_id = "github-copilot-cli".into();
+        provider.binary_path = "node".into();
+        assert_eq!(mcp_servers(&provider, true), http);
+        provider.acp_agent_id.clear();
+        provider.launch_args = vec!["/app/node_modules/command-code/dist/cli.mjs".into()];
+        assert_eq!(
+            mcp_servers(&provider, true)[0]["headers"][1]["value"],
+            "deferred-proxy"
+        );
+        provider.launch_args = vec!["/app/node_modules/another-command-code/dist/cli.mjs".into()];
+        assert_eq!(mcp_servers(&provider, true)[0]["args"][0], "acp-mcp-bridge");
+    }
+
+    #[test]
+    fn native_commands_and_compaction_are_scoped_to_the_current_session() {
+        assert_eq!(native_command(" /compact keep changelog"), Some("compact"));
+        assert_eq!(native_command("/tmp/notes.txt"), None);
+        assert_eq!(native_command("/"), None);
+        let mut seen = HashSet::new();
+        let mut notification = json!({"sessionId":"s1","update":{
+            "sessionUpdate":"compaction_update","compactionId":"c1","status":"in_progress"}});
+        assert!(!new_compaction(&notification, "s1", &mut seen));
+        notification["update"]["status"] = json!("completed");
+        assert!(!new_compaction(&notification, "s2", &mut seen));
+        notification["update"]["_meta"] = json!({"isReplay":true});
+        assert!(!new_compaction(&notification, "s1", &mut seen));
+        notification["update"]["_meta"] = Value::Null;
+        assert!(new_compaction(&notification, "s1", &mut seen));
+        assert!(!new_compaction(&notification, "s1", &mut seen));
     }
 
     #[test]

@@ -708,7 +708,9 @@ impl ProviderState {
                     .as_mut()
                     .filter(|thread| thread.native_id.as_ref() == Some(&delivery.native_thread_id))
                 {
-                    thread.delivered_instructions = Some(delivery.clone());
+                    thread.delivered_instructions = (delivery.instructions.is_some()
+                        || delivery.runtime_instructions.is_some())
+                    .then(|| delivery.clone());
                 }
             }
             ProviderEvent::PromptDelivered { bytes, pages } => {
@@ -1248,6 +1250,7 @@ pub(crate) fn provider_turn(
             .then(|| crate::model_manifest::claude_context_window(manifest, selection))
             .flatten(),
         auth_method: String::new(),
+        acp_agent_id: String::new(),
         opencode: (driver == provider::OPENCODE).then(|| provider::OpenCodeLaunch {
             server_url: text("serverUrl"),
             // `settingsSecretLiteral`: a referenced secret is not a password.
@@ -1289,6 +1292,9 @@ fn acp_registry_launch(turn: &mut ProviderTurn, config: &Value) {
     } else {
         Vec::new()
     };
+    if config["source"] != "local" {
+        turn.acp_agent_id = text("agentId");
+    }
     turn.auth_method = text("authMethodId");
 }
 
@@ -1417,6 +1423,19 @@ mod tests {
         assert!(launch(&state).delivered_instructions.is_none());
         state.apply(a, &delivered, 2);
         assert_eq!(launch(&state).delivered_instructions, Some(delivery));
+        state.apply(
+            a,
+            &ProviderEvent::AcpInstructionsDelivered {
+                delivery: provider::AcpInstructionDelivery {
+                    native_thread_id: "s1".into(),
+                    instructions: None,
+                    runtime_instructions: None,
+                },
+            },
+            2,
+        );
+        assert!(launch(&state).delivered_instructions.is_none());
+        state.apply(a, &delivered, 2);
         state.detach_session(3, &[], true);
         assert!(launch(&state).delivered_instructions.is_none());
         let b = Uuid::new_v4();

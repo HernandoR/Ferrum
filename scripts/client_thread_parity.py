@@ -314,7 +314,7 @@ PROVIDER_SCENARIOS = [
     # A delegated task that finishes while its parent's Claude turn still runs: its result waits
     # behind that turn (steering a Claude turn would interrupt its tools) and runs next.
     {"name": "claude delegate live", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_delegate_live.json", "awaitStatus": True, "settleRuns": 2},
+     "scenario": "claude_delegate_live.json", "awaitStatus": True, "settleRuns": 2, "awaitCheckpoint": True},
     # A delegated task that finishes while its parent's Codex turn still runs: its result steers
     # into that turn (turn/steer), which reads it.
     {"name": "codex delegate live", "instance": "codex", "model": "fixture",
@@ -425,7 +425,7 @@ PROVIDER_SCENARIOS = [
     {"name": "acp approval declined", "instance": "acp-local", "model": "default", "scenario": "acp_approval.json",
      "enable": _ACP_LOCAL, "runtimeMode": "approval-required", "respond": {"decision": "decline"}},
     # Auto: the generic flavor answers the agent's requests itself (Grok's asks).
-    {"name": "acp auto", "instance": "acp-local", "model": "default", "scenario": "acp_approval.json",
+    {"name": "acp auto", "awaitCheckpoint": True, "instance": "acp-local", "model": "default", "scenario": "acp_approval.json",
      "enable": _ACP_LOCAL, "runtimeMode": "auto"},
     # Stop cancels the prompt (`session/cancel`), and the agent keeps running for the next turn.
     {"name": "acp interrupt", "instance": "acp-local", "model": "default", "scenario": "acp_interrupt.json",
@@ -437,7 +437,7 @@ PROVIDER_SCENARIOS = [
      "scenario": "acp_stop_then_turn.json", "enable": _ACP_LOCAL, "interrupt": "command",
      "followUp": "Now append a line"},
     # A prompt the agent fails fails the turn with its message.
-    {"name": "acp failed turn", "instance": "acp-local", "model": "default", "scenario": "acp_failed.json",
+    {"name": "acp failed turn", "awaitCheckpoint": True, "instance": "acp-local", "model": "default", "scenario": "acp_failed.json",
      "enable": _ACP_LOCAL},
     # A local executable that is not on PATH.
     {"name": "acp local missing", "instance": "acp-local", "model": "default", "scenario": None,
@@ -1417,6 +1417,7 @@ def seed_turn(url, cookie, root, scenario, remote=None):
                 "runtimeMode": "approval-required", "interactionMode": "default"})
     return {"threadId": THREAD, "turnMs": 60000 if scenario.get("change") or scenario.get("steer") else 30000,
             "interrupt": scenario.get("interrupt", False), "settleRuns": scenario.get("settleRuns", 1),
+            "awaitCheckpoint": scenario.get("awaitCheckpoint", False),
             "respond": scenario.get("respond"), "change": scenario.get("change"),
             "steer": scenario.get("steer"), "changeAfter": scenario.get("changeAfter"), "dispatch": {
         "type": "message.dispatch", "commandId": "turn-message", "threadId": THREAD,

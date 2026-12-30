@@ -735,53 +735,74 @@ fn report_label(label: Option<&str>) -> Option<String> {
     if first.is_empty() {
         return None;
     }
-    let units: Vec<u16> = first.encode_utf16().collect();
-    if units.len() <= 80 {
+    if first.encode_utf16().take(81).count() <= 80 {
         return Some(first.to_owned());
     }
-    let mut end = 79;
-    if (0xd800..=0xdbff).contains(&units[end - 1]) && (0xdc00..=0xdfff).contains(&units[end]) {
-        end -= 1;
-    }
-    Some(format!("{}…", String::from_utf16_lossy(&units[..end])))
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut used = 0;
+    let prefix = first
+        .graphemes(true)
+        .take_while(|cluster| {
+            used += cluster.encode_utf16().count();
+            used <= 79
+        })
+        .collect::<String>();
+    Some(format!("{prefix}…"))
 }
 
-/// `delegatedCompletionNotification`: how a delivery shows in the parent's
-/// timeline.
+/// The notification's labels and links must stay together, even when tasks
+/// share a title or when their outcomes move them into different groups.
 fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]) -> Value {
-    let reports: Vec<(&str, Option<String>, Value)> = task_ids
+    struct Report {
+        outcome: &'static str,
+        label: Option<String>,
+        child: Option<String>,
+        link: Option<Value>,
+    }
+    let reports: Vec<Report> = task_ids
         .iter()
         .map(|id| {
-            let task = tasks.iter().find(|t| t["id"] == *id);
-            let outcome = match task.and_then(|t| t["status"].as_str()) {
+            let task = tasks
+                .iter()
+                .find(|task| task["id"] == *id)
+                .unwrap_or(&Value::Null);
+            let outcome = match task["status"].as_str() {
                 Some("failed") => "failed",
                 Some("cancelled" | "interrupted") => "cancelled",
                 Some("completed") => "completed",
                 _ => "unknown",
             };
-            let label = task.and_then(|t| {
-                t["title"]
+            let label = report_label(
+                task["title"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .or(t["prompt"].as_str())
-                    .map(str::to_owned)
+                    .filter(|label| !label.is_empty())
+                    .or(task["prompt"].as_str()),
+            );
+            let child = task["childThreadId"].as_str().map(str::to_owned);
+            let mut link = child.as_ref().map(|id| json!({"threadId":id})).or_else(|| {
+                let remote = &task["remoteChild"];
+                let environment = remote["environmentId"].as_str()?;
+                let thread = remote["threadId"].as_str()?;
+                Some(json!({"environmentId":environment,"threadId":thread}))
             });
-            let child = task
-                .map(|t| t["childThreadId"].clone())
-                .unwrap_or(Value::Null);
-            (outcome, label, child)
+            if let (Some(link), Some(label)) = (&mut link, &label) {
+                link["title"] = json!(label);
+            }
+            Report {
+                outcome,
+                label,
+                child,
+                link,
+            }
         })
         .collect();
-    let outcomes: Vec<&str> = reports.iter().map(|r| r.0).collect();
-    let outcome = if outcomes.contains(&"failed") {
+    let outcome = if reports.iter().any(|r| r.outcome == "failed") {
         "failed"
-    } else if outcomes.contains(&"cancelled") {
+    } else if reports.iter().any(|r| r.outcome == "cancelled") {
         "cancelled"
-    } else if !outcomes.is_empty() && outcomes.iter().all(|o| *o == "completed") {
+    } else if !reports.is_empty() && reports.iter().all(|r| r.outcome == "completed") {
         "completed"
-    } else if outcomes.contains(&"updated") {
-        "updated"
     } else {
         "unknown"
     };
@@ -790,39 +811,100 @@ fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]
         "cancelled" => "stopped",
         _ => "finished",
     };
-    if let [(_, label, child)] = reports.as_slice() {
-        let mut source = json!({"kind": "delegated_task", "taskIds": task_ids});
-        if !child.is_null() {
-            source["childThreadId"] = child.clone();
+    let mut notification = json!({
+        "source": {"kind":"delegated_task","taskIds":task_ids},
+        "outcome": outcome,
+    });
+    if let [only] = reports.as_slice() {
+        if let Some(id) = &only.child {
+            notification["source"]["childThreadId"] = json!(id);
+        } else if let Some(link) = &only.link {
+            notification["threads"] = json!([link]);
         }
-        let label = report_label(label.as_deref())
+        let label = only
+            .label
+            .as_ref()
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
-        return json!({"source": source, "outcome": outcome, "summary": format!("Delegated task{label} {verb}")});
+        notification["summary"] = json!(format!("Delegated task{label} {verb}"));
+        return notification;
     }
-    let labels: Vec<String> = reports
-        .iter()
-        .filter_map(|r| report_label(r.1.as_deref()))
-        .collect();
+
+    let mut links = Vec::new();
+    let mut groups = Vec::new();
+    for outcome in ["failed", "cancelled", "completed"] {
+        let mut count = 0;
+        let mut labels = Vec::new();
+        for report in reports
+            .iter()
+            .filter(|r| r.outcome == outcome || (r.outcome == "unknown" && outcome == "completed"))
+        {
+            count += 1;
+            if let Some(link) = &report.link {
+                links.push(link);
+            }
+            if let Some(label) = &report.label {
+                labels.push(label.as_str());
+            }
+        }
+        if count > 0 {
+            let phrase = match (outcome, count) {
+                ("failed", _) => "failed",
+                ("cancelled", 1) => "was stopped",
+                ("cancelled", _) => "were stopped",
+                _ => "finished",
+            };
+            groups.push((count, phrase, labels.join(", ")));
+        }
+    }
+    if !links.is_empty() {
+        notification["threads"] = json!(links);
+    }
     let by_run = tasks
         .iter()
         .filter(|t| t["origin"] == "app_owned" && t["runId"] == parent_run)
         .count();
-    let count = if by_run > task_ids.len() {
+    let partial = by_run > task_ids.len();
+    let count = if partial {
         format!("{} of {by_run}", task_ids.len())
     } else {
         task_ids.len().to_string()
     };
-    let labels = if labels.is_empty() {
-        String::new()
+    let summary = if groups.len() > 1 {
+        let mut descriptions = groups
+            .iter()
+            .enumerate()
+            .map(|(i, (n, phrase, labels))| {
+                let subject = match (i, partial, *n) {
+                    (0, false, 1) => " delegated task",
+                    (0, false, _) => " delegated tasks",
+                    _ => "",
+                };
+                let named = if labels.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({labels})")
+                };
+                format!("{n}{subject} {phrase}{named}")
+            })
+            .collect::<Vec<_>>();
+        let last = descriptions.pop().unwrap();
+        let prefix = if partial {
+            format!("{count} delegated tasks: ")
+        } else {
+            String::new()
+        };
+        format!("{prefix}{} and {last}", descriptions.join(", "))
     } else {
-        format!(": {}", labels.join(", "))
+        let labels = groups
+            .first()
+            .filter(|g| !g.2.is_empty())
+            .map(|g| format!(": {}", g.2))
+            .unwrap_or_default();
+        format!("{count} delegated tasks {verb}{labels}")
     };
-    json!({
-        "source": {"kind": "delegated_task", "taskIds": task_ids},
-        "outcome": outcome,
-        "summary": format!("{count} delegated tasks {verb}{labels}"),
-    })
+    notification["summary"] = json!(summary);
+    notification
 }
 
 /// `delegatedCompletionText`: the delivery message's own text.
@@ -3415,6 +3497,66 @@ mod tests {
         assert_eq!(
             subagent_result(&report, &run),
             "Counted to five.\n\nStopped by user"
+        );
+    }
+
+    #[test]
+    fn completion_links_to_a_remote_child_but_keeps_a_lone_local_child_in_source() {
+        let local =
+            json!({"id":"a","status":"completed","childThreadId":"thread:a","title":"Worker"});
+        let remote = json!({"id":"b","status":"cancelled","childThreadId":null,
+            "remoteChild":{"environmentId":"other","threadId":"thread:b"},"title":" Worker\nnote "});
+        let alone = completion_notification("r", &[json!("a")], std::slice::from_ref(&local));
+        assert_eq!(alone["source"]["childThreadId"], "thread:a");
+        assert!(alone.get("threads").is_none());
+        let linked = completion_notification("r", &[json!("b")], std::slice::from_ref(&remote));
+        assert!(linked["source"].get("childThreadId").is_none());
+        assert_eq!(
+            linked["threads"],
+            json!([{"environmentId":"other","threadId":"thread:b","title":"Worker"}])
+        );
+        assert_eq!(linked["summary"], "Delegated task \"Worker\" stopped");
+        let both = completion_notification("r", &[json!("a"), json!("b")], &[local, remote]);
+        assert_eq!(
+            both["threads"],
+            json!([
+                {"environmentId":"other","threadId":"thread:b","title":"Worker"},
+                {"threadId":"thread:a","title":"Worker"},
+            ])
+        );
+        assert_eq!(
+            both["summary"],
+            "1 delegated task was stopped (Worker) and 1 finished (Worker)"
+        );
+    }
+
+    #[test]
+    fn partial_completion_groups_the_threads_in_outcome_order() {
+        let mut tasks = vec![
+            json!({"id":"1","status":"failed","childThreadId":"t1","prompt":"Run tests"}),
+            json!({"id":"2","status":"interrupted","childThreadId":"t2"}),
+            json!({"id":"3","status":"cancelled","childThreadId":"t3"}),
+            json!({"id":"4","status":"pending","childThreadId":"t4"}),
+        ];
+        for task in &mut tasks {
+            task["origin"] = json!("app_owned");
+            task["runId"] = json!("parent");
+        }
+        let notification =
+            completion_notification("parent", &[json!("3"), json!("1"), json!("2")], &tasks);
+        assert_eq!(
+            notification["summary"],
+            "3 of 4 delegated tasks: 1 failed (Run tests) and 2 were stopped"
+        );
+        assert_eq!(
+            notification["threads"],
+            json!([{"threadId":"t1","title":"Run tests"},{"threadId":"t3"},{"threadId":"t2"}])
+        );
+        assert_eq!(notification["outcome"], "failed");
+        let prefix = "a".repeat(78);
+        assert_eq!(
+            report_label(Some(&format!("{prefix}e\u{301}x"))),
+            Some(format!("{prefix}…"))
         );
     }
 

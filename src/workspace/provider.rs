@@ -208,6 +208,9 @@ pub struct ProviderTurn {
     /// predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_method: String,
+    /// Registry identity survives resolving a distribution to node, a shim or a local override.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acp_agent_id: String,
     /// The prompt to send instead when [`ProviderTurn::resume`] names a
     /// session the CLI cannot resume and a fresh one starts: the turn's prompt
     /// with the thread's recovered context ahead of it (the reference's
@@ -685,7 +688,7 @@ pub enum ProviderEvent {
     /// against the session's attachment budget (Claude).
     #[serde(rename = "prompt.delivered")]
     PromptDelivered { bytes: u64, pages: u64 },
-    /// A non-command ACP prompt landed with new instructions.
+    /// A non-command ACP prompt landed with new instructions. Compaction clears both digests.
     #[serde(rename = "acp.instructions_delivered")]
     AcpInstructionsDelivered { delivery: AcpInstructionDelivery },
     /// Where a message that steered the turn stands (the reference's

@@ -297,6 +297,7 @@ pub(crate) fn claude_subagent_context(browser: bool, device: bool) -> String {
 pub(crate) fn acp_instructions(
     interaction_mode: &str,
     has_mcp: bool,
+    has_browser_tools: bool,
     has_device_tools: bool,
     deferred_proxy: bool,
 ) -> String {
@@ -307,7 +308,9 @@ pub(crate) fn acp_instructions(
     };
     let mut sections = vec![mode.to_owned()];
     if has_mcp {
-        sections.push(text("browserTools").trim().to_owned());
+        if has_browser_tools {
+            sections.push(text("browserTools").trim().to_owned());
+        }
         if has_device_tools {
             sections.push(text("deviceTools").to_owned());
         }
@@ -433,6 +436,18 @@ mod tests {
             claude_subagent_context(false, true),
             text("deviceToolsWithToolSearch")
         );
+    }
+
+    #[test]
+    fn acp_notes_respect_preview_and_device_permissions() {
+        let restricted = acp_instructions("default", true, false, false, true);
+        assert!(!restricted.contains(text("browserTools").trim()));
+        assert!(!restricted.contains(text("deviceTools").trim()));
+        assert!(restricted.contains(ACP_DEFERRED_PROXY_INSTRUCTIONS));
+        let full = acp_instructions("default", true, true, true, false);
+        assert!(full.contains(text("browserTools").trim()));
+        assert!(full.contains(text("deviceTools").trim()));
+        assert!(!full.contains(ACP_DEFERRED_PROXY_INSTRUCTIONS));
     }
 
     #[test]
