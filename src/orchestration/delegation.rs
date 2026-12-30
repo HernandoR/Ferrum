@@ -2087,6 +2087,24 @@ pub(super) async fn remote_request<H: CommandHost>(
         .id)
 }
 
+/// Different queued sends can complete through the same remote run. Only its
+/// first task owns the wake, even when followers race to commit the result.
+fn record_remote_answer(tasks: &[Value], updated: &mut Value, run: &str) {
+    let shared = tasks.iter().any(|other| {
+        other["id"] != updated["id"]
+            && other["remoteChild"]["environmentId"] == updated["remoteChild"]["environmentId"]
+            && other["remoteChild"]["threadId"] == updated["remoteChild"]["threadId"]
+            && other["remoteResultRunId"] == run
+            && !other["result"].is_null()
+    });
+    updated["remoteResultRunId"] = json!(run);
+    if shared && updated["completionDelivery"].is_null() {
+        updated["completionDelivery"] = json!({
+            "state":"disposed","observedByRunId":null,"sharedRemoteResult":true
+        });
+    }
+}
+
 /// `dispatchRemoteDelegatedTaskComplete`: a remote task's result, the parent half of
 /// finalizing a task, or that nothing is left to stop there. The first result stands; a
 /// report that changes nothing is refused.
@@ -2167,6 +2185,12 @@ pub(super) async fn remote_complete<H: CommandHost>(
     }
     updated["status"] = json!(status);
     updated["result"] = command["result"].clone();
+    if let Some(run) = command["remoteResultRunId"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+    {
+        record_remote_answer(&tasks, &mut updated, run);
+    }
     if let Some(model) = command.get("executedModel").filter(|m| m.is_string()) {
         updated["executedModel"] = model.clone();
     }
@@ -3248,6 +3272,28 @@ pub(crate) async fn stop_app_owned<H: CommandHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_wake_owns_a_shared_reply_within_its_environment_and_thread() {
+        let owner = json!({"id":"a","remoteChild":{"environmentId":"env","threadId":"t"},"remoteResultRunId":"r","result":"done"});
+        for (env, thread, run, shared) in [
+            ("env", "t", "r", true),
+            ("env", "other", "r", false),
+            ("env", "t", "next", false),
+            ("other", "t", "r", false),
+        ] {
+            let mut task = json!({"id":"b","remoteChild":{"environmentId":env,"threadId":thread}});
+            record_remote_answer(std::slice::from_ref(&owner), &mut task, run);
+            assert_eq!(task["remoteResultRunId"], run);
+            assert_eq!(
+                task["completionDelivery"]["sharedRemoteResult"] == true,
+                shared
+            );
+            task["completionDelivery"] = json!({"state":"acknowledged"});
+            record_remote_answer(std::slice::from_ref(&owner), &mut task, run);
+            assert_eq!(task["completionDelivery"]["state"], "acknowledged");
+        }
+    }
 
     #[test]
     fn a_child_in_its_own_worktree_waits_for_it_on_its_first_run() {

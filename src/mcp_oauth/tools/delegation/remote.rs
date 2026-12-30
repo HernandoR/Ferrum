@@ -562,7 +562,7 @@ async fn complete<S: McpHost>(
     result: &str,
     stopped_there: Option<&str>,
     stop_count: Option<u64>,
-    executed_model: Option<&str>,
+    answer: Option<(&str, Option<&str>)>,
 ) -> Result<(), Value> {
     let mut command = json!({
         "type": "delegated_task.remote.complete",
@@ -578,8 +578,11 @@ async fn complete<S: McpHost>(
     if let Some(count) = stop_count {
         command["stopCount"] = json!(count);
     }
-    if let Some(model) = executed_model {
-        command["executedModel"] = json!(model);
+    if let Some((run, model)) = answer {
+        command["remoteResultRunId"] = json!(run);
+        if let Some(model) = model {
+            command["executedModel"] = json!(model);
+        }
     }
     match host.dispatch(command).await {
         Ok(_) => {
@@ -981,23 +984,26 @@ async fn follow_once<S: McpHost>(
     if waited["timedOut"] == true {
         return Ok(false);
     }
-    let complete_with = |status: &str, text: Option<String>, model: Option<String>| {
-        let status = status.to_owned();
-        async move {
-            after_cancel(host, task_id).await;
-            let _ = complete(
-                host,
-                parent_id,
-                task_id,
-                &status,
-                text.as_deref().unwrap_or(NO_REPLY),
-                Some("ran-out"),
-                None,
-                model.as_deref(),
-            )
-            .await;
-        }
-    };
+    let complete_with =
+        |status: &str, text: Option<String>, answer: Option<(String, Option<String>)>| {
+            let status = status.to_owned();
+            async move {
+                after_cancel(host, task_id).await;
+                let _ = complete(
+                    host,
+                    parent_id,
+                    task_id,
+                    &status,
+                    text.as_deref().unwrap_or(NO_REPLY),
+                    Some("ran-out"),
+                    None,
+                    answer
+                        .as_ref()
+                        .map(|(id, model)| (id.as_str(), model.as_deref())),
+                )
+                .await;
+            }
+        };
     let Some(run_id) = waited["runId"].as_str() else {
         // A thread there with no run has nothing left to wait for.
         let (text, _) = last_reply(host, &follow, &remote, None, false)
@@ -1043,16 +1049,42 @@ async fn follow_once<S: McpHost>(
             waited["status"].as_str().unwrap_or_default().to_owned(),
         ),
     };
-    let (text, model) = last_reply(
-        host,
-        &follow,
-        &remote,
-        Some(&result_run),
-        result_status == "failed",
+    // A later follower (including one resumed after restart) can reuse
+    // the first result without another remote transcript read.
+    let previous = {
+        let store = host.control_state().store.read().await;
+        store.threads.get(parent_id).and_then(|parent| {
+            records(&parent.stored_row(), "subagents")
+                .into_iter()
+                .find(|row| {
+                    row["remoteChild"]["environmentId"] == remote["environmentId"]
+                        && row["remoteChild"]["threadId"] == remote["threadId"]
+                        && row["remoteResultRunId"] == result_run
+                        && row["result"].is_string()
+                })
+        })
+    };
+    let (text, model) = match previous {
+        Some(row) => (
+            row["result"].as_str().map(str::to_owned),
+            row["executedModel"].as_str().map(str::to_owned),
+        ),
+        None => last_reply(
+            host,
+            &follow,
+            &remote,
+            Some(&result_run),
+            result_status == "failed",
+        )
+        .await
+        .map_err(fail)?,
+    };
+    complete_with(
+        terminal_status(&result_status),
+        text,
+        Some((result_run, model)),
     )
-    .await
-    .map_err(fail)?;
-    complete_with(terminal_status(&result_status), text, model).await;
+    .await;
     Ok(settled(host, parent_id, task_id).await)
 }
 

@@ -230,7 +230,7 @@ pub(crate) fn find_thread(
             FROM orchestration_v2_projection_threads t JOIN sources s ON s.id=t.thread_id
             WHERE json_extract(t.payload_json,'$.forkedFrom.type')='run'
          )
-         SELECT coalesce(max(sequence),0) FROM orchestration_events INDEXED BY idx_orch_events_stream_sequence
+         SELECT coalesce(max(sequence),0) FROM orchestration_events
          WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id IN (SELECT id FROM sources)",
         [id], |row| row.get::<_,i64>(0),
     )? as u64;
@@ -328,6 +328,25 @@ pub(crate) fn find_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_uses_the_current_thread_event_schema() {
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::statev2::open(home.path()).unwrap();
+        db.execute_batch("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,auto_pull,has_custom_title)
+            VALUES('p','Project','/workspace','[]','2026','2026',0,1);
+            INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+            VALUES('t','p','Notes','codex','full-access','default','2026','2026','{}');").unwrap();
+        let result = find_thread(
+            home.path(),
+            &Mutex::new(FindCache::default()),
+            &json!({"threadId":"t","query":"needle"}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["totalMatches"], 0);
+    }
+
     #[test]
     fn navigation_wraps_seventeen_entries_around_the_selected_match() {
         let docs = (0..21)

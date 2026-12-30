@@ -88,7 +88,9 @@ pub(crate) fn validate_pasted_secret(params: &Value) -> Result<(), Reply> {
     match (params.get("value"), params.get("reference")) {
         (Some(value), None) => {
             if let Some(defect) = trimmed_non_blank_defect(value, "value", Some(4096)) {
-                return Err(Reply::defect(defect));
+                return Err(Reply::defect(format!(
+                    "{defect}\nMissing key\n  at [\"reference\"]"
+                )));
             }
         }
         (None, Some(reference)) if crate::settings::secrets::reference(reference) => {}
