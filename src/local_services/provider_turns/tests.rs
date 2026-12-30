@@ -3206,8 +3206,14 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
     use crate::workspace::{ProviderMcpSignIn, ProviderMcpSignInOutcome};
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("in.jsonl");
-    // A turn ends and its CLI stays running for the thread.
-    let (events, exit) = run(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
+    // The same fixture session id runs concurrently in the sign-in test.
+    // Replacing this thread's CLI must only affect its own process registry.
+    let processes = std::sync::Arc::new(ProviderProcesses::default());
+    let run_here = |spec| async {
+        let (_cancel, cancelled) = oneshot::channel();
+        collect(start(spec, cancelled, processes.clone()).unwrap()).await
+    };
+    let (events, exit) = run_here(fake_spec(CLAUDE_AGENT, "claude_sign_in.json", &log, None)).await;
     assert!(exit.success, "{exit:?}");
     let (session, _) = native_thread(&events);
     let target = crate::workspace::ProviderLiveSession {
@@ -3217,7 +3223,6 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
         app_thread: format!("thread:claude_sign_in.json:{}", log.display()),
         resume: None,
     };
-    let processes = TEST_SERVERS.clone();
     let started = super::sign_in::run(
         &processes,
         &target,
@@ -3239,7 +3244,7 @@ async fn claude_mcp_sign_in_is_not_completed_in_a_replacement_cli() {
     if let Some(provider) = spec.provider.as_mut() {
         provider.launch_args.push("--another-launch".into());
     }
-    let (events2, exit2) = run(spec).await;
+    let (events2, exit2) = run_here(spec).await;
     assert!(exit2.success, "{exit2:?}");
     assert_eq!(terminal(&events2), (TurnStatus::Completed, None));
 
