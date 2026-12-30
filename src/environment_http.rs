@@ -227,8 +227,10 @@ pub(super) async fn thread_snapshot(
                 "acceptDeferredWork": flag("deferWork"),
                 "acceptCompactIds": flag("compactIds")}),
         );
-        out.as_object_mut().expect("snapshot").shift_remove("kind");
-        out["eventLogId"] = json!(state.event_run.id);
+        let snapshot = out.as_object_mut().expect("snapshot");
+        snapshot.shift_remove("kind");
+        // The HTTP response starts with the event log id, before its sequence.
+        snapshot.shift_insert(0, "eventLogId".into(), json!(state.event_run.id));
         return Json(out).into_response();
     }
     Json(json!({"snapshotSequence":sequence,"projection":thread.snapshot_projection()}))
