@@ -16,6 +16,10 @@ case "$1 $2" in
 "auth login")
   printf '%s' "$$" > "$state/claude-pid"
   printf '%s' "$BROWSER" > "$state/browser"
+  if [ -f "$state/print-first" ]; then
+    echo 'https://claude.ai/oauth/authorize?code=true'
+    sleep 0.25
+  fi
   if [ "$BROWSER" != true ]; then
     "$BROWSER" 'https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback'
   fi
@@ -591,7 +595,19 @@ async fn claude_signs_in_with_a_pasted_code_and_signs_out() {
 
 #[tokio::test]
 async fn claude_on_this_machine_uses_the_link_it_opened() {
+    check_local_claude_link(false).await;
+}
+
+#[tokio::test]
+async fn claude_waits_for_a_delayed_browser_link_before_accepting_a_pasted_code() {
+    check_local_claude_link(true).await;
+}
+
+async fn check_local_claude_link(print_first: bool) {
     let fixture = Fixture::new().await;
+    if print_first {
+        std::fs::write(fixture.fake.join("print-first"), "").unwrap();
+    }
     std::fs::write(fixture.fake.join("local"), "").unwrap();
     let mut states = fixture.subscribe("owner", "claudeAgent");
     let mut other = fixture.subscribe("other", "claudeAgent");

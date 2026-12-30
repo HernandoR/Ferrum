@@ -25,6 +25,8 @@ const MAX_CODE_LENGTH: usize = 4_096;
 const MAX_STATUS_OUTPUT: usize = 64 * 1024;
 /// How often a captured browser link is looked for.
 const CAPTURE_POLL: Duration = Duration::from_millis(100);
+/// ClaudeAuth.ts gives the browser helper a second to arrive after stdout.
+const OPENED_URL_FALLBACK_GRACE: Duration = Duration::from_secs(1);
 
 static ANSI_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("valid regex")
@@ -325,12 +327,14 @@ impl ClaudeAuth {
         }
 
         let use_opened_url = same_machine && captures_browser;
+        let read_captured = || async {
+            let text = tokio::fs::read_to_string(&captured).await.ok()?;
+            sign_in_url(&text)
+        };
         let opened = async {
             loop {
-                if let Ok(text) = tokio::fs::read_to_string(&captured).await {
-                    if let Some(url) = sign_in_url(&text) {
-                        return url;
-                    }
+                if let Some(url) = read_captured().await {
+                    return url;
                 }
                 tokio::time::sleep(CAPTURE_POLL).await;
             }
@@ -348,11 +352,18 @@ impl ClaudeAuth {
                 // helper a moment to write the captured link first.
                 tokio::pin!(opened);
                 tokio::select! {
+                    biased;
                     url = &mut opened => (url, true),
-                    url = printed_link => {
-                        match tokio::time::timeout(CAPTURE_POLL, &mut opened).await {
-                            Ok(url) => (url, true),
-                            Err(_) => (url, false),
+                    printed = printed_link => {
+                        let opened = match tokio::time::timeout(OPENED_URL_FALLBACK_GRACE, &mut opened).await {
+                            Ok(url) => Some(url),
+                            // A poll can be asleep or still reading at the deadline.
+                            // Recheck the file before offering to accept a pasted code.
+                            Err(_) => read_captured().await,
+                        };
+                        match opened {
+                            Some(url) => (url, true),
+                            None => (printed, false),
                         }
                     }
                 }
