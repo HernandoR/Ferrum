@@ -1801,34 +1801,6 @@ fn environment_read<S: McpHost>(host: &S, machine: Value) -> Value {
     })
 }
 
-// HostResources.diskLevel applies a 25% recovery margin to each threshold.
-#[cfg(any(test, all(feature = "native", target_os = "linux")))]
-fn disk_pressure(previous: &str, free: u64, total: u64) -> &'static str {
-    let below = |gib: u64, share: f64, recovering: bool| {
-        let limit = ((gib << 30) as f64).min(total as f64 * share);
-        (free as f64) < limit * if recovering { 1.25 } else { 1.0 }
-    };
-    if below(5, 0.05, previous == "severe") {
-        "severe"
-    } else if below(20, 0.15, previous != "none") {
-        "elevated"
-    } else {
-        "none"
-    }
-}
-
-#[test]
-fn disk_pressure_tracks_relative_and_absolute_thresholds() {
-    let gib = 1 << 30;
-    assert_eq!(disk_pressure("none", gib, 16 * gib), "elevated");
-    assert_eq!(disk_pressure("none", 4 * gib, 500 * gib), "severe");
-    assert_eq!(disk_pressure("severe", 6 * gib, 500 * gib), "severe");
-    assert_eq!(disk_pressure("none", 5 * gib, 500 * gib), "elevated");
-    assert_eq!(disk_pressure("none", 20 * gib, 500 * gib), "none");
-    assert_eq!(disk_pressure("elevated", 24 * gib, 500 * gib), "elevated");
-    assert_eq!(disk_pressure("elevated", 25 * gib, 500 * gib), "none");
-}
-
 /// Providers as `orchestrator_capabilities` lists them.
 /// How many of a provider's current models a catalogue lists (`LISTED_MODEL_LIMIT`).
 const LISTED_MODEL_LIMIT: usize = 8;

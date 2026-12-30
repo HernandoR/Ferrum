@@ -200,6 +200,7 @@ async fn commit_parent(cwd: &str, sha: &str) -> Result<String, Value> {
     }
 }
 
+mod groups;
 pub(super) mod index;
 pub(crate) mod workspace;
 
@@ -225,11 +226,7 @@ async fn review_diff(
     if input["ignoreWhitespace"] == true {
         args.push("--ignore-all-space");
     }
-    let paths: Vec<_> = ["path", "previousPath"]
-        .into_iter()
-        .filter_map(|key| input["file"][key].as_str())
-        .map(|p| format!(":(top,literal){p}"))
-        .collect();
+    let paths = groups::pathspecs(input);
     let diff = |mode: &[&str]| {
         let mut cmd = crate::login_shell::tokio_command("git");
         cmd.current_dir(cwd)
@@ -306,6 +303,13 @@ async fn review_diff(
 }
 
 async fn diff_preview(input: &Value) -> Result<Value, Value> {
+    match input.get("files") {
+        Some(files) => groups::read_group(input, files).await,
+        None => read_preview(input).await,
+    }
+}
+
+async fn read_preview(input: &Value) -> Result<Value, Value> {
     let requested = cwd(input)?;
     let mut result = json!({"cwd":requested,"generatedAt":iso_now(),"sources":[]});
     let tracked = take_tracked_preview(input);
@@ -360,7 +364,7 @@ async fn diff_preview(input: &Value) -> Result<Value, Value> {
         let index = if input["trackedOnly"] == true {
             index::ReviewIndex::default()
         } else {
-            index::prepare(cwd, input["file"]["path"].as_str()).await?
+            index::prepare_paths(cwd, &groups::pathspecs(input)).await?
         };
         let head = if read(cwd, &["rev-parse", "--verify", "HEAD"])
             .await

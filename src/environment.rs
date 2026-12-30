@@ -170,6 +170,11 @@ pub fn descriptor_with_link_routes(
     // `agentFeedback` setting (#35871); the control plane has no feedback.
     if link_routes {
         capability!("agentFeedback", true);
+        capability!("wrappedHistory", true);
+        capability!("projectMcpServerEdits", true);
+        capability!("voiceM4a", "passthrough");
+        capability!("reviewFileGroups", true);
+        capability!("base64FileTransfer", true);
     }
     capability!("linkedThreadRefreshes", true);
     capability!("issueLinkedThreads", true);
@@ -215,14 +220,14 @@ pub(crate) fn project_shell(row: &Value) -> Value {
     Value::Object(out)
 }
 
-pub(crate) fn shell(store: &Store, sequence: u64) -> Value {
+pub(crate) fn shell(store: &Store, sequence: u64, event_log_id: &str) -> Value {
     let projects = store
         .project_rows
         .values()
         .filter(|r| r["deletedAt"].is_null())
         .map(project_shell)
         .collect::<Vec<_>>();
-    json!({"schemaVersion":2,"snapshotSequence":sequence,"threads":store.threads.values().filter(|t|!t.archived).map(|t|t.shell()).collect::<Vec<_>>(),"archivedThreads":[],"projects":projects})
+    json!({"schemaVersion":2,"snapshotSequence":sequence,"threads":store.threads.values().filter(|t|!t.archived).map(|t|t.shell()).collect::<Vec<_>>(),"archivedThreads":[],"eventLogId":event_log_id,"projects":projects})
 }
 
 /// `GET /api/orchestration/shell` for a store at `sequence`, without the
@@ -234,8 +239,7 @@ pub(crate) fn shell_snapshot(
     event_log_id: &str,
 ) -> Value {
     let seq = sequence;
-    let mut snapshot = shell(store, seq);
-    snapshot["eventLogId"] = json!(event_log_id);
+    let mut snapshot = shell(store, seq, event_log_id);
     let identities = project_identities(&snapshot["projects"]);
     if query.get("omitOlderSettled").is_some_and(|v| v == "1") {
         snapshot["olderSettled"] = json!({"before":crate::auth_service::iso(crate::auth_service::now()),"asOfSequence":seq,"counts":[]});

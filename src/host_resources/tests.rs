@@ -180,6 +180,18 @@ fn thresholds_and_hysteresis_follow_the_reference() {
 }
 
 #[test]
+fn disk_pressure_tracks_relative_and_absolute_thresholds() {
+    let gib = 1 << 30;
+    assert_eq!(Level::None.disk(gib, 16 * gib), Level::Elevated);
+    assert_eq!(Level::None.disk(4 * gib, 500 * gib), Level::Severe);
+    assert_eq!(Level::Severe.disk(6 * gib, 500 * gib), Level::Severe);
+    assert_eq!(Level::None.disk(5 * gib, 500 * gib), Level::Elevated);
+    assert_eq!(Level::None.disk(20 * gib, 500 * gib), Level::None);
+    assert_eq!(Level::Elevated.disk(24 * gib, 500 * gib), Level::Elevated);
+    assert_eq!(Level::Elevated.disk(25 * gib, 500 * gib), Level::None);
+}
+
+#[test]
 fn pid_ownership_is_scoped_and_ends_with_the_agent() {
     let registry = AgentRegistry::default();
     let cli = registry.track(123, "claudeAgent", Some("thread-1"));

@@ -65,7 +65,7 @@ const accountWebhooks = deletion.layerApi.pipe(Layer.provide(Layer.mergeAll(sett
 const groups = contracts.RelayApi.groups;
 const app = Router.toWebHandler(Builder.layer(HttpApi.make("RelayFixture").add(groups.health, groups.metadata, groups.client, groups.mobile, groups.accountWebhooks)).pipe(
   Layer.provide(Layer.mergeAll(accountWebhooks, client, mobile, api.layerHealthApi.pipe(Layer.provide(localDb)),
-    api.layerMetadataApi.pipe(Layer.provide(settings)))), Layer.provide(nodeCrypto.layer), Layer.provide(Server.layerServices),
+    api.layerMetadataApi.pipe(Layer.provide(mint.layer), Layer.provide(settings)))), Layer.provide(nodeCrypto.layer), Layer.provide(Server.layerServices),
 ), {disableLogger: true, middleware: effect => api.traceRelayHttpRequestWith(effect, Layer.empty)});
 const server = createServer(async (req, res) => {
   try {

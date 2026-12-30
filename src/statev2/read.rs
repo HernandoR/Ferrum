@@ -209,6 +209,21 @@ const COLLECTIONS: [(&str, &str); 15] = [
     ("contextTransfers", "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ?1 OR target_thread_id = ?1 ORDER BY rowid ASC"),
 ];
 
+/// Since 0.1.18 a timestamp-only update may leave the older timestamp in
+/// payload_json. ProjectionStore reads the dedicated column for both views.
+fn overlay_thread_updated_at(thread: &mut Value, column: &str) {
+    if thread["updatedAt"] == column || !thread.is_object() {
+        return;
+    }
+    if let Ok(at) =
+        time::OffsetDateTime::parse(column, &time::format_description::well_known::Rfc3339)
+    {
+        thread["updatedAt"] = json!(crate::auth_service::iso(
+            (at.unix_timestamp_nanos() / 1_000_000) as i64
+        ));
+    }
+}
+
 /// One thread's projection, `None` when the database has no row for it.
 /// The collections are the stored records (`payload_json`), complete.
 pub fn thread_projection(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<Value>> {
@@ -224,19 +239,18 @@ fn read_projection(
     thread_id: &str,
     outlines: Option<Outline<'_>>,
 ) -> rusqlite::Result<Option<Value>> {
-    let Some(thread) = conn
+    let Some((thread, updated_at)) = conn
         .query_row(
-            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
+            "SELECT payload_json, updated_at FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
             [thread_id],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?
     else {
         return Ok(None);
     };
-    let thread: Value = serde_json::from_str(&thread).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })?;
+    let mut thread = decode(&thread)?;
+    overlay_thread_updated_at(&mut thread, &updated_at);
     let mut projection = Map::new();
     projection.insert("thread".into(), thread.clone());
     for (key, sql) in COLLECTIONS {
@@ -952,7 +966,7 @@ pub(crate) fn slim_projections(
     // ordered by thread and then as `thread_projection` orders one thread's
     // rows.
     let tables: Vec<(&str, String)> = vec![
-        ("thread", "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))".into()),
+        ("thread", "SELECT thread_id, updated_at, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))".into()),
         ("runs", "SELECT thread_id, payload_json FROM orchestration_v2_projection_runs WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, ordinal ASC".into()),
         ("attempts", "SELECT thread_id, payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, run_id ASC, attempt_ordinal ASC".into()),
         ("providerSessions", "SELECT bindings.thread_id, sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
@@ -1009,7 +1023,10 @@ pub(crate) fn slim_projections(
     let mut take = |key: &str| results.remove(key).unwrap_or_default();
 
     let mut collections: HashMap<String, Map<String, Value>> = HashMap::new();
-    for (columns, thread) in take("thread") {
+    for (columns, mut thread) in take("thread") {
+        if let Some(updated_at) = columns.get(1).and_then(text) {
+            overlay_thread_updated_at(&mut thread, updated_at);
+        }
         let Some(id) = columns
             .first()
             .and_then(text)

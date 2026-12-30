@@ -814,9 +814,13 @@ mod tests {
             .executable()
             .await
             .unwrap_err();
-        assert!(error
-            .message()
-            .contains("does not contain chrome-headless-shell"));
+        assert!(
+            error
+                .message()
+                .contains("does not contain chrome-headless-shell"),
+            "{}",
+            error.message()
+        );
     }
 
     #[tokio::test]

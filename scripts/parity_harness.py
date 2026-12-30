@@ -478,6 +478,10 @@ def check(fixture, servers, sockets):
             body = base64.b64decode(fixture["bodyBase64"], validate=True)
             headers.setdefault("content-type", "application/octet-stream")
         status, actual, data = http(url, fixture["method"], fixture["path"], body, headers)
+        # A fresh opaque log id identifies each server run. Keep matching
+        # the entire encoded response including the key order and id shape.
+        if fixture["path"].split("?", 1)[0] == "/api/orchestration/shell":
+            data = re.sub(rb'("eventLogId":")[0-9a-f]{16}(")', rb"\1<event-log>\2", data)
         responses.append((status, [(k, actual.get(k)) for k in fixture.get("compareHeaders", [])], data))
     return responses[0] == responses[1], [repr(v)[:1600] for v in responses]
 

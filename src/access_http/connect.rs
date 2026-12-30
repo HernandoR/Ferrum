@@ -564,7 +564,7 @@ async fn link_proof(state: &Arc<AppState>, input: &Value) -> Response {
     let proof = sign(
         &key,
         "t3-env-link+jwt",
-        json!({"iss":format!("t3-env:{id}"),"aud":issuer.trim().trim_end_matches('/'),"sub":id,"jti":crate::platform::uuid_v4(),"iat":issued,"exp":issued+300,"challenge":challenge,"descriptor":descriptor,"environmentId":id,"environmentPublicKey":pem,"endpoint":endpoint,"origin":&origin,"scopes":scopes}),
+        json!({"iss":format!("t3-env:{id}"),"aud":issuer.trim().trim_end_matches('/'),"sub":id,"jti":crate::platform::uuid_v4(),"iat":issued,"exp":issued+300,"challenge":challenge,"descriptor":descriptor,"environmentId":id,"environmentPublicKey":pem,"mintKeyAlgorithms":["EdDSA"],"endpoint":endpoint,"origin":&origin,"scopes":scopes}),
     );
     (SECRET_HEADERS, Json(proof)).into_response()
 }
@@ -577,7 +577,7 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
     let Some(Link { config: c, stored }) = service.link() else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Cloud mint public key is not installed for this environment.",
+            "Cloud relay issuer is not installed for this environment.",
         );
     };
     let kind = if health { "health" } else { "mint" };

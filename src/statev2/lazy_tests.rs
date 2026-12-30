@@ -528,6 +528,31 @@ fn typed(thread: &crate::Thread) -> (Value, String) {
 }
 
 #[test]
+fn a_timestamp_only_update_survives_both_startup_and_opening_the_thread() {
+    let (_home, conn) = seeded(1);
+    let load = || read::thread_projection(&conn, "thread:0").unwrap().unwrap();
+    let old = load()["updatedAt"].clone();
+    let changed = "2026-12-25T22:22:22.123Z";
+    assert_ne!(old, changed);
+    conn.execute(
+        "UPDATE orchestration_v2_projection_threads SET updated_at = ?1",
+        [changed],
+    )
+    .unwrap();
+    let mut store = crate::Store::default();
+    load_into(&conn, &mut store).unwrap();
+    assert_eq!(store.threads["thread:0"].shell()["updatedAt"], changed);
+    assert_eq!(load()["thread"]["updatedAt"], changed);
+    assert_eq!(load()["updatedAt"], changed);
+    conn.execute(
+        "UPDATE orchestration_v2_projection_threads SET updated_at = 'invalid'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(load()["updatedAt"], old);
+}
+
+#[test]
 fn start_up_reads_no_thread_whole_and_every_shell_row_is_the_whole_ones() {
     let (_home, conn) = seeded(240);
     read::SLIM_STATEMENTS.lock().unwrap().clear();

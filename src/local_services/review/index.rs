@@ -13,10 +13,17 @@ pub(in crate::local_services) async fn prepare(
     cwd: &str,
     only_path: Option<&str>,
 ) -> Result<ReviewIndex, Value> {
+    let paths: Vec<_> = only_path
+        .into_iter()
+        .map(|p| format!(":(top,literal){p}"))
+        .collect();
+    prepare_paths(cwd, &paths).await
+}
+
+pub(super) async fn prepare_paths(cwd: &str, paths: &[String]) -> Result<ReviewIndex, Value> {
     let mut result = ReviewIndex::default();
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-    let pathspec = only_path.map(|p| format!(":(top,literal){p}"));
-    args.extend(pathspec.as_deref());
+    args.extend(paths.iter().map(String::as_str));
     let Some(names) = read(cwd, &args).await else {
         result.omitted = true;
         return Ok(result);

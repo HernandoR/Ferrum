@@ -54,8 +54,7 @@ pub(crate) fn transcript_only(event: &str, item: Option<&str>) -> bool {
 
 fn snapshot(store: &Store, sequence: u64, cursor: &mut Value, event_log_id: &str) -> Value {
     *cursor = json!({"sequence":sequence,"sent":{}});
-    let mut shell = environment::shell(store, sequence);
-    shell["eventLogId"] = json!(event_log_id);
+    let shell = environment::shell(store, sequence, event_log_id);
     json!({"kind":"snapshot","snapshot":shell})
 }
 

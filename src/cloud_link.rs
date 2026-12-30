@@ -1301,6 +1301,7 @@ impl CloudLink {
             "descriptor": descriptor,
             "environmentId": id,
             "environmentPublicKey": public_pem.trim(),
+            "mintKeyAlgorithms": ["EdDSA"],
             "endpoint": {
                 "httpBaseUrl": http_base_url,
                 "wsBaseUrl": ws_base_url,
