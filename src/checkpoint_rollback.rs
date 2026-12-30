@@ -510,24 +510,39 @@ async fn targets(
 /// fails is put back from the snapshot taken just before it.
 async fn restore_all(state: &Arc<AppState>, targets: &[Target]) -> Result<(), String> {
     let workspace = CommandHost::workspace(&**state);
-    let mut done: Vec<(&Target, String)> = Vec::new();
+    // Preflight every repository before changing the first one. Git's index
+    // holds staged content and conflict stages that the file snapshot lacks.
+    let mut saved = Vec::with_capacity(targets.len());
     for target in targets {
-        let before = workspace
+        let index = workspace.save_git_index(&target.cwd).await?;
+        let snapshot = workspace
             .capture_git_tree_excluding(&target.cwd, &target.nested)
-            .await;
+            .await
+            .ok_or("Could not capture the workspace before rollback.")?;
+        saved.push((target, snapshot, index));
+    }
+    for (position, target) in targets.iter().enumerate() {
         if let Err(error) = workspace
             .restore_git_tree(&target.cwd, &target.tree, &target.nested)
             .await
         {
-            for (restored, snapshot) in done.iter().rev() {
-                let _ = workspace
-                    .restore_git_tree(&restored.cwd, snapshot, &restored.nested)
-                    .await;
+            // restore_git_tree itself puts the failed target's files back.
+            // Compensate earlier targets in reverse order, including staging.
+            saved.truncate(position + 1);
+            for (i, (restored, snapshot, index)) in saved.into_iter().enumerate().rev() {
+                if i != position {
+                    if let Err(cause) = workspace
+                        .restore_git_tree(&restored.cwd, &snapshot, &restored.nested)
+                        .await
+                    {
+                        tracing::warn!(%cause, cwd = %restored.cwd, tree = %snapshot, "Could not restore pre-rollback files");
+                    }
+                }
+                if let Some(index) = index {
+                    index.put_back();
+                }
             }
             return Err(error);
-        }
-        if let Some(before) = before {
-            done.push((target, before));
         }
     }
     Ok(())

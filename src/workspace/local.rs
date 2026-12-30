@@ -205,6 +205,12 @@ impl Workspace for LocalWorkspace {
         }
         .boxed()
     }
+    fn save_git_index<'a>(
+        &'a self,
+        cwd: &'a str,
+    ) -> WorkspaceFuture<'a, Result<Option<super::SavedIndex>, String>> {
+        super::SavedIndex::save(cwd).boxed()
+    }
     fn restore_git_tree<'a>(
         &'a self,
         cwd: &'a str,

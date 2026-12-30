@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[cfg(feature = "native")]
+mod index_snapshot;
+#[cfg(feature = "native")]
+pub use index_snapshot::SavedIndex;
+#[cfg(feature = "native")]
 mod local;
 #[cfg(feature = "native")]
 pub use local::LocalWorkspace;
@@ -427,6 +431,15 @@ pub trait Workspace: MaybeSendSync {
     ) -> WorkspaceFuture<'a, Option<String>> {
         let _ = nested;
         self.capture_git_tree(cwd)
+    }
+    /// Save staging before the first repository in a task folder changes.
+    /// Non-local workspaces never inspect the server's filesystem.
+    #[cfg(feature = "native")]
+    fn save_git_index<'a>(
+        &'a self,
+        _cwd: &'a str,
+    ) -> WorkspaceFuture<'a, Result<Option<SavedIndex>, String>> {
+        boxed_future(async { Ok(None) })
     }
     /// Puts `cwd`'s working tree back to the checkpoint `tree` (a tree id, or a name that
     /// resolves to one), leaving out the repositories at `nested` as the capture did
