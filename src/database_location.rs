@@ -265,6 +265,66 @@ fn database_present(path: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Two homes can point at the same database directory. Take the same ownership
+/// lock as a server using that directory as its home, before any move or replay.
+/// No runtime descriptor is ever published at the second location.
+pub(crate) fn claim_database_dir(
+    paths: &ServerPaths,
+) -> anyhow::Result<Option<crate::server_runtime::ServerOwnership>> {
+    if !paths.database_dir_is_separate() {
+        return Ok(None);
+    }
+    require_distinct(&paths.state_dir, &paths.database_dir)?;
+    crate::server_runtime::ServerOwnership::acquire(
+        paths
+            .database_dir
+            .join(crate::server_runtime::RUNTIME_STATE_FILE),
+    )
+    .map(Some)
+}
+
+/// Missing databases alone are insufficient evidence of a new installation.
+/// Dropping an old --database-dir setting must not quietly fork the history.
+fn check_fresh_destination(paths: &ServerPaths) -> anyhow::Result<()> {
+    let live = paths.state_dir.join("backups").join("live");
+    if let Some(meta) = checked_metadata(&live)? {
+        anyhow::ensure!(
+            meta.is_dir(),
+            "{} is not a backup directory",
+            live.display()
+        );
+        for name in [DATABASES[0], DATABASES[1], LIVE_MANIFEST] {
+            anyhow::ensure!(
+                checked_metadata(&live.join(name))?.is_none(),
+                "Found a previous live backup in {}. Set --database-dir to the original database directory or explicitly configure --database-live-backup-dir to restore it.",
+                live.display()
+            );
+        }
+    }
+    if paths.state_dir.try_exists()? {
+        for entry in std::fs::read_dir(&paths.state_dir)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            anyhow::ensure!(
+                !name.starts_with("statev2.sqlite.moved-") && !name.starts_with("ferrum-private.sqlite.moved-"),
+                "Databases in {} were moved. Set --database-dir to the original database directory before starting.",
+                paths.state_dir.display()
+            );
+        }
+    }
+    for db in DATABASES {
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let file = paths.database_dir.join(format!("{db}{suffix}"));
+            anyhow::ensure!(
+                checked_metadata(&file)?.is_none(),
+                "Database missing but {} is present. Recover the database and its sidecars together before starting.",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// ServerOwnership serializes launches on the same home. Two homes can also
 /// point at one separate database directory. Protect the check and both publishes.
 fn lock_preparation(dir: &Path) -> anyhow::Result<std::fs::File> {
@@ -402,6 +462,7 @@ impl Preparation<'_> {
                     "Cannot create {} beside a private database without its shared database",
                     destination.display()
                 );
+                check_fresh_destination(self.paths)?;
                 Prepared::New
             };
         }

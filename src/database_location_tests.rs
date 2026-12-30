@@ -562,9 +562,76 @@ fn without_a_database_dir_a_missing_database_is_restored_when_a_backup_dir_is_na
         Prepared::Restored { .. }
     ));
     assert!(home.state_dir.join(crate::statev2::FILE_NAME).is_file());
-    // And no backup dir, no restore: a new database, as before.
+    // A forgotten external location cannot silently fork the same environment.
     std::fs::remove_file(home.state_dir.join(crate::statev2::FILE_NAME)).unwrap();
-    assert_eq!(prepare(&paths, None).unwrap(), Prepared::New);
+    let error = prepare(&paths, None).unwrap_err();
+    assert!(error.to_string().contains("--database-dir"));
+    assert!(!paths.statev2_database().exists());
+}
+
+#[test]
+fn an_empty_database_location_cannot_hide_an_old_one() {
+    for marker in [
+        "statev2.sqlite.moved-20261230T000000Z",
+        "ferrum-private.sqlite.moved-20261230T000000Z",
+        "backups/live/live.json",
+        "backups/live/statev2.sqlite",
+        "backups/live/ferrum-private.sqlite",
+        "statev2.sqlite-wal",
+        "ferrum-private.sqlite-journal",
+    ] {
+        let home = home();
+        let paths = ServerPaths::from_state_dir(&home.state_dir);
+        let marker = home.state_dir.join(marker);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"original").unwrap();
+        assert!(prepare(&paths, None).is_err(), "{}", marker.display());
+        assert!(!paths.statev2_database().exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"original");
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(prepare(&paths, None).unwrap(), Prepared::New);
+    }
+}
+
+#[tokio::test]
+async fn separate_database_ownership_precedes_relocation_and_outlives_preparation() {
+    use crate::server_runtime::{ServerAlreadyRunningError, ServerOwnership, RUNTIME_STATE_FILE};
+
+    let home = home();
+    let runtime = home.database_dir.join(RUNTIME_STATE_FILE);
+    let other = ServerOwnership::acquire(&runtime).unwrap();
+    drop(crate::statev2::open(&home.state_dir).unwrap());
+    let err = AppState::with_config(
+        &home.state_dir,
+        Vec::new(),
+        AuthService::new(),
+        RuntimeConfig {
+            database_dir: Some(home.database_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("another owner must prevent the move");
+    assert!(err.is::<ServerAlreadyRunningError>(), "{err:#}");
+    assert!(home.state_dir.join(DATABASES[0]).exists());
+    assert!(!home.database_dir.join(DATABASES[0]).exists());
+    drop(other);
+
+    let state = home.open_separate().await;
+    assert!(!runtime.exists());
+    assert!(ServerOwnership::acquire(&runtime)
+        .unwrap_err()
+        .is::<ServerAlreadyRunningError>());
+    drop(state);
+    drop(ServerOwnership::acquire(&runtime).unwrap());
+    let original = ServerPaths::from_state_dir(&home.state_dir);
+    assert!(prepare(&original, None)
+        .unwrap_err()
+        .to_string()
+        .contains("--database-dir"));
+    assert!(!original.statev2_database().exists());
+    drop(home.open_separate().await);
 }
 
 /// A database the test writes to on its own connection, in the database dir.

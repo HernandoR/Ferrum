@@ -635,7 +635,12 @@ private store queues its updates after application as before.
      copy without its shared database, or a manifest alone stops startup. The server
      leaves the original files in place and cannot overwrite them on shutdown.
   3. **New.** A new database requires an empty destination with no usable source,
-     incomplete backup, orphaned private database or unimported V1 database.
+     incomplete backup, orphaned private database or unimported V1 database. A retired
+     database, default live backup or orphaned SQLite sidecar also prevents a blank
+     start. Restore the original `--database-dir` option, or explicitly choose a
+     verified backup with `--database-live-backup-dir`. A server using a separate
+     database directory holds that directory's `server-owner.sqlite` lock as well as
+     its own home lock for its lifetime. It publishes its runtime only in the home.
 
   Without `--database-dir`, a missing `statev2.sqlite` is restored the same way when a live
   backup dir is named. A `-wal` or `-shm` with no database beside it is renamed

@@ -107,6 +107,8 @@ pub struct AppState {
     /// Set once the server stops serving its clients: their RPC sockets
     /// close.
     pub(crate) closing: tokio::sync::watch::Sender<bool>,
+    // Drop this after the stores. A second home must not take over an active database.
+    _database_owner: Option<std::sync::Mutex<server_runtime::ServerOwnership>>,
 }
 impl AppState {
     pub(crate) async fn widget_operation(
@@ -338,11 +340,17 @@ impl AppState {
         paths.ensure()?;
         // Check the source ledger before moving either database or restoring a live copy.
         let live_backup_dir = runtime_config.live_backup.resolve_dir(&paths);
-        {
+        let database_owner = {
             let (moving, live_backup_dir) = (paths.clone(), live_backup_dir.clone());
             let older = runtime_config.older_database.clone();
-            let prepared = tokio::task::spawn_blocking(move || {
-                crate::database_location::prepare_with(&moving, live_backup_dir.as_deref(), &older)
+            let (prepared, owner) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let owner = crate::database_location::claim_database_dir(&moving)?;
+                let result = crate::database_location::prepare_with(
+                    &moving,
+                    live_backup_dir.as_deref(),
+                    &older,
+                )?;
+                Ok((result, owner))
             })
             .await??;
             match prepared {
@@ -353,7 +361,8 @@ impl AppState {
                     "prepared the database directory"
                 ),
             }
-        }
+            owner
+        };
         let interval = runtime_config.live_backup.interval_seconds;
         let live_backup = live_backup_dir.filter(|_| interval > 0).map(|backup_dir| {
             Arc::new(crate::database_location::LiveBackup::new(
@@ -594,6 +603,7 @@ impl AppState {
             runtime: Arc::default(),
             stopping: Default::default(),
             closing: tokio::sync::watch::Sender::new(false),
+            _database_owner: database_owner.map(std::sync::Mutex::new),
         }))
     }
 }
