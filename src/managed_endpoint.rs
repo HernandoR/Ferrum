@@ -1051,6 +1051,9 @@ async fn reconcile_inner(
         command.env("TUNNEL_POST_QUANTUM", "true");
     }
     command
+        // Like the version probe, override inherited and connector-specific Go settings.
+        // An explicit empty value also replaces different casing on Windows.
+        .env("GODEBUG", "")
         .env("TUNNEL_TOKEN", &config.connector_token)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1772,7 +1775,11 @@ mod tests {
     async fn stored_credentials_start_the_connector_as_the_reference_does() {
         let home = Home::new();
         home.seed(4000);
-        let runtime = home.runtime().await;
+        let mut options = home.options(Some(&home.binary));
+        options
+            .extra_env
+            .push(("GODEBUG".into(), "tlskyber=0".into()));
+        let runtime = ManagedEndpointRuntime::open(options).await;
         assert_eq!(
             runtime.start_if_origin_confirmed(&origin(4000), true).await,
             Ok(true)
@@ -1801,9 +1808,22 @@ mod tests {
             .iter()
             .filter(|name| !ignored.iter().any(|i| i == name.as_str().unwrap()))
             .collect::<Vec<_>>());
+        if let Some(inherited) = std::env::var_os("GODEBUG") {
+            expected["envAdded"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|name| name != "GODEBUG");
+            if !inherited.is_empty() {
+                expected["envChanged"] = json!(["GODEBUG"]);
+            }
+        }
         assert_eq!(spawned, expected);
 
         let pid = starts[0]["pid"].as_u64().unwrap();
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        assert!(environment
+            .split(|b| *b == 0)
+            .any(|value| value == b"GODEBUG="));
         let status = runtime.status().await;
         assert_eq!(
             status,

@@ -16,9 +16,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const CLOUDFLARED_VERSION: &str = "2026.10.4";
-/// Minimum for `--output` support; older connectors exit on that flag.
-pub const CLOUDFLARED_MIN_VERSION: &str = "2025.6.1";
+pub const CLOUDFLARED_VERSION: &str = "2026.12.2";
+/// The reference requires --output support and the macOS trust store fix.
+pub const CLOUDFLARED_MIN_VERSION: &str = "2026.10.3";
 const CLOUDFLARED_PATH_ENV_NAME: &str = "T3CODE_CLOUDFLARED_PATH";
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -132,6 +132,8 @@ async fn probe_version(path: &Path, platform: &str) -> Option<String> {
     }
     let child = crate::login_shell::tokio_command(path)
         .arg("version")
+        // A setting retired by cloudflared's Go runtime can abort even a version probe.
+        .env("GODEBUG", "")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -259,7 +261,10 @@ mod tests {
         let path = dir.join("cloudflared");
         std::fs::write(
             &path,
-            format!("#!/bin/sh\n[ \"$1\" = version ] && echo '{version_line}'\n"),
+            // Check for an explicit empty setting, including when the test runner omitted it.
+            format!(
+                "#!/bin/sh\n[ \"$1\" = version ] && [ \"${{GODEBUG-unset}}\" = '' ] && echo '{version_line}'\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -318,7 +323,7 @@ mod tests {
     async fn path_executable_is_available_when_new_enough() {
         let base = tempfile::tempdir().unwrap();
         let bin = base.path().join("bin");
-        let path = fake(&bin, "cloudflared version 2026.03.0 (built 2026-03-01)");
+        let path = fake(&bin, "cloudflared version 2026.10.03 (built 2026-10-01)");
         let path_env = format!(
             "{}:{}",
             base.path().join("nothing").display(),
@@ -326,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             resolve(&options(base.path(), Some(path_env))).await,
-            json!({"status":"available","executablePath":path.to_string_lossy(),"source":"path","version":"2026.3.0"})
+            json!({"status":"available","executablePath":path.to_string_lossy(),"source":"path","version":"2026.10.3"})
         );
     }
 
@@ -334,7 +339,7 @@ mod tests {
     async fn too_old_or_non_executable_path_entries_are_skipped() {
         let base = tempfile::tempdir().unwrap();
         let old = base.path().join("old");
-        fake(&old, "cloudflared version 2025.1.0");
+        fake(&old, "cloudflared version 2026.10.2");
         let plain = base.path().join("plain");
         let not_exec = fake(&plain, "cloudflared version 2026.10.4");
         std::fs::set_permissions(&not_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -349,7 +354,7 @@ mod tests {
     async fn pinned_managed_install_wins_over_path() {
         let base = tempfile::tempdir().unwrap();
         let bin = base.path().join("bin");
-        fake(&bin, "cloudflared version 2026.3.0");
+        fake(&bin, "cloudflared version 2026.10.4");
         let opts = options(base.path(), Some(bin.display().to_string()));
         assert_eq!(resolve(&opts).await["source"], "path");
         let pinned_dir = base
@@ -376,10 +381,10 @@ mod tests {
             .join("tools/cloudflared")
             .join(CLOUDFLARED_VERSION)
             .join("linux-x64");
-        let pinned = fake(&pinned_dir, "cloudflared version 2026.9.0");
+        let pinned = fake(&pinned_dir, "cloudflared version 2026.10.3");
         assert_eq!(
             resolve(&options(base.path(), None)).await,
-            json!({"status":"available","executablePath":pinned.to_string_lossy(),"source":"managed","version":"2026.9.0"})
+            json!({"status":"available","executablePath":pinned.to_string_lossy(),"source":"managed","version":"2026.10.3"})
         );
     }
 
@@ -388,12 +393,12 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("tools/cloudflared");
         fake(
-            &root.join("2025.8.0/linux-x64"),
-            "cloudflared version 2025.8.0",
+            &root.join("2026.10.3/linux-x64"),
+            "cloudflared version 2026.10.3",
         );
         let newest = fake(
-            &root.join("2026.1.0/linux-x64"),
-            "cloudflared version 2026.1.0",
+            &root.join("2026.10.4/linux-x64"),
+            "cloudflared version 2026.10.4",
         );
         // Newer than the pin: may belong to another server, never used.
         fake(
@@ -402,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             resolve(&options(base.path(), None)).await,
-            json!({"status":"available","executablePath":newest.to_string_lossy(),"source":"managed","version":"2026.1.0"})
+            json!({"status":"available","executablePath":newest.to_string_lossy(),"source":"managed","version":"2026.10.4"})
         );
     }
 
@@ -410,7 +415,7 @@ mod tests {
     async fn override_is_exclusive() {
         let base = tempfile::tempdir().unwrap();
         let bin = base.path().join("bin");
-        fake(&bin, "cloudflared version 2026.3.0");
+        fake(&bin, "cloudflared version 2026.10.4");
         let mut opts = options(base.path(), Some(bin.display().to_string()));
         opts.override_path = Some(format!("  {}  ", base.path().join("absent").display()));
         assert_eq!(
@@ -419,12 +424,12 @@ mod tests {
         );
         let chosen = fake(
             &base.path().join("override"),
-            "cloudflared version 2025.6.1",
+            "cloudflared version 2026.10.3",
         );
         opts.override_path = Some(chosen.display().to_string());
         assert_eq!(
             resolve(&opts).await,
-            json!({"status":"available","executablePath":chosen.to_string_lossy(),"source":"override","version":"2025.6.1"})
+            json!({"status":"available","executablePath":chosen.to_string_lossy(),"source":"override","version":"2026.10.3"})
         );
         opts.override_path = Some("   ".into());
         assert_eq!(resolve(&opts).await["source"], "path");
