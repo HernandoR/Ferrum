@@ -101,7 +101,7 @@ fn claude_mcp_server_entry(transport: &Value) -> Value {
     }
     entry
 }
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -374,6 +374,8 @@ struct Attempt<'a> {
     block_counts: HashMap<(String, &'static str, bool), u64>,
     /// Tool calls still waiting for a result, in the order they started.
     tools: IndexMap<String, ProviderItem>,
+    streamed_tools: HashSet<String>,
+    tool_blocks: HashMap<u64, StreamedTool>,
     /// The turn's model, which a subagent runs unless its call names another.
     model: Option<String>,
     next_control: u64,
@@ -783,6 +785,8 @@ impl<'a> Attempt<'a> {
             open_items: vec![],
             block_counts: HashMap::new(),
             tools: IndexMap::new(),
+            streamed_tools: HashSet::new(),
+            tool_blocks: HashMap::new(),
             model: Some(provider.model.clone()).filter(|model| !model.trim().is_empty()),
             next_control: 1,
             report_startup: provider.report_startup_phase,
@@ -1589,6 +1593,7 @@ impl<'a> Attempt<'a> {
             Some("message_start") => {
                 self.message_id = event["message"]["id"].as_str().map(str::to_owned);
                 self.blocks.clear();
+                self.tool_blocks.clear();
                 let usage = &event["message"]["usage"];
                 if usage.is_object() {
                     self.stream_usage = Some(StreamUsage {
@@ -1618,7 +1623,28 @@ impl<'a> Attempt<'a> {
             }
             Some("content_block_start") => {
                 let index = event["index"].as_u64().unwrap_or_default();
-                let kind = match event["content_block"]["type"].as_str() {
+                let block = &event["content_block"];
+                let kind = match block["type"].as_str() {
+                    Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+                        let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                        else {
+                            return;
+                        };
+                        if matches!(name, "Agent" | "TodoWrite") || self.tools.contains_key(id) {
+                            return;
+                        }
+                        self.tool_blocks.insert(
+                            index,
+                            StreamedTool {
+                                id: id.to_owned(),
+                                name: name.to_owned(),
+                                partial: String::new(),
+                            },
+                        );
+                        self.streamed_tools.insert(id.to_owned());
+                        self.publish_tool(tool_item(id, name, &block["input"]));
+                        return;
+                    }
                     Some("text") => "assistant_message",
                     Some("thinking") => "reasoning",
                     _ => return,
@@ -1643,6 +1669,25 @@ impl<'a> Attempt<'a> {
             }
             Some("content_block_delta") => {
                 let index = event["index"].as_u64().unwrap_or_default();
+                if event["delta"]["type"] == "input_json_delta" {
+                    let Some(chunk) = event["delta"]["partial_json"].as_str() else {
+                        return;
+                    };
+                    if let Some(block) = self.tool_blocks.get_mut(&index) {
+                        let item = block.append(chunk);
+                        if item.is_some()
+                            || block.partial.encode_utf16().count() >= STREAMED_TOOL_LIMIT
+                        {
+                            self.tool_blocks.remove(&index);
+                        }
+                        if let Some(item) = item {
+                            if self.streamed_tools.contains(&item.id) {
+                                self.publish_tool(item);
+                            }
+                        }
+                    }
+                    return;
+                }
                 let Some((id, _)) = self.blocks.get(&index) else {
                     return;
                 };
@@ -1764,7 +1809,7 @@ impl<'a> Attempt<'a> {
                             .with("streaming", false),
                     });
                 }
-                Some("tool_use") => self.tool_use(block),
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use") => self.tool_use(block),
                 _ => {}
             }
         }
@@ -1785,8 +1830,9 @@ impl<'a> Attempt<'a> {
         let Some(id) = block["id"].as_str() else {
             return;
         };
-        // A permission callback may already have started this native call.
-        if self.tools.contains_key(id) {
+        // A complete frame replaces a streaming preview. Permissions and
+        // repeated non-streamed frames must not start the same call twice.
+        if !self.streamed_tools.remove(id) && self.tools.contains_key(id) {
             return;
         }
         let name = block["name"].as_str().unwrap_or_default();
@@ -1819,10 +1865,22 @@ impl<'a> Attempt<'a> {
             });
             return;
         }
-        let item = tool_item(id, name, input);
-        self.sink
-            .send(ProviderEvent::TurnItem { item: item.clone() });
-        self.tools.insert(id.into(), item);
+        self.publish_tool(tool_item(id, name, input));
+    }
+
+    fn publish_tool(&mut self, item: ProviderItem) {
+        // Keep the complete edit for the final result, while streaming only
+        // changes of file name to the client.
+        let unchanged = item.kind == "file_change"
+            && self
+                .tools
+                .get(&item.id)
+                .is_some_and(|old| old.fields.get("fileName") == item.fields.get("fileName"));
+        if !unchanged {
+            self.sink
+                .send(ProviderEvent::TurnItem { item: item.clone() });
+        }
+        self.tools.insert(item.id.clone(), item);
     }
 
     fn tool_results(&mut self, message: &Value) {
@@ -1859,6 +1917,7 @@ impl<'a> Attempt<'a> {
             else {
                 continue;
             };
+            self.streamed_tools.remove(&item.id);
             let item = settle_tool(item, block, message);
             self.sink.send(ProviderEvent::TurnItem { item });
         }
@@ -2238,7 +2297,7 @@ impl<'a> Attempt<'a> {
             _ if text.contains("usage limit") || text.contains("limit reached") => "usage_limit",
             _ => "provider_error",
         };
-        let mut failure = ProviderFailure::new(class, text);
+        let mut failure = ProviderFailure::new(class, claude_failure_message(&text));
         failure.code = message["subtype"].as_str().map(str::to_owned);
         Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable))
     }
@@ -2346,16 +2405,103 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
     item
 }
 
+fn claude_failure_message(text: &str) -> String {
+    static TOO_LARGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i:^(?:(?:API Error|Error|HTTP|status)\s*:?\s*)?413\b)|\b(?:Request Entity|Payload|Content) Too Large\b").unwrap()
+    });
+    let text = text.trim();
+    if TOO_LARGE.is_match(text) {
+        return "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.".to_owned();
+    }
+    if text.is_empty() {
+        return "Claude turn failed.".into();
+    }
+    let named = text
+        .strip_prefix("Claude")
+        .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'));
+    let prefix = if named { "" } else { "Claude Code: " };
+    prefix.chars().chain(text.chars()).take(4096).collect()
+}
+
+const STREAMED_TOOL_LIMIT: usize = 2048;
+
+struct StreamedTool {
+    id: String,
+    name: String,
+    partial: String,
+}
+
+impl StreamedTool {
+    fn append(&mut self, chunk: &str) -> Option<ProviderItem> {
+        // Input can include an entire file. Scan only a bounded prefix and
+        // rely on the complete tool call for everything outside the preview.
+        let mut left = STREAMED_TOOL_LIMIT.saturating_sub(self.partial.encode_utf16().count());
+        for ch in chunk.chars() {
+            if ch.len_utf16() > left {
+                break;
+            }
+            left -= ch.len_utf16();
+            self.partial.push(ch);
+        }
+        if !chunk.contains('"') {
+            return None;
+        }
+        let field = streamed_tool_field(&self.partial)?;
+        Some(tool_item(&self.id, &self.name, &field))
+    }
+}
+
+/// Decode complete top-level fields even when the rest of the object is still
+/// arriving. JSON decoding skips nested fields and string literals containing
+/// text that only looks like a command or path.
+fn streamed_tool_field(source: &str) -> Option<Value> {
+    let mut rest = source.trim_start().strip_prefix('{')?;
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        rest = rest[keys.byte_offset()..].trim_start().strip_prefix(':')?;
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let value = values.next()?.ok()?;
+        if matches!(
+            key.as_str(),
+            "file_path"
+                | "notebook_path"
+                | "path"
+                | "filename"
+                | "fileName"
+                | "command"
+                | "cmd"
+                | "script"
+                | "pattern"
+                | "glob"
+                | "query"
+                | "url"
+        ) && value.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some(json!({(key): value}));
+        }
+        rest = rest[values.byte_offset()..]
+            .trim_start()
+            .strip_prefix(',')?;
+    }
+}
+
 fn tool_item(id: &str, name: &str, input: &Value) -> ProviderItem {
     match name {
         "Bash" => ProviderItem::new(id, "command_execution", "running")
-            .with("input", input["command"].as_str().unwrap_or_default())
+            .with(
+                "input",
+                ["command", "cmd", "script"]
+                    .iter()
+                    .find_map(|key| input[*key].as_str())
+                    .unwrap_or_default(),
+            )
             .command_description(input["description"].as_str()),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            let path = input["file_path"]
-                .as_str()
-                .or(input["notebook_path"].as_str())
-                .unwrap_or_default();
+            let path = ["file_path", "notebook_path", "path", "filename", "fileName"]
+                .iter()
+                .find_map(|key| input[*key].as_str())
+                .unwrap_or("file");
             let mut item = ProviderItem::new(id, "file_change", "running").with("fileName", path);
             if name != "Write" {
                 item = item.with("operation", "edit");
@@ -2798,6 +2944,45 @@ mod mcp_config_tests {
 #[cfg(test)]
 mod search_title_tests {
     use super::*;
+
+    #[test]
+    fn result_failures_identify_the_cli_without_repeating_its_name() {
+        assert_eq!(
+            claude_failure_message(" fixture API error "),
+            "Claude Code: fixture API error"
+        );
+        assert_eq!(
+            claude_failure_message("Claude Code could not start"),
+            "Claude Code could not start"
+        );
+        assert!(claude_failure_message("API Error: 413 Payload Too Large").contains("/clear"));
+        assert_eq!(
+            claude_failure_message("4130 tokens"),
+            "Claude Code: 4130 tokens"
+        );
+    }
+
+    #[test]
+    fn streamed_tool_previews_ignore_nested_fields_and_wait_for_complete_strings() {
+        let mut block = StreamedTool {
+            id: "bash".into(),
+            name: "Bash".into(),
+            partial: String::new(),
+        };
+        assert!(block
+            .append(r#"{"nested":{"command":"hidden"},"command":"echo \""#)
+            .is_none());
+        let item = block.append(r#"hi\"","more":"#).unwrap();
+        assert_eq!(item.fields["input"], "echo \"hi\"");
+        assert!(streamed_tool_field(r#"{"notes":"{\"command\":\"x\"}","cmd":""}"#).is_none());
+        assert_eq!(
+            streamed_tool_field(r#"{"query":"hello""#),
+            Some(json!({"query":"hello"}))
+        );
+        block.partial.clear();
+        assert!(block.append(&"x".repeat(32_000)).is_none());
+        assert_eq!(block.partial.len(), STREAMED_TOOL_LIMIT);
+    }
 
     #[test]
     fn search_tools_are_titled_as_the_reference_titles_them() {

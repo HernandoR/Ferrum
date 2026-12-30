@@ -1719,11 +1719,20 @@ pub(crate) fn link_patch(thread: &Thread, cmd: &Value, at: &str) -> Value {
         let Some(i) = i else {
             return json!({});
         };
-        if !issue && (links[i]["source"] == "stack" || !links[i]["stack"].is_null()) {
-            links[i]["source"] = "stack-dismissed".into();
-            links[i].as_object_mut().unwrap().shift_remove("watch");
-        } else {
+        if issue {
             links.remove(i);
+        } else {
+            // Keep every dismissal, including manually linked PRs. Stack and
+            // branch discovery must not silently relink a PR the user removed.
+            let link = &mut links[i];
+            link["source"] = "stack-dismissed".into();
+            link["snapshot"] = Value::Null;
+            link["stack"] = Value::Null;
+            let object = link.as_object_mut().unwrap();
+            object.shift_remove("reviewTarget");
+            if let Some(watch) = object.shift_remove("watch") {
+                object.insert("endedWatch".into(), watch);
+            }
         }
     } else if kind == "thread.pull-request-link.sync" {
         let Some(i) = i else {
@@ -1732,11 +1741,20 @@ pub(crate) fn link_patch(thread: &Thread, cmd: &Value, at: &str) -> Value {
         links[i]["snapshot"] = cmd["snapshot"].clone();
         links[i]["stack"] = cmd["stack"].clone();
     } else if let Some(i) = i {
-        if issue || links[i]["source"] != "stack-dismissed" || cmd["source"] == "stack" {
+        if issue
+            || links[i]["source"] != "stack-dismissed"
+            || matches!(field(cmd, "source"), "stack" | "stack-dismissed")
+        {
             return json!({});
         }
-        links[i]["source"] = cmd["source"].clone();
-        links[i]["url"] = cmd["url"].clone();
+        let mut link = links.remove(i);
+        link["source"] = cmd["source"].clone();
+        link["url"] = cmd["url"].clone();
+        link["linkedAt"] = json!(at);
+        if let Some(url) = cmd.get("repositoryWebUrl") {
+            link["repositoryWebUrl"] = url.clone();
+        }
+        links.push(link);
     } else if issue {
         links.push(json!({"tracker":cmd["tracker"],"host":field(cmd,"host").to_lowercase(),
             "scope":field(cmd,"scope"),"key":field(cmd,"key"),"projectId":cmd["projectId"],
@@ -1822,6 +1840,7 @@ pub(crate) fn watch_patch(thread: &Thread, cmd: &Value, at: &str) -> Value {
         let mut watch = previous.unwrap_or_else(|| {
             json!({
                 "startedAt": at,
+                "awaitingBaseline": "all",
                 "headSha": Value::Null,
                 "failedChecks": [],
                 "passed": false,
@@ -2684,6 +2703,49 @@ fn run_handoff(handoff: &Value) -> bool {
         || handoff["transferId"]
             .as_str()
             .is_some_and(|id| id.starts_with("context-transfer:type:provider_handoff:"))
+}
+
+#[cfg(test)]
+mod pull_request_tests {
+    use super::*;
+
+    #[test]
+    fn unlink_keeps_a_dismissal_and_watch_history_until_explicit_relink() {
+        let mut thread = Thread::from_stored(
+            json!({"thread": {"id": "t", "projectId": "p", "title": "T"}}),
+            Some("/tmp"),
+        );
+        let mut command = json!({
+            "type":"thread.pull-request.link","host":"github.com","repository":"Example/Repo",
+            "number":3,"url":"https://github.com/Example/Repo/pull/3","source":"agent"
+        });
+        thread.row = link_patch(&thread, &command, "first");
+        command["watching"] = json!(true);
+        thread.row = watch_patch(&thread, &command, "watch");
+        let watch = thread.row["pullRequests"][0]["watch"].clone();
+        assert_eq!(watch["awaitingBaseline"], "all");
+        thread.row["pullRequests"][0]["snapshot"] = json!({"state":"open"});
+        thread.row["pullRequests"][0]["reviewTarget"] = json!({"head":"abc"});
+        command["type"] = json!("thread.pull-request.unlink");
+        thread.row = link_patch(&thread, &command, "unlink");
+        let hidden = &thread.row["pullRequests"][0];
+        assert_eq!(hidden["source"], "stack-dismissed");
+        assert_eq!(hidden["endedWatch"], watch);
+        assert!(hidden.get("watch").is_none());
+        assert!(hidden.get("reviewTarget").is_none());
+        assert_eq!(hidden.get("snapshot"), Some(&Value::Null));
+        assert_eq!(hidden.get("stack"), Some(&Value::Null));
+
+        command["type"] = json!("thread.pull-request.link");
+        command["source"] = json!("stack");
+        assert_eq!(link_patch(&thread, &command, "auto"), json!({}));
+        command["source"] = json!("manual");
+        let links = link_patch(&thread, &command, "again")["pullRequests"].clone();
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert_eq!(links[0]["source"], "manual");
+        assert_eq!(links[0]["linkedAt"], "again");
+        assert_eq!(links[0]["endedWatch"], watch);
+    }
 }
 
 #[cfg(test)]

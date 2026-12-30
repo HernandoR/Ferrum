@@ -617,6 +617,42 @@ impl AppServer {
         }
     }
 
+    /// Sample after the turn finishes on a separate request channel. Waiting
+    /// on the old turn's channel would consume a child's completion instead
+    /// of waking its parent, and older servers may never answer a sample.
+    pub(super) fn sample_prompt(
+        self: &Arc<Self>,
+        app_thread_id: String,
+        thread: String,
+        turn: String,
+        route: super::Suggestion,
+    ) {
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            let params = json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "turnTrigger": "automation",
+                "effort": "low",
+                "prompt": "Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing."
+            });
+            let Ok(Ok(response)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                server.request("thread/sample", params),
+            )
+            .await
+            else {
+                return;
+            };
+            if let Some(event) = route.event(&response["text"]) {
+                server.send_idle(vec![crate::workspace::provider::ProviderIdleEvent {
+                    app_thread_id,
+                    event,
+                }]);
+            }
+        });
+    }
+
     /// Send a request to the app-server that is no turn's (the reference's
     /// shared `client.request`) and wait for its reply, leaving
     /// notifications in between to the turns.

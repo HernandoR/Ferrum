@@ -2575,22 +2575,31 @@ impl mcp_oauth::McpHost for AppState {
             crate::orchestration::cancel_task(state, &parent_thread_id, &task_id, stop).await
         })
     }
-    fn scan_workspace(self: &Arc<Self>, cwd: String) -> mcp_oauth::HostFuture<()> {
+    fn scan_workspace(
+        self: &Arc<Self>,
+        cwd: String,
+        ids: Vec<String>,
+        fresh: bool,
+    ) -> mcp_oauth::HostFuture<()> {
         let state = self.clone();
         Box::pin(async move {
-            let Ok(settings) = state.settings.internal() else {
-                return;
-            };
-            let scans = crate::provider_status::instance_ids(&state, &settings)
-                .into_iter()
-                .map(|id| {
-                    let state = state.clone();
-                    let cwd = cwd.clone();
-                    async move {
-                        crate::provider_status::refresh_workspace_snapshot(&state, &id, &cwd, false)
-                            .await
-                    }
-                });
+            let mut ids = ids.into_iter();
+            // A fresh scan invalidates sibling snapshots. Do it once before
+            // running the remaining scans so they cannot clear one another.
+            if fresh {
+                if let Some(first) = ids.next() {
+                    crate::provider_status::refresh_workspace_snapshot(&state, &first, &cwd, true)
+                        .await;
+                }
+            }
+            let scans = ids.map(|id| {
+                let state = state.clone();
+                let cwd = cwd.clone();
+                async move {
+                    crate::provider_status::refresh_workspace_snapshot(&state, &id, &cwd, false)
+                        .await
+                }
+            });
             futures_util::future::join_all(scans).await;
         })
     }

@@ -345,10 +345,14 @@ pub trait McpHost: AuthHost {
         task_id: String,
         stop: Value,
     ) -> HostFuture<Result<(), Value>>;
-    /// Scans `cwd` for every enabled provider whose snapshot of that folder is
-    /// missing or stale (`refreshWorkspaceSnapshot`), publishing what it finds.
-    /// Hosts without provider status checks leave it a no-op.
-    fn scan_workspace(self: &Arc<Self>, _cwd: String) -> HostFuture<()> {
+    /// Scan the requested instances for the caller's folder. Only an explicit
+    /// refresh asks for a fresh scan that also invalidates sibling snapshots.
+    fn scan_workspace(
+        self: &Arc<Self>,
+        _cwd: String,
+        _ids: Vec<String>,
+        _fresh: bool,
+    ) -> HostFuture<()> {
         Box::pin(async {})
     }
     /// After a remote task's result is recorded (`delegated_task.remote.complete`): a wait on

@@ -791,7 +791,9 @@ fn diff_with_command(
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|old| crate::thread_projection::same_link(old, link, false))
+                        .any(|old| {
+                            old != *link && crate::thread_projection::same_link(old, link, false)
+                        })
                 })
                 .cloned()
                 .map(|link| ("thread.pull-request-link-updated", link)),
@@ -1230,9 +1232,8 @@ fn diff_with_command(
                     Phase::Finalized => finalized(item),
                 }) {
                     // Each adapter writes an item's records in its own order:
-                    // Pi's projection writes the turn item before its message,
-                    // Muse's the message before the node; the others the
-                    // node, the message, then the item.
+                    // Muse writes the message before the node. All other
+                    // providers write node, message and then turn item.
                     let driver = item["nativeItemRef"]["driver"].as_str();
                     if driver == Some(crate::workspace::provider::MUSE) {
                         if let Some(message) = take_message(&mut messages, &item["messageId"]) {
@@ -1261,13 +1262,6 @@ fn diff_with_command(
                         {
                             out.push(event(thread_id, "subagent.updated", record, occurred_at));
                         }
-                    }
-                    if driver == Some(crate::workspace::provider::PI) {
-                        out.push(event(thread_id, "turn-item.updated", item, occurred_at));
-                        if let Some(message) = take_message(&mut messages, &item["messageId"]) {
-                            out.push(event(thread_id, "message.updated", message, occurred_at));
-                        }
-                        continue;
                     }
                     if let Some(message) = take_message(&mut messages, &item["messageId"]) {
                         out.push(event(thread_id, "message.updated", message, occurred_at));
@@ -1394,7 +1388,7 @@ mod tests {
         );
         assert_eq!(
             types("pi"),
-            ["node.updated", "turn-item.updated", "message.updated"]
+            ["node.updated", "message.updated", "turn-item.updated"]
         );
         assert_eq!(
             types("muse"),
@@ -1512,6 +1506,26 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "thread.pull-request-synced");
         assert_eq!(events[0]["payload"], after["thread"]);
+    }
+
+    #[test]
+    fn a_pull_request_sync_emits_the_changed_link_in_a_stack() {
+        let before = json!({"thread": {"id":"t","pullRequests":[
+            {"host":"github.com","repository":"example/repo","number":3},
+            {"host":"github.com","repository":"example/repo","number":4}
+        ]}});
+        let mut after = before.clone();
+        after["thread"]["pullRequests"][1]["snapshot"] = json!({"state":"closed"});
+        for command in [
+            "thread.pull-request-link.sync",
+            "thread.pull-request-watch.sync",
+        ] {
+            let events =
+                diff_for_command("t", &before, &after, "x", Order::Default, Some(command)).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "thread.pull-request-link-updated");
+            assert_eq!(events[0]["payload"], after["thread"]["pullRequests"][1]);
+        }
     }
 
     fn types(events: &[Value]) -> Vec<String> {

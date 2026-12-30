@@ -113,6 +113,7 @@ pub(super) async fn run(
             session.cli.server.mark_loaded(thread, None);
         }
     }
+    let mut sample = None;
     // Subagents still running after a completed turn report to the thread's
     // next turn, and one that ends wakes it.
     if end.status == TurnStatus::Completed {
@@ -121,6 +122,13 @@ pub(super) async fn run(
             session
                 .cli
                 .carry(&provider.app_thread_id, &thread, subagents);
+            if !session.cancelled {
+                if let (Some(route), Some(turn)) =
+                    (super::Suggestion::for_turn(&spec), session.turn_id.take())
+                {
+                    sample = Some((session.cli.server.clone(), thread, turn, route));
+                }
+            }
         }
     } else if !session.subagents.running().is_empty() {
         // A stopped (or failed) parent stops its subagents too: its run ends now, and what
@@ -136,6 +144,9 @@ pub(super) async fn run(
     // The app-server stays for the instance's next turns.
     drop(session);
     sink.finish(end);
+    if let Some((server, thread, turn, route)) = sample {
+        server.sample_prompt(provider.app_thread_id, thread, turn, route);
+    }
 }
 
 /// How long listing Codex's models may take, start-up included.
@@ -886,29 +897,7 @@ impl Session {
             };
             self.handle_line(&line).await;
         }
-        let end = self.end().await;
-        if end.status == TurnStatus::Completed && !self.cancelled {
-            if let (Some(route), Some(thread), Some(turn)) = (
-                super::Suggestion::for_turn(spec),
-                &self.thread_id,
-                &self.turn_id,
-            ) {
-                // Older Codex versions do not support sampling. A failed sample must never fail a turn.
-                let params = json!({"threadId":thread, "expectedTurnId":turn, "effort":"low",
-                    "prompt":"Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing."});
-                if let Ok(Ok(response)) = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    self.request("thread/sample", params),
-                )
-                .await
-                {
-                    if let Some(event) = route.event(&response["text"]) {
-                        self.sink.send(event);
-                    }
-                }
-            }
-        }
-        Ok(end)
+        Ok(self.end().await)
     }
 
     /// The reference's failStalledProviderRetry: a retry that outlasted its

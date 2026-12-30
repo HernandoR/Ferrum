@@ -1168,12 +1168,15 @@ async fn call_tool<S: McpHost>(
         "t3_project_create" => project_create(host, caller, args).await,
         "t3_environment_read" => Ok(environment_read(&**host, host.environment_machine().await)),
         "orchestrator_capabilities" => {
-            // #39247: the caller's folder is scanned first, so a provider's
-            // project catalog is current when the agent picks a model.
-            if let Some(cwd) = caller_workspace(&**host, caller).await {
-                host.scan_workspace(cwd).await;
+            let cwd = caller_workspace(&**host, caller).await;
+            if let Some(folder) = &cwd {
+                let fresh = arg_bool(args, "refresh")?.unwrap_or(false);
+                let ids = capability_scans(&host.providers(), folder, fresh);
+                if !ids.is_empty() {
+                    host.scan_workspace(folder.clone(), ids, fresh).await;
+                }
             }
-            Ok(capabilities(&**host, caller, args))
+            Ok(capabilities(&**host, caller, args, cwd.as_deref()))
         }
         "t3_thread_list" => thread_list(&**host, caller, args).await,
         "t3_thread_read" => thread_read(&**host, caller, args).await,
@@ -1960,12 +1963,51 @@ fn capability_option(descriptor: &Value) -> Value {
     option
 }
 
+/// The reference's modelsOnly scan skips providers whose folder scan only
+/// lists skills or slash commands. A forced refresh scans every enabled one.
+fn capability_scans(providers: &Value, cwd: &str, fresh: bool) -> Vec<String> {
+    providers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["enabled"] == true)
+        .filter(|p| {
+            fresh
+                || (matches!(p["driver"].as_str(), Some("opencode" | "githubCopilot"))
+                    && workspace_snapshot(p, cwd).is_none())
+        })
+        .filter_map(|p| p["instanceId"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn workspace_snapshot<'a>(provider: &'a Value, cwd: &str) -> Option<&'a Value> {
+    provider["workspaceSnapshots"]
+        .as_array()?
+        .iter()
+        .find(|snapshot| snapshot["cwd"] == cwd)
+}
+
+/// A workspace may list its own models, including an intentionally empty catalogue.
+fn workspace_providers(mut providers: Value, cwd: Option<&str>) -> Value {
+    if let (Some(all), Some(cwd)) = (providers.as_array_mut(), cwd) {
+        for provider in all {
+            if let Some(models) =
+                workspace_snapshot(provider, cwd).and_then(|s| s["models"].as_array())
+            {
+                provider["models"] = json!(models);
+            }
+        }
+    }
+    providers
+}
+
 /// `orchestrator_capabilities`' provider catalogue: every provider instance,
 /// what it can run and why not, its models and runtime modes.
 fn provider_entries<S: McpHost>(
     host: &S,
     inherited: Option<(&str, &str)>,
     search: Option<&str>,
+    cwd: Option<&str>,
 ) -> Vec<Value> {
     let settings = host.settings();
     let search_terms: Vec<String> = search
@@ -1974,7 +2016,7 @@ fn provider_entries<S: McpHost>(
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    host.providers()
+    workspace_providers(host.providers(), cwd)
         .as_array()
         .into_iter()
         .flatten()
@@ -2055,7 +2097,7 @@ async fn caller_workspace<S: McpHost>(host: &S, caller: &Caller) -> Option<Strin
         .map(str::to_owned)
 }
 
-fn capabilities<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Value {
+fn capabilities<S: McpHost>(host: &S, caller: &Caller, a: &Value, cwd: Option<&str>) -> Value {
     json!({
         "parentThreadId": caller.thread.as_ref().map(|t| t.id.clone()),
         "inheritedProviderInstanceId": caller.thread.as_ref().map(|t| t.provider_instance_id.clone()),
@@ -2071,6 +2113,7 @@ fn capabilities<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Value {
                 .as_ref()
                 .map(|t| (t.provider_instance_id.as_str(), t.model.as_str())),
             a["search"].as_str(),
+            cwd,
         ),
         "features": {
             "appOwnedSubagents": true,
@@ -2521,7 +2564,7 @@ fn default_selection<S: McpHost>(host: &S, project: &Value) -> Option<Value> {
             return Some(candidate.clone());
         }
     }
-    provider_entries(host, None, None)
+    provider_entries(host, None, None, None)
         .into_iter()
         .filter(|p| p["canRunChildTask"] == true)
         .find_map(|p| {
@@ -4557,6 +4600,28 @@ mod sender_tests {
 #[cfg(test)]
 mod catalogue_tests {
     use super::*;
+
+    #[test]
+    fn capabilities_scan_only_missing_folder_catalogues_unless_refreshed() {
+        let providers = json!([
+            {"instanceId":"c", "driver":"codex", "enabled":true, "models":[1]},
+            {"instanceId":"o", "driver":"opencode", "enabled":true, "models":[2],
+             "workspaceSnapshots":[{"cwd":"a","models":[3]}, {"cwd":"b","models":[]}]},
+            {"instanceId":"g", "driver":"githubCopilot", "enabled":true},
+            {"instanceId":"off", "driver":"opencode", "enabled":false}
+        ]);
+        assert_eq!(capability_scans(&providers, "a", false), ["g"]);
+        assert_eq!(capability_scans(&providers, "c", false), ["o", "g"]);
+        assert_eq!(capability_scans(&providers, "a", true), ["c", "o", "g"]);
+        let scoped = workspace_providers(providers.clone(), Some("a"));
+        assert_eq!(scoped[0]["models"], json!([1]));
+        assert_eq!(scoped[1]["models"], json!([3]));
+        assert_eq!(
+            workspace_providers(providers.clone(), Some("b"))[1]["models"],
+            json!([])
+        );
+        assert_eq!(workspace_providers(providers.clone(), None), providers);
+    }
 
     #[test]
     fn a_catalogue_lists_current_and_pinned_models_and_counts_the_rest() {

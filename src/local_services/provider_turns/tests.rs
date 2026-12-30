@@ -3586,6 +3586,46 @@ async fn opencode2_registers_user_servers_under_thread_names_and_allows_them() {
     }));
 }
 
+/// An unanswered thread/sample must not absorb the child completion that
+/// arrives after its parent has finished.
+#[tokio::test]
+async fn codex_subagent_wakes_while_a_prompt_suggestion_is_pending() {
+    let processes = std::sync::Arc::new(ProviderProcesses::default());
+    let mut wakes = processes.take_wakes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("in.jsonl");
+    let mut spec = fake_spec(CODEX, "codex_subagent_wake.json", &log, None);
+    // Gate child completion on the sample request rather than on a timer.
+    let mut scenario: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("codex_subagent_wake.json")).unwrap(),
+    )
+    .unwrap();
+    let pause = scenario["steps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|step| step.get("sleep").is_some())
+        .unwrap();
+    *pause = json!({"expect": "thread/sample"});
+    let path = dir.path().join("scenario.json");
+    std::fs::write(&path, scenario.to_string()).unwrap();
+    spec.env[0].1 = path.display().to_string();
+    spec.turn_id = format!("wake-{}", uuid::Uuid::new_v4());
+    let provider = spec.provider.as_mut().unwrap();
+    provider.app_thread_id = "thread:parent".into();
+    provider.prompt_suggestions = true;
+    let (_cancel, cancelled) = oneshot::channel();
+    let (first, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
+    assert!(exit.success, "{first:#?}");
+    assert_eq!(terminal(&first).0, TurnStatus::Completed);
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), wakes.recv())
+        .await
+        .expect("the child wakes the parent despite the pending sample")
+        .unwrap();
+    assert_eq!(wake.driver, CODEX);
+    assert_eq!(wake.app_thread_id, "thread:parent");
+}
+
 #[tokio::test]
 async fn prompt_suggestions_follow_the_completed_turn() {
     for (driver, fixture) in [
@@ -3614,27 +3654,25 @@ async fn prompt_suggestions_follow_the_completed_turn() {
         let (_cancel, cancelled) = oneshot::channel();
         let (events, exit) = collect(start(spec, cancelled, processes.clone()).unwrap()).await;
         assert!(exit.success, "{exit:?}");
-        let suggestion = if driver == CODEX {
+        assert_eq!(terminal(&events).0, TurnStatus::Completed);
+        let suggestion = tokio::time::timeout(std::time::Duration::from_secs(5), idle.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event;
+        if driver == CODEX {
             let sent = received(&log);
             let sample = sent
                 .iter()
                 .find(|m| m["method"] == "thread/sample")
                 .unwrap();
             assert!(sample["params"]["expectedTurnId"].is_string());
-            events
-                .into_iter()
-                .find(|e| matches!(e, ProviderEvent::PromptSuggestion { .. }))
-                .unwrap()
+            assert_eq!(sample["params"]["turnTrigger"], "automation");
         } else {
             assert!(received(&log)
                 .iter()
                 .any(|m| m["request"]["promptSuggestions"] == true));
-            tokio::time::timeout(std::time::Duration::from_secs(5), idle.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .event
-        };
+        }
         assert!(
             matches!(suggestion,ProviderEvent::PromptSuggestion{run_id,text} if run_id==format!("suggest-{driver}") && text=="Next step")
         );

@@ -2526,9 +2526,8 @@ impl Thread {
         }
         .to_owned();
         let running = status == "running";
-        // The reference's adapters report an assistant message only once it
-        // has text, and a Codex file change only once it ends. Such an item
-        // keeps its place among the turn's items while it is not shown.
+        // An assistant message without text keeps its place until the first
+        // visible delta. Codex publishes file changes as soon as they start.
         let text = record
             .visible_text
             .as_ref()
@@ -2537,10 +2536,9 @@ impl Thread {
             .unwrap_or_default();
         let empty = text.is_empty();
         // Nor does a failed turn's empty one show.
-        if (item.kind == "assistant_message"
+        if item.kind == "assistant_message"
             && empty
-            && (running || status == "failed" || record.visible_text.is_some()))
-            || (running && driver == provider::CODEX && item.kind == "file_change")
+            && (running || status == "failed" || record.visible_text.is_some())
         {
             out.items.push((index, json!({ HIDDEN_ITEM: true })));
             return;
@@ -2894,7 +2892,7 @@ mod tests {
     }
 
     #[test]
-    fn items_the_reference_does_not_report_yet_keep_their_place_unshown() {
+    fn codex_shows_running_file_changes_but_reserves_empty_message_positions() {
         let run_id = Uuid::new_v4();
         let mut live = thread(
             serde_json::from_value(json!({
@@ -2935,9 +2933,14 @@ mod tests {
         ] {
             live.provider.apply(run_id, &event, 2);
         }
-        // An assistant message without text and a running Codex file change
-        // are not shown, but take their slots.
-        assert_eq!(shown(&live), [("command_execution".into(), 1_000_003)]);
+        assert_eq!(
+            shown(&live),
+            [
+                ("file_change".into(), 1_000_002),
+                ("command_execution".into(), 1_000_003)
+            ]
+        );
+        assert_eq!(live.projection()["turnItems"][0]["status"], "running");
         assert!(live.projection()["messages"].as_array().unwrap().is_empty());
         for event in [
             ProviderEvent::TurnItemDelta {
@@ -2949,6 +2952,7 @@ mod tests {
         ] {
             live.provider.apply(run_id, &event, 3);
         }
+        assert_eq!(live.projection()["turnItems"][1]["status"], "completed");
         assert_eq!(
             shown(&live),
             [

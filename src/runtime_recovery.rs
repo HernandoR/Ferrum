@@ -170,11 +170,11 @@ fn compact_label(value: Option<&str>, max: usize) -> Option<String> {
 
 /// The background work an item of `run` stands for, as the continuation's
 /// note names it (`cancelledTurnItemWork`).
-fn item_work(driver: &str, record: &crate::provider_state::ItemRecord) -> Option<Value> {
+fn item_work(run: &Run, driver: &str, record: &crate::provider_state::ItemRecord) -> Option<Value> {
     let item = &record.item;
     let field = |key: &str| item.fields.get(key).and_then(Value::as_str);
     let id = || crate::provider_projection::item_id("turn-item", driver, &item.id);
-    match item.kind.as_str() {
+    let mut work = match item.kind.as_str() {
         "command_execution" => {
             let mut work = json!({
                 "kind": if item.fields.get("monitor") == Some(&json!(true)) { "monitor" } else { "shell" },
@@ -203,7 +203,10 @@ fn item_work(driver: &str, record: &crate::provider_state::ItemRecord) -> Option
             "id": id(),
         })),
         _ => None,
-    }
+    }?;
+    // A later run may carry the restart note. Keep the item's original owner.
+    work["runId"] = json!(run.wire_id());
+    Some(work)
 }
 
 /// Shells and monitors wake a turn only when it said it waits on them
@@ -363,13 +366,13 @@ fn reconcile_thread(
                 if matches!(item.item.status.as_str(), "pending" | "running" | "waiting")
                     && (view.status(run) == "waiting" || native_subagent)
                 {
-                    work.extend(item_work(&record.driver, item));
+                    work.extend(item_work(run, &record.driver, item));
                 }
                 continue;
             }
             if item_open(thread, run, item) {
                 stale_items.push((run.id, item.item.id.clone()));
-                work.extend(item_work(&record.driver, item));
+                work.extend(item_work(run, &record.driver, item));
             }
         }
     }
@@ -525,7 +528,7 @@ fn open_awaited_work(thread: &Thread) -> bool {
         thread.provider.runs.get(&run.id).is_some_and(|record| {
             record.items.iter().any(|item| {
                 item_open(thread, run, item)
-                    && item_work(&record.driver, item).is_some_and(|w| awaited(&w))
+                    && item_work(run, &record.driver, item).is_some_and(|w| awaited(&w))
             })
         })
     })
@@ -1236,6 +1239,7 @@ mod tests {
     fn a_command_running_after_its_turn_is_background_work_that_wakes_the_turn() {
         let mut first = run("completed");
         first.finished_at = Some(12);
+        first.wire_id = Some("run:original".into());
         let id = first.id;
         let mut a = thread(vec![first]);
         for event in [
@@ -1295,7 +1299,7 @@ mod tests {
             work,
             &[
                 json!({"kind": "shell", "label": "sleep 60", "awaited": true,
-                "id": "turn-item:provider:codex:native-item:exec-1"})
+                "id": "turn-item:provider:codex:native-item:exec-1", "runId": "run:original"})
             ]
         );
         assert_eq!(thread.runs[0].continuation, Some(0));
