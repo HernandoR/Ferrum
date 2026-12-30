@@ -15,17 +15,6 @@ pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
-pub(crate) async fn can_steer<H: CommandHost>(
-    state: &Arc<H>,
-    thread_id: &str,
-    command: &Value,
-) -> bool {
-    matches!(
-        steer::plan(state, thread_id, command).await,
-        Ok(steer::SteerPlan::Steer(_))
-    )
-}
-
 /// What command dispatch needs from the server beyond the control state.
 pub(crate) trait CommandHost:
     std::ops::Deref<Target = ControlState> + crate::workspace::MaybeSendSync + Sized
@@ -2103,13 +2092,21 @@ async fn apply_command<H: CommandHost>(
                 }
             }
             if command["dispatchMode"]["type"] == "steer_active" && !asks_output {
-                match steer::plan(&state, thread_id, command).await? {
-                    steer::SteerPlan::Start => {}
-                    steer::SteerPlan::Queue => queue_steer = true,
-                    steer::SteerPlan::Steer(target) => {
+                match steer::plan(&state, thread_id, command).await {
+                    Ok(steer::SteerPlan::Steer(target)) => {
                         return steer::steer(state.clone(), receipt, thread_id, command, target)
                             .await;
                     }
+                    // A scheduled steer is best effort. The observed target
+                    // may have ended or been replaced while awaiting the lock.
+                    // Apply queue_after_active ordering to the current thread.
+                    _ if command["scheduledTaskId"].is_string() => {
+                        start_next_queued(&state, receipt, thread_id).await?;
+                        queue_steer = true;
+                    }
+                    Ok(steer::SteerPlan::Start) => {}
+                    Ok(steer::SteerPlan::Queue) => queue_steer = true,
+                    Err(error) => return Err(error),
                 }
             }
             // A delivery whose tasks all wake the parent steers into its
@@ -3826,6 +3823,7 @@ async fn apply_command<H: CommandHost>(
                     &queued_run,
                     &target_run,
                     &message,
+                    &command["expectedTask"],
                 )
                 .await;
             }

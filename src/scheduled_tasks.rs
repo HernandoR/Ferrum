@@ -17,7 +17,7 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const MISSED_FIXED_TIME_GRACE_MS: i64 = 10 * 60 * 1_000;
 const STEER_REQUEUE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn parse_iso(value: &str) -> Option<i64> {
+pub(crate) fn parse_iso(value: &str) -> Option<i64> {
     // The wire format also allows a one-time slot without seconds.
     let seconds;
     let value = if matches!(value.as_bytes().get(16), Some(b'Z' | b'+' | b'-')) {
@@ -55,6 +55,19 @@ fn fixed_time_parts(schedule: &Value) -> Option<(chrono::NaiveTime, u8)> {
         weekdays |= 1 << number;
     }
     Some((time, if weekdays == 0 { 0b111_1111 } else { weekdays }))
+}
+
+pub(crate) fn readable_schedule(schedule: &Value) -> bool {
+    match schedule["type"].as_str() {
+        Some("once") => schedule["runAt"].as_str().and_then(parse_iso).is_some(),
+        Some("interval") => schedule["everyMs"].as_i64().is_some_and(|ms| ms > 0),
+        Some("fixed_time") => {
+            fixed_time_parts(schedule).is_some()
+                && (schedule["weekdays"].is_null() || schedule["weekdays"].is_array())
+        }
+        Some("webhook") => true,
+        _ => false,
+    }
 }
 
 /// A title, prompt or equivalent schedule edit must not move a pending slot.
@@ -172,7 +185,7 @@ async fn adjust_saved_slots(state: &AppState, now_ms: i64, zone: Tz) -> anyhow::
     Ok(changed)
 }
 
-fn task_command_id(task_id: &str, started_at: &str) -> String {
+pub(crate) fn task_command_id(task_id: &str, started_at: &str) -> String {
     format!("scheduled-task:{task_id}:{started_at}")
 }
 
@@ -221,6 +234,59 @@ fn next_run_after_run(
         .as_bool()
         .filter(|enabled| *enabled)
         .and_then(|_| next_slot(&task["schedule"], from, due))
+}
+
+/// Return the next slot and whether it retries the interrupted occurrence.
+/// A retry does not count as a second run. A manual run ahead of a due
+/// slot is never replayed, even if its dispatch had no receipt.
+pub(crate) fn recovery_slot(
+    task: &Value,
+    started_ms: i64,
+    now_ms: i64,
+    accepted: Option<&str>,
+) -> (Option<String>, bool) {
+    if task["enabled"] != true {
+        return (None, false);
+    }
+    let schedule = &task["schedule"];
+    let saved = task["nextRunAt"].as_str().and_then(parse_iso);
+    let due_at_start = saved.is_some_and(|slot| slot <= started_ms);
+    // A clock step backwards must not hide an already accepted slot.
+    let at = now_ms.max(started_ms);
+    if let Some(slot) = current_fixed_time_slot(schedule, at, server_time_zone()) {
+        if started_ms < slot {
+            // Today's slot fell after the interrupted run. An edit or a
+            // manual run may already have saved tomorrow's occurrence.
+            let later = next_run_at(schedule, slot).as_deref().and_then(parse_iso);
+            if !saved
+                .zip(later)
+                .is_some_and(|(saved, later)| saved >= later)
+            {
+                return (Some(auth_service::iso(slot)), false);
+            }
+        } else if accepted.is_none() && saved.is_some_and(|saved| saved <= slot) {
+            return (Some(auth_service::iso(slot)), true);
+        }
+    }
+    if accepted.is_none() && due_at_start {
+        match schedule["type"].as_str() {
+            Some("interval") => return (saved.map(auth_service::iso), true),
+            Some("once") if schedule["runAt"].as_str().and_then(parse_iso) == saved => {
+                return (saved.map(auth_service::iso), true);
+            }
+            _ => {}
+        }
+    }
+    // Ferrum's message id does not encode the trigger. A saved future
+    // interval denotes an early manual run unless edited after the claim.
+    let keep_cadence = task["updatedAt"] != task["lastRunAt"]
+        || accepted.is_some_and(|id| {
+            id.ends_with(":scheduled") || id.ends_with(":message") && due_at_start
+        });
+    (
+        next_run_after_run(task, started_ms, at, keep_cadence),
+        false,
+    )
 }
 
 fn workspace_path(task: &Value, project_path: Option<&str>) -> Option<String> {
@@ -395,18 +461,12 @@ async fn promote_queued(state: &Arc<AppState>, task: &Value, queued: &str, now_m
         };
         run.wire_id()
     };
-    // A pause, edit, or claim while looking up the busy thread wins.
     let id = task["id"].as_str().unwrap_or_default();
-    let Ok(Some(current)) = state.scheduled_database.lock().await.get(id) else {
-        return;
-    };
-    if current != *task {
-        return;
-    }
     let command = json!({
         "type":"queued-message.promote-to-steer",
         "commandId":format!("scheduled-task-steer-queued:{queued}:{now_ms}"),
-        "threadId":thread_id, "queuedRunId":queued, "targetRunId":target, "unattended":true
+        "threadId":thread_id, "queuedRunId":queued, "targetRunId":target, "unattended":true,
+        "expectedTask":{"id":id, "updatedAt":task["updatedAt"], "nextRunAt":task["nextRunAt"]}
     });
     if let Err(reason) = orchestration::dispatch_orchestration_command(state.clone(), command).await
     {
@@ -799,11 +859,8 @@ async fn dispatch_to_thread(
                     .map(|run| run.wire_id())
             });
         if let Some(target) = running {
-            let mut steer = dispatch.clone();
-            steer["dispatchMode"] = json!({"type":"steer_active","targetRunId":target});
-            if orchestration::can_steer(&state, &thread_id, &steer).await {
-                dispatch = steer;
-            }
+            // The target is only a hint until the command has the mutation lock.
+            dispatch["dispatchMode"] = json!({"type":"steer_active","targetRunId":target});
         }
     }
     orchestration::dispatch_orchestration_command(state, dispatch).await?;
@@ -1002,54 +1059,24 @@ pub(crate) fn spawn(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut changes = state.scheduled_task_events.subscribe();
         let now_ms = platform::now_ms();
-        let now = auth_service::iso(now_ms);
-        let recovered = {
-            let mut database = state.scheduled_database.lock().await;
-            let tasks = database.list().unwrap_or_default();
-            let mut recovered = 0;
-            for task in tasks {
-                if task["lastRunStatus"] != "running" {
-                    continue;
-                }
-                let Some(id) = task["id"].as_str() else {
-                    continue;
-                };
-                let started = task["lastRunAt"].as_str().unwrap_or(&now);
-                let result = database.complete(
-                    id,
-                    crate::statev2::scheduled_tasks::Completion {
-                        started_at: started,
-                        completed_at: &now,
-                        error: Some("Run was interrupted by a server restart."),
-                        pending: None,
-                        queued: false,
-                        departed: None,
-                    },
-                    |current| {
-                        next_run_after_run(
-                            current,
-                            parse_iso(started).unwrap_or(now_ms),
-                            now_ms,
-                            true,
-                        )
-                    },
-                );
-                match result {
-                    Ok(true) => recovered += 1,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, task_id = id, "could not recover scheduled task")
-                    }
-                }
+        match state
+            .scheduled_database
+            .lock()
+            .await
+            .recover_interrupted(now_ms)
+        {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = state.scheduled_task_events.send(());
             }
-            recovered
-        };
-        if recovered > 0 {
-            let _ = state.scheduled_task_events.send(());
+            Err(error) => tracing::warn!(%error, "could not recover scheduled tasks"),
         }
         let pending = {
             let database = state.scheduled_database.lock().await;
-            database.pending_outcomes().unwrap_or_default()
+            database.pending_outcomes().unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not resume scheduled task outcome watches");
+                Vec::new()
+            })
         };
         for (task_id, started_at, thread_id, message_id) in pending {
             tokio::spawn(record_provider_outcome(
@@ -1141,10 +1168,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_auto_task_promotes_only_when_the_running_turn_can_safely_accept_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = busy_thread(dir.path()).await;
-        let now = platform::now_ms();
+    async fn restart_delivers_exactly_one_message_across_the_dispatch_boundary() {
+        for accepted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = busy_thread(dir.path()).await;
+            let now = platform::now_ms();
+            let started = auth_service::iso(now - 1_000);
+            let mut task = due_task("once", "p", now - 2_000);
+            task["schedule"] = json!({"type":"once","runAt":task["nextRunAt"]});
+            task["threadId"] = json!("t");
+            task["threadMode"] = json!("continue");
+            let claimed = {
+                let mut db = state.scheduled_database.lock().await;
+                db.save(&task).unwrap();
+                db.claim_due("once", &started).unwrap().unwrap()
+            };
+            if accepted {
+                // Use the real orchestrator, but simulate a crash before complete().
+                dispatch_to_thread(state.clone(), &claimed, &started)
+                    .await
+                    .unwrap();
+            }
+            {
+                let mut db =
+                    crate::statev2::scheduled_tasks::Database::open(dir.path(), None).unwrap();
+                assert_eq!(db.recover_interrupted(now).unwrap(), 1);
+                assert_eq!(db.recover_interrupted(now).unwrap(), 0);
+                let recovered = db.get("once").unwrap().unwrap();
+                assert_eq!(recovered["runCount"], i64::from(accepted));
+                assert_eq!(recovered["nextRunAt"].is_null(), accepted);
+            }
+            for _ in 0..2 {
+                run_one_due(&state, "once", now, std::time::Instant::now())
+                    .await
+                    .unwrap();
+            }
+            let completed = state
+                .scheduled_database
+                .lock()
+                .await
+                .get("once")
+                .unwrap()
+                .unwrap();
+            assert_eq!(completed["runCount"], 1);
+            assert!(completed["nextRunAt"].is_null());
+            let store = state.store.read().await;
+            let runs = &store.threads["t"].runs;
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[1].status, "queued");
+            assert_eq!(
+                runs[1].user_message_id.as_deref(),
+                Some(task_message_id("once", completed["lastRunAt"].as_str().unwrap()).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn restart_retries_only_an_unacknowledged_fixed_slot_still_in_grace() {
+        let base = parse_iso("2026-09-08T00:00:00.000Z").unwrap();
+        let mut task = due_task("fixed", "p", base);
+        task["schedule"] = json!({"type":"fixed_time","timeOfDay":"09:00"});
+        let today = next_run_at(&task["schedule"], base).unwrap();
+        let slot = parse_iso(&today).unwrap();
+        let tomorrow = next_run_at(&task["schedule"], slot).unwrap();
+        task["nextRunAt"] = json!(today);
+        let started = slot + 1_000;
+        for now in [slot - 2_000, slot + MISSED_FIXED_TIME_GRACE_MS] {
+            assert_eq!(
+                recovery_slot(&task, started, now, None),
+                (Some(today.clone()), true)
+            );
+            for receipt in ["id:scheduled", "id:manual", "id:message"] {
+                assert_eq!(
+                    recovery_slot(&task, started, now, Some(receipt)),
+                    (Some(tomorrow.clone()), false)
+                );
+            }
+        }
+        assert_eq!(
+            recovery_slot(&task, started, slot + MISSED_FIXED_TIME_GRACE_MS + 1, None),
+            (Some(tomorrow.clone()), false)
+        );
+        // Neither a manual run nor an edit can re-fire a completed slot.
+        task["nextRunAt"] = json!(tomorrow);
+        for start in [slot - 1_000, slot + 1_000] {
+            assert_eq!(
+                recovery_slot(&task, start, slot + 60_000, None),
+                (Some(tomorrow.clone()), false)
+            );
+        }
+        // A slot from another zone on the same day is not tomorrow's slot.
+        task["nextRunAt"] = json!(auth_service::iso(slot + 3_600_000));
+        assert_eq!(
+            recovery_slot(&task, slot - 1_000, slot + 60_000, None),
+            (Some(today), false)
+        );
+    }
+
+    async fn queued_auto_task(dir: &std::path::Path, now: i64) -> (Arc<AppState>, String) {
+        let state = busy_thread(dir).await;
         let mut task = due_task("auto", "p", now);
         task["threadId"] = json!("t");
         task["threadMode"] = json!("continue");
@@ -1169,9 +1291,18 @@ mod tests {
                     crate::now(),
                 );
             }
-            thread.row["runtimeRequests"] = json!([{"status":"pending"}]);
             thread.runs[1].user_message_id.clone().unwrap()
         };
+        (state, message_id)
+    }
+
+    #[tokio::test]
+    async fn an_auto_task_promotes_only_when_the_running_turn_can_safely_accept_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = platform::now_ms();
+        let (state, message_id) = queued_auto_task(dir.path(), now).await;
+        state.store.write().await.threads.get_mut("t").unwrap().row["runtimeRequests"] =
+            json!([{"status":"pending"}]);
         run_one_due(&state, "auto", now + 60_000, std::time::Instant::now())
             .await
             .unwrap();
@@ -1223,6 +1354,152 @@ mod tests {
             unfinished_occurrence(&state, &saved).await,
             Some(UnfinishedOccurrence::Awaiting)
         );
+    }
+
+    #[tokio::test]
+    async fn a_task_edit_while_promotion_waits_keeps_the_existing_message_queued() {
+        for edit in ["delete", "pause", "rebind", "manual", "reschedule"] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = platform::now_ms();
+            let (state, message_id) = queued_auto_task(dir.path(), now).await;
+            let blocked = state.project_mutation_lock.lock().await;
+            let attempt = run_one_due(&state, "auto", now + 60_000, std::time::Instant::now());
+            tokio::pin!(attempt);
+            assert!(attempt.as_mut().now_or_never().is_none());
+            {
+                let mut tasks = state.scheduled_database.lock().await;
+                let mut task = tasks.get("auto").unwrap().unwrap();
+                match edit {
+                    "delete" => tasks.delete("auto").unwrap(),
+                    _ => {
+                        // Keep the same millisecond to exercise the binding
+                        // and mode checks independently of updatedAt.
+                        match edit {
+                            "pause" => task["enabled"] = json!(false),
+                            "rebind" => task["threadId"] = json!("other"),
+                            "manual" => task["sendMode"] = json!("queue"),
+                            "reschedule" => {
+                                task["schedule"]["everyMs"] = json!(120_000);
+                                task["nextRunAt"] = json!(auth_service::iso(now + 180_000));
+                            }
+                            _ => unreachable!(),
+                        }
+                        tasks.save(&task).unwrap();
+                    }
+                }
+            }
+            drop(blocked);
+            attempt.await.unwrap();
+            let store = state.store.read().await;
+            let thread = &store.threads["t"];
+            assert_eq!(thread.runs[1].status, "queued", "{edit}");
+            assert_eq!(thread.messages[1].id, message_id);
+            assert!(thread.messages[1].steer.is_none(), "{edit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_scheduled_steer_waits_behind_the_replacement_run() {
+        for status in ["completed", "failed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = busy_thread(dir.path()).await;
+            let first = state.store.read().await.threads["t"].runs[0].clone();
+            state
+                .commit(crate::Event::RunFinished {
+                    run_id: first.id,
+                    thread_id: "t".into(),
+                    status: status.into(),
+                    error: None,
+                })
+                .await
+                .unwrap();
+            orchestration::dispatch_orchestration_command(
+                state.clone(),
+                json!({"type":"message.dispatch","commandId":"replacement","threadId":"t","messageId":"replacement",
+                    "text":"Prepare","attachments":[],"createdBy":"user","creationSource":"web","dispatchMode":{"type":"defer_start"}}),
+            ).await.unwrap();
+            orchestration::dispatch_orchestration_command(
+                state.clone(),
+                json!({"type":"message.dispatch","commandId":"auto","threadId":"t","messageId":"scheduled",
+                    "text":"Scheduled","scheduledTaskId":"a","attachments":[],"createdBy":"user","creationSource":"web",
+                    "dispatchMode":{"type":"steer_active","targetRunId":first.wire_id()}}),
+            ).await.unwrap();
+            let store = state.store.read().await;
+            let runs = &store.threads["t"].runs;
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[1].status, "preparing");
+            assert_eq!(runs[2].status, "queued", "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_setup_failure_wakes_the_queued_task_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = busy_thread(dir.path()).await;
+        let now = platform::now_ms();
+        let mut task = due_task("a", "p", now);
+        task["threadId"] = json!("t");
+        task["threadMode"] = json!("continue");
+        state.scheduled_database.lock().await.save(&task).unwrap();
+        run_one_due(&state, "a", now, std::time::Instant::now())
+            .await
+            .unwrap();
+        // Pi must install its extension before spawning any CLI. An existing
+        // directory at that path fails both launches deterministically.
+        use crate::local_services::provider_turns::pi;
+        std::fs::create_dir(state.paths.caches.join(pi::EXTENSION_FILE)).unwrap();
+        let (first, queued) = {
+            let mut store = state.store.write().await;
+            let thread = store.threads.get_mut("t").unwrap();
+            thread.row["modelSelection"]["instanceId"] = json!("pi");
+            thread.row["providerInstanceId"] = json!("pi");
+            assert_eq!(thread.runs[1].status, "queued");
+            (thread.runs[0].wire_id(), thread.runs[1].id)
+        };
+        let mut events = state.events.subscribe();
+        let mut changes = state.scheduled_task_events.subscribe();
+        orchestration::dispatch_orchestration_command(
+            state.clone(),
+            json!({"type":"prepared-run.release","commandId":"release","threadId":"t","runId":first}),
+        ).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut starts = 0;
+            loop {
+                match events.recv().await.unwrap().event {
+                    crate::Event::RunStarted(run) if run.id == queued => starts += 1,
+                    crate::Event::RunFinished { run_id, status, .. } if run_id == queued => {
+                        assert_eq!(status, "failed");
+                        assert_eq!(starts, 1);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            loop {
+                let row = state
+                    .scheduled_database
+                    .lock()
+                    .await
+                    .get("a")
+                    .unwrap()
+                    .unwrap();
+                if row["lastRunInProgress"] != true {
+                    assert_eq!(row["lastRunStatus"], "failed");
+                    assert_eq!(row["runCount"], 1);
+                    assert_ne!(row["lastRunQueued"], true);
+                    break;
+                }
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let store = state.store.read().await;
+        let runs = &store.threads["t"].runs;
+        assert_eq!(runs.len(), 2);
+        assert!(runs
+            .iter()
+            .all(|run| run.status == "failed" && run.error.is_some()));
     }
 
     #[tokio::test]

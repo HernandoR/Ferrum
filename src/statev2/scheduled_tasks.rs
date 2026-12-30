@@ -2,7 +2,7 @@
 //! and webhook credentials share the task row. Only public task fields leave the server.
 mod widgets;
 use crate::asset_grant::encode_component;
-use rusqlite::{params, Connection, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -72,9 +72,99 @@ impl Database {
         let mut rows = stmt.query([])?;
         let mut tasks = Vec::new();
         while let Some(row) = rows.next()? {
-            tasks.push(Self::decode(row, self.webhook_denial.as_deref())?);
+            if let Some(task) = Self::readable(row, self.webhook_denial.as_deref()) {
+                tasks.push(task);
+            }
         }
         Ok(tasks)
+    }
+
+    /// A malformed row must not hide unrelated tasks or prevent their
+    /// recovery. Leave it untouched. Never log prompts or webhook secrets.
+    fn readable(row: &Row<'_>, denial: Option<&str>) -> Option<Value> {
+        match Self::decode(row, denial) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                let id = row.get::<_, String>("task_id").ok();
+                tracing::warn!(task_id = ?id, %error, "skipping unreadable scheduled task");
+                None
+            }
+        }
+    }
+
+    /// Recover crash-left claims before starting the workers. Keep the
+    /// receipt check and release under the same writer lock: an uncertain
+    /// read must never be interpreted as permission to send another prompt.
+    pub fn recover_interrupted(&mut self, now_ms: i64) -> anyhow::Result<usize> {
+        use crate::scheduled_tasks::{parse_iso, recovery_slot, task_command_id};
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut claims = Vec::new();
+        {
+            let mut stmt =
+                tx.prepare("SELECT * FROM scheduled_tasks WHERE last_run_status='running'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(task) = Self::readable(row, self.webhook_denial.as_deref()) {
+                    claims.push(task);
+                }
+            }
+        }
+        let now = crate::auth_service::iso(now_ms);
+        let mut recovered = 0;
+        for task in claims {
+            let id = task["id"].as_str().unwrap_or_default();
+            let started = task["lastRunAt"].as_str().unwrap_or_default();
+            let Some(started_ms) = parse_iso(started) else {
+                tracing::warn!(
+                    task_id = id,
+                    "skipping interrupted scheduled task with invalid last_run_at"
+                );
+                continue;
+            };
+            // Ferrum creates a thread with one command and sends its
+            // message separately. T3 uses a single command for both.
+            let create = task_command_id(id, started);
+            let message = format!("{create}:message");
+            let scheduled = format!("scheduled-task:{id}:{started_ms}:scheduled");
+            let manual = format!("scheduled-task:{id}:{started_ms}:manual");
+            let accepted: Option<String> = tx
+                .query_row(
+                    "SELECT command_id FROM orchestration_command_receipts
+                 WHERE status='accepted' AND command_id IN (?1, ?2, ?3) LIMIT 1",
+                    params![message, scheduled, manual],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let (next, retry) = recovery_slot(&task, started_ms, now_ms, accepted.as_deref());
+            recovered += tx.execute(
+                "UPDATE scheduled_tasks
+                 SET last_run_status='failed', last_run_error='Run was interrupted by a server restart.',
+                     next_run_at=?3, updated_at=?4, last_run_queued=0,
+                     run_count=run_count + CASE WHEN ?5 OR EXISTS (
+                       SELECT 1 FROM scheduled_task_webhook_pending
+                       WHERE state='running' AND delivery_id=scheduled_tasks.last_run_webhook_delivery_id
+                         AND task_id=scheduled_tasks.task_id
+                     ) THEN 0 ELSE 1 END,
+                     thread_id=CASE WHEN thread_id IS NULL AND thread_mode<>'new_thread'
+                       AND enabled=1 AND updated_at=last_run_at THEN (
+                       SELECT t.thread_id FROM orchestration_command_receipts r
+                       JOIN orchestration_v2_projection_threads t ON t.thread_id=r.aggregate_id
+                       WHERE r.status='accepted' AND r.command_type='thread.create'
+                         AND (r.command_id='scheduled-task:' || scheduled_tasks.task_id
+                                || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id
+                              OR (scheduled_tasks.last_run_webhook_delivery_id IS NULL
+                                  AND r.command_id IN (?6, ?7, ?8)))
+                         AND t.project_id=scheduled_tasks.project_id AND t.deleted_at IS NULL
+                       LIMIT 1
+                     ) ELSE thread_id END
+                 WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
+                params![id, started, next, now, retry, create, scheduled, manual],
+            )?;
+        }
+        tx.commit()?;
+        Ok(recovered)
     }
 
     /// Poll only active schedules. Decode the task in its own worker so one
@@ -83,7 +173,7 @@ impl Database {
     pub fn due_ids(&self, now: &str) -> anyhow::Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT task_id FROM scheduled_tasks
-             WHERE enabled=1 AND next_run_at IS NOT NULL
+             WHERE enabled=1 AND next_run_at IS NOT NULL AND typeof(task_id)='text'
                AND julianday(next_run_at) <= julianday(?1) AND last_run_status <> 'running'
              ORDER BY next_run_at, task_id",
         )?;
@@ -108,7 +198,8 @@ impl Database {
     fn decode(row: &Row<'_>, denial: Option<&str>) -> anyhow::Result<Value> {
         let text = |key| row.get::<_, Option<String>>(key);
         let field = |key| -> anyhow::Result<Value> {
-            Ok(serde_json::from_str(&row.get::<_, String>(key)?)?)
+            serde_json::from_str(&row.get::<_, String>(key)?)
+                .map_err(|error| anyhow::anyhow!("invalid {key}: {error}"))
         };
         let id: String = row.get("task_id")?;
         let mut task = json!({
@@ -121,11 +212,26 @@ impl Database {
             "lastRunAt":text("last_run_at")?, "lastRunStatus":text("last_run_status")?, "lastRunError":text("last_run_error")?,
             "runCount":row.get::<_,i64>("run_count")?
         });
+        anyhow::ensure!(
+            crate::scheduled_tasks::readable_schedule(&task["schedule"]),
+            "invalid schedule_json fields"
+        );
+        for (field, key) in [("nextRunAt", "next_run_at"), ("lastRunAt", "last_run_at")] {
+            if let Some(at) = task[field].as_str() {
+                anyhow::ensure!(
+                    crate::scheduled_tasks::parse_iso(at).is_some(),
+                    "invalid {key}"
+                );
+            }
+        }
         task["sendMode"] = json!(text("send_mode")?);
         if let Some(reference) = text("created_from_json")? {
-            task["createdFrom"] = serde_json::from_str(&reference)?;
+            task["createdFrom"] = serde_json::from_str(&reference)
+                .map_err(|error| anyhow::anyhow!("invalid created_from_json: {error}"))?;
         }
         if text("pending_outcome_message_id")?.is_some() {
+            // Validate the thread too so a malformed watch remains local to this row.
+            text("pending_outcome_thread_id")?;
             task["lastRunInProgress"] = json!(true);
         }
         if row.get::<_, bool>("last_run_queued")? {
@@ -408,18 +514,25 @@ impl Database {
 
     pub fn pending_outcomes(&self) -> anyhow::Result<Vec<(String, String, String, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id
+            "SELECT *
              FROM scheduled_tasks
              WHERE pending_outcome_message_id IS NOT NULL
                AND pending_outcome_thread_id IS NOT NULL
                AND last_run_at IS NOT NULL",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut rows = stmt.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            if Self::readable(row, self.webhook_denial.as_deref()).is_some() {
+                pending.push((
+                    row.get("task_id")?,
+                    row.get("last_run_at")?,
+                    row.get("pending_outcome_thread_id")?,
+                    row.get("pending_outcome_message_id")?,
+                ));
+            }
+        }
+        Ok(pending)
     }
 
     /// Settle exactly the dispatch we watched. Never overwrite an unrelated
@@ -543,6 +656,194 @@ mod tests {
                "modelSelection":{"instanceId":"codex","model":"fixture"},"runtimeMode":"auto","interactionMode":"default",
                "createdBy":"user","creationSource":"web","createdAt":created,"updatedAt":created,
                "nextRunAt":null,"lastRunAt":null,"lastRunStatus":"never","lastRunError":null,"runCount":0})
+    }
+
+    const DUE: &str = "2026-09-09T12:00:00.000Z";
+    const START: &str = "2026-09-09T12:00:01.000Z";
+    const RESTART: &str = "2026-09-09T12:01:01.000Z";
+
+    fn interrupted(id: &str) -> Value {
+        let mut row = task(id, START);
+        row["enabled"] = json!(true);
+        row["schedule"] = json!({"type":"interval", "everyMs":3_600_000});
+        row["nextRunAt"] = json!(DUE);
+        row["lastRunAt"] = json!(START);
+        row["lastRunStatus"] = json!("running");
+        row
+    }
+
+    fn receipt(db: &Database, command: &str, kind: &str, status: &str) {
+        db.conn.execute(
+            "INSERT INTO orchestration_command_receipts
+             (command_id,aggregate_kind,aggregate_id,command_type,accepted_at,result_sequence,status)
+             VALUES (?1,'thread','t',?2,?3,1,?4)",
+            params![command, kind, START, status],
+        ).unwrap();
+    }
+
+    #[test]
+    fn restart_checks_t3_and_ferrum_receipts_before_replaying_due_tasks() {
+        use crate::scheduled_tasks::parse_iso;
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::open(dir.path()).unwrap();
+        let mut db = Database::open(dir.path(), None).unwrap();
+        let start = parse_iso(START).unwrap();
+        let restart = parse_iso(RESTART).unwrap();
+        let hourly = "2026-09-09T13:00:00.000Z";
+        let edited = "2026-09-09T13:00:30.000Z";
+        let reset = "2026-09-09T13:01:01.000Z";
+        for id in [
+            "missing",
+            "rejected",
+            "t3",
+            "native",
+            "manual",
+            "early",
+            "native-early",
+            "edited",
+            "paused",
+            "once",
+        ] {
+            let mut row = interrupted(id);
+            match id {
+                "early" | "native-early" => row["nextRunAt"] = json!(hourly),
+                "edited" => {
+                    row["nextRunAt"] = json!(edited);
+                    row["updatedAt"] = json!("2026-09-09T12:00:30.000Z");
+                }
+                "paused" => row["enabled"] = json!(false),
+                "once" => row["schedule"] = json!({"type":"once","runAt":DUE}),
+                _ => {}
+            }
+            db.save(&row).unwrap();
+            match id {
+                "missing" | "paused" | "early" => {}
+                "native" | "native-early" => receipt(
+                    &db,
+                    &format!("scheduled-task:{id}:{START}:message"),
+                    "message.dispatch",
+                    "accepted",
+                ),
+                "manual" => receipt(
+                    &db,
+                    &format!("scheduled-task:{id}:{start}:manual"),
+                    "thread.launch",
+                    "accepted",
+                ),
+                _ => receipt(
+                    &db,
+                    &format!("scheduled-task:{id}:{start}:scheduled"),
+                    "thread.launch",
+                    if id == "rejected" {
+                        "rejected"
+                    } else {
+                        "accepted"
+                    },
+                ),
+            }
+        }
+        assert_eq!(db.recover_interrupted(restart).unwrap(), 10);
+        assert_eq!(db.recover_interrupted(restart).unwrap(), 0);
+        assert_eq!(db.due_ids(RESTART).unwrap(), ["missing", "rejected"]);
+        for (id, next) in [
+            ("missing", Some(DUE)),
+            ("rejected", Some(DUE)),
+            ("t3", Some(hourly)),
+            ("native", Some(hourly)),
+            ("manual", Some(reset)),
+            ("early", Some(reset)),
+            ("native-early", Some(reset)),
+            ("edited", Some(edited)),
+            ("once", None),
+            ("paused", None),
+        ] {
+            let row = db.get(id).unwrap().unwrap();
+            assert_eq!(row["nextRunAt"].as_str(), next, "{id}");
+            assert_eq!(row["lastRunStatus"], "failed", "{id}");
+            assert_eq!(row["runCount"], i64::from(next != Some(DUE)), "{id}");
+        }
+    }
+
+    #[test]
+    fn restart_recovers_a_first_binding_but_thread_creation_alone_does_not_send_a_prompt() {
+        use crate::scheduled_tasks::parse_iso;
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::open(dir.path()).unwrap();
+        let mut db = Database::open(dir.path(), None).unwrap();
+        db.conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+             VALUES ('t','p','Test','codex','auto','default',?1,?1,'{}')", [START],
+        ).unwrap();
+        for id in ["native", "t3", "edited", "other-project", "new"] {
+            let mut row = interrupted(id);
+            match id {
+                "edited" => row["updatedAt"] = json!("2026-09-09T12:00:30.000Z"),
+                "other-project" => row["projectId"] = json!("other"),
+                "new" => row["threadMode"] = json!("new_thread"),
+                _ => {}
+            }
+            db.save(&row).unwrap();
+            let command = if id == "t3" {
+                format!("scheduled-task:t3:{}:scheduled", parse_iso(START).unwrap())
+            } else {
+                format!("scheduled-task:{id}:{START}")
+            };
+            receipt(&db, &command, "thread.create", "accepted");
+        }
+        assert_eq!(
+            db.recover_interrupted(parse_iso(RESTART).unwrap()).unwrap(),
+            5
+        );
+        assert_eq!(
+            db.due_ids(RESTART).unwrap(),
+            ["edited", "native", "new", "other-project"]
+        );
+        for id in ["native", "t3"] {
+            assert_eq!(db.get(id).unwrap().unwrap()["threadId"], "t");
+        }
+        for id in ["edited", "other-project", "new"] {
+            assert!(db.get(id).unwrap().unwrap()["threadId"].is_null());
+        }
+    }
+
+    #[test]
+    fn restart_leaves_unreadable_tasks_untouched_and_restores_healthy_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::open(dir.path()).unwrap();
+        let mut db = Database::open(dir.path(), None).unwrap();
+        for id in ["good", "watch", "broken", "shape", "date", "blob"] {
+            db.save(&interrupted(id)).unwrap();
+        }
+        db.conn.execute_batch(
+            "UPDATE scheduled_tasks SET pending_outcome_thread_id='t',pending_outcome_message_id='m'
+               WHERE task_id IN ('watch','broken','blob');
+             UPDATE scheduled_tasks SET last_run_status='succeeded',next_run_at=NULL WHERE task_id='watch';
+             UPDATE scheduled_tasks SET schedule_json='{broken' WHERE task_id='broken';
+             UPDATE scheduled_tasks SET schedule_json='{}' WHERE task_id='shape';
+             UPDATE scheduled_tasks SET last_run_at='?' WHERE task_id='date';
+             UPDATE scheduled_tasks SET pending_outcome_thread_id=X'80' WHERE task_id='blob';"
+        ).unwrap();
+        // Abort on any attempted mutation of a corrupt row, even changes to hidden fields.
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_bad_updates BEFORE UPDATE ON scheduled_tasks
+             WHEN OLD.task_id NOT IN ('good','watch') BEGIN SELECT RAISE(ABORT,'bad update'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            db.recover_interrupted(crate::scheduled_tasks::parse_iso(RESTART).unwrap())
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.due_ids(RESTART).unwrap(), ["good"]);
+        assert_eq!(db.list().unwrap().len(), 2);
+        for id in ["broken", "shape", "date", "blob"] {
+            assert!(db.get(id).is_err());
+        }
+        let watches = db.pending_outcomes().unwrap();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].0, "watch");
     }
 
     #[test]

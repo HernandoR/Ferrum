@@ -176,12 +176,14 @@ pub(super) async fn promote_scheduled<H: CommandHost>(
     queued: &crate::Run,
     target: &crate::Run,
     message: &ConversationMessage,
+    expected_task: &Value,
 ) -> anyhow::Result<u64> {
     let refused = || anyhow::anyhow!("The current turn cannot take this message. It stays queued.");
     if queued.queue_held
         || queued.fresh_context
         || queued.output_schema.is_some()
         || message.scheduled_task_id.is_none()
+        || message.scheduled_task_id.as_deref() != expected_task["id"].as_str()
         || message.notification.is_some()
         || message
             .wire
@@ -193,6 +195,7 @@ pub(super) async fn promote_scheduled<H: CommandHost>(
     }
     let command = json!({
         "messageId":message.id, "text":message.content, "scheduledTaskId":message.scheduled_task_id,
+        "expectedTask":expected_task,
         "creationSource":message.creation_source, "createdBy":message.wire.as_deref().and_then(|wire| wire["createdBy"].as_str()).unwrap_or("user"),
         "dispatchMode":{"type":"steer_active","targetRunId":target.wire_id()}
     });
@@ -301,6 +304,34 @@ pub(super) async fn steer_with<H: CommandHost>(
         ..Default::default()
     };
     let event = if let Some(queued_run) = target.queued_run {
+        // The scheduler observed the queue before acquiring the command
+        // lock. Check its occurrence again at the point of promotion, then
+        // release the scheduler lock before the commit and provider I/O.
+        let expected = &command["expectedTask"];
+        let id = expected["id"].as_str().unwrap_or_default();
+        #[cfg(feature = "native")]
+        let current = match &state.scheduled_database {
+            Some(database) => database.lock().await.get(id)?,
+            None => None,
+        };
+        #[cfg(not(feature = "native"))]
+        let current = state
+            .scheduled_task_list()
+            .await?
+            .into_iter()
+            .find(|task| task["id"] == id);
+        anyhow::ensure!(
+            current.is_some_and(|task| {
+                task["enabled"] == true
+                    && task["threadId"] == thread_id
+                    && task["threadMode"] == "continue"
+                    && task["sendMode"] == "auto"
+                    && task["lastRunStatus"] != "running"
+                    && task["updatedAt"] == expected["updatedAt"]
+                    && task["nextRunAt"] == expected["nextRunAt"]
+            }),
+            "The scheduled task changed. Its message stays queued."
+        );
         Event::QueuedMessageSteered {
             thread_id: thread_id.to_owned(),
             queued_run,
