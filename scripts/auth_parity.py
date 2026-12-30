@@ -110,7 +110,7 @@ def exercise_cli_pairing(url, cli, root):
     return observations
 
 
-def ml_dsa_proofs(claims, thumbprint):
+def ml_dsa_proofs(root, claims, thumbprint):
     """Sign fixture proofs in the pinned Node runtime, keeping the private key in memory."""
     script = r"""
 const { createHash, generateKeyPairSync, sign } = require("node:crypto");
@@ -133,10 +133,11 @@ console.log(JSON.stringify({
 }));
 """
     return json.loads(subprocess.check_output(
-        ["node", "-e", script, json.dumps(claims), thumbprint], timeout=15))
+        ["node", "-e", script, json.dumps(claims), thumbprint],
+        env=harness.server_env(root), cwd=root, timeout=15))
 
 
-def exercise(stack, url, owner_cookie, relay_key):
+def exercise(stack, root, url, owner_cookie, relay_key):
     observations = {}
 
     def post(path, data, cookie=owner_cookie):
@@ -344,7 +345,7 @@ def exercise(stack, url, owner_cookie, relay_key):
     environment_key.verify(signature, message)
     assert linked["mintKeyAlgorithms"] == ["EdDSA", "ML-DSA-65"]
     now = int(time.time())
-    proofs = ml_dsa_proofs({"iss":relay, "aud":"t3-env:" + env_id, "sub":"parity-user",
+    proofs = ml_dsa_proofs(root, {"iss":relay, "aud":"t3-env:" + env_id, "sub":"parity-user",
                             "iat":now, "exp":now + 90, "environmentId":env_id}, thumb)
     status, _, _ = post("/api/connect/relay-config", {**config, "cloudMintPublicKey":proofs["pem"]})
     assert status == 200, status
@@ -440,7 +441,7 @@ def main():
             if i==0:
                 seed_link(root,False)
             observations = exercise_cli_pairing(url, cli, root)
-            observations.update(exercise(stack, url, cookie, relay_key))
+            observations.update(exercise(stack, root, url, cookie, relay_key))
             outputs.append(observations)
         failures = 0
         for name, original in outputs[0].items():
