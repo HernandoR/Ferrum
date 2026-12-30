@@ -935,7 +935,9 @@ PROVIDER_SCENARIOS = [
     # initialize (with the MCP app extension and turn/diff/updated opt-out) and theirs (without)
     # interleave in the log, and `cli launch` must still tell them apart.
     {"name": "codex restart probe overlap", "instance": "codex", "model": "fixture",
-     "scenario": "codex_restart_slow_initialize.json", "restart": {"after": "running"}},
+     # Recovery can be recorded between cancelling the old run and starting its
+     # continuation. Observe both terminal runs before inspecting the launch log.
+     "scenario": "codex_restart_slow_initialize.json", "restart": {"after": "running"}, "settleRuns": 2},
     {"name": "codex restart idle", "instance": "codex", "model": "fixture",
      "scenario": "codex_restart_idle.json", "restart": {"after": "settled"}},
     # A run whose provider never took its prompt is sent again: a user's message waits in the
