@@ -1170,6 +1170,10 @@ impl Workspace for RemoteWorkspace {
     fn clone_events(&self) -> broadcast::Receiver<Value> {
         self.inner.clone_events.subscribe()
     }
+    fn subscribe_clones(&self) -> (Value, broadcast::Receiver<Value>) {
+        let state = self.lock();
+        (Value::Array(state.clones.clone()), self.clone_events())
+    }
     fn terminal_metadata_events(&self) -> broadcast::Receiver<Value> {
         self.inner.metadata_events.subscribe()
     }

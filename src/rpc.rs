@@ -707,17 +707,12 @@ async fn run_call(
         return Reply::Success(Value::Null);
     }
     if method == "subscribeProjectClones" {
-        let mut events = state.project_clones.subscribe();
-        send(json!([state.project_clones.snapshots()])).await;
-        loop {
-            match events.recv().await {
-                Ok(snapshots) => send(json!([snapshots])).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    send(json!([state.project_clones.snapshots()])).await
-                }
-                Err(broadcast::error::RecvError::Closed) => return Reply::Success(Value::Null),
-            }
+        let (initial, mut events) = state.project_clones.subscribe_with_snapshot();
+        send(json!([initial])).await;
+        while let Some(snapshots) = state.project_clones.next_snapshot(&mut events).await {
+            send(json!([snapshots])).await;
         }
+        return Reply::Success(Value::Null);
     }
     if method == "server.getConfig" {
         return match crate::config_rpc::snapshot(state, references, &Value::Null).await {
