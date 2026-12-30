@@ -22,6 +22,8 @@ pub(crate) const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
 const HANDOFF_BYTE_CAP: usize = 64_000;
 const MIN_HANDOFF_TOKEN_CAP: usize = 1_024;
 const MAX_LISTED_OMITTED_ITEMS: usize = 20;
+const HANDOFF_COMMAND_CHARS: usize = 2_000;
+const HANDOFF_TOOL_ITEMS_READ: usize = 256;
 
 /// Configured token cap (`T3CODE_CONTEXT_HANDOFF_TOKEN_CAP`), clamped to
 /// `1_024..=64_000`.
@@ -312,6 +314,28 @@ fn json_byte_length<T: Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map_or(0, |encoded| encoded.len())
 }
 
+/// The wire limits count UTF-16 units. Stop on a character boundary without
+/// collecting a large command or search result into an intermediate buffer.
+fn handoff_prefix(text: &str, mut units: usize) -> &str {
+    for (offset, ch) in text.char_indices() {
+        let Some(left) = units.checked_sub(ch.len_utf16()) else {
+            return &text[..offset];
+        };
+        units = left;
+    }
+    text
+}
+
+fn handoff_suffix(text: &str, mut units: usize) -> &str {
+    for (offset, ch) in text.char_indices().rev() {
+        let Some(left) = units.checked_sub(ch.len_utf16()) else {
+            return &text[offset + ch.len_utf8()..];
+        };
+        units = left;
+    }
+    text
+}
+
 /// `historicalMessage` from `handoffBudget.ts`.
 pub(crate) fn historical_message(
     item: &Value,
@@ -328,7 +352,51 @@ pub(crate) fn historical_message(
                 _ => "unknown".to_owned(),
             };
             let output = item["output"].as_str().unwrap_or_default();
-            format!("Command: {input}\nExit code: {exit_code}\n{output}")
+            let head = handoff_prefix(input, HANDOFF_COMMAND_CHARS);
+            let tail = handoff_suffix(output, HANDOFF_COMMAND_CHARS);
+            let after = if head.len() < input.len() {
+                "\n[truncated]"
+            } else {
+                ""
+            };
+            let before = if tail.len() < output.len() {
+                "[truncated]\n"
+            } else {
+                ""
+            };
+            format!("Command: {head}{after}\nExit code: {exit_code}\n{before}{tail}")
+        }
+        // The item id is enough to read more later. Never inline the tool's
+        // arguments or result, or a web search's page bodies.
+        "dynamic_tool" => {
+            let name = item["toolName"].as_str().unwrap_or("unknown");
+            format!("Tool call: {name} (arguments and result not included)")
+        }
+        "web_search" => {
+            let patterns = item["patterns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let urls = item["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["url"].as_str());
+            let mut seen = HashSet::new();
+            let listed = patterns
+                .chain(urls)
+                .filter(|reference| seen.insert(*reference))
+                .take(5)
+                .map(|reference| handoff_prefix(reference, 300))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = if listed.is_empty() {
+                item["title"].as_str().unwrap_or("null")
+            } else {
+                &listed
+            };
+            format!("Web search: {label} (results not included)")
         }
         "error" => item["failure"]["message"]
             .as_str()
@@ -573,7 +641,12 @@ pub(crate) fn select_history(
     try_add(messages.iter().rposition(|m| m.kind == "user_message"));
     try_add(messages.iter().rposition(|m| m.kind == "assistant_message"));
     try_add(messages.iter().position(|m| m.kind == "user_message"));
-    try_add(messages.iter().rposition(|m| !is_turn(m)));
+    // A tool or search reference cannot displace the latest command result.
+    try_add(
+        messages.iter().rposition(|m| {
+            !is_turn(m) && !matches!(m.kind.as_str(), "dynamic_tool" | "web_search")
+        }),
+    );
     try_add(messages.iter().rposition(|m| m.kind == "file_change"));
     for index in (0..messages.len()).rev() {
         if is_turn(&messages[index]) {
@@ -760,6 +833,35 @@ fn allocate_handoff_id(thread_id: &str, from_instance: &str, to_instance: &str) 
     )
 }
 
+/// Keep the newest rows of each tool kind. Even their metadata can exceed
+/// the history budget on a long thread. Count older rows as omitted.
+fn handoff_messages(
+    items: &[&Value],
+    statuses: &HashMap<&str, &str>,
+) -> (Vec<HistoricalMessage>, usize) {
+    let mut counts = HashMap::new();
+    let mut unread = 0;
+    let mut messages = Vec::new();
+    for item in items.iter().rev() {
+        if let Some(kind @ ("command_execution" | "dynamic_tool" | "web_search" | "file_change")) =
+            item["type"].as_str()
+        {
+            let seen = counts.entry(kind).or_insert(0);
+            if *seen >= HANDOFF_TOOL_ITEMS_READ {
+                unread += 1;
+                continue;
+            }
+            *seen += 1;
+        }
+        let status = item["runId"]
+            .as_str()
+            .and_then(|id| statuses.get(id).copied());
+        messages.extend(historical_message(item, status));
+    }
+    messages.reverse();
+    (messages, unread)
+}
+
 /// `prepareProviderHandoff` (`strategy: "delta_since_target_last_seen"`).
 #[allow(clippy::too_many_arguments)]
 fn prepare_provider_handoff(
@@ -783,16 +885,8 @@ fn prepare_provider_handoff(
         .filter_map(|run| Some((run["id"].as_str()?, run["status"].as_str()?)))
         .collect();
     let coverage = handoff_coverage(thread_id, covered_from, covered_to, items);
-    let messages: Vec<HistoricalMessage> = items
-        .iter()
-        .filter_map(|item| {
-            let status = item["runId"]
-                .as_str()
-                .and_then(|run_id| run_statuses.get(run_id).copied());
-            historical_message(item, status)
-        })
-        .collect();
-    let selected = select_history(&messages, &coverage, 0, &[], token_cap);
+    let (messages, unread) = handoff_messages(items, &run_statuses);
+    let selected = select_history(&messages, &coverage, unread, &[], token_cap);
     let summary_text = render_history(&selected.messages, &selected.context);
     json!({
         "id": handoff_id,
@@ -823,10 +917,12 @@ fn prepare_provider_handoff(
 
 /// The types of turn item a provider turn start reads as history
 /// (`ProjectionStore.getTurnStartHistory`).
-const TURN_START_HISTORY_TYPES: [&str; 7] = [
+const TURN_START_HISTORY_TYPES: [&str; 9] = [
     "user_message",
     "assistant_message",
     "command_execution",
+    "dynamic_tool",
+    "web_search",
     "error",
     "run_interrupt_result",
     "file_change",
@@ -1359,11 +1455,8 @@ pub(crate) fn prepare_merge_back(
         })
         .unwrap_or((1, 1));
     let coverage = handoff_coverage(&source.id, from, to, &items);
-    let messages: Vec<HistoricalMessage> = items
-        .iter()
-        .filter_map(|item| historical_message(item, None))
-        .collect();
-    let selected = select_history(&messages, &coverage, 0, &[], handoff_token_cap());
+    let (messages, unread) = handoff_messages(&items, &HashMap::new());
+    let selected = select_history(&messages, &coverage, unread, &[], handoff_token_cap());
     let created_at = iso(now_ms);
     let source_instance = source_run["providerInstanceId"]
         .as_str()
@@ -2069,18 +2162,9 @@ fn prepare(
                 item["runId"]
                     .as_str()
                     .is_some_and(|id| missed_run_ids.contains(id))
-                    && matches!(
-                        item["type"].as_str(),
-                        Some(
-                            "user_message"
-                                | "assistant_message"
-                                | "command_execution"
-                                | "error"
-                                | "run_interrupt_result"
-                                | "file_change"
-                                | "proposed_plan"
-                        )
-                    )
+                    && item["type"]
+                        .as_str()
+                        .is_some_and(|kind| TURN_START_HISTORY_TYPES.contains(&kind))
             })
             .collect()
     };
@@ -2518,6 +2602,95 @@ mod tests {
     };
     use crate::{ConversationMessage, RestartCut};
     use uuid::Uuid;
+
+    #[test]
+    fn handoffs_keep_tool_names_and_search_references_without_payloads() {
+        let read = json!({
+            "id":"tool","type":"dynamic_tool","runId":"r","toolName":"Read",
+            "input":{"path":"private"},"output":"private data","status":"completed"
+        });
+        let search = json!({
+            "id":"web","type":"web_search","runId":"r","patterns":["query","query"],
+            "results":[{"url":"https://example.com","snippet":"private data"},
+                       {"url":"query"},{"url":"b"},{"url":"c"},{"url":"d"},{"url":"e"}]
+        });
+        let (messages, unread) =
+            handoff_messages(&[&read, &search], &HashMap::from([("r", "completed")]));
+        assert_eq!(unread, 0);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].text,
+            "Tool call: Read (arguments and result not included)"
+        );
+        assert_eq!(messages[0].item_id, "tool");
+        assert_eq!(messages[0].run_status.as_deref(), Some("completed"));
+        assert_eq!(
+            messages[1].text,
+            "Web search: query, https://example.com, b, c, d (results not included)"
+        );
+        assert!(messages
+            .iter()
+            .all(|m| TURN_START_HISTORY_TYPES.contains(&m.kind.as_str())));
+        assert!(!render_history(&messages, "").contains("private"));
+    }
+
+    #[test]
+    fn command_history_bounds_each_end_without_splitting_utf16_pairs() {
+        let part = "a".repeat(HANDOFF_COMMAND_CHARS - 1);
+        let command = json!({
+            "type":"command_execution","input":format!("{part}🛠extra"),
+            "output":format!("old🛠{part}"),"exitCode":1
+        });
+        let message = historical_message(&command, None).unwrap();
+        assert_eq!(
+            message.text,
+            format!("Command: {part}\n[truncated]\nExit code: 1\n[truncated]\n{part}")
+        );
+        let query = "x".repeat(299);
+        let search = json!({"type":"web_search","patterns":[format!("{query}🛠")]});
+        assert_eq!(
+            historical_message(&search, None).unwrap().text,
+            format!("Web search: {query} (results not included)")
+        );
+    }
+
+    #[test]
+    fn a_command_outcome_takes_priority_over_a_later_tool_reference() {
+        let items = [
+            json!({"id":"u","type":"user_message","text":"Run the tests."}),
+            json!({"id":"a","type":"assistant_message","text":"a".repeat(3_200)}),
+            json!({"id":"cmd","type":"command_execution","input":"vp test",
+                   "exitCode":0,"output":"ok\n".repeat(330)}),
+            json!({"id":"tool","type":"dynamic_tool","toolName":"Read"}),
+            json!({"id":"answer","type":"assistant_message","text":"Tests pass."}),
+        ];
+        let (messages, unread) =
+            handoff_messages(&items.iter().collect::<Vec<_>>(), &HashMap::new());
+        let selected = select_history(&messages, "thread:handoff runs 1-2", unread, &[], 5_000);
+        assert!(selected.messages.iter().any(|m| m.item_id == "cmd"));
+        assert!(selected.omitted_items > 0);
+    }
+
+    #[test]
+    fn long_handoffs_count_old_tool_rows_per_kind_before_budgeting() {
+        let items = (0..=HANDOFF_TOOL_ITEMS_READ)
+            .map(|i| json!({"id":i.to_string(),"type":"dynamic_tool","toolName":"Read"}))
+            .chain([json!({"id":"last","type":"web_search","title":"Look up reference"})])
+            .collect::<Vec<_>>();
+        let (messages, unread) =
+            handoff_messages(&items.iter().collect::<Vec<_>>(), &HashMap::new());
+        assert_eq!(unread, 1);
+        assert_eq!(messages[0].item_id, "1");
+        assert_eq!(
+            messages.last().unwrap().text,
+            "Web search: Look up reference (results not included)"
+        );
+        let selected = select_history(&messages, "history", unread, &[], HANDOFF_BYTE_CAP);
+        assert_eq!(
+            selected.messages.len() + selected.omitted_items,
+            items.len()
+        );
+    }
 
     #[test]
     fn rejected_audio_applies_only_to_the_failed_native_session() {

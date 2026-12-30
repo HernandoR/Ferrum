@@ -256,9 +256,11 @@ fn resolve_target(providers: &[Value], parent: &Value, target: &Value) -> Result
     let mut selection = json!({"instanceId": instance, "model": model});
     let requested = requested_options(target);
     if parent["runtimeMode"] != "full-access" {
-        let held = same_instance
-            .then(|| records(inherited, "options"))
-            .unwrap_or_default();
+        let held = if same_instance {
+            records(inherited, "options")
+        } else {
+            Vec::new()
+        };
         for pick in requested.iter().flatten() {
             if agent_mode(provider, pick)
                 && !held

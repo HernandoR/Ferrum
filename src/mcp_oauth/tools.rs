@@ -2128,6 +2128,15 @@ fn capabilities<S: McpHost>(host: &S, caller: &Caller, a: &Value, cwd: Option<&s
     })
 }
 
+/// Fields `withoutUnset` keeps in the shorter replies to a thread's agent.
+fn agent_field_set(value: &Value) -> bool {
+    !value.is_null()
+        && value != false
+        && value != 0
+        && value != ""
+        && !value.as_array().is_some_and(Vec::is_empty)
+}
+
 /// Agents get a short list row. Linked and CLI clients still consume the complete shape.
 fn agent_thread_list_row(mut summary: Value, project: Option<&str>) -> Value {
     let Some(fields) = summary.as_object_mut() else {
@@ -2146,13 +2155,7 @@ fn agent_thread_list_row(mut summary: Value, project: Option<&str>) -> Value {
         | "pendingBackgroundTasks"
         | "waitingForInput"
         | "parentThreadId"
-        | "relationshipToParent" => {
-            !value.is_null()
-                && value != false
-                && value != 0
-                && value != ""
-                && !value.as_array().is_some_and(Vec::is_empty)
-        }
+        | "relationshipToParent" => agent_field_set(value),
         _ => true,
     });
     summary
@@ -2356,6 +2359,37 @@ fn read_item(
     out
 }
 
+/// Keep thread details on an initial read and on a forward read that
+/// catches up. Older linked and CLI callers always receive the full page.
+fn agent_thread_read_page(thread_id: &str, input: &Value, page: &mut Value) {
+    let later = input["itemId"].is_string()
+        || match input["beforePosition"].as_u64() {
+            Some(before) => before < page["thread"]["itemCount"].as_u64().unwrap_or(0),
+            None => input["afterPosition"].as_u64().is_some() && page["hasMore"] == true,
+        };
+    if later {
+        if let Some(thread) = page["thread"].as_object_mut() {
+            thread.retain(|key, _| matches!(key.as_str(), "threadId" | "title" | "link"));
+        }
+    }
+    for item in page["items"].as_array_mut().into_iter().flatten() {
+        let command =
+            agent_field_set(&item["commandInput"]) || agent_field_set(&item["commandOutput"]);
+        if let Some(fields) = item.as_object_mut() {
+            fields.retain(|key, value| match key.as_str() {
+                "visibility" => value != "local",
+                "sourceThreadId" => value != thread_id,
+                "status" => value != "completed",
+                "text" => !command,
+                "messageId" | "createdBy" | "creationSource" | "title" | "textTruncated" => {
+                    agent_field_set(value)
+                }
+                _ => true,
+            });
+        }
+    }
+}
+
 async fn thread_read<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?;
     let item_id = arg_str(a, "itemId")?;
@@ -2547,6 +2581,9 @@ async fn thread_read<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
     }
     if items.iter().any(|item| item["textTruncated"] == true) {
         out["note"] = json!(THREAD_READ_TRUNCATED_NOTE);
+    }
+    if caller.thread.is_some() {
+        agent_thread_read_page(id, a, &mut out);
     }
     Ok(out)
 }
@@ -4600,6 +4637,47 @@ mod sender_tests {
 #[cfg(test)]
 mod catalogue_tests {
     use super::*;
+
+    #[test]
+    fn agent_reads_keep_non_default_fields_and_details_at_the_live_edge() {
+        let page = json!({
+            "thread":{"threadId":"t","title":"Parent","link":"link","itemCount":5,"status":"running"},
+            "hasMore":false,
+            "items":[
+                {"itemId":"n","type":"notification","sourceThreadId":"t","visibility":"local",
+                 "createdBy":null,"creationSource":null,"messageId":null,"title":null,
+                 "textTruncated":false,"status":"completed","text":"Subagent finished"},
+                {"sourceThreadId":"child","visibility":"inherited","title":"Shell",
+                 "status":"running","textTruncated":true,"nextTextOffset":12,
+                 "commandInput":"pwd","text":"$ pwd"}
+            ]
+        });
+        let mut latest = page.clone();
+        agent_thread_read_page("t", &json!({"afterPosition":3}), &mut latest);
+        assert_eq!(latest["thread"], page["thread"]);
+        assert_eq!(
+            latest["items"][0],
+            json!({
+                "itemId":"n","type":"notification","text":"Subagent finished"
+            })
+        );
+        let mut child = page["items"][1].clone();
+        child.as_object_mut().unwrap().remove("text");
+        assert_eq!(latest["items"][1], child);
+        for input in [
+            json!({"itemId":"n"}),
+            json!({"beforePosition":4}),
+            json!({"afterPosition":0}),
+        ] {
+            let mut detail = page.clone();
+            detail["hasMore"] = json!(true);
+            agent_thread_read_page("t", &input, &mut detail);
+            assert_eq!(
+                detail["thread"],
+                json!({"threadId":"t","title":"Parent","link":"link"})
+            );
+        }
+    }
 
     #[test]
     fn capabilities_scan_only_missing_folder_catalogues_unless_refreshed() {
