@@ -163,6 +163,33 @@ def wait_hosts(url, cookie, ids, seconds=30):
         sleep(0.5)
 
 
+def wait_for_shutdown_listing(url, cookie, seconds=30):
+    """Close retires the emulator, then discovers its stopped AVD asynchronously.
+
+    A device.list before that discovery publishes can supersede it, losing one revision.
+    Observe the initial snapshot and subsequent changes without starting another listing.
+    """
+    deadline = monotonic() + seconds
+    devices = None
+    with socket(url, cookie) as ws:
+        ws.send(encode({"_tag": "Request", "id": "shutdown", "tag": "subscribeDeviceState",
+                        "payload": {}, "headers": []}).decode())
+        while (remaining := deadline - monotonic()) > 0:
+            try:
+                frame = json.loads(recv_frame(ws, timeout=remaining))
+            except TimeoutError:
+                break
+            if frame["_tag"] != "Chunk":
+                raise RuntimeError(f"subscribeDeviceState ended before shutdown discovery: {frame}")
+            ws.send(encode({"_tag": "Ack", "requestId": "shutdown"}).decode())
+            for state in frame["values"]:
+                devices = {d["id"]: d["booted"] for d in state["devices"] if d["hostId"] == "linux"}
+                if "emulator-5556" not in devices and devices.get("Pixel_Unbooted") is False:
+                    return
+    raise TimeoutError("Shutdown discovery did not replace emulator-5556 with the stopped "
+                       f"Pixel_Unbooted within {seconds}s. Last Linux devices: {devices}")
+
+
 HOSTS = [
     {"id": "linux", "label": "Linux box", "target": "linux-box"},
     {"id": "myself", "label": "This one", "target": "self-host"},
@@ -195,6 +222,7 @@ def run_server(name, command, reference_root, directory):
     server_root.mkdir()
     answers = []
     with ExitStack() as stack:
+        stack.callback(stop_remote_hubs, home)
         url, cookie = managed_server(stack, shlex.split(command), server_root, secrets.token_urlsafe(32),
                                      secrets.token_bytes(32), env=env)
         call(url, cookie, "server.updateSettings", {"patch": {"deviceHosts": HOSTS}})
@@ -224,6 +252,7 @@ def run_server(name, command, reference_root, directory):
             answers.append((label, call(url, cookie, "device.open", payload)))
         answers.append(("close with shutdown", call(url, cookie, "device.close", {
             "threadId": "thread-ssh", "hostId": "linux", "deviceId": "emulator-5556", "shutdown": True})))
+        wait_for_shutdown_listing(url, cookie)
         answers.append(("list", call(url, cookie, "device.list", {})))
         # The Device panel reaches a host's hub through this server's proxy.
         for label, route in [
@@ -241,7 +270,6 @@ def run_server(name, command, reference_root, directory):
         answers.append(("list after reconnect", call(url, cookie, "device.list", {})))
         answers.append(("retry host", call(url, cookie, "device.list", {"retryHostId": "linux"})))
         answers.append(("disable (stops the host)", call(url, cookie, "device.configure", {"enabled": False})))
-    stop_remote_hubs(home)
     requests = [json.loads(line) for line in request_log.read_text().splitlines()] if request_log.exists() else []
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     state_dir = server_root / "userdata"
