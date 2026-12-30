@@ -303,6 +303,12 @@ pub(crate) fn list_with(
         if driver == "muse" && enabled && denied.is_none() {
             row["slashCommands"] = json!([{"name": "compact", "description": "Summarize the conversation and reduce context usage"}]);
         }
+        if driver == "githubCopilot" {
+            // Copilot can resume and truncate a conversation, but this driver
+            // does not yet expose an isolated text generation endpoint.
+            row["supportsConversationRollback"] = json!(true);
+            row["supportsTextGeneration"] = json!(false);
+        }
         if driver == "cursor" {
             // `stampSnapshot`: a configured CURSOR_API_KEY (the instance's own,
             // else the server's) rules out a browser sign-in.

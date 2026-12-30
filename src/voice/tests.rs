@@ -2356,9 +2356,9 @@ fn pcm16_flagged_recording_decodes_to_wav_and_rejects_odd_byte_length() {
     for s in samples {
         payload.extend_from_slice(&s.to_le_bytes());
     }
-    let (_, pcm, pcm16) = super::parse_recording(&payload).unwrap();
-    assert!(pcm16);
-    let wav = super::wave(pcm, pcm16).unwrap();
+    let (_, pcm, encoding) = super::parse_recording(&payload).unwrap();
+    assert_eq!(encoding, super::RecordingEncoding::Pcm16);
+    let wav = super::wave(pcm, encoding == super::RecordingEncoding::Pcm16).unwrap();
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
     assert_eq!(&wav[44..], pcm);
@@ -2371,4 +2371,143 @@ fn pcm16_flagged_recording_decodes_to_wav_and_rejects_odd_byte_length() {
         super::parse_recording(&odd),
         Err(super::SpeechError::Invalid("invalid_audio"))
     ));
+}
+
+#[test]
+fn long_dictation_allows_more_than_five_minutes_without_accepting_partial_samples() {
+    let options = serde_json::to_vec(&serde_json::json!({
+        "speechLanguage":"en","speechTranslateToEnglish":false,
+        "speechCustomWords":[],"speechRemoveFillerWords":false,
+    }))
+    .unwrap();
+    for (flag, width) in [(0, 4), (super::PCM16_FLAG, 2)] {
+        let mut body = ((options.len() as u32) | flag).to_le_bytes().to_vec();
+        body.extend_from_slice(&options);
+        body.resize(body.len() + 301 * 16_000 * width, 0);
+        let (_, pcm, encoding) = super::parse_recording(&body).unwrap();
+        assert_eq!(
+            super::wave(pcm, encoding == super::RecordingEncoding::Pcm16)
+                .unwrap()
+                .len(),
+            44 + 301 * 32_000
+        );
+        body.pop();
+        assert!(super::parse_recording(&body).is_err());
+    }
+}
+
+fn m4a_request(audio: &[u8]) -> Vec<u8> {
+    let metadata = serde_json::to_vec(&json!({
+        "speechLanguage":"en","speechTranslateToEnglish":false,
+        "speechCustomWords":[],"speechRemoveFillerWords":false,
+    }))
+    .unwrap();
+    let mut body = ((metadata.len() as u32) | super::M4A_FLAG)
+        .to_le_bytes()
+        .to_vec();
+    body.extend(metadata);
+    body.extend(audio);
+    body
+}
+
+#[tokio::test]
+async fn m4a_passthrough_preserves_cloud_audio_and_rejects_invalid_framing() {
+    const M4A: &[u8] = b"\0\0\0\x0dftypM4A \xff";
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let bodies = requests.clone();
+    let receive_file = move |bytes: axum::body::Bytes| {
+        let bodies = bodies.clone();
+        async move {
+            bodies.lock().unwrap().push(bytes);
+            Json(json!({"text":"recording"}))
+        }
+    };
+    let remote = Router::new()
+        .route("/v1/speech-to-text", post(receive_file.clone()))
+        .route("/v1/stt", post(receive_file))
+        .route(
+            "/api/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"test/speech"}]})) }),
+        )
+        .route(
+            "/api/v1/audio/transcriptions",
+            post(|Json(input): Json<Value>| async move {
+                assert_eq!(
+                    input["input_audio"],
+                    json!({"format":"m4a","data":STANDARD.encode(M4A)})
+                );
+                assert_eq!(input["provider"]["zdr"], true);
+                Json(json!({"text":"recording"}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+    state.voice.set_cloud_endpoints(&base, &base, &base);
+    let app = router(state.clone());
+    let token = mint_token(&state, &["orchestration:operate", "settings:write"]).await;
+    let upload = |uri: String, body: Vec<u8>| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let reply = app.oneshot(request).await.unwrap();
+            let status = reply.status();
+            let data = to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&data).unwrap())
+        }
+    };
+    // Malformed input is rejected before provider credentials are consulted.
+    let mut both_flags = m4a_request(M4A);
+    both_flags[3] |= 0x80;
+    for body in [
+        m4a_request(b""),
+        m4a_request(b"\0\0\0\0ftyp"),
+        m4a_request(b"not an audio file"),
+        both_flags,
+    ] {
+        for route in ["/api/voice/cloud/xai/transcribe", "/api/voice/transcribe"] {
+            let (status, error) = upload(route.into(), body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(error["reason"], "invalid_audio");
+            assert_eq!(error["_tag"], "EnvironmentRequestInvalidError");
+        }
+    }
+    // A passthrough host cannot claim local decoding.
+    let (_, error) = upload("/api/voice/transcribe".into(), m4a_request(M4A)).await;
+    assert_eq!(error["reason"], "speech_unavailable");
+    for provider in ["xai", "elevenlabs", "openrouter"] {
+        let (status, _, _) = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/voice/cloud/{provider}/key"),
+            Some(&token),
+            Some(json!({"key":"test-key"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, result) = upload(
+            format!("/api/voice/cloud/{provider}/transcribe?model=test/speech"),
+            m4a_request(M4A),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["text"], "recording");
+    }
+    server.abort();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for bytes in requests.iter() {
+        let headers = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        assert!(headers.contains("filename=\"dictation.m4a\""));
+        assert!(headers.contains("content-type: audio/mp4"));
+        assert!(bytes.windows(M4A.len()).any(|chunk| chunk == M4A));
+    }
 }

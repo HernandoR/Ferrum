@@ -45,7 +45,7 @@ while True:
     elif m=='sessions.checkInUse': reply(inUse=['using'] if case=='busy' else [])
     elif m in ('session.create','session.resume'):
         sid=p['sessionId']
-        assert (m=='session.resume')==(sid=='known')
+        assert (m=='session.resume')==(sid in ('known','forked'))
         assert p['extensions']['requireRepositoryTrust'] and not p['hooks']['enableRepositoryHooks']
         assert p['permissions']=={'request':True,'mode':'manual'}
         reply(sessionId=sid)
@@ -55,8 +55,18 @@ while True:
         assert not p['paths']['unrestricted'] and not p['paths']['includeTempDirectory']
         reply(success=True)
     elif m=='session.mode.set': reply(modeApplied=True)
+    elif m=='session.getMessages':
+        reply(events=[{'id':'event-after','type':'user.message','data':{'clientTurnId':'later'}}])
+    elif m=='session.history.truncate':
+        assert sid=='known' and p['eventId']=='event-after'
+        reply(success=True)
+    elif m=='sessions.fork':
+        assert sid=='known' and p['toEventId']=='event-after'
+        reply(sessionId='forked')
     elif m=='session.send':
-        assert p['prompt']=='hello' and p['sessionId']==sid and p['clientTurnId']
+        expected='history up to the fork' if case=='portable' else 'hello'
+        assert p['prompt']==expected and p['sessionId']==sid and p['clientTurnId']
+        if case=='fork': assert sid=='forked'
         if case=='error': send({'id':rpc['id'],'error':{'code':-32603,'message':'DO_NOT_LOG'}});continue
         event('tool.execution_start',toolCallId='tool',toolName='shell',arguments={'command':'pwd'})
         reply(messageId='send')
@@ -95,6 +105,12 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
     if matches!(case, "busy" | "resume") {
         spec.provider.as_mut().unwrap().resume = Some("known".into());
     }
+    if matches!(case, "fork" | "portable") {
+        let provider = spec.provider.as_mut().unwrap();
+        provider.fork_session = Some("known".into());
+        provider.recovery_prompt = Some("history up to the fork".into());
+        provider.fork_later_turns = Some(vec![(case == "fork").then(|| "later".into())]);
+    }
     let id = spec.turn_id.clone();
     let (cancel, cancelled) = oneshot::channel();
     let mut stop = Some(cancel);
@@ -109,7 +125,7 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
         };
         match &event {
             ProviderEvent::ProviderThread { resumed, .. } => {
-                assert_eq!(*resumed, case == "resume");
+                assert_eq!(*resumed, matches!(case, "resume" | "fork"));
                 if case == "cancel" {
                     stop.take().unwrap().send(()).unwrap();
                 }
@@ -137,7 +153,7 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
 
 #[tokio::test]
 async fn copilot_native_turn_handles_approvals_questions_streaming_resume_and_usage() {
-    for case in ["create", "resume"] {
+    for case in ["create", "resume", "fork", "portable"] {
         let events = replay(case).await;
         assert!(
             matches!(
@@ -231,5 +247,32 @@ exec env -i "HOME=$PWD" "COPILOT_HOME=$PWD/.copilot" PATH=/usr/bin:/bin CI=1 NO_
             .await
             .unwrap()["success"],
         true
+    );
+}
+
+#[tokio::test]
+async fn copilot_undo_truncates_at_the_first_discarded_prompt_and_refuses_an_unknown_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = fixture(dir.path());
+    spec.provider.as_mut().unwrap().resume = Some("known".into());
+    let provider = spec.provider.as_ref().unwrap();
+    let mut rewind = crate::workspace::ProviderRewind {
+        turns: 1,
+        later: vec![Some("later".into())],
+        ..Default::default()
+    };
+    assert_eq!(
+        history::rollback(&spec, provider, &rewind)
+            .await
+            .unwrap()
+            .head,
+        Some(None)
+    );
+    rewind.later = vec![None];
+    assert_eq!(
+        history::rollback(&spec, provider, &rewind)
+            .await
+            .unwrap_err(),
+        Failure::Boundary.message()
     );
 }

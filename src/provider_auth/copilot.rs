@@ -199,3 +199,100 @@ impl Authenticator for CopilotAuth {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    #[test]
+    fn copilot_device_sign_in_rejects_untrusted_urls_and_bad_codes() {
+        for url in [
+            "http://github.com/login/device",
+            "https://other@github.com/login/device",
+            "https://github.com.example/login/device",
+            "https://github.com/login/device?redirect=elsewhere",
+        ] {
+            assert!(
+                device_interaction(&json!({"verificationUri":url,"userCode":"ABC-123"})).is_none()
+            );
+        }
+        assert!(device_interaction(
+            &json!({"verificationUri":"https://github.com/login/device","userCode":"a\nb"})
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn copilot_device_code_is_visible_only_to_its_owner_and_token_instances_cannot_log_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("copilot");
+        std::fs::write(&exe,r#"#!/usr/bin/env python3
+import sys,json
+step=0
+while True:
+    line=sys.stdin.buffer.readline()
+    if not line: break
+    length=int(line.split(b':')[1])
+    assert sys.stdin.buffer.readline()==b'\r\n'
+    rpc=json.loads(sys.stdin.buffer.read(length))
+    method=rpc['method']
+    if method=='connect': result={'protocolVersion':4,'version':'1.0.129'}
+    elif method=='auth.getStatus': result={'isAuthenticated':False}
+    elif method=='account.authenticate.begin':
+        assert rpc['params']=={'kind':'gitHub','method':'device-code'}
+        result={'flowId':'local'}
+    elif method=='account.authenticate.advance':
+        assert rpc['params']=={'flowId':'local'}
+        step+=1
+        if step==1: result={'kind':'device-code','verificationUri':'https://github.com/login/device','userCode':'FAKE-CODE'}
+        else: result={'kind':'completed','account':{'accountId':'test'}}
+    else: raise RuntimeError('Unexpected call')
+    frame=json.dumps({'id':rpc['id'],'jsonrpc':'2.0','result':result}).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n'%len(frame)+frame)
+    sys.stdout.buffer.flush()
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = json!({"binaryPath":exe});
+        let change: OnChanged = Arc::new(|| Box::pin(async {}));
+        let (auth, login_key) = controller(
+            "githubCopilot",
+            config.clone(),
+            &[],
+            dir.path().to_path_buf(),
+            change.clone(),
+        );
+        let mut stream = auth.watch();
+        auth.start("owner", None, None).await.unwrap();
+        let mut seen = false;
+        loop {
+            let snapshot = tokio::time::timeout(Duration::from_secs(10), stream.changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let state = auth.view("owner", &snapshot);
+            match state["phase"].as_str() {
+                Some("waiting") => {
+                    assert_eq!(state["interaction"]["userCode"], "FAKE-CODE");
+                    assert!(auth.view("other", &snapshot)["interaction"].is_null());
+                    seen = true;
+                }
+                Some("failed") => panic!("sign-in failed {state}"),
+                Some("succeeded") => break,
+                _ => {}
+            }
+        }
+        assert!(seen);
+        let (token, token_key) = controller(
+            "token",
+            config,
+            &[("COPILOT_GITHUB_TOKEN".into(), "explicit".into())],
+            dir.path().to_path_buf(),
+            change,
+        );
+        assert_ne!(login_key, token_key);
+        assert_eq!(token.watch().current.state["methods"], json!([]));
+        assert!(token.logout().await.is_err());
+    }
+}

@@ -1,4 +1,4 @@
-//! In-app provider sign-in (`provider.auth.*`) for Claude Code, Codex and
+//! In-app provider sign-in (`provider.auth.*`) for Claude Code, Codex, GitHub Copilot and
 //! Antigravity's personal Google account, as the reference's
 //! `ProviderAuthService` (`apps/server/src/provider/ProviderAuthService.ts`):
 //! each instance gets a sign-in controller ([`flow::Controller`]) built from
@@ -244,7 +244,7 @@ fn text(params: &Value, key: &str) -> String {
     params[key].as_str().unwrap_or_default().to_owned()
 }
 
-/// Answer a `provider.auth.*` call for a Claude Code, Codex or Antigravity
+/// Answer a `provider.auth.*` call for a Claude Code, Codex, GitHub Copilot or Antigravity
 /// instance, as the session `owner`; `None` for every other instance. `send`
 /// streams a subscription's states.
 pub(crate) async fn rpc<F, Fut>(

@@ -173,3 +173,50 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, state: &Path) -> Dra
     }
     draft
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copilot_honors_instance_tokens_and_filters_disabled_or_duplicate_models() {
+        let clean = environment(&[]);
+        assert!(!has_token(&clean));
+        let own = environment(&[("GH_TOKEN".into(), "explicit".into())]);
+        assert!(has_token(&own));
+        let listed = json!({"models":[{"id":"auto"},{"id":"test","name":"Test"},
+            {"id":"test"},{"id":"blocked","policy":{"state":"disabled"}}]});
+        let all = models(&json!({}), &listed);
+        let names: Vec<_> = all
+            .iter()
+            .map(|row| row["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["auto", "test"]);
+    }
+
+    #[test]
+    fn copilot_limits_ignore_unlimited_and_empty_plans_and_clip_bad_counters() {
+        let quota = json!({"quotaSnapshots":{
+            "premium_interactions":{"remainingPercentage":74,"usageAllowedWithExhaustedQuota":true},
+            "chat":{"remainingPercentage":0,"isUnlimitedEntitlement":true}
+        }});
+        let info = limits("2026-06-01T00:00:00Z", &quota).unwrap();
+        assert_eq!(
+            info["windows"],
+            json!([{"id":"premium_interactions","kind":"monthly","label":"Monthly","usedPercent":26,"overageAllowed":true}])
+        );
+        assert!(limits(
+            "2026-06-01T00:00:00Z",
+            &json!({"quotaSnapshots":{"chat":{"entitlementRequests":0,"remainingPercentage":0}}})
+        )
+        .is_none());
+        assert_eq!(
+            limits(
+                "2026-06-01T00:00:00Z",
+                &json!({"quotaSnapshots":{"chat":{"remainingPercentage":-1}}})
+            )
+            .unwrap()["windows"][0]["usedPercent"],
+            100
+        );
+    }
+}
