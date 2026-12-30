@@ -91,7 +91,6 @@ pub(crate) async fn maintain_database_now(
     state: &Arc<crate::AppState>,
     paced: bool,
 ) -> anyhow::Result<crate::statev2::maintenance::Pass> {
-    use crate::statev2::maintenance;
     let guard = state
         .storage_cleanup
         .database_closed
@@ -105,12 +104,7 @@ pub(crate) async fn maintain_database_now(
     let dir = state.paths.database_dir.clone();
     let pass = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let mut pacer = if paced {
-            maintenance::Pacer::background(stop)
-        } else {
-            maintenance::Pacer::unpaced()
-        };
-        maintenance::run_pass(&dir, &mut pacer)
+        database_pass(&dir, paced, stop)
     })
     .await??;
     if pass.pruned.deleted_event_count > 0 || pass.reclaimed_pages > 0 {
@@ -120,6 +114,25 @@ pub(crate) async fn maintain_database_now(
             reclaimed_pages = pass.reclaimed_pages,
             "compacted orchestration history"
         );
+    }
+    Ok(pass)
+}
+
+fn database_pass(
+    dir: &std::path::Path,
+    paced: bool,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<crate::statev2::maintenance::Pass> {
+    use crate::statev2::maintenance;
+    let mut pacer = if paced {
+        maintenance::Pacer::background(stop.clone())
+    } else {
+        maintenance::Pacer::foreground(stop.clone())
+    };
+    let pass = maintenance::run_pass(dir, &mut pacer)?;
+    // A cancelled background pass can report partial progress. Settings expects completion.
+    if !paced && stop.load(Ordering::Relaxed) {
+        anyhow::bail!("database reclamation interrupted by shutdown");
     }
     Ok(pass)
 }
@@ -230,6 +243,13 @@ impl Reports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_cannot_report_a_manual_database_reclaim_as_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let stopping = Arc::new(AtomicBool::new(true));
+        assert!(database_pass(dir.path(), false, stopping).is_err());
+    }
 
     #[test]
     fn storage_cleanup_replays_the_latest_and_queues_each_completion() {

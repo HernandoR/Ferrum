@@ -335,11 +335,12 @@ impl AppState {
                 database_dir.display()
             );
         }
-        let paths = config::ServerPaths::from_state_dir(dir.clone())
+        let mut paths = config::ServerPaths::from_state_dir(dir.clone())
             .with_database_dir(runtime_config.database_dir.clone());
         paths.ensure()?;
         // Check the source ledger before moving either database or restoring a live copy.
         let live_backup_dir = runtime_config.live_backup.resolve_dir(&paths);
+        paths.live_backup_dir = live_backup_dir.clone();
         let database_owner = {
             let (moving, live_backup_dir) = (paths.clone(), live_backup_dir.clone());
             let older = runtime_config.older_database.clone();
@@ -543,7 +544,7 @@ impl AppState {
         }
         crate::provider_rpc::install_settings(settings.clone());
         let local = Arc::new(crate::workspace::LocalWorkspace::new(
-            dir.clone(),
+            paths.clone(),
             settings.clone(),
             local_services::TerminalService::with_logs(dir.join("logs/terminals")),
             local_services::PreviewService::default(),

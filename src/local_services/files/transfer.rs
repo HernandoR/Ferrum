@@ -1,6 +1,7 @@
 //! The project editor and file transfer RPCs share path resolution and the
 //! byte limit. The limit is applied before either UTF-8 or Base64 encoding.
 use super::Reply;
+use crate::config::ServerPaths;
 use crate::local_services::vcs::lexical_path;
 use base64::{engine::general_purpose, Engine};
 use serde_json::{json, Value};
@@ -32,30 +33,22 @@ fn workspace_root(cwd: &str) -> PathBuf {
     lexical_path(&std::path::absolute(&path).unwrap_or(path))
 }
 
-pub(crate) async fn read_file(
-    input: &Value,
-    state: &Path,
-    database: Option<&Path>,
-) -> Option<Reply> {
-    run(input, state, database, false).await
+pub(crate) async fn read_file(input: &Value, paths: &ServerPaths) -> Option<Reply> {
+    run(input, paths, false).await
 }
 
-pub(crate) async fn write_file(
-    input: &Value,
-    state: &Path,
-    database: Option<&Path>,
-) -> Option<Reply> {
-    run(input, state, database, true).await
+pub(crate) async fn write_file(input: &Value, paths: &ServerPaths) -> Option<Reply> {
+    run(input, paths, true).await
 }
 
-async fn run(input: &Value, state: &Path, database: Option<&Path>, write: bool) -> Option<Reply> {
+async fn run(input: &Value, paths: &ServerPaths, write: bool) -> Option<Reply> {
     input.get("cwd")?;
     let request = Request::new(input, write);
     if let Err(error) = request.validate() {
         return Some(Err(error));
     }
     let root = workspace_root(request.cwd);
-    let (data_dir, db_dir) = (state.to_owned(), database.unwrap_or(state).to_owned());
+    let paths = paths.clone();
     let payload = input.clone();
     let operation = if write { "write-file" } else { "read" };
     let failure = |detail: &str| {
@@ -77,7 +70,7 @@ async fn run(input: &Value, state: &Path, database: Option<&Path>, write: bool) 
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Request::new(&payload, write).execute(&data_dir, &db_dir)
+            Request::new(&payload, write).execute(&paths)
         })
         .await
         .map_err(|err| failure(&err.to_string()))?
@@ -199,7 +192,7 @@ impl<'a> Request<'a> {
         json!({"relativePath":self.relative,"contents":"","byteLength":0,"truncated":false,"exists":false})
     }
 
-    fn execute(&self, state: &Path, database: &Path) -> Reply {
+    fn execute(&self, paths: &ServerPaths) -> Reply {
         let missing_ok = !self.write && self.input["allowMissing"] == true;
         let root = workspace_root(self.cwd);
         let requested = Path::new(self.relative);
@@ -240,7 +233,7 @@ impl<'a> Request<'a> {
             return Ok(self.absent());
         }
         let outside = !target.starts_with(&real_root);
-        if (outside && network_path(&target)) || internal_path(&target, state, database) {
+        if (outside && network_path(&target)) || internal_path(&target, paths) {
             return Err(self.outside());
         }
         if self.write {
@@ -457,16 +450,24 @@ fn resolve_target(path: &Path, allow_missing: bool) -> io::Result<(PathBuf, bool
     Err(io::ErrorKind::NotFound.into())
 }
 
-fn internal_path(path: &Path, state: &Path, database: &Path) -> bool {
+/// Applied to the resolved target of editor transfers and asset grants, including
+/// assets issued before a database move. Leave project files and attachments alone.
+pub(crate) fn internal_path(path: &Path, paths: &ServerPaths) -> bool {
     let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-    path.starts_with("/dev/fd")
-        || path.starts_with(real(&state.join("secrets")))
-        || (path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().contains(".sqlite"))
-            && [state, database]
-                .iter()
-                .any(|dir| path.parent() == Some(real(dir).as_path())))
+    if path.starts_with("/dev/fd") || path.starts_with(real(&paths.secrets)) {
+        return true;
+    }
+    if !path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(".sqlite"))
+    {
+        return false;
+    }
+    let in_directory = |dir: &Path| path.parent() == Some(real(dir).as_path());
+    in_directory(&paths.state_dir)
+        || in_directory(&paths.database_dir)
+        || path.starts_with(real(&paths.state_dir.join("backups")))
+        || paths.live_backup_dir.as_deref().is_some_and(in_directory)
 }
 
 fn network_path(path: &Path) -> bool {

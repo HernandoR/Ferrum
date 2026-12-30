@@ -252,7 +252,11 @@ fn a_prune_takes_pages_of_events_and_stops_when_asked() {
     assert_eq!(stopped.deleted_event_count, 0);
     // The boundary is published, so the next pass goes on from it.
     assert_eq!(stopped.pruned_through, 3 * PAGE_SIZE as u64 + 7);
-    let pruned = prune(&mut conn, T0 + time::Duration::days(2));
+    assert_eq!(
+        mark(&conn, EVENT_LOG_PRUNE_MARK).unwrap().1,
+        crate::statev2::iso(T0)
+    );
+    let pruned = prune(&mut conn, T0 + time::Duration::days(1));
     assert_eq!(pruned.deleted_event_count, 3 * PAGE_SIZE as u64 + 6);
     assert_eq!(sequences(&conn), [3 * PAGE_SIZE as i64 + 7]);
 }
@@ -283,6 +287,40 @@ fn freed_pages_go_back_in_steps_when_auto_vacuum_is_incremental() {
     let after = storage(&conn).unwrap();
     assert_eq!(after.reclaimable_bytes, 0);
     assert_eq!(pages * 4096, before.database_bytes - after.database_bytes);
+}
+
+#[test]
+fn prompt_reference_scan_handles_the_last_sequence_window() {
+    let (_home, conn) = home();
+    assert!(prompt_references(
+        &conn,
+        i64::MAX - 1,
+        i64::MAX,
+        &mut HashSet::new(),
+        &mut Pacer::unpaced()
+    )
+    .unwrap());
+}
+
+#[test]
+fn automatic_reclaim_has_a_hard_budget_but_settings_reclaims_the_rest() {
+    let (_home, conn) = home();
+    conn.execute_batch("CREATE TABLE waste (data BLOB); INSERT INTO waste VALUES (zeroblob(8388608)); DROP TABLE waste;").unwrap();
+    let before = pragma(&conn, "freelist_count").unwrap();
+    assert!(before > RECLAIM_PAGES_PER_PASS);
+    let stop = Arc::new(AtomicBool::new(true));
+    reclaim_free_pages(&conn, &mut Pacer::foreground(stop.clone())).unwrap();
+    assert_eq!(pragma(&conn, "freelist_count").unwrap(), before);
+    stop.store(false, Ordering::Relaxed);
+    let mut background = Pacer::background(stop.clone());
+    background.rest_factor = 0; // Avoid timers in this budget test.
+    reclaim_free_pages(&conn, &mut background).unwrap();
+    assert_eq!(
+        before - pragma(&conn, "freelist_count").unwrap(),
+        RECLAIM_PAGES_PER_PASS
+    );
+    reclaim_free_pages(&conn, &mut Pacer::foreground(stop)).unwrap();
+    assert_eq!(pragma(&conn, "freelist_count").unwrap(), 0);
 }
 
 #[test]

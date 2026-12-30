@@ -282,7 +282,7 @@ pub(crate) async fn serve(
     ) {
         return match crate::project_favicon::served(claims) {
             Some(crate::project_favicon::Served::File(file)) => {
-                response::serve_file(&file, claims, method, headers)
+                response::serve_file(paths, &file, claims, method, headers)
                     .await
                     .unwrap_or_else(|_| {
                         text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
@@ -313,16 +313,15 @@ pub(crate) async fn serve(
             .and_then(|p| {
                 workspace_image(paths, FsPath::new(claims["workspaceRoot"].as_str()?), p)
             }),
-        Some("media-file" | "workspace-file" | "draft-workspace-file") => claims["filePath"]
-            .as_str()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file()),
+        Some("media-file" | "workspace-file" | "draft-workspace-file") => {
+            claims["filePath"].as_str().map(PathBuf::from)
+        }
         _ => None,
     };
     let Some(file) = file else {
         return not_found().await;
     };
-    response::serve_file(&file, claims, method, headers)
+    response::serve_file(paths, &file, claims, method, headers)
         .await
         .unwrap_or_else(|_| text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }

@@ -153,12 +153,20 @@ fn byte_range(header: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
 }
 
 pub(super) async fn serve_file(
+    paths: &crate::config::ServerPaths,
     path: &Path,
     claims: &Value,
     method: &Method,
     request: &HeaderMap,
 ) -> io::Result<Response> {
-    let mut file = tokio::fs::File::open(path).await?;
+    // Also covers older signed claims and links that changed after authorization.
+    let Ok(resolved) = tokio::fs::canonicalize(path).await else {
+        return Ok(super::not_found().await);
+    };
+    if !super::grants::allowed_file(paths, &resolved) {
+        return Ok(super::not_found().await);
+    }
+    let mut file = tokio::fs::File::open(&resolved).await?;
     let metadata = file.metadata().await?;
     if let Some(identity) = claims["fileIdentity"].as_str() {
         if !metadata.is_file() || super::grants::download_identity(&metadata) != identity {

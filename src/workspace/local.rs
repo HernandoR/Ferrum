@@ -16,6 +16,7 @@ use tokio::{
 pub struct LocalWorkspace {
     /// The server's state directory; host services keep their files under it.
     pub(crate) data_dir: PathBuf,
+    paths: crate::config::ServerPaths,
     vcs: VcsService,
     listings: files::ListingIndexes,
     settings: std::sync::Arc<crate::settings::Settings>,
@@ -35,7 +36,7 @@ impl LocalWorkspace {
     }
 
     pub(crate) fn new(
-        data_dir: PathBuf,
+        paths: crate::config::ServerPaths,
         settings: std::sync::Arc<crate::settings::Settings>,
         terminals: TerminalService,
         previews: PreviewService,
@@ -43,11 +44,11 @@ impl LocalWorkspace {
     ) -> Self {
         // The provider processes' protocol frames go to per-thread logs under
         // this workspace's own state, on the host that runs them.
-        let events = crate::local_services::provider_event_log::ProviderEventLog::open(
-            &crate::config::ServerPaths::from_state_dir(&data_dir).provider_logs,
-        );
+        let events =
+            crate::local_services::provider_event_log::ProviderEventLog::open(&paths.provider_logs);
         Self {
-            data_dir,
+            data_dir: paths.state_dir.clone(),
+            paths,
             settings,
             vcs: VcsService::default(),
             listings: Default::default(),
@@ -90,7 +91,7 @@ impl LocalWorkspace {
             std::sync::Arc::new(crate::persistence::FsStore);
         let settings = std::sync::Arc::new(crate::settings::Settings::open_in(&paths, documents)?);
         Ok(Self::new(
-            state_dir.to_path_buf(),
+            paths,
             settings.clone(),
             TerminalService::with_logs(state_dir.join("logs/terminals")),
             PreviewService::default(),
@@ -113,10 +114,10 @@ impl Workspace for LocalWorkspace {
         self.listings.search_contents(input).boxed()
     }
     fn read_file<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
-        files::read_file(input, &self.data_dir, self.settings.database_dir()).boxed()
+        files::read_file(input, &self.paths).boxed()
     }
     fn write_file<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
-        files::write_file(input, &self.data_dir, self.settings.database_dir()).boxed()
+        files::write_file(input, &self.paths).boxed()
     }
     fn file_metadata<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
         files::metadata(input).boxed()
@@ -126,10 +127,7 @@ impl Workspace for LocalWorkspace {
     }
 
     fn prepare_asset(&self, input: &Value) -> Result<crate::asset_grant::AssetGrant, Value> {
-        crate::asset_http::grants::prepare(
-            &crate::config::ServerPaths::from_state_dir(&self.data_dir),
-            input,
-        )
+        crate::asset_http::grants::prepare(&self.paths, input)
     }
     fn open_asset<'a>(
         &'a self,
@@ -138,17 +136,7 @@ impl Workspace for LocalWorkspace {
         method: &'a axum::http::Method,
         headers: &'a axum::http::HeaderMap,
     ) -> WorkspaceFuture<'a, axum::response::Response> {
-        async move {
-            crate::asset_http::serve(
-                &crate::config::ServerPaths::from_state_dir(&self.data_dir),
-                claims,
-                name,
-                method,
-                headers,
-            )
-            .await
-        }
-        .boxed()
+        crate::asset_http::serve(&self.paths, claims, name, method, headers).boxed()
     }
 
     fn vcs<'a>(

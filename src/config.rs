@@ -30,6 +30,8 @@ pub struct ServerPaths {
     /// Open the databases through [`Self::statev2_database`] and
     /// [`Self::private_database`], never by joining a name to `state_dir`.
     pub database_dir: PathBuf,
+    /// The live backup may be outside the home, even if periodic copies are disabled.
+    pub live_backup_dir: Option<PathBuf>,
 }
 
 impl ServerPaths {
@@ -87,6 +89,7 @@ impl ServerPaths {
             anonymous_id: state_dir.join("anonymous-id"),
             runtime_state: state_dir.join("server-runtime.json"),
             database_dir: state_dir,
+            live_backup_dir: None,
         }
     }
 

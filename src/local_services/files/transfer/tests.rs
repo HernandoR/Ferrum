@@ -5,7 +5,10 @@ fn transfer(dir: &Path, input: Value) -> Reply {
     request["cwd"] = json!(dir);
     let req = Request::new(&request, request.get("contents").is_some());
     req.validate()?;
-    req.execute(&dir.join("state"), &dir.join("database"))
+    let mut paths = ServerPaths::from_state_dir(dir.join("state"))
+        .with_database_dir(Some(dir.join("database")));
+    paths.live_backup_dir = Some(dir.join("live"));
+    req.execute(&paths)
 }
 
 #[test]
@@ -125,6 +128,10 @@ fn protects_internal_state_git_paths_and_missing_optional_files() {
         "state/secrets/a",
         "state/state.sqlite-wal",
         "database/data.sqlite",
+        "database/ferrum-private.sqlite-shm",
+        "state/backups/statev2-before-migration-133-to-185.sqlite",
+        "state/backups/live/statev2.sqlite-wal",
+        "live/ferrum-private.sqlite.partial",
     ] {
         let file = path.join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -226,7 +233,7 @@ async fn project_rpc_authorizes_writes_and_uses_the_workspace_codec() {
 #[tokio::test]
 async fn concurrent_edits_based_on_the_same_revision_cannot_both_win() {
     let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
+    let paths = ServerPaths::from_state_dir(dir.path().join("state"));
     let path = dir.path().join("doc");
     fs::write(&path, [0]).unwrap();
     let edit = |data| {
@@ -235,10 +242,7 @@ async fn concurrent_edits_based_on_the_same_revision_cannot_both_win() {
     };
     let first = edit("AQ==");
     let second = edit("Ag==");
-    let (left, right) = tokio::join!(
-        write_file(&first, &state, None),
-        write_file(&second, &state, None)
-    );
+    let (left, right) = tokio::join!(write_file(&first, &paths), write_file(&second, &paths));
     let (left, right) = (left.unwrap(), right.unwrap());
     assert_ne!(left.is_ok(), right.is_ok());
     let expected = if left.is_ok() { 1 } else { 2 };

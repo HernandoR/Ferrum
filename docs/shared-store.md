@@ -573,16 +573,19 @@ rows, so either server can maintain a database the other wrote
   prompt from (`promptSequence`). Command receipts stay. Nothing Rust reads needs the
   deleted events: stream heads give `stream_version` and each stream's high water, the
   shell replay answers a resume from before `event-log-pruned-through` with a snapshot,
-  and the archived shell snapshot is read from the store.
+  and the archived shell snapshot is read from the store. An interrupted prune keeps the
+  previous mark so the next pass can resume without waiting another day.
 - **Pace.** The pass runs on a connection of its own, on a blocking thread. It reads and
   deletes 50 events per transaction and rests nine times as long as it works, so the
   server's writer waits for one short step at most. Shutdown stops it at its next step.
 - **Space.** After a prune, free pages go back to the file system with
   `PRAGMA incremental_vacuum`, 64 pages a step, when `auto_vacuum` is incremental, as it is
   for every database Rust or a reference from 0.1.0 on created. Settings' Reclaim
-  (`server.reclaimDatabaseSpace`) runs a pass at once, unpaced. On a database without
-  incremental `auto_vacuum`, it writes `reclaim-requested` beside the database, as the
-  reference does, and asks for a restart. At its next start, before serving, Rust prunes,
+  (`server.reclaimDatabaseSpace`) reclaims all available pages without throttling. The
+  automatic pass stops after 1,024 pages. Shutdown interrupts either at a step boundary
+  and an interrupted Settings request returns an error. Full auto-vacuum needs no
+  manual reclaim. When auto-vacuum is off, the request writes `reclaim-requested`
+  beside the database and asks for a restart. At its next start, before serving, Rust prunes,
   sets `auto_vacuum = INCREMENTAL` and runs one `VACUUM`. One attempt per request; a
   failure goes to `reclaim-failed`, which `server.getDatabaseStorage` reports.
 - **Empty commits.** A commit with no event, project, effect or receipt, whose thread
@@ -605,7 +608,13 @@ the event log is busy. Each successful record is applied with its sequence
 and broadcast before the next write starts. A failed transaction stops the
 batch at its successful prefix. If a custom log fails after SQLite succeeds,
 further writes require a restart to avoid reusing the sequence. The native
-private store queues its updates after application as before.
+private store queues its updates after application as before. A no-op command writes
+its receipt through the same gate and observes the last published sequence.
+
+File editing and asset downloads exclude internal SQLite files and their sidecars
+in both the state and database directories. The same checks cover the default
+backups and the configured live backup directory. A grant is checked again on
+read, including grants issued before a database move.
 
 | Flag | Environment | Default |
 | --- | --- | --- |

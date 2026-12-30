@@ -1,7 +1,7 @@
 mod listing;
 mod transfer;
 pub use listing::{list_ignored_files, ListingIndexes};
-pub(crate) use transfer::{authorize_write, read_file, write_file};
+pub(crate) use transfer::{authorize_write, internal_path, read_file, write_file};
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

@@ -32,6 +32,8 @@ const PAGE_SIZE: usize = 50;
 const REFERENCE_SCAN_WINDOW: i64 = 1000;
 /// Pages freed per `incremental_vacuum` step (256 KiB at 4 KiB pages).
 const VACUUM_PAGES_PER_STEP: i64 = 64;
+/// Limit an automatic pass to 4 MiB at 4 KiB pages. Explicit requests drain the freelist.
+const RECLAIM_PAGES_PER_PASS: i64 = 1024;
 /// `ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION`, which the reference writes with its marks.
 const PROJECTION_SCHEMA_VERSION: i64 = 2;
 /// Written beside the database to ask for a conversion at the next start (Settings' Reclaim).
@@ -45,6 +47,7 @@ pub struct Pacer {
     slice_started: Instant,
     /// The rest after a slice, as a multiple of the slice's work.
     rest_factor: u32,
+    reclaim_limit: i64,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -54,7 +57,16 @@ impl Pacer {
         Self {
             slice_started: Instant::now(),
             rest_factor: 9,
+            reclaim_limit: RECLAIM_PAGES_PER_PASS,
             stop: Some(stop),
+        }
+    }
+
+    /// Settings waits for the whole pass, but shutdown still interrupts it between steps.
+    pub fn foreground(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop: Some(stop),
+            ..Self::unpaced()
         }
     }
 
@@ -63,6 +75,7 @@ impl Pacer {
         Self {
             slice_started: Instant::now(),
             rest_factor: 0,
+            reclaim_limit: i64::MAX,
             stop: None,
         }
     }
@@ -204,7 +217,8 @@ pub fn prune_event_store(
         }
         pruned.deleted_event_count = prune_events(conn, through, head, pacer)?;
     }
-    if mark.is_none() || due {
+    // An interrupted prune must still be due when the server restarts.
+    if !pacer.stopped() && (mark.is_none() || due) {
         write_metadata(conn, EVENT_LOG_PRUNE_MARK, head, &at)?;
     }
     Ok(pruned)
@@ -227,7 +241,7 @@ fn prompt_references(
     )?;
     let mut cursor = after;
     while cursor < through {
-        let window_end = (cursor + REFERENCE_SCAN_WINDOW).min(through);
+        let window_end = cursor.saturating_add(REFERENCE_SCAN_WINDOW).min(through);
         for sequence in statement.query_map([cursor, window_end], |row| row.get::<_, i64>(0))? {
             referenced.insert(sequence?);
         }
@@ -398,13 +412,15 @@ pub fn reclaim_free_pages(conn: &Connection, pacer: &mut Pacer) -> rusqlite::Res
         return Ok(0);
     }
     let before = pragma(conn, "page_count")?;
-    loop {
+    let mut remaining = pacer.reclaim_limit;
+    while remaining > 0 && !pacer.stopped() {
         let free = pragma(conn, "freelist_count")?;
         if free == 0 {
             break;
         }
         // SQLite frees one page per step of this statement: step it to the end.
-        let pages = free.min(VACUUM_PAGES_PER_STEP);
+        let pages = free.min(VACUUM_PAGES_PER_STEP).min(remaining);
+        remaining -= pages;
         let mut statement = conn.prepare_cached(&format!("PRAGMA incremental_vacuum({pages})"))?;
         let mut rows = statement.query([])?;
         while rows.next()?.is_some() {}
@@ -424,6 +440,9 @@ pub struct Pass {
 
 /// One background pass: prune, then give the freed pages back.
 pub fn run_pass(state_dir: &Path, pacer: &mut Pacer) -> rusqlite::Result<Pass> {
+    if pacer.stopped() {
+        return Ok(Pass::default());
+    }
     let Some(mut conn) = open(state_dir)? else {
         return Ok(Pass::default());
     };
