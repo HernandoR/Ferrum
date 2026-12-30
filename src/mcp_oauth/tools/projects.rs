@@ -128,6 +128,7 @@ pub(super) fn preferences(settings: &Value) -> Value {
     let instructions = style["customInstructions"].as_str().unwrap_or("");
     let count = instructions.chars().count();
     let mut out = json!({
+        "environmentName": settings["environmentName"].as_str().unwrap_or(""),
         "newWorktreesStartFromOrigin": settings["newWorktreesStartFromOrigin"],
         "enableProviderUpdateChecks": settings["enableProviderUpdateChecks"],
         "backgroundActivity": {"profile": settings["backgroundActivity"]["profile"].as_str().unwrap_or("balanced")},

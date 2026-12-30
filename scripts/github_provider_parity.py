@@ -51,7 +51,7 @@ PR.update({"body":"PR body","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","
            "isCrossRepository":False,"maintainerCanModify":False,"headRepositoryOwner":{"__typename":"User","login":"tester"},
            "headRepository":{"viewerPermission":"WRITE","nameWithOwner":REPO,"id":"R1"},"headRef":{"id":"HD_3"},
            "autoMergeRequest":None,"isInMergeQueue":False,"mergeQueueEntry":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
-           "baseRef":{"compare":{"behindBy":0}},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
+           "baseRef":{"compare":{"behindBy":0},"refUpdateRule":None,"rules":None},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
            "latestReviews":{"nodes":[]},"latestOpinionatedReviews":{"nodes":[]},"stack":None,"stackEntry":None,"commits":{"nodes":[{"commit":{
                "statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[{"__typename":"CheckRun","name":"build",
                    "status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T12:00:00Z",
@@ -59,6 +59,7 @@ PR.update({"body":"PR body","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","
                    "isRequired":True,"checkSuite":{"workflowRun":{"event":"pull_request","runNumber":7,"workflow":{"id":"W1","name":"CI"}}}}],
                    "pageInfo":{"hasNextPage":False,"endCursor":None}}}}}]}})
 REPOSITORY = {"__typename":"Repository", "viewerPermission":"WRITE","mergeCommitAllowed":True,"squashMergeAllowed":True,
+              "defaultBranchRef":{"name":"main","refUpdateRule":None,"rules":None},
               "rebaseMergeAllowed":True,"autoMergeAllowed":True,"pullRequest":PR}
 
 STACK = {"number":6,"id":91,"url":"https://api.github.com/repos/example/parity/stacks/6",

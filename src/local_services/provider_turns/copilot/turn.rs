@@ -50,7 +50,7 @@ fn options(spec: &TurnSpec, provider: &ProviderTurn, id: &str) -> Value {
     let mut params = json!({
         "sessionId":id,"clientName":"t3-code","workingDirectory":spec.cwd,
         "events":{"streaming":true,"includeSubAgentStreamingEvents":false},
-        "systemMessage":{"mode":"append","content":crate::agent_instructions::runtime("GitHub Copilot",model,provider.reasoning_effort.as_deref())},
+        "systemMessage":{"mode":"append","content":crate::agent_instructions::runtime("GitHub Copilot",model,provider.reasoning_effort.as_deref(),&provider.agent_feedback)},
         "permissions":{"request":true,"mode":mode(provider)},
         "interaction":{"requestUserInput":true},
         "mcp":{"servers":servers(provider),"envValueMode":"direct"},

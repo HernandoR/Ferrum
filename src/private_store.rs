@@ -331,6 +331,8 @@ struct OtherThread {
     conversation_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attachment_budget: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_instructions: Option<crate::workspace::provider::AcpInstructionDelivery>,
 }
 
 impl OtherThread {
@@ -345,6 +347,7 @@ impl OtherThread {
             status: record.status.to_owned(),
             conversation_head: record.conversation_head.clone(),
             attachment_budget: record.attachment_budget,
+            delivered_instructions: record.delivered_instructions.clone(),
         }
     }
 
@@ -367,6 +370,7 @@ impl OtherThread {
             opencode2: None,
             native_title: None,
             attachment_budget: self.attachment_budget,
+            delivered_instructions: self.delivered_instructions,
             native_updated_at: None,
             context_usage: None,
         }

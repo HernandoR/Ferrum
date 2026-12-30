@@ -20,7 +20,7 @@ const CAPABILITIES_TIMEOUT_MS: u64 = 25_000;
 const READ_TIMEOUT: Duration = Duration::from_millis(4_000);
 /// `CAPABILITIES_PROBE_TTL`: a probe that read usage is reused this long.
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5 * 60);
-pub(crate) const SDK_VERSION: &str = "0.3.321";
+pub(crate) const SDK_VERSION: &str = crate::workspace::provider::CLAUDE_AGENT_SDK_VERSION;
 const MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// Variables a Claude Code session that started this server exports, which

@@ -1283,6 +1283,14 @@ impl Thread {
         if scoped {
             metadata.insert("itemIdentityVersion".into(), json!(2));
         }
+        if let Some(delivered) = self
+            .provider
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.delivered_instructions.as_ref())
+        {
+            metadata.insert("deliveredInstructions".into(), json!(delivered));
+        }
         // The title the agent gave its session (`SessionInfoUpdated`).
         if let Some(title) = self
             .provider

@@ -862,6 +862,7 @@ impl<'a> Turn<'a> {
                 provider.mcp.is_some(),
                 host.model.as_deref(),
                 effort.as_deref(),
+                &provider.agent_feedback,
             )
         })];
         input.extend(prompt_parts(&spec.prompt, &provider.attachments));

@@ -252,7 +252,8 @@ def cross_turn(args, credentials, scenario, first, second, follow_up):
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         root = tmp / "home"
-        env, fake_bin, log = turns.scenario_env(tmp, "cross", root, scenario, turns.scenario_drivers(scenario))
+        env, fake_bin, log = turns.scenario_env(tmp, "cross", root, scenario, turns.scenario_drivers(scenario),
+                                                reference_root=args.reference_root)
         outcome = turns.restart_turn(args, shlex.split(first), root, credentials, env, tmp / "checkouts",
                                      fake_bin, scenario, second=shlex.split(second), follow_up=follow_up)
         outcome["launches"] = turns.turn_launches(log)

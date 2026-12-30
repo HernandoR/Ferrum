@@ -56,6 +56,8 @@ const instructions = {
   runtimeInfoPrefix,
   runtimeInfoSuffix,
   pullRequestLinking: runtime.PULL_REQUEST_LINKING_INSTRUCTIONS,
+  agentFeedback: runtime.AGENT_FEEDBACK_INSTRUCTIONS,
+  claudeBackgroundMove: constant("CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS"),
   claudeBackgroundWait: constant("CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS"),
   claudeSendToUser: constant("CLAUDE_SEND_TO_USER_INSTRUCTIONS"),
   acpDefaultMode: literal("T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS"),

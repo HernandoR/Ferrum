@@ -142,6 +142,8 @@ pub struct ThreadRecord {
     pub attachment_budget: Option<(u64, u64)>,
     /// When the agent says it last changed its session (fx).
     pub native_updated_at: Option<String>,
+    /// ACP only. Reset when the agent starts a different native session.
+    pub delivered_instructions: Option<provider::AcpInstructionDelivery>,
     /// The context usage the agent last reported for its session (fx).
     pub context_usage: Option<provider::ContextUsage>,
 }
@@ -487,9 +489,13 @@ impl ProviderState {
                     opencode2: None,
                     native_title: None,
                     attachment_budget: None,
+                    delivered_instructions: None,
                     native_updated_at: None,
                     context_usage: None,
                 });
+                if thread.native_id.as_ref() != Some(native_thread_id) {
+                    thread.delivered_instructions = None;
+                }
                 thread.native_id = Some(native_thread_id.clone());
                 if opencode2.is_some() {
                     thread.opencode2 = opencode2.as_deref().cloned();
@@ -696,6 +702,15 @@ impl ProviderState {
             }
             // On the steer message, which the store updates.
             ProviderEvent::PromptSuggestion { .. } | ProviderEvent::SteerUpdated { .. } => {}
+            ProviderEvent::AcpInstructionsDelivered { delivery } => {
+                if let Some(thread) = self
+                    .thread
+                    .as_mut()
+                    .filter(|thread| thread.native_id.as_ref() == Some(&delivery.native_thread_id))
+                {
+                    thread.delivered_instructions = Some(delivery.clone());
+                }
+            }
             ProviderEvent::PromptDelivered { bytes, pages } => {
                 record.prompt_delivered = true;
                 let (used_bytes, used_pages) = self.attachment_budget.unwrap_or_default();
@@ -731,6 +746,7 @@ impl ProviderState {
                     opencode2: None,
                     native_title: None,
                     attachment_budget: None,
+                    delivered_instructions: None,
                     native_updated_at: None,
                     context_usage: None,
                 });
@@ -1058,6 +1074,10 @@ pub(crate) fn thread_provider_turn_with_mcp(
         };
         let instance_id = provider_instance_id(&row);
         let token = oauth.provider_credential(&thread.id, instance_id, browser, device)?;
+        provider.agent_feedback = match settings["agentFeedback"]["mode"].as_str() {
+            Some(mode @ ("on-request" | "auto")) => mode.to_owned(),
+            _ => String::new(),
+        };
         provider.mcp = Some(provider::McpServer {
             url: endpoint.to_owned(),
             authorization: format!("Bearer {token}"),
@@ -1162,11 +1182,20 @@ pub(crate) fn provider_turn(
     } else {
         (None, Value::Null)
     };
+    let delegated =
+        row["lineage"]["relationshipToParent"] == "subagent" || !row["delegatedFrom"].is_null();
+    let resume = state.resume_for(driver);
+    let delivered_instructions = state
+        .thread
+        .iter()
+        .chain(state.other_threads.iter().rev())
+        .find(|thread| thread.driver == driver && thread.native_id == resume)
+        .and_then(|thread| thread.delivered_instructions.clone());
     let turn = ProviderTurn {
         driver: driver.to_owned(),
         report_startup_phase: matches!(driver, provider::CLAUDE_AGENT | provider::ANTIGRAVITY),
         prompt_suggestions: settings["promptSuggestionsEnabled"] == true
-            && row["delegatedFrom"].is_null()
+            && !delegated
             && matches!(driver, provider::CLAUDE_AGENT | provider::CODEX),
         restart_continuation: false,
         turn_trigger: None,
@@ -1181,7 +1210,8 @@ pub(crate) fn provider_turn(
             .unwrap_or_default()
             .to_owned(),
         reasoning_effort: reasoning_effort.or_else(|| claude_launch.0.clone()),
-        resume: state.resume_for(driver),
+        resume,
+        delivered_instructions,
         runtime_mode: row["runtimeMode"].as_str().unwrap_or_default().to_owned(),
         app_thread_id: row["id"].as_str().unwrap_or_default().to_owned(),
         interaction_mode: row["interactionMode"]
@@ -1191,6 +1221,8 @@ pub(crate) fn provider_turn(
         extra_dirs: Vec::new(),
         claude_settings: claude_launch.1,
         mcp: None,
+        agent_feedback: String::new(),
+        delegated,
         mcp_servers: Vec::new(),
         mcp_fingerprint: String::new(),
         attachments: Vec::new(),
@@ -1329,6 +1361,68 @@ mod tests {
         message["scheduledTaskId"] = Value::Null;
         message["createdBy"] = json!("user");
         assert_eq!(codex_turn_trigger(&message), None);
+    }
+
+    #[test]
+    fn local_and_linked_delegation_both_disable_child_suggestions() {
+        let settings = json!({"promptSuggestionsEnabled": true});
+        for (lineage, remote, delegated) in [
+            ("root", Value::Null, false),
+            ("subagent", Value::Null, true),
+            ("root", json!({"threadId": "linked-parent"}), true),
+        ] {
+            let row = json!({
+                "modelSelection":{"instanceId":provider::CLAUDE_AGENT},
+                "lineage":{"relationshipToParent":lineage},
+                "delegatedFrom":remote,
+            });
+            let (turn, _) =
+                provider_turn(&settings, &Value::Null, &row, &ProviderState::default()).unwrap();
+            assert_eq!(turn.delegated, delegated);
+            assert_eq!(turn.prompt_suggestions, !delegated);
+        }
+    }
+
+    #[test]
+    fn acp_instruction_digests_follow_only_the_session_that_acknowledged_them() {
+        let mut state = ProviderState::default();
+        let row = json!({"modelSelection":{"instanceId":"acp","model":"default"}});
+        let settings = json!({"providerInstances":{"acp":{"driver":provider::ACP_REGISTRY}}});
+        let launch = |state: &ProviderState| {
+            provider_turn(&settings, &Value::Null, &row, state)
+                .unwrap()
+                .0
+        };
+        let open = |id: &str| ProviderEvent::ProviderThread {
+            driver: provider::ACP_REGISTRY.into(),
+            native_thread_id: id.into(),
+            resumed: false,
+            model: None,
+            opencode2: None,
+            native_title: None,
+            native_updated_at: None,
+            context_usage: None,
+            session_started: None,
+        };
+        let delivery = provider::AcpInstructionDelivery {
+            native_thread_id: "s1".into(),
+            instructions: Some("digest-1".into()),
+            runtime_instructions: Some("digest-2".into()),
+        };
+        let delivered = ProviderEvent::AcpInstructionsDelivered {
+            delivery: delivery.clone(),
+        };
+        let a = Uuid::new_v4();
+        state.apply(a, &open("s1"), 1);
+        assert!(launch(&state).delivered_instructions.is_none());
+        state.apply(a, &delivered, 2);
+        assert_eq!(launch(&state).delivered_instructions, Some(delivery));
+        state.detach_session(3, &[], true);
+        assert!(launch(&state).delivered_instructions.is_none());
+        let b = Uuid::new_v4();
+        state.apply(b, &open("s2"), 4);
+        state.apply(b, &delivered, 5);
+        assert!(launch(&state).delivered_instructions.is_none());
     }
 
     #[test]

@@ -739,6 +739,7 @@ mod tests {
                 opencode2: None,
                 native_title: None,
                 attachment_budget: None,
+                delivered_instructions: None,
                 native_updated_at: None,
                 context_usage: None,
             });

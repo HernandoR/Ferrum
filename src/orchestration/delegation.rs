@@ -694,7 +694,9 @@ pub(crate) fn wake_detail(task_ids: &[Value], tasks: &[Value]) -> String {
             let task = tasks.iter().find(|t| t["id"] == id);
             let title = task
                 .and_then(|t| t["title"].as_str())
-                .map(|t| format!(" ({t})"))
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("\"{t}\" "))
                 .unwrap_or_default();
             // A follow-up gets a fresh task id; the child thread links it to
             // the task delegate_task returned (#39297).
@@ -702,11 +704,18 @@ pub(crate) fn wake_detail(task_ids: &[Value], tasks: &[Value]) -> String {
                 .and_then(|t| t["childThreadId"].as_str())
                 .map(|c| format!(" in child thread {c}"))
                 .unwrap_or_default();
-            let state = match task {
-                None => " reached a terminal state".to_owned(),
-                Some(t) => format!(" [{}]", t["status"].as_str().unwrap_or_default()),
+            let label = match task {
+                None => format!("Delegated task {id} reached a terminal state"),
+                Some(t) => {
+                    let status = t["status"].as_str().unwrap_or_default();
+                    let suffix = &id[id
+                        .char_indices()
+                        .rev()
+                        .nth(3)
+                        .map_or(0, |(offset, _)| offset)..];
+                    format!("Delegated task {title}[{status}]{thread} (…{suffix})")
+                }
             };
-            let label = format!("Delegated task {id}{title}{thread}{state}");
             if let Some(result) = task.and_then(|t| t["result"].as_str()) {
                 let detail = format!("{label}:\n{result}");
                 if detail.len() <= remaining {
@@ -3413,15 +3422,20 @@ mod tests {
     fn a_wake_inlines_results_and_points_at_task_status_otherwise() {
         let tasks = vec![
             json!({"id": "t1", "title": "Greeter", "status": "completed", "result": "Hi."}),
+            json!({"id": "task:123456", "title": "  Say\n  hello  ", "status": "completed", "result": "Hello."}),
             json!({"id": "t3", "status": "failed", "childThreadId": "thread:child"}),
         ];
         assert_eq!(
             wake_detail(&[json!("t1")], &tasks),
-            "Delegated task t1 (Greeter) [completed]:\nHi."
+            "Delegated task \"Greeter\" [completed] (…t1):\nHi."
+        );
+        assert_eq!(
+            wake_detail(&[json!("task:123456")], &tasks),
+            "Delegated task \"Say hello\" [completed] (…3456):\nHello."
         );
         assert_eq!(
             wake_detail(&[json!("t3")], &tasks),
-            "Delegated task t3 in child thread thread:child [failed]. Use task_status with taskId t3 to read the result."
+            "Delegated task [failed] in child thread thread:child (…t3). Use task_status with taskId t3 to read the result."
         );
         assert_eq!(
             wake_detail(&[json!("t2")], &tasks),

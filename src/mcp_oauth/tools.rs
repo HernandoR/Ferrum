@@ -1163,7 +1163,7 @@ async fn call_tool<S: McpHost>(
         }
     }
     match name {
-        "t3_project_list" => project_list(&**host, args).await,
+        "t3_project_list" => project_list(&**host, caller, args).await,
         "t3_project_read" => project_read(&**host, args).await,
         "t3_project_create" => project_create(host, caller, args).await,
         "t3_environment_read" => Ok(environment_read(&**host, host.environment_machine().await)),
@@ -1683,7 +1683,28 @@ async fn run_scheduled_task_now<S: McpHost>(
     Ok(result)
 }
 
-async fn project_list<S: McpHost>(host: &S, a: &Value) -> Outcome {
+/// An in-thread agent needs a locator, not the full preferences returned to CLI clients.
+fn agent_project_row(project: &Value) -> Value {
+    let mut row = json!({"id":project["id"],"title":project["title"],"workspaceRoot":project["workspaceRoot"]});
+    if !project["repositoryIdentity"].is_null() {
+        row["repositoryIdentity"] =
+            json!({"canonicalKey":project["repositoryIdentity"]["canonicalKey"]});
+    }
+    if project["trackedFolders"]
+        .as_array()
+        .is_some_and(|folders| !folders.is_empty())
+    {
+        row["trackedFolders"] = project["trackedFolders"].clone();
+    }
+    for key in ["pinnedAt", "archivedAt"] {
+        if !project[key].is_null() {
+            row[key] = project[key].clone();
+        }
+    }
+    row
+}
+
+async fn project_list<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     if a.get("cursor").is_some_and(|n| !n.is_u64())
         || a.get("limit")
             .is_some_and(|n| n.as_u64().is_none_or(|n| n == 0))
@@ -1700,7 +1721,7 @@ async fn project_list<S: McpHost>(host: &S, a: &Value) -> Outcome {
         .collect::<Vec<_>>();
     let end = cursor.saturating_add(limit);
     Ok(json!({
-        "projects": rows.iter().skip(cursor).take(limit).map(|row| project_out(host, row)).collect::<Vec<_>>(),
+        "projects": rows.iter().skip(cursor).take(limit).map(|row| if caller.thread.is_some() { agent_project_row(&host.project_row(row)) } else { project_out(host,row) }).collect::<Vec<_>>(),
         "nextCursor": (end < rows.len()).then_some(end)
     }))
 }
@@ -1913,6 +1934,9 @@ fn capability_option(descriptor: &Value) -> Value {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|o| !descriptor["promptInjectedValues"]
+                .as_array()
+                .is_some_and(|values| values.contains(&o["id"])))
             .map(|o| o["id"].clone())
             .collect::<Vec<_>>())
     };
@@ -2061,6 +2085,36 @@ fn capabilities<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Value {
     })
 }
 
+/// Agents get a short list row. Linked and CLI clients still consume the complete shape.
+fn agent_thread_list_row(mut summary: Value, project: Option<&str>) -> Value {
+    let Some(fields) = summary.as_object_mut() else {
+        return summary;
+    };
+    fields.retain(|name, value| match name.as_str() {
+        "latestRunId" | "settled" | "snoozed" => false,
+        "projectId" => value.as_str() != project,
+        "interactionMode" => value != "default",
+        "linkedPullRequest"
+        | "pullRequests"
+        | "pullRequestCount"
+        | "openPullRequestCount"
+        | "pinned"
+        | "blockedOnThreadWait"
+        | "pendingBackgroundTasks"
+        | "waitingForInput"
+        | "parentThreadId"
+        | "relationshipToParent" => {
+            !value.is_null()
+                && value != false
+                && value != 0
+                && value != ""
+                && !value.as_array().is_some_and(Vec::is_empty)
+        }
+        _ => true,
+    });
+    summary
+}
+
 async fn thread_list<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let all = arg_bool(a, "allProjects")?.unwrap_or(false);
     // Inside a thread, its own project is the default.
@@ -2131,7 +2185,14 @@ async fn thread_list<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
         .into_iter()
         .skip(cursor)
         .take(limit)
-        .map(|(thread, _)| thread_summary(host, caller, thread))
+        .map(|(thread, _)| {
+            let summary = thread_summary(host, caller, thread);
+            if caller.thread.is_some() {
+                agent_thread_list_row(summary, if all { None } else { project })
+            } else {
+                summary
+            }
+        })
         .collect::<Vec<_>>();
     Ok(json!({
         "projectId": if all { None } else { project },
@@ -4643,6 +4704,25 @@ mod lazy_list_tests {
         let state = crate::AppState::new(data.path(), Vec::new()).await.unwrap();
         crate::statev2::load_into(&conn, &mut *state.control.store.write().await).unwrap();
         (db_home, data, state)
+    }
+
+    #[test]
+    fn agent_list_rows_remove_only_redundant_and_empty_fields() {
+        let thread = json!({"threadId":"t","projectId":"p","latestRunId":"r","settled":true,"settledAt":"time","interactionMode":"default","pendingBackgroundTasks":[],"blockedOnThreadWait":false,"pinned":true,"pullRequestCount":1,"parentThreadId":null});
+        assert_eq!(
+            agent_thread_list_row(thread.clone(), Some("p")),
+            json!({"threadId":"t","settledAt":"time","pinned":true,"pullRequestCount":1})
+        );
+        assert_eq!(agent_thread_list_row(thread, None)["projectId"], "p");
+        let project = json!({"id":"p","title":"Test","workspaceRoot":"repo","repositoryIdentity":{"canonicalKey":"org/repo","locator":"private"},"trackedFolders":[],"pinnedAt":"time","defaultModelSelection":"model"});
+        assert_eq!(
+            agent_project_row(&project),
+            json!({"id":"p","title":"Test","workspaceRoot":"repo","repositoryIdentity":{"canonicalKey":"org/repo"},"pinnedAt":"time"})
+        );
+        let option = capability_option(
+            &json!({"id":"effort","type":"select","options":[{"id":"medium"},{"id":"ultra"}],"promptInjectedValues":["ultra"]}),
+        );
+        assert_eq!(option["values"], json!(["medium"]));
     }
 
     fn client() -> Caller {

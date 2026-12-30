@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 /// The drivers whose CLI the workspace can run as a provider turn.
 pub const CODEX: &str = "codex";
 pub const CLAUDE_AGENT: &str = "claudeAgent";
+/// Agent SDK used by both Claude discovery and interactive sessions.
+pub const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.326";
 /// Grok's CLI, whose turns run over ACP (`grok agent stdio`).
 pub const GROK: &str = "grok";
 
@@ -82,6 +84,18 @@ pub fn thread_session(driver: &str) -> bool {
 /// (Pi's dialogs, OpenCode's permissions).
 pub fn resolves_own_requests(driver: &str) -> bool {
     driver == PI || driver == OPENCODE
+}
+
+/// Digests of the ACP instruction blocks confirmed by this native session.
+/// Only the digests are persisted, never the prompt or a user's request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpInstructionDelivery {
+    pub native_thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instructions: Option<String>,
 }
 
 /// How to run one turn of a provider instance.
@@ -157,6 +171,15 @@ pub struct ProviderTurn {
     /// The T3 MCP server the CLI is given, acting as the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpServer>,
+    /// Effective feedback policy. Omitted on older control planes and when feedback is off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_feedback: String,
+    /// ACP can resume an existing native session across agent and server restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_instructions: Option<AcpInstructionDelivery>,
+    /// Delegated children do not need their own Claude artifact tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     /// The user's effective MCP servers for this session, next to
     /// [`Self::mcp`] (`McpProviderSessionTools.servers` in the reference).
     /// Optional and omitted when empty, so an agentd or control plane that
@@ -662,6 +685,9 @@ pub enum ProviderEvent {
     /// against the session's attachment budget (Claude).
     #[serde(rename = "prompt.delivered")]
     PromptDelivered { bytes: u64, pages: u64 },
+    /// A non-command ACP prompt landed with new instructions.
+    #[serde(rename = "acp.instructions_delivered")]
+    AcpInstructionsDelivered { delivery: AcpInstructionDelivery },
     /// Where a message that steered the turn stands (the reference's
     /// `steer.updated`): `pending` once it was written to the CLI, then
     /// `completed` once the CLI took it or its turn completed (Claude then

@@ -22,8 +22,8 @@ use super::{
 };
 use crate::thread_projection::uri_component;
 use crate::workspace::provider::{
-    mcp_variable_entries, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
-    ThreadDisposition, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
+    mcp_variable_entries, AcpInstructionDelivery, ProviderFailure, ProviderItem, ProviderTurn,
+    RuntimeResponse, ThreadDisposition, TurnStatus, ACP_REGISTRY, ANTIGRAVITY, FX, GROK, KIRO,
 };
 use crate::workspace::{ProviderEvent, TurnSpec};
 use changed_paths::ChangedPaths;
@@ -475,13 +475,11 @@ mod idle_wake_tests {
     }
 }
 
-/// What the instructions a prompt carries were last given for, the
-/// reference's `T3AcpInstructionState`.
-#[derive(Clone, PartialEq)]
-struct InstructionState {
-    interaction_mode: String,
-    has_mcp: bool,
-    has_device_tools: bool,
+/// Hash only the instructions, excluding prompt delimiters and the user's message.
+fn instruction_digest(block: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(block.as_bytes()))
 }
 
 /// One agent process and its ACP session.
@@ -514,9 +512,7 @@ struct Agent {
     /// Prompts sent by this process (`t3-xai-prompt-<n>`).
     prompts: u64,
     /// The instructions the session has, once a turn delivered them.
-    instructions: Option<InstructionState>,
-    /// The runtime notes the session has.
-    notes: Option<String>,
+    instructions: Option<AcpInstructionDelivery>,
     /// The session's mode (`modes.currentModeId`) and its modes' ids.
     current_mode: Option<String>,
     modes: Vec<String>,
@@ -608,7 +604,6 @@ impl Agent {
             config_options: Vec::new(),
             prompts: 0,
             instructions: None,
-            notes: None,
             current_mode: None,
             modes: Vec::new(),
             _run_temp: run_temp,
@@ -1591,7 +1586,7 @@ fn mcp_servers(provider: &ProviderTurn, mcp_http: bool) -> Value {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "t3code-server".into())
     };
-    let exposure = Flavor::of(provider) == Flavor::Antigravity;
+    let exposure = Flavor::of(provider).deferred_proxy();
     let bridge = |name: &str, endpoint: &str, authorization: &str| {
         let mut env = vec![
             json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
@@ -1758,6 +1753,13 @@ pub(super) async fn run(
             }
         }
     };
+    if resumed && agent.instructions.is_none() {
+        agent.instructions = provider
+            .delivered_instructions
+            .as_ref()
+            .filter(|record| record.native_thread_id == agent.session)
+            .cloned();
+    }
     let mut turn = Turn::new(&spec, &provider, &sink, &agent, &mut responses);
     let outcome = turn
         .run(&mut agent, &mut cancel, resumed, provider.continuation)
@@ -2301,6 +2303,7 @@ struct Turn<'a> {
     runtime_mode: String,
     interaction_mode: String,
     model: String,
+    feedback: String,
     has_mcp: bool,
     /// The thread's MCP credential may use the device tools.
     has_device_tools: bool,
@@ -2426,6 +2429,7 @@ impl<'a> Turn<'a> {
             runtime_mode: provider.runtime_mode().to_owned(),
             interaction_mode: provider.interaction_mode().to_owned(),
             model: provider.model.clone(),
+            feedback: provider.agent_feedback.clone(),
             has_mcp: provider.mcp.is_some(),
             has_device_tools: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             native_turn: format!("{}:turn:{ordinal}", agent.session),
@@ -2518,7 +2522,7 @@ impl<'a> Turn<'a> {
         if continuation {
             return self.run_continuation(agent, cancel).await;
         }
-        let (prompt, state, notes) = self.prompt(agent);
+        let (prompt, delivery) = self.prompt(agent);
         agent.prompts += 1;
         self.prompt_label = format!("t3-xai-prompt-{}", agent.prompts);
         let mut params = json!({"sessionId": agent.session, "prompt": prompt});
@@ -2532,7 +2536,7 @@ impl<'a> Turn<'a> {
         };
         self.prompt_rpc = prompt_rpc;
         self.prompt_at = Instant::now();
-        let ended = loop {
+        let mut ended = loop {
             // Kiro's held steers go once the prompt started, or at the bound.
             let steer_due =
                 (!self.pending_steers.is_empty()).then_some(self.prompt_at + KIRO_START_HOLD_BOUND);
@@ -2592,13 +2596,15 @@ impl<'a> Turn<'a> {
                 self.send_steers(agent).await;
             }
         };
+        // The provider publishes the delivery alongside the settled turn, so a
+        // change to the digests does not send a second thread update.
         if self.delivered {
-            agent.instructions = Some(state);
-            agent.notes = Some(notes);
-        } else if !matches!(ended, Ended::Settled(_)) {
-            // A new process starts over.
-            agent.instructions = None;
-            agent.notes = None;
+            if let (Some(delivery), Ended::Settled(end)) = (delivery, &mut ended) {
+                end.closing.push(ProviderEvent::AcpInstructionsDelivered {
+                    delivery: delivery.clone(),
+                });
+                agent.instructions = Some(delivery);
+            }
         }
         ended
     }
@@ -2774,24 +2780,23 @@ impl<'a> Turn<'a> {
 
     /// The prompt's content blocks (`resolvePromptParts`): the text, with
     /// the T3 instructions when the session lacks them, its images, then the
-    /// runtime notes when they changed. With the state and notes it gives.
-    fn prompt(&self, agent: &Agent) -> (Value, InstructionState, String) {
-        let state = InstructionState {
-            interaction_mode: self.interaction_mode.clone(),
-            has_mcp: self.has_mcp,
-            has_device_tools: self.has_device_tools,
-        };
+    /// runtime notes when they changed. A slash command carries neither.
+    fn prompt(&self, agent: &Agent) -> (Value, Option<AcpInstructionDelivery>) {
+        let previous = agent.instructions.as_ref();
+        let instructions = crate::agent_instructions::acp_instructions(
+            &self.interaction_mode,
+            self.has_mcp,
+            self.has_device_tools,
+            self.flavor.deferred_proxy(),
+        );
+        let digest = instruction_digest(&instructions);
         let slash = self.prompt_text.trim_start().starts_with('/');
-        let text = if slash || agent.instructions.as_ref() == Some(&state) {
-            self.prompt_text.clone()
+        let send_instructions =
+            !slash && previous.and_then(|p| p.instructions.as_ref()) != Some(&digest);
+        let text = if send_instructions {
+            crate::agent_instructions::acp_prompt(&self.prompt_text, &instructions)
         } else {
-            crate::agent_instructions::acp_prompt(
-                &self.prompt_text,
-                &state.interaction_mode,
-                self.has_mcp,
-                self.has_device_tools,
-                self.flavor.deferred_proxy(),
-            )
+            self.prompt_text.clone()
         };
         let text = crate::workspace::attachment_prompt::text_with_paths(&text, &self.attachments);
         let text = if self.flavor == Flavor::Antigravity {
@@ -2823,14 +2828,25 @@ impl<'a> Turn<'a> {
         // An agent whose session took the pull request text has notes
         // without it.
         let notes = if self.system_prompt_append {
-            crate::agent_instructions::runtime_info(self.flavor.harness(), model, None)
+            crate::agent_instructions::with_feedback(
+                crate::agent_instructions::runtime_info(self.flavor.harness(), model, None),
+                &self.feedback,
+            )
         } else {
-            crate::agent_instructions::runtime(self.flavor.harness(), model, None)
+            crate::agent_instructions::runtime(self.flavor.harness(), model, None, &self.feedback)
         };
-        if !slash && agent.notes.as_deref() != Some(notes.as_str()) {
+        let runtime_digest = instruction_digest(&notes);
+        let send_runtime = !slash
+            && previous.and_then(|p| p.runtime_instructions.as_ref()) != Some(&runtime_digest);
+        if send_runtime {
             blocks.push(json!({"type": "text", "text": notes}));
         }
-        (Value::Array(blocks), state, notes)
+        let delivery = (send_instructions || send_runtime).then(|| AcpInstructionDelivery {
+            native_thread_id: agent.session.clone(),
+            instructions: Some(digest),
+            runtime_instructions: Some(runtime_digest),
+        });
+        (Value::Array(blocks), delivery)
     }
 
     /// Handle one message from the agent; the turn's end once it ended.

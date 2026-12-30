@@ -2559,6 +2559,13 @@ fn stored_provider(
     if let Some(first_run) = first_run {
         state.thread = Some(crate::provider_state::ThreadRecord {
             opencode2,
+            delivered_instructions: serde_json::from_value::<
+                crate::workspace::provider::AcpInstructionDelivery,
+            >(
+                record["nativeMetadata"]["deliveredInstructions"].clone()
+            )
+            .ok()
+            .filter(|delivery| native_id.as_ref() == Some(&delivery.native_thread_id)),
             // An ACP agent's session title (`nativeMetadata.title`).
             native_title: record["nativeMetadata"]["title"]
                 .as_str()

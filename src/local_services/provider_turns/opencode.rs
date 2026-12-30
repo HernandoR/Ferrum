@@ -1328,7 +1328,12 @@ impl<'a> Turn<'a> {
             session: oc.session.clone(),
             resumed,
             native_turn: format!("{}:attempt:{attempt}", oc.session),
-            system: crate::agent_instructions::opencode_system(oc.has_mcp, oc.device, &model),
+            system: crate::agent_instructions::opencode_system(
+                oc.has_mcp,
+                oc.device,
+                &model,
+                &provider.agent_feedback,
+            ),
             model,
             provider_id,
             model_id,

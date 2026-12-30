@@ -561,10 +561,10 @@ impl Session {
         // The shared app-server is initialized once.
         let server = self.cli.server.clone();
         let mut initialized = server.initialized.lock().await;
-        if !*initialized {
-            self.initialize().await?;
-            *initialized = true;
+        if initialized.is_none() {
+            *initialized = Some(self.initialize().await?);
         }
+        let refresh = initialized.unwrap_or(false);
         drop(initialized);
         if let Some(registry) = self
             .gateway
@@ -597,27 +597,29 @@ impl Session {
                     registry.relay_commands(spec, &mut routed, |name| {
                         config["mcp_servers"].get(name).is_none()
                     });
-                    return self.open_thread(spec, &routed).await;
+                    return self.open_thread(spec, &routed, refresh).await;
                 }
                 Ok(Err(error @ (Failed::Cancelled | Failed::Closed))) => return Err(error),
                 _ => registry.clear_commands(provider),
             }
         }
-        self.open_thread(spec, provider).await
+        self.open_thread(spec, provider, refresh).await
     }
 
-    async fn initialize(&mut self) -> Result<(), Failed> {
-        self.request("initialize", initialize_params()).await?;
-        self.notify("initialized").await
+    async fn initialize(&mut self) -> Result<bool, Failed> {
+        let reply = self.request("initialize", initialize_params()).await?;
+        self.notify("initialized").await?;
+        Ok(supports_mcp_refresh(&reply))
     }
 
     async fn open_thread(
         &mut self,
         spec: &TurnSpec,
         provider: &ProviderTurn,
+        refresh: bool,
     ) -> Result<TurnEnd, Failed> {
         let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
-        let thread_params = thread_params(spec, provider);
+        let thread_params = thread_params(spec, provider, refresh);
         let mut resumed = false;
         let mut thread = None;
         // The prompt the turn sends: a thread Codex no longer has starts over
@@ -827,6 +829,7 @@ impl Session {
                 &provider.model,
                 provider.reasoning_effort.as_deref(),
                 mcp.device_tools,
+                &provider.agent_feedback,
             );
         }
         if let Some(trigger) = &provider.turn_trigger {
@@ -2233,16 +2236,32 @@ fn initialize_params() -> Value {
     })
 }
 
+fn supports_mcp_refresh(reply: &Value) -> bool {
+    reply["userAgent"]
+        .as_str()
+        .and_then(|agent| agent.split_once('/'))
+        .and_then(|(_, suffix)| suffix.split_whitespace().next())
+        .and_then(crate::model_manifest::parse_semver)
+        .is_some_and(|(major, minor, _, prerelease)| {
+            major > 0 || minor > 164 || (minor == 164 && prerelease.is_empty())
+        })
+}
+
 /// What `thread/start` and `thread/resume` carry: the reference's thread config, with the app
 /// thread the CLI's shells report as theirs, the folder and the model. The turn carries the
 /// runtime policy, as the reference sends it.
-pub(super) fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
+pub(super) fn thread_params(spec: &TurnSpec, provider: &ProviderTurn, refresh: bool) -> Value {
     let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
     let mut config = json!({
         "tools.update_plan.enabled": true,
         "mcp_optional_startup_grace_ms": 10_000,
         "features.concurrent_reasoning_summaries": true,
     });
+    // Older Codex releases reject this flag under strict configuration.
+    if refresh {
+        config["features.mcp_tool_list_changed"] = json!(true);
+        config["suppress_unstable_features_warning"] = json!(true);
+    }
     if let Some(effort) = &provider.reasoning_effort {
         config["model_reasoning_effort"] = json!(effort);
     }
@@ -2362,16 +2381,17 @@ pub(super) async fn rollback(
     let mut cli = super::codex_server::acquire(servers, spec, provider, log)
         .map_err(|error| format!("Failed to spawn Codex App Server process: {error}"))?;
     let server = cli.server.clone();
-    {
+    let refresh = {
         let mut initialized = server.initialized.lock().await;
-        if !*initialized {
-            call(&mut cli, "initialize", initialize_params()).await?;
+        if initialized.is_none() {
+            let reply = call(&mut cli, "initialize", initialize_params()).await?;
             cli.write(&json!({"method": "initialized"}))
                 .await
                 .map_err(|e| e.to_string())?;
-            *initialized = true;
+            *initialized = Some(supports_mcp_refresh(&reply));
         }
-    }
+        initialized.unwrap_or(false)
+    };
     let read = call(
         &mut cli,
         "thread/read",
@@ -2382,7 +2402,7 @@ pub(super) async fn rollback(
         return Err("Codex keeps this thread's history in a form it cannot roll back.".into());
     }
     if read["thread"]["status"]["type"] == "notLoaded" {
-        let mut params = thread_params(spec, provider);
+        let mut params = thread_params(spec, provider, refresh);
         params["threadId"] = json!(thread);
         params["excludeTurns"] = json!(true);
         call(&mut cli, "thread/resume", params).await?;
@@ -2614,6 +2634,26 @@ mod tests {
     }
 
     #[test]
+    fn refresh_requires_a_stable_codex_164_or_newer() {
+        for (version, expected) in [
+            ("0.163.1", false),
+            ("0.164.0-beta.2", false),
+            ("0.164.0", true),
+            ("0.165.0-beta", true),
+            ("1.0.0", true),
+            ("other", false),
+        ] {
+            assert_eq!(
+                supports_mcp_refresh(
+                    &json!({"userAgent":format!("codex_cli_rs/{version} (linux)")})
+                ),
+                expected
+            );
+        }
+        assert!(!supports_mcp_refresh(&json!({})));
+    }
+
+    #[test]
     fn thread_params_carry_routed_user_servers_and_the_reuse_key_follows_them() {
         let provider = ProviderTurn {
             mcp: Some(crate::workspace::provider::McpServer {
@@ -2652,7 +2692,12 @@ mod tests {
             cwd: "/workspace".into(),
             ..Default::default()
         };
-        let params = thread_params(&spec, &provider);
+        let params = thread_params(&spec, &provider, true);
+        assert_eq!(params["config"]["features.mcp_tool_list_changed"], true);
+        assert_eq!(params["config"]["suppress_unstable_features_warning"], true);
+        assert!(thread_params(&spec, &provider, false)["config"]
+            .get("features.mcp_tool_list_changed")
+            .is_none());
         assert_eq!(
             params["config"]["mcp_servers.linear"],
             json!({"url": "https://t3.example/mcp/up/linear",

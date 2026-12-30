@@ -1968,6 +1968,12 @@ def opencode_calls(log, mask, unserved):
             body = dict(body)
             if "messageID" in body:
                 body["messageID"] = "<message>"
+            # V2 appends the local send time to the session and run attempt. Compare
+            # the entire ID except the independently generated epoch milliseconds.
+            if (request["method"] == "POST" and re.fullmatch(r"/api/session/[^/]+/prompt", request["path"])
+                    and isinstance(body.get("id"), str)):
+                body["id"] = re.sub(r"^(msg_t3_turn_.+:run-attempt:.+:\d+:)\d{13}$",
+                                    r"\1<sent-ms>", body["id"])
             if isinstance(body.get("system"), str):
                 body["system"] = without_unserved(body["system"], unserved)
             if "/instructions/entries/" in request["path"] and isinstance(body.get("value"), str):
@@ -2853,7 +2859,7 @@ def shard_scenarios(index, count, real_time=False):
     return set(loads[index - 1][2])
 
 
-def scenario_env(temporary, name, root, scenario, drivers):
+def scenario_env(temporary, name, root, scenario, drivers, *, reference_root=None):
     """The environment a scenario's server runs in, with its fake CLIs: (env, fake bin, log)."""
     if scenario.get("registryAgent"):
         seed_registry_agent(root)
@@ -2887,6 +2893,13 @@ def scenario_env(temporary, name, root, scenario, drivers):
            # "titleAfterTurn": the title CLI answers once the driver saw the turn settle.
            **({"FAKE_TITLE_GATE": str(log) + ".turn-settled"} if scenario.get("titleAfterTurn") else {}),
            "FAKE_PROVIDER_SCENARIO": str(FIXTURES / (scenario["scenario"] or "codex_turn.json"))}
+    # The reference SDK writes its version into process.env on import. Other
+    # drivers can race Claude discovery, so give both hosts the same initial
+    # state. Claude launches still exercise each adapter's own SDK pin.
+    if reference_root is not None and "claude" not in drivers:
+        sdk_manifest = Path(reference_root) / "apps/server/package.json"
+        env["CLAUDE_AGENT_SDK_VERSION"] = json.loads(sdk_manifest.read_text())[
+            "dependencies"]["@anthropic-ai/claude-agent-sdk"]
     if scenario.get("remoteWorktree"):
         fixture = json.loads(Path(env["FAKE_PROVIDER_SCENARIO"]).read_text())
         for step in fixture["variants"][0]["steps"]:
@@ -2934,7 +2947,8 @@ def provider_turns(args, credentials):
             for name, command in (("original", shlex.split(args.original_command)),
                                   ("rust", shlex.split(args.rust_command))):
                 root = temporary / name
-                env, fake_bin, log = scenario_env(temporary, name, root, scenario, drivers)
+                env, fake_bin, log = scenario_env(temporary, name, root, scenario, drivers,
+                                                  reference_root=args.reference_root)
                 if scenario["name"] == "codex thread tools":
                     from github_provider_parity import github_fixture
                     from linear_provider_parity import linear_fixture

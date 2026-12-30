@@ -73,6 +73,7 @@ fn rich_thread() -> Thread {
         opencode2: None,
         native_title: None,
         attachment_budget: Some((10, 1)),
+        delivered_instructions: None,
         native_updated_at: None,
         context_usage: None,
     });

@@ -202,8 +202,8 @@ pub(crate) struct AppServer {
     next_id: AtomicU64,
     next_session: AtomicU64,
     routes: Mutex<Routes>,
-    /// `initialize` was answered.
-    pub(super) initialized: tokio::sync::Mutex<bool>,
+    /// None until initialized, then the shared app-server’s MCP refresh support.
+    pub(super) initialized: tokio::sync::Mutex<Option<bool>>,
     /// Each loaded native thread's load key (thread, model, runtime policy).
     loaded: Mutex<HashMap<String, String>>,
     timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -338,7 +338,7 @@ impl AppServer {
             next_id: AtomicU64::new(1),
             next_session: AtomicU64::new(1),
             routes: Mutex::default(),
-            initialized: tokio::sync::Mutex::new(false),
+            initialized: tokio::sync::Mutex::new(None),
             loaded: Mutex::default(),
             timers: Mutex::default(),
             idle: Mutex::default(),
@@ -896,7 +896,7 @@ pub(crate) async fn mcp_sign_in(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(native);
-    if !loaded && resume_params(session, native).is_none() {
+    if !loaded && resume_params(session, native, false).is_none() {
         return ProviderMcpSignInOutcome::Unsupported;
     }
     match action {
@@ -1087,7 +1087,8 @@ async fn request_thread(
     if !super::codex::thread_not_found(error) {
         return answer;
     }
-    let Some(resume) = resume_params(session, &session.native_thread) else {
+    let refresh = server.initialized.lock().await.unwrap_or(false);
+    let Some(resume) = resume_params(session, &session.native_thread, refresh) else {
         return answer;
     };
     server.request("thread/resume", resume).await?;
@@ -1099,7 +1100,11 @@ async fn request_thread(
 /// (`thread_params` in `codex.rs`), never a guessed one. None when the launch
 /// names another driver, another instance's app-server or another native
 /// thread.
-fn resume_params(session: &crate::workspace::ProviderLiveSession, native: &str) -> Option<Value> {
+fn resume_params(
+    session: &crate::workspace::ProviderLiveSession,
+    native: &str,
+    refresh: bool,
+) -> Option<Value> {
     let resume = session.resume.as_deref()?;
     let provider = &resume.provider;
     if provider.driver != crate::workspace::provider::CODEX
@@ -1110,9 +1115,10 @@ fn resume_params(session: &crate::workspace::ProviderLiveSession, native: &str) 
     }
     // The reference's sign-in resume on the shared app-server carries the
     // thread's config only: no cwd or model.
-    let config = super::codex::thread_params(&crate::workspace::TurnSpec::default(), provider)
-        ["config"]
-        .clone();
+    let config =
+        super::codex::thread_params(&crate::workspace::TurnSpec::default(), provider, refresh)
+            ["config"]
+            .clone();
     Some(json!({
         "threadId": native,
         // The reference resumes without replaying the thread's turns.

@@ -772,7 +772,7 @@ impl Shared {
             .map(|mcp| mcp.name.clone())
             .filter(|name| !wanted.contains(name))
             .collect();
-        session_rules(
+        let mut rules = session_rules(
             provider.runtime_mode(),
             plan,
             &paths,
@@ -780,7 +780,81 @@ impl Shared {
             &mcp_server_name(&provider.app_thread_id),
             &wanted,
             &stale,
+        );
+        restrict_hosted_tools(
+            &mut rules,
+            self.external,
+            !provider.app_thread_id.is_empty(),
+        );
+        rules
+    }
+
+    /// A successful registration does not mean that OpenCode connected to the MCP server.
+    async fn mcp_connected(&self, server: &Mcp) -> Result<bool, CallError> {
+        let status = || async {
+            loop {
+                let list = self
+                    .call(
+                        reqwest::Method::GET,
+                        "/api/mcp",
+                        Some(&server.directory),
+                        None,
+                        INVENTORY_TIMEOUT,
+                    )
+                    .await?;
+                if let Some(connected) = mcp_connection_state(&list, &server.name) {
+                    return Ok::<bool, CallError>(connected);
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+        // Interrupted adds can leave OpenCode 2.4.0 pending until an explicit connect.
+        if tokio::time::timeout(Duration::from_secs(2), status())
+            .await
+            .unwrap_or(Ok(false))?
+        {
+            return Ok(true);
+        }
+        self.call(
+            reqwest::Method::POST,
+            &format!(
+                "/api/experimental/mcp/{}/connect",
+                opencode::encode(&server.name)
+            ),
+            Some(&server.directory),
+            None,
+            INVENTORY_TIMEOUT,
         )
+        .await?;
+        tokio::time::timeout(INVENTORY_TIMEOUT, status())
+            .await
+            .unwrap_or(Ok(false))
+    }
+}
+
+fn mcp_connection_state(list: &Value, name: &str) -> Option<bool> {
+    match list
+        .as_array()
+        .and_then(|servers| servers.iter().find(|row| row["name"] == name))
+        .and_then(|row| row["status"]["status"].as_str())
+    {
+        Some("connected") => Some(true),
+        Some("pending") => None,
+        _ => Some(false),
+    }
+}
+
+/// OpenCode's own browser needs the desktop app. Its scheduler would run outside this thread.
+fn restrict_hosted_tools(rules: &mut Value, external: bool, has_thread: bool) {
+    if external {
+        return;
+    }
+    let rows = rules.as_array_mut().expect("session rules are an array");
+    rows.push(rule("browser", "deny"));
+    if has_thread {
+        for action in ["create", "update", "pause", "resume", "delete"] {
+            rows.push(rule(&format!("automation_{action}"), "deny"));
+        }
     }
 }
 
@@ -1627,10 +1701,12 @@ impl Turn<'_> {
                 .await
                 .is_ok();
             if available {
+                available = self.shared.mcp_connected(&wanted).await.unwrap_or(false);
                 self.state.mcp = Some(wanted);
                 // Before 2.2.6 OpenCode loads a new server's tools 100 ms
                 // after it connects; a prompt sent sooner lacks them.
-                if fresh
+                if available
+                    && fresh
                     && !crate::workspace::provider::version_at_least(
                         &self.shared.version,
                         (2, 2, 6),
@@ -1642,8 +1718,12 @@ impl Turn<'_> {
         }
         self.prepare_user_mcp(spec).await;
         let device = provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools);
-        let instructions =
-            crate::agent_instructions::opencode2_instructions(available, device, &provider.model);
+        let instructions = crate::agent_instructions::opencode2_instructions(
+            available,
+            device,
+            &provider.model,
+            &provider.agent_feedback,
+        );
         if self.state.instructions.as_deref() != Some(instructions.as_str()) {
             let path = format!(
                 "/api/experimental/session/{}/instructions/entries/{INSTRUCTIONS_KEY}",
@@ -2681,6 +2761,33 @@ fn emit_text(sink: &Sink, text: &Text, completed: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_opencode_rules_keep_follow_ups_in_the_thread() {
+        let mut rules = json!([rule("*", "allow")]);
+        restrict_hosted_tools(&mut rules, true, true);
+        assert_eq!(rules.as_array().unwrap().len(), 1);
+        restrict_hosted_tools(&mut rules, false, true);
+        assert_eq!(rules[1], rule("browser", "deny"));
+        assert_eq!(rules[2], rule("automation_create", "deny"));
+        assert_eq!(rules[6], rule("automation_delete", "deny"));
+        assert!(!rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == "automation_list"));
+        let mut standalone = json!([]);
+        restrict_hosted_tools(&mut standalone, false, false);
+        assert_eq!(standalone, json!([rule("browser", "deny")]));
+    }
+
+    #[test]
+    fn mcp_registration_needs_its_own_connected_status() {
+        let list = json!([{"name":"other","status":{"status":"connected"}},{"name":"t3","status":{"status":"pending"}}]);
+        assert_eq!(mcp_connection_state(&list, "other"), Some(true));
+        assert_eq!(mcp_connection_state(&list, "t3"), None);
+        assert_eq!(mcp_connection_state(&list, "absent"), Some(false));
+    }
 
     #[test]
     fn rules_end_with_the_threads_mcp_server() {

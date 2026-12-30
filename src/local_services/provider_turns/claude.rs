@@ -33,6 +33,7 @@ fn claude_mcp_launch_key(provider: &ProviderTurn) -> Value {
         "endpoint": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
         "servers": provider.mcp_servers,
         "fingerprint": provider.mcp_fingerprint,
+        "feedback": provider.agent_feedback,
     })
 }
 
@@ -105,7 +106,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The Claude Agent SDK release the reference runs Claude Code through.
-const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.321";
+const CLAUDE_AGENT_SDK_VERSION: &str = crate::workspace::provider::CLAUDE_AGENT_SDK_VERSION;
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -549,11 +550,23 @@ impl<'a> Attempt<'a> {
         let mut extra_env = vec![
             ("CLAUDE_CODE_ENTRYPOINT".into(), "t3-code".into()),
             ("CLAUDE_CODE_SDK_READS_SESSION_STATE".into(), "1".into()),
+            ("CLAUDE_CODE_MCP_APPS_HOST".into(), "1".into()),
+            ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS".into(), "1".into()),
             (
                 "CLAUDE_AGENT_SDK_VERSION".into(),
                 CLAUDE_AGENT_SDK_VERSION.into(),
             ),
         ];
+        if provider.delegated
+            && !spec
+                .env
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_ARTIFACT"))
+            && !std::env::vars_os()
+                .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_ARTIFACT"))
+        {
+            extra_env.push(("CLAUDE_CODE_ARTIFACT".into(), "0".into()));
+        }
         if !provider.app_thread_id.is_empty() {
             if !spec
                 .env
@@ -907,7 +920,10 @@ impl<'a> Attempt<'a> {
             init["appendSystemPrompt"] = json!(crate::agent_instructions::claude_append(
                 mcp.is_some(),
                 browser,
-                device
+                device,
+                spec.provider
+                    .as_ref()
+                    .map_or("", |p| p.agent_feedback.as_str()),
             ));
             let request = json!({"type": "control_request", "request_id": request_id,
                 "request": init});

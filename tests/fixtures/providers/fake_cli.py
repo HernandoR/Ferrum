@@ -542,11 +542,41 @@ mcp_calls = {}
 mcp_log_lock = threading.Lock()
 
 
+def delivered_task_id():
+    """Resolve a compact completion label against the task IDs this CLI received.
+    The delivery can resume in a new process, so use the shared MCP transcript.
+    Follow-up work has its own ID, returned by t3_thread_send.
+    """
+    content = (remembered.get("message") or {}).get("content")
+    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    label = re.search(r"Delegated task [^\n]*?\(…(.{4})\)", text)
+    if not label:
+        raise ValueError("expected a compact delegated completion label")
+    matches = set()
+    with mcp_log_lock, open(log_path + ".mcp") as transcript:
+        for line in transcript:
+            record = json.loads(line)
+            if record["request"].get("tool") not in ("delegate_task", "t3_thread_send"):
+                continue
+            result = (record.get("answer") or {}).get("result") or {}
+            if result.get("isError"):
+                continue
+            answer = "".join(part.get("text", "") for part in result.get("content", []))
+            task_id = (json.loads(answer) if answer else {}).get("taskId")
+            if task_id and task_id.endswith(label.group(1)):
+                matches.add(task_id)
+    if len(matches) != 1:
+        raise ValueError(f"expected one task ID for the completion label, got {len(matches)}")
+    return matches.pop()
+
+
 def fill_mcp(value):
     """Arguments with "$mcp.name.path", "$env.NAME" and "$match:REGEX" (the first group
     REGEX finds in the last expected message's user content, such as a task id in a
     delivery prompt) filled in."""
     if isinstance(value, str):
+        if value == "$deliveredTaskId":
+            return delivered_task_id()
         if value.startswith("$match:"):
             content = (remembered.get("message") or {}).get("content")
             if content is None:
