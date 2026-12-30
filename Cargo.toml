@@ -34,6 +34,7 @@ native = [
     "dep:zip",
     "dep:chrono",
     "dep:chrono-tz",
+    "dep:iana-time-zone",
     "dep:memchr",
     "dep:ruzstd",
     "tokio/full",
@@ -98,7 +99,8 @@ scraper = { version = "0.25", default-features = false, optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 # Usage summaries: transcript days in the client's IANA zone, and Codex's zstd rollouts.
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
-chrono-tz = { version = "0.10", optional = true }
+chrono-tz = { version = "0.10.4", optional = true }
+iana-time-zone = { version = "0.1", optional = true }
 memchr = { version = "2", optional = true }
 ruzstd = { version = "0.8", optional = true }
 
