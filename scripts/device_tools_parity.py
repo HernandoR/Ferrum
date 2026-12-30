@@ -564,7 +564,11 @@ def run_phase(name, phase, command, reference_root, directory, plan, *, enable_d
         "model": "claude-opus-5-5" if claude else "fixture",
         "scenario": "claude_turn.json" if claude else "codex_turn.json",
     }
-    env, _, log = scenario_env(Path(directory, name), phase, root, scenario, {provider})
+    # Match the thread suite's initial SDK environment when discovery races
+    # a Codex launch. Still compare the entire launch, including its environment.
+    env, _, log = scenario_env(
+        Path(directory, name), phase, root, scenario, {provider}, reference_root=reference_root
+    )
     env["ANDROID_HOME"] = str(sdk)
     env.pop("ANDROID_SDK_ROOT", None)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
