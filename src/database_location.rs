@@ -15,6 +15,7 @@
 
 use crate::config::ServerPaths;
 use crate::statev2::OlderDatabase;
+use anyhow::Context;
 use rusqlite::{backup::StepResult, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
@@ -28,7 +29,7 @@ use std::{
 
 /// What the live backup writes beside its copies once they are complete.
 pub const LIVE_MANIFEST: &str = "live.json";
-/// The databases [`prepare`] moves or restores and [`LiveBackup`] copies, in that order.
+/// Moves and live backups copy the shared database first. Restore publishes it last.
 const DATABASES: [&str; 2] = [crate::statev2::FILE_NAME, crate::private_store::FILE_NAME];
 
 /// A different spelling (or even a hard link) need not be a separate copy.
@@ -222,6 +223,8 @@ impl Drop for Snapshot<'_> {
 
 /// Whether the database at `path` opens and passes `PRAGMA integrity_check`.
 fn verified(path: &Path) -> anyhow::Result<Connection> {
+    // SQLite accepts an empty file as a new database, including for integrity_check.
+    anyhow::ensure!(path.metadata()?.len() > 0, "{} is empty", path.display());
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -238,6 +241,42 @@ fn verified(path: &Path) -> anyhow::Result<Connection> {
         );
     }
     Ok(conn)
+}
+
+/// A broken link or an inaccessible entry is not a missing backup. Check
+/// the live directory itself too: its children all look absent if it dangles.
+fn checked_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+        Ok(entry) if entry.is_symlink() => path
+            .metadata()
+            .map(Some)
+            .with_context(|| format!("Cannot read {}", path.display())),
+        Ok(entry) => Ok(Some(entry)),
+    }
+}
+
+fn database_present(path: &Path) -> anyhow::Result<bool> {
+    let Some(metadata) = checked_metadata(path)? else {
+        return Ok(false);
+    };
+    anyhow::ensure!(metadata.is_file(), "{} is not a file", path.display());
+    Ok(true)
+}
+
+/// ServerOwnership serializes launches on the same home. Two homes can also
+/// point at one separate database directory. Protect the check and both publishes.
+fn lock_preparation(dir: &Path) -> anyhow::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".ferrum-prepare.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("Cannot lock {} for database preparation", dir.display()))?;
+    Ok(lock)
 }
 
 /// How [`prepare`] found the database directory.
@@ -269,10 +308,18 @@ pub(crate) fn prepare_with(
         require_distinct(&paths.state_dir, &paths.database_dir)?;
     }
     if let Some(live) = live_backup {
-        if live.try_exists()? {
+        if let Some(entry) = checked_metadata(live)? {
+            anyhow::ensure!(
+                entry.is_dir(),
+                "{} is not a backup directory",
+                live.display()
+            );
             require_distinct(&paths.database_dir, live)?;
         }
     }
+    let _lock = (paths.database_dir_is_separate() || live_backup.is_some())
+        .then(|| lock_preparation(&paths.database_dir))
+        .transpose()?;
     Preparation {
         paths,
         live_backup,
@@ -297,8 +344,8 @@ impl Preparation<'_> {
         let shared = DATABASES[0];
         let destination = target(shared);
         let original = old(shared);
-        let has_destination = destination.try_exists()?;
-        let has_original = separate && original.try_exists()?;
+        let has_destination = database_present(&destination)?;
+        let has_original = separate && database_present(&original)?;
         // An interrupted move can leave two copies. Check both before taking
         // either one out of service, and never mix unrelated private stores.
         if has_destination {
@@ -307,10 +354,23 @@ impl Preparation<'_> {
         if has_original {
             Self::check_source(&original, older)?;
         }
+        let has_private = database_present(&self.paths.private_database())?;
+        let old_private = old(DATABASES[1]);
+        let has_old_private = separate && database_present(&old_private)?;
+        if !has_original && (!has_destination || !has_private) {
+            if let Some(from) =
+                self.restore(older, has_destination, has_private, has_old_private)?
+            {
+                return Ok(Prepared::Restored {
+                    from,
+                    took: started.elapsed(),
+                });
+            }
+        }
         if separate {
             for name in DATABASES {
                 let (from, to) = (old(name), target(name));
-                if from.try_exists()? && to.try_exists()? {
+                if database_present(&from)? && database_present(&to)? {
                     let source =
                         Connection::open_with_flags(&from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                     crate::statev2::migrate::verify_copy(&source, &from, &to).map_err(|error| {
@@ -325,35 +385,35 @@ impl Preparation<'_> {
         }
         if !has_destination {
             outcome = if has_original {
+                anyhow::ensure!(
+                    !has_private || has_old_private,
+                    "Cannot move {} beside an unrelated private database in {}",
+                    original.display(),
+                    self.paths.database_dir.display()
+                );
                 self.move_in(DATABASES[0])?;
                 Prepared::Moved {
                     took: Duration::ZERO,
                 }
-            } else if let Some((from, source)) = self.restorable() {
-                Self::check_source(&from.join(shared), older)?;
-                self.restore_from(&source, &from, DATABASES[0])?;
-                Prepared::Restored {
-                    from,
-                    took: Duration::ZERO,
-                }
             } else {
                 crate::statev2::check_new_database(&self.paths.state_dir)?;
+                anyhow::ensure!(
+                    !has_private && !has_old_private,
+                    "Cannot create {} beside a private database without its shared database",
+                    destination.display()
+                );
                 Prepared::New
             };
         }
         // The other databases go with it. A move that stopped between the copies left the
         // state directory's later ones behind: they are moved now.
-        for name in &DATABASES[1..] {
-            if target(name).exists() {
-                continue;
-            }
-            if separate && old(name).exists() {
-                self.move_in(name)?;
-            } else if let Prepared::Restored { from, .. } = &outcome {
-                if from.join(name).is_file() {
-                    self.restore(from, name)?;
-                }
-            }
+        if has_old_private && !has_private {
+            anyhow::ensure!(
+                has_original,
+                "Cannot move {} without its matching shared database",
+                old_private.display()
+            );
+            self.move_in(DATABASES[1])?;
         }
         // Only now, with every copy in place, does the state directory give its files up.
         if separate {
@@ -365,10 +425,6 @@ impl Preparation<'_> {
         }
         Ok(match outcome {
             Prepared::Moved { .. } => Prepared::Moved {
-                took: started.elapsed(),
-            },
-            Prepared::Restored { from, .. } => Prepared::Restored {
-                from,
                 took: started.elapsed(),
             },
             other => other,
@@ -387,35 +443,103 @@ impl Preparation<'_> {
         Ok(())
     }
 
-    /// The live backup directory and its `statev2.sqlite`, when that passes
-    /// `integrity_check`.
-    fn restorable(&self) -> Option<(PathBuf, Connection)> {
-        let dir = self.live_backup?;
-        let copy = dir.join(DATABASES[0]);
-        if !copy.is_file() {
-            return None;
+    /// Publish the shared database last. A retry can encounter just the private
+    /// copy, or just the shared one left by an older server. Prove the existing
+    /// half matches the backup before restoring its partner.
+    fn restore(
+        &self,
+        older: &OlderDatabase,
+        has_shared: bool,
+        has_private: bool,
+        has_old_private: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(dir) = self.live_backup else {
+            return Ok(None);
+        };
+        let shared = dir.join(DATABASES[0]);
+        let private = dir.join(DATABASES[1]);
+        let backed_up_private = database_present(&private)?;
+        if has_shared && !backed_up_private {
+            return Ok(None);
         }
-        match verified(&copy) {
-            Ok(source) => Some((dir.to_path_buf(), source)),
-            Err(error) => {
-                tracing::error!(
-                    copy = %copy.display(),
-                    error = %format!("{error:#}"),
-                    "the live backup of the database is damaged: not restoring it, starting with a new database"
-                );
-                None
+        if !database_present(&shared)? {
+            anyhow::ensure!(
+                !backed_up_private && !database_present(&dir.join(LIVE_MANIFEST))?,
+                "Incomplete live backup: {} is missing",
+                shared.display()
+            );
+            return Ok(None);
+        }
+        let read = |path: &Path| {
+            verified(path).with_context(|| format!("Cannot restore live backup {}", path.display()))
+        };
+        let source = read(&shared)?;
+        Self::check_source(&shared, older)?;
+        anyhow::ensure!(
+            !has_old_private,
+            "Cannot pair {} with a private store left in {}",
+            shared.display(),
+            self.paths.state_dir.display()
+        );
+        if has_shared {
+            crate::statev2::migrate::verify_copy(&source, &shared, &self.paths.statev2_database())
+                .context(
+                    "Cannot resume a restore: the shared database differs from the live backup",
+                )?;
+        }
+        if backed_up_private {
+            let private_source = read(&private)?;
+            if has_private {
+                crate::statev2::migrate::verify_copy(
+                    &private_source,
+                    &private,
+                    &self.paths.private_database(),
+                )
+                .context(
+                    "Cannot resume a restore: the private database differs from the live backup",
+                )?;
+            } else {
+                self.restore_from(&private_source, dir, DATABASES[1])?;
             }
+        } else {
+            // A legacy shared-only snapshot has no private store to compare against.
+            anyhow::ensure!(
+                !has_private,
+                "Cannot restore {} beside an unrelated private database",
+                shared.display()
+            );
         }
-    }
-
-    fn restore(&self, from: &Path, name: &str) -> anyhow::Result<()> {
-        self.restore_from(&verified(&from.join(name))?, from, name)
+        if !has_shared {
+            self.restore_from(&source, dir, DATABASES[0])?;
+        }
+        Ok(Some(dir.to_path_buf()))
     }
 
     /// Copies `source`, already checked, in as `name`.
     fn restore_from(&self, source: &Connection, from: &Path, name: &str) -> anyhow::Result<()> {
+        let target = self.paths.database_dir.join(name);
+        let staged = tempfile::Builder::new()
+            .prefix(".ferrum-restore-")
+            .tempfile_in(&self.paths.database_dir)?
+            .into_temp_path();
+        let _snapshot = Snapshot::begin(source)?;
+        Copy {
+            source,
+            pace: Pace::UNPACED,
+            stop: None,
+        }
+        .write(&staged)?;
+        std::fs::File::open(&staged)?.sync_all()?;
+        anyhow::ensure!(
+            !database_present(&target)?,
+            "{} already exists",
+            target.display()
+        );
         self.set_aside_stale_journals(name)?;
-        copy_snapshot(source, &self.paths.database_dir.join(name))?;
+        staged
+            .persist_noclobber(&target)
+            .map_err(|error| error.error)?;
+        sync_dir(&self.paths.database_dir);
         tracing::info!(
             from = %from.join(name).display(),
             to = %self.paths.database_dir.join(name).display(),

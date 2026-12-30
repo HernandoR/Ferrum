@@ -340,7 +340,8 @@ async fn a_damaged_live_backup_is_refused() {
     std::fs::remove_dir_all(&home.database_dir).unwrap();
     // Scribble over the copy's pages after the first, keeping its header.
     let copy = home.live.join(crate::statev2::FILE_NAME);
-    let mut bytes = std::fs::read(&copy).unwrap();
+    let original = std::fs::read(&copy).unwrap();
+    let mut bytes = original.clone();
     assert!(bytes.len() > 8 * 4096);
     for byte in &mut bytes[4096..8 * 4096] {
         *byte = 0x5a;
@@ -350,12 +351,190 @@ async fn a_damaged_live_backup_is_refused() {
 
     let paths = ServerPaths::from_state_dir(&home.state_dir)
         .with_database_dir(Some(home.database_dir.clone()));
-    assert_eq!(prepare(&paths, Some(&home.live)).unwrap(), Prepared::New);
-    // The damaged copy is left as it was, for whoever wants to look at it.
+    let cause = verified(&copy).unwrap_err().to_string();
+    let error = prepare(&paths, Some(&home.live)).unwrap_err();
+    assert!(format!("{error:#}").contains(&cause), "{error:#}");
+    // A normal start must stop too: an empty database would overwrite the
+    // user's only remaining backup on the first interval or clean shutdown.
+    let error = AppState::with_config(
+        &home.state_dir,
+        Vec::new(),
+        AuthService::new(),
+        RuntimeConfig {
+            database_dir: Some(home.database_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("a corrupt backup must block startup");
+    assert!(format!("{error:#}").contains(&cause), "{error:#}");
+    for name in DATABASES {
+        assert!(!home.database_dir.join(name).exists());
+    }
     assert_eq!(std::fs::read(&copy).unwrap(), bytes);
-    std::fs::remove_dir_all(&home.database_dir).unwrap();
+    std::fs::write(&copy, original).unwrap();
     let state = home.open_separate().await;
-    assert!(!state.store_now().threads.contains_key("t1"));
+    assert!(state.store_now().threads.contains_key("t1"));
+    assert_eq!(
+        state.live_backup.as_ref().unwrap().run_once().unwrap(),
+        Ran::Written
+    );
+}
+
+fn backed_up_home() -> (Home, ServerPaths) {
+    let home = home();
+    let paths = ServerPaths::from_state_dir(&home.state_dir)
+        .with_database_dir(Some(home.database_dir.clone()));
+    std::fs::create_dir_all(&home.database_dir).unwrap();
+    drop(writable_database(&home.live));
+    drop(crate::private_store::PrivateStore::open(&home.live).unwrap());
+    Connection::open(home.live.join(DATABASES[1]))
+        .unwrap()
+        .execute(
+            "INSERT INTO private_projects(project_id, sequence) VALUES ('keep', 47)",
+            [],
+        )
+        .unwrap();
+    (home, paths)
+}
+
+#[test]
+fn restore_resumes_after_either_file_and_preserves_the_existing_half() {
+    for name in DATABASES {
+        let (home, paths) = backed_up_home();
+        let existing = home.database_dir.join(name);
+        copy_snapshot(&verified(&home.live.join(name)).unwrap(), &existing).unwrap();
+        let original = identity(&existing).unwrap();
+        assert!(matches!(
+            prepare(&paths, Some(&home.live)).unwrap(),
+            Prepared::Restored { .. }
+        ));
+        assert_eq!(identity(&existing).unwrap(), original);
+        for file in DATABASES {
+            let backup = home.live.join(file);
+            crate::statev2::migrate::verify_copy(
+                &verified(&backup).unwrap(),
+                &backup,
+                &home.database_dir.join(file),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            prepare(&paths, Some(&home.live)).unwrap(),
+            Prepared::Existing
+        );
+    }
+}
+
+#[test]
+fn restoration_never_mixes_unrelated_existing_files() {
+    for (index, name) in DATABASES.iter().enumerate() {
+        let (home, paths) = backed_up_home();
+        let existing = home.database_dir.join(name);
+        copy_snapshot(&verified(&home.live.join(name)).unwrap(), &existing).unwrap();
+        let change = [
+            "UPDATE tally SET total=123",
+            "UPDATE private_projects SET sequence=123",
+        ][index];
+        Connection::open(&existing)
+            .unwrap()
+            .execute(change, [])
+            .unwrap();
+        let before = std::fs::read(&existing).unwrap();
+        let error = prepare(&paths, Some(&home.live)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the copy differs"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        assert!(!home.database_dir.join(DATABASES[1 - index]).exists());
+    }
+}
+
+#[test]
+fn a_damaged_private_backup_cannot_publish_a_shared_database() {
+    let (home, paths) = backed_up_home();
+    let private = home.live.join(DATABASES[1]);
+    let original = std::fs::read(&private).unwrap();
+    for broken in [b"bad sqlite file".as_slice(), b""] {
+        std::fs::write(&private, broken).unwrap();
+        for _ in 0..2 {
+            let error = prepare(&paths, Some(&home.live)).unwrap_err();
+            assert!(format!("{error:#}").contains(DATABASES[1]), "{error:#}");
+            assert!(!paths.statev2_database().exists());
+            assert!(!paths.private_database().exists());
+            assert_eq!(std::fs::read(&private).unwrap(), broken);
+        }
+    }
+    std::fs::write(&private, original).unwrap();
+    assert!(matches!(
+        prepare(&paths, Some(&home.live)).unwrap(),
+        Prepared::Restored { .. }
+    ));
+}
+
+#[test]
+fn incomplete_restore_cannot_be_claimed_by_a_second_launch_or_a_blank_home() {
+    let (home, paths) = backed_up_home();
+    let lock = lock_preparation(&home.database_dir).unwrap();
+    copy_snapshot(
+        &verified(&home.live.join(DATABASES[1])).unwrap(),
+        &paths.private_database(),
+    )
+    .unwrap();
+    let error = prepare(&paths, Some(&home.live)).unwrap_err();
+    assert!(error.to_string().contains("Cannot lock"));
+    drop(lock);
+    assert!(prepare(&paths, None).is_err());
+    assert!(!paths.statev2_database().exists());
+    assert!(matches!(
+        prepare(&paths, Some(&home.live)).unwrap(),
+        Prepared::Restored { .. }
+    ));
+}
+
+#[test]
+fn a_partial_live_backup_cannot_seed_an_empty_database() {
+    let (home, paths) = backed_up_home();
+    std::fs::remove_file(home.live.join(DATABASES[0])).unwrap();
+    assert!(prepare(&paths, Some(&home.live)).is_err());
+    // Even if all database files disappeared, live.json proves this was not a new home.
+    std::fs::remove_file(home.live.join(DATABASES[1])).unwrap();
+    Manifest::default().write(&home.live).unwrap();
+    let error = prepare(&paths, Some(&home.live)).unwrap_err();
+    assert!(error.to_string().contains("Incomplete live backup"));
+    assert!(!paths.statev2_database().exists());
+    assert!(!paths.private_database().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_backup_paths_do_not_trigger_creation() {
+    for name in [DATABASES[0], DATABASES[1], ""] {
+        let (home, paths) = backed_up_home();
+        let path = if name.is_empty() {
+            home.live.clone()
+        } else {
+            home.live.join(name)
+        };
+        let saved = path.with_file_name("temporarily-offline");
+        std::fs::rename(&path, &saved).unwrap();
+        std::os::unix::fs::symlink("missing-mount", &path).unwrap();
+        let error = prepare(&paths, Some(&home.live)).unwrap_err();
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "{error:#}"
+        );
+        assert!(!paths.statev2_database().exists());
+        assert!(!paths.private_database().exists());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+        assert!(matches!(
+            prepare(&paths, Some(&home.live)).unwrap(),
+            Prepared::Restored { .. }
+        ));
+    }
 }
 
 #[test]
@@ -369,6 +548,11 @@ fn without_a_database_dir_a_missing_database_is_restored_when_a_backup_dir_is_na
         Duration::from_secs(900),
     );
     backup.run_once().unwrap();
+    // Older manifests name both databases unconditionally, even in a shared-only home.
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(home.live.join(LIVE_MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["files"], json!(DATABASES));
+    assert!(!home.live.join(DATABASES[1]).exists());
     std::fs::remove_file(home.state_dir.join(crate::statev2::FILE_NAME)).unwrap();
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(home.state_dir.join(format!("statev2.sqlite{suffix}")));

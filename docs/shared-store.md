@@ -627,11 +627,15 @@ private store queues its updates after application as before.
      in place, the state directory's files are renamed `*.moved-<UTC stamp>`, after their WAL
      is folded in and their connections are closed. A move that stopped between the copies
      finishes at the next start.
-  2. **Restore.** Otherwise, when the live backup dir's `statev2.sqlite` passes
-     `PRAGMA integrity_check`, it and its `ferrum-private.sqlite` are copied in. A copy that
-     fails the check is refused, logged and left as it is.
-  3. **New.** The server creates a new database unless an unimported V1 database
-     remains. In that case it stops before moving the private database.
+  2. **Restore.** Ferrum verifies the shared database and any private database in the
+     live backup with `PRAGMA integrity_check` before copying either one. It publishes
+     the private copy first and the shared copy last. After an interruption, the
+     existing half must match the backup before the missing half can be restored.
+     Older shared-only backups still work. An unreadable or damaged backup, a private
+     copy without its shared database, or a manifest alone stops startup. The server
+     leaves the original files in place and cannot overwrite them on shutdown.
+  3. **New.** A new database requires an empty destination with no usable source,
+     incomplete backup, orphaned private database or unimported V1 database.
 
   Without `--database-dir`, a missing `statev2.sqlite` is restored the same way when a live
   backup dir is named. A `-wal` or `-shm` with no database beside it is renamed
