@@ -90,7 +90,10 @@ def server(prefix, root, port, secret, signing_key, env):
             prefix + ["--bootstrap-fd", str(bootstrap.fileno())],
             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=root,
             pass_fds=(bootstrap.fileno(),),
-            env=server_env(root, {**env, "HOME": str(root), "T3CODE_HOME": str(root)}),
+            # The v0.1.17 reference inherits GODEBUG. Start both servers with the
+            # safe value so the spawn comparison still checks every environment key.
+            # Drop this seed with v0.1.18, which sets it explicitly on the child.
+            env=server_env(root, {**env, "HOME": str(root), "T3CODE_HOME": str(root), "GODEBUG": ""}),
         )
         try:
             # The reference can spawn the connector through an intermediate Node launcher.

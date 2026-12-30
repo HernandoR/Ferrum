@@ -132,6 +132,8 @@ async fn probe_version(path: &Path, platform: &str) -> Option<String> {
     }
     let child = crate::login_shell::tokio_command(path)
         .arg("version")
+        // A setting retired by cloudflared's Go runtime can abort even a version probe.
+        .env("GODEBUG", "")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -259,7 +261,10 @@ mod tests {
         let path = dir.join("cloudflared");
         std::fs::write(
             &path,
-            format!("#!/bin/sh\n[ \"$1\" = version ] && echo '{version_line}'\n"),
+            // Check for an explicit empty setting, including when the test runner omitted it.
+            format!(
+                "#!/bin/sh\n[ \"$1\" = version ] && [ \"${{GODEBUG-unset}}\" = '' ] && echo '{version_line}'\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
