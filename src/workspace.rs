@@ -710,4 +710,10 @@ pub trait Workspace: MaybeSendSync {
     fn clone_events(&self) -> broadcast::Receiver<Value> {
         broadcast::channel(1).1
     }
+    /// A list and its continuation. Live trackers take both under the lock
+    /// used to publish progress so the list cannot overlap older events.
+    fn subscribe_clones(&self) -> (Value, broadcast::Receiver<Value>) {
+        let events = self.clone_events();
+        (self.clone_snapshots(), events)
+    }
 }

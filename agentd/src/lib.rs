@@ -474,8 +474,7 @@ impl Agentd {
                 self.open_bus(&opener, &op, Some(initial), events)
             }
             op::CLONE_EVENTS => {
-                let events = self.workspace.clone_events();
-                let initial = self.workspace.clone_snapshots();
+                let (initial, events) = self.workspace.subscribe_clones();
                 self.open_bus(&opener, &op, Some(initial), events)
             }
             op::GIT_STACKED_ACTION => self.open_stacked_action(&opener, args),

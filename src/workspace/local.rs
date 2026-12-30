@@ -472,6 +472,9 @@ impl Workspace for LocalWorkspace {
     fn clone_events(&self) -> broadcast::Receiver<Value> {
         self.clones.subscribe()
     }
+    fn subscribe_clones(&self) -> (Value, broadcast::Receiver<Value>) {
+        self.clones.subscribe_with_snapshot()
+    }
     fn is_dir<'a>(&'a self, path: &'a Path) -> WorkspaceFuture<'a, bool> {
         async move { path.is_dir() }.boxed()
     }

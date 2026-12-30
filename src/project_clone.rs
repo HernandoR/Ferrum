@@ -186,6 +186,31 @@ impl Tracker {
         self.changes.subscribe()
     }
 
+    /// Publish and subscribe under the same lock. Otherwise a subscriber can
+    /// read a completed clone and then receive an earlier progress event.
+    pub(crate) fn subscribe_with_snapshot(&self) -> (Value, broadcast::Receiver<Value>) {
+        let clones = self.clones.lock().unwrap();
+        (Value::Array(Self::list(&clones)), self.subscribe())
+    }
+
+    /// The client needs only the latest complete list. If a slow reader has a
+    /// backlog, replace its cursor atomically with the snapshot. Keeping the
+    /// old receiver after Lagged would replay stale progress after completion.
+    pub(crate) async fn next_snapshot(
+        &self,
+        events: &mut broadcast::Receiver<Value>,
+    ) -> Option<Value> {
+        match events.recv().await {
+            Ok(list) if events.is_empty() => Some(list),
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                let (list, fresh) = self.subscribe_with_snapshot();
+                *events = fresh;
+                Some(list)
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
     /// Changes `project_id`'s entry, gives its snapshot the next sequence, and publishes.
     fn modify(&self, project_id: &str, mutate: impl FnOnce(&mut Tracked)) -> Option<Value> {
         let mut clones = self.clones.lock().unwrap();
@@ -758,6 +783,34 @@ mod tests {
         assert_eq!(clamp_text("short", 10), "short");
         assert_eq!(clamp_text("abcdefghijkl", 5), "abcd…");
         assert_eq!(clamp_text(&"x".repeat(200), 200).len(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_slow_clone_stream_never_replays_running_after_done() {
+        let tracker = Arc::new(Tracker::default());
+        let dest = tempfile::tempdir().unwrap();
+        let params = json!({"projectId":"p", "title":"x", "remoteUrl":"/nowhere",
+            "destinationPath": dest.path().join("clone")});
+        tracker.claim(None, &params).await.unwrap();
+        let (initial, mut slow) = tracker.subscribe_with_snapshot();
+        assert_eq!(initial[0]["phase"], "running");
+        let (_, mut live) = tracker.subscribe_with_snapshot();
+        for percent in 0..100 {
+            tracker.modify("p", |t| t.snapshot["percent"] = json!(percent));
+            let update = tracker.next_snapshot(&mut live).await.unwrap();
+            assert_eq!(update[0]["percent"], percent);
+        }
+        tracker.finish("p", "done", None);
+        let completed = tracker.next_snapshot(&mut slow).await.unwrap();
+        assert_eq!(completed[0]["phase"], "done");
+        assert_eq!(tracker.next_snapshot(&mut live).await.unwrap(), completed);
+        assert!(slow.is_empty(), "older progress remained in the stream");
+        let (joined, mut late) = tracker.subscribe_with_snapshot();
+        assert_eq!(joined, completed);
+        tracker.remove("p");
+        for events in [&mut slow, &mut live, &mut late] {
+            assert_eq!(tracker.next_snapshot(events).await, Some(json!([])));
+        }
     }
 
     #[tokio::test]
