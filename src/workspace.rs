@@ -20,8 +20,6 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 #[cfg(feature = "native")]
 mod index_snapshot;
 #[cfg(feature = "native")]
-pub use index_snapshot::SavedIndex;
-#[cfg(feature = "native")]
 mod local;
 #[cfg(feature = "native")]
 pub use local::LocalWorkspace;
@@ -152,6 +150,22 @@ pub enum ProviderMcpSignInOutcome {
     /// The provider refused. `detail` is a line for the user, never a callback
     /// URL, code or token (the reference's `ProviderMcpSignInError.detail`).
     Refused { detail: String },
+}
+
+/// One restore in a task folder. Nested repositories are restored separately.
+#[cfg(feature = "native")]
+pub struct CheckpointTree {
+    pub cwd: String,
+    pub tree: String,
+    pub nested: Vec<String>,
+}
+
+/// Never start a fresh attempt on a partially published or uncompensated restore.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub enum GitRestoreError {
+    Retryable(String),
+    Stop(String),
 }
 
 /// A repository a thread checkpoints in its own scope (see
@@ -432,14 +446,25 @@ pub trait Workspace: MaybeSendSync {
         let _ = nested;
         self.capture_git_tree(cwd)
     }
-    /// Save staging before the first repository in a task folder changes.
-    /// Non-local workspaces never inspect the server's filesystem.
+    /// Restore a task folder as one operation. Only the workspace owning the repositories
+    /// may lock their indexes. A remote workspace never touches the server's filesystem.
     #[cfg(feature = "native")]
-    fn save_git_index<'a>(
-        &'a self,
-        _cwd: &'a str,
-    ) -> WorkspaceFuture<'a, Result<Option<SavedIndex>, String>> {
-        boxed_future(async { Ok(None) })
+    fn restore_git_trees(
+        &self,
+        targets: Vec<CheckpointTree>,
+    ) -> WorkspaceFuture<'_, Result<(), GitRestoreError>> {
+        boxed_future(async move {
+            match targets.as_slice() {
+                [] => Ok(()),
+                [target] => self
+                    .restore_git_tree(&target.cwd, &target.tree, &target.nested)
+                    .await
+                    .map_err(GitRestoreError::Retryable),
+                _ => Err(GitRestoreError::Stop(
+                    "This workspace cannot restore multiple repositories.".into(),
+                )),
+            }
+        })
     }
     /// Puts `cwd`'s working tree back to the checkpoint `tree` (a tree id, or a name that
     /// resolves to one), leaving out the repositories at `nested` as the capture did
