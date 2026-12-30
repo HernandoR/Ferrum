@@ -1,13 +1,23 @@
 # Expected failures: what they are
 
-The parity suites list the checks known to differ from the pinned reference (`60731df4`) in expected-failure files. A matching check fails CI unless the entry records a race. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
+The parity suites list the checks known to differ from the pinned reference (`54edf6af`) in expected-failure files. A matching check fails CI unless the entry records a race. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
 
-The v0.1.17 upgrade keeps the 97 previous entries, including the six checks for Antigravity’s intentional read-only command policy. It adds one reference race for `claude steer then stop`. In four runs the reference sent the session update before the cancelled message once and after it three times. Ferrum sent it before the message all four times. Only that adjacent swap after the interrupt and provider turn update qualifies. Count individual checks within each scenario, since one scenario can have several differences.
+The v0.1.18 upgrade retains the live turn baseline. Count individual checks within each scenario, since one scenario can have several differences. The peer descriptor suite compares the four optional flags separately. All other descriptor fields and the database migration must match.
 
 | File | Entries |
 | --- | --- |
 | [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 98 |
-| [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
+| [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json) | 0 |
+| [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 4 |
+
+## Optional peer capabilities
+
+- The fork verifies relay access using its pinned EdDSA key. It does not advertise support for a multi-key signing manifest.
+- Tool call history stays available without an automatic pruning policy.
+- Worktrees use Git or a colocated jj workspace. The optional checkout cache is unavailable.
+- Telemetry stays off. A client cannot opt in to higher telemetry tiers.
+
+The test requires each reference capability to be true and its counterpart to be absent. A changed value, another unexpected flag, or a newly matching check fails CI.
 
 ## Live provider turns (98 entries)
 

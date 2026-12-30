@@ -114,10 +114,10 @@ Parity is tested by running the original TypeScript server and the Rust server s
 | --- | --- |
 | CI parity suites | 66 suites across 13 shards on every change that can affect them ([`scripts/ci_changes.py`](scripts/ci_changes.py) skips docs-only, `agentd/`-only and `workers/`-only changes), plus twice nightly; 6 more run on their own |
 | Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
-| Live provider turns | 251 provider scenarios; 101 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
+| Live provider turns | 240 provider scenarios, 98 checks expected to fail, 49 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |
 | Provider status ([suite](scripts/provider_status_parity.py)) | 235 scenarios; 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
-| Other suites | 0 known differences |
+| Other suites | 4 [optional peer capabilities](docs/expected-failures.md#optional-peer-capabilities) differ |
 | Agent tools ([checklist](docs/agent-tools.md#checklist)) | 100 of 100 default tools served |
 
 A suite fails on any unlisted difference. A matching expected failure also fails the suite unless the entry documents a race.
