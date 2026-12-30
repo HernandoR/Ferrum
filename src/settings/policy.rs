@@ -287,6 +287,17 @@ impl Policy {
                 }
             }
         }
+        // A managed deployment that disabled Simlock must continue to
+        // hide saved pools and reject new ones after the Labs switch retires.
+        if let Some(retired) = doc.settings.remove("simlockDeviceHostsEnabled") {
+            let retired: Setting = serde_json::from_value(retired)?;
+            if retired.locked && retired.value == false {
+                doc.settings.insert(
+                    "simlockDeviceHosts".to_owned(),
+                    json!({"locked": true, "value": []}),
+                );
+            }
+        }
         ensure!(
             doc.schema_version == 1 && !doc.organization.trim().is_empty(),
             "invalid schemaVersion or organization"
@@ -704,6 +715,35 @@ fn restore(result: &mut Value, settings: &Value, stored: &Value, path: &[String]
 mod tests {
     use super::*;
     use crate::persistence::FsStore;
+
+    #[test]
+    fn retired_simlock_lock_blocks_saved_hosts_and_new_writes() {
+        let hosts = json!({"simlockDeviceHosts": [{"id": "pool"}]});
+        for (value, locked) in [(false, true), (false, false), (true, true)] {
+            let policy = Policy::parse(json!({
+                "schemaVersion": 1, "organization": "Lab",
+                "settings": {"simlockDeviceHostsEnabled": {"locked": locked, "value": value}}
+            }))
+            .unwrap();
+            if locked && !value {
+                assert_eq!(
+                    policy.summary().unwrap()["lockedSettings"],
+                    json!(["simlockDeviceHosts"])
+                );
+                assert_eq!(policy.effective(&hosts)["simlockDeviceHosts"], json!([]));
+                assert_eq!(
+                    policy.check_update(&json!({}), &hosts).unwrap_err(),
+                    "simlockDeviceHosts"
+                );
+            } else {
+                assert_eq!(
+                    policy.effective(&hosts)["simlockDeviceHosts"],
+                    hosts["simlockDeviceHosts"]
+                );
+                policy.check_update(&json!({}), &hosts).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn restores_stored_values_for_echoed_locks_and_applies_project_ceiling() {

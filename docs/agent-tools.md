@@ -524,9 +524,10 @@ drive the tools on the fake host and run the returned launcher through the tunne
 
 **Not done yet:** device detail and actions on SSH hosts.
 
-**Simlock hosts** (`SimlockDeviceHost.ts`, alpha): with `simlockDeviceHostsEnabled`, the hosts in
-`simlockDeviceHosts` (after the SSH hosts; an id two lists share stays the first one's) are listed,
-and clients receive them as `simlockHosts`, apart from this machine's and SSH hosts, as
+**Simlock hosts** (`SimlockDeviceHost.ts`) follow the configured `simlockDeviceHosts` list.
+SSH and Expo hosts take precedence on an ID collision. A policy that locked the retired
+`simlockDeviceHostsEnabled` switch off now locks the list to an empty array. Clients receive
+the pools as `simlockHosts`, apart from this machine's and SSH hosts, as
 `DeviceServiceState`'s encoding splits them. Their devices are the gateway's catalog (phones and
 tablets with a runtime, cached for a minute when every platform has some) and the leases this server
 holds. The agent token is the saved one for that gateway, else this machine's agent-device token

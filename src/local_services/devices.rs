@@ -121,7 +121,7 @@ pub struct DeviceService {
     eas_hosts: Mutex<Vec<EasState>>,
     /// Serializes the Expo hosts' session ledgers (`ledgerLock`).
     eas_ledger_lock: tokio::sync::Mutex<()>,
-    /// The Simlock hosts from settings (`simlockDeviceHosts`, when the alpha is on).
+    /// The Simlock hosts from settings (`simlockDeviceHosts`).
     simlock_hosts: Mutex<Vec<SimlockState>>,
     /// Launchers on a session a host leases to every thread (a Simlock
     /// lease's); the host ends it, not a retiring thread.
@@ -5836,17 +5836,16 @@ impl DeviceService {
         self.refresh_eas_platforms().await;
         ssh_ids.extend(next_eas.iter().map(|config| config.id.clone()));
         let mut next_simlock: Vec<SimlockConfig> = Vec::new();
-        if settings["simlockDeviceHostsEnabled"] == true {
-            for config in settings["simlockDeviceHosts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(SimlockConfig::from_settings)
-            {
-                if !ssh_ids.contains(&config.id) && !next_simlock.iter().any(|c| c.id == config.id)
-                {
-                    next_simlock.push(config);
-                }
+        // v0.1.18 configures pools directly. A policy that locked the old
+        // Labs switch off is a lock on the empty host list.
+        for config in settings["simlockDeviceHosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(SimlockConfig::from_settings)
+        {
+            if !ssh_ids.contains(&config.id) && !next_simlock.iter().any(|c| c.id == config.id) {
+                next_simlock.push(config);
             }
         }
         let removed_simlock: Vec<SimlockConfig> = {
@@ -6451,6 +6450,36 @@ mod tests {
         let documents = Arc::new(crate::persistence::MemoryStore::new());
         let settings = Settings::open_plane(dir, documents, None).unwrap();
         Arc::new(DeviceService::new(Arc::new(settings), dir).unwrap())
+    }
+
+    #[tokio::test]
+    async fn simlock_hosts_follow_the_list_without_a_labs_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let host = json!({
+            "id": "pool", "kind": "simlock", "label": "Lab",
+            "gatewayUrl": "https://gateway.invalid"
+        });
+        service
+            .settings
+            .update(&json!({"patch": {"simlockDeviceHosts": [host]}}), true)
+            .unwrap();
+        service.reconcile_hosts(dir.path()).await;
+        let state = service.snapshot(dir.path());
+        assert_eq!(state["simlockHosts"][0]["id"], "pool");
+        assert_eq!(state["hosts"].as_array().unwrap().len(), 1);
+        assert_eq!(state["hosts"][0]["id"], "local");
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("gateway.invalid"));
+
+        service
+            .settings
+            .update(&json!({"patch": {"simlockDeviceHosts": []}}), true)
+            .unwrap();
+        service.reconcile_hosts(dir.path()).await;
+        assert_eq!(service.snapshot(dir.path())["simlockHosts"], json!([]));
+        assert!(service.simlock_config("pool").is_none());
     }
 
     #[test]
