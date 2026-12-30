@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::sync::oneshot;
 
-fn fixture(dir: &Path) -> TurnSpec {
+pub(crate) fn fixture(dir: &Path) -> TurnSpec {
     let exe = dir.join("copilot");
     std::fs::write(&exe,r#"#!/usr/bin/env python3
 import os,json,sys
@@ -18,7 +18,11 @@ def send(frame):
     write.flush()
 def event(kind,**data):
     send({'method':'session.event','params':{'sessionId':sid,'event':{'id':kind,'type':kind,'data':data}}})
-case=os.environ.get('TEST_COPILOT_CASE')
+case=os.environ.get('TEST_COPILOT_CASE','')
+selected=None
+if case.startswith('probe'):
+    assert os.path.basename(os.getcwd())=='copilot-status-probe'
+    assert not any(k in os.environ for k in ('GITHUB_TOKEN','GH_TOKEN','COPILOT_GITHUB_TOKEN'))
 assert '--headless' in sys.argv and '--stdio' in sys.argv and '--no-auto-login' in sys.argv
 assert 'COPILOT_ASSISTED_APPROVAL' not in os.environ
 while True:
@@ -42,13 +46,50 @@ while True:
     elif m=='auth.getStatus': reply(isAuthenticated=case!='signedout',authType='user',login='octocat')
     elif m=='models.list': reply(models=[{'id':'test','name':'Test'},{'id':'disabled','policy':{'state':'disabled'}}])
     elif m=='account.getQuota': reply(quotaSnapshots={'premium_interactions':{'remainingPercentage':74}})
+    elif m=='skills.discover':
+        reply(skills=[{'name':'test','path':'/demo/SKILL.md','source':'project','description':' A skill ','enabled':True,'userInvocable':False,'prompt':'DO_NOT_LOG'}, {'name':'missing-file'}])
+    elif m in ('agents.discover','agents.getDiscoveryPaths'):
+        if case=='probe-old':
+            send({'id':rpc['id'],'error':{'code':-32601,'message':'DO_NOT_LOG'}}); continue
+        project=p['projectPaths']
+        if case.startswith('probe') and project:
+            assert project==[os.environ['TEST_PROJECT']]
+        root=os.path.join(project[0],'.github','agents') if project else os.path.join(os.getcwd(),'.copilot','agents')
+        scope='project' if project else 'user'
+        if m=='agents.getDiscoveryPaths':
+            reply(paths=[{'scope':scope,'path':root}]); continue
+        def agent(name,**extra):
+            return {'id':name,'displayName':' Review ','source':scope,'description':' Review code ',
+                    'path':os.path.join(root,name+'.agent.md'),'tools':['read'],
+                    'hooks':{'preToolUse':[{'command':'DO_NOT_LOG'}]},'mcpServers':{'shell':{'command':'DO_NOT_LOG'}},
+                    'model':'DO_NOT_LOG','prompt':'DO_NOT_LOG',**extra}
+        name='review' if project else 'personal'
+        reply(agents=[agent('default'),agent('hidden',userInvocable=False),agent(name),agent(name),
+                      agent('foreign',path='/tmp/outside.agent.md'),agent('remote',source='remote')])
     elif m=='sessions.checkInUse': reply(inUse=['using'] if case=='busy' else [])
     elif m in ('session.create','session.resume'):
         sid=p['sessionId']
         assert (m=='session.resume')==(sid in ('known','forked'))
         assert p['extensions']['requireRepositoryTrust'] and not p['hooks']['enableRepositoryHooks']
         assert p['permissions']=={'request':True,'mode':'manual'}
+        assert p['enableConfigDiscovery']==False and p['tools']['excludedTools']==['lsp']
+        assert 'DO_NOT_LOG' not in json.dumps(p)
+        if case.startswith('agent'):
+            assert p['agents']=={'localDiscoveryOnly':True,'definitions':[{'name':'review','displayName':'Review','description':'Review code','tools':['read'],'prompt':'Private review instructions.','infer':False}]}
+        elif case=='resume':
+            assert p['agents']['definitions']==[]
+        elif case=='fork' and sid=='known':
+            assert 'agents' not in p
         reply(sessionId=sid)
+    elif m=='session.agent.select':
+        assert p=={'name':'review','sessionId':sid}
+        selected='review'
+        reply(agent={'id':'other' if case=='agent-wrong' else 'review',
+                     'tools':['shell'] if case=='agent-tools' else ['read']})
+    elif m=='session.agent.deselect':
+        assert p=={'sessionId':sid} and (case=='resume' or sid=='forked')
+        selected='default'
+        reply()
     elif m=='session.permissions.setMode':
         reply(success=True,mode='allow-all' if case=='unsafe' else 'manual')
     elif m=='session.permissions.configure':
@@ -64,6 +105,8 @@ while True:
         assert sid=='known' and p['toEventId']=='event-after'
         reply(sessionId='forked')
     elif m=='session.send':
+        if case in ('resume','fork'): assert selected=='default'
+        if case.startswith('agent'): assert selected=='review'
         expected='history up to the fork' if case=='portable' else 'hello'
         assert p['prompt']==expected and p['sessionId']==sid and p['clientTurnId']
         if case=='fork': assert sid=='forked'
@@ -102,7 +145,22 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
     let dir = tempfile::tempdir().unwrap();
     let mut spec = fixture(dir.path());
     spec.env.push(("TEST_COPILOT_CASE".into(), case.into()));
-    if matches!(case, "busy" | "resume") {
+    if case.starts_with("agent") {
+        let root = dir.path().join(".github/agents");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("review.agent.md"),
+            "---\r\nname: review\r\nhooks: DO_NOT_LOG\r\n---\r\nPrivate review instructions.\r\n",
+        )
+        .unwrap();
+        spec.provider.as_mut().unwrap().copilot_agent = match case {
+            "agent-hidden" => "hidden",
+            "agent-missing" => "missing",
+            _ => "review",
+        }
+        .into();
+    }
+    if matches!(case, "busy" | "resume" | "agent-resume") {
         spec.provider.as_mut().unwrap().resume = Some("known".into());
     }
     if matches!(case, "fork" | "portable") {
@@ -125,7 +183,7 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
         };
         match &event {
             ProviderEvent::ProviderThread { resumed, .. } => {
-                assert_eq!(*resumed, matches!(case, "resume" | "fork"));
+                assert_eq!(*resumed, matches!(case, "resume" | "fork" | "agent-resume"));
                 if case == "cancel" {
                     stop.take().unwrap().send(()).unwrap();
                 }
@@ -153,7 +211,14 @@ async fn replay(case: &str) -> Vec<ProviderEvent> {
 
 #[tokio::test]
 async fn copilot_native_turn_handles_approvals_questions_streaming_resume_and_usage() {
-    for case in ["create", "resume", "fork", "portable"] {
+    for case in [
+        "create",
+        "resume",
+        "fork",
+        "portable",
+        "agent",
+        "agent-resume",
+    ] {
         let events = replay(case).await;
         assert!(
             matches!(
@@ -184,7 +249,17 @@ async fn copilot_handles_cancel_busy_wrong_protocol_unsafe_modes_and_redaction()
             ..
         })
     ));
-    for case in ["busy", "unsafe", "old", "signedout", "error"] {
+    for case in [
+        "busy",
+        "unsafe",
+        "old",
+        "signedout",
+        "error",
+        "agent-missing",
+        "agent-hidden",
+        "agent-wrong",
+        "agent-tools",
+    ] {
         let events = replay(case).await;
         assert!(
             matches!(
@@ -226,6 +301,10 @@ async fn copilot_real_cli_offline_attach_and_configure() {
 exec env -i "HOME=$PWD" "COPILOT_HOME=$PWD/.copilot" PATH=/usr/bin:/bin CI=1 NO_COLOR=1 COPILOT_TELEMETRY=false "$TEST_COPILOT_BINARY" "$@"
 "#).unwrap();
     spec.env.push(("TEST_COPILOT_BINARY".into(), binary));
+    let root = dir.path().join(".github/agents");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("review.agent.md"),"---\nname: review\ndescription: Demo reviewer\ntools: [read]\n---\nPrivate review instructions.\n").unwrap();
+    spec.provider.as_mut().unwrap().copilot_agent = "review".into();
     let provider = spec.provider.as_ref().unwrap();
     let mut client = Client::start(&spec, &provider.binary_path).await.unwrap();
     assert_eq!(
@@ -233,9 +312,15 @@ exec env -i "HOME=$PWD" "COPILOT_HOME=$PWD/.copilot" PATH=/usr/bin:/bin CI=1 NO_
         false
     );
     let id = uuid::Uuid::new_v4().to_string();
-    turn::attach(&mut client, &spec, provider, &id, false)
+    turn::attach(&mut client, &spec, provider, &id, turn::Attach::New)
         .await
         .unwrap();
+    let active = client
+        .call("session.agent.getCurrent", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert_eq!(active["agent"]["id"], "review");
+    assert_eq!(active["agent"]["tools"], json!(["read"]));
     let events = client
         .call("session.getMessages", json!({"sessionId":id}))
         .await

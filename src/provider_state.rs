@@ -1251,6 +1251,13 @@ pub(crate) fn provider_turn(
             .flatten(),
         auth_method: String::new(),
         acp_agent_id: String::new(),
+        copilot_agent: if driver == provider::COPILOT {
+            option("agent")
+                .filter(|id| id != "default")
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
         opencode: (driver == provider::OPENCODE).then(|| provider::OpenCodeLaunch {
             server_url: text("serverUrl"),
             // `settingsSecretLiteral`: a referenced secret is not a password.
@@ -1358,6 +1365,25 @@ pub(crate) fn codex_turn_trigger(message: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copilot_agent_option_only_crosses_the_wire_for_a_local_selection() {
+        for (driver, id, expected) in [
+            (provider::COPILOT, "review", "review"),
+            (provider::COPILOT, "default", ""),
+            (provider::OPENCODE, "review", ""),
+        ] {
+            let row = json!({"modelSelection":{"instanceId":driver,"model":"auto",
+                "options":[{"id":"agent","value":id}]}});
+            let (turn, _) =
+                provider_turn(&json!({}), &Value::Null, &row, &ProviderState::default()).unwrap();
+            assert_eq!(turn.copilot_agent, expected);
+            assert_eq!(
+                json!(turn).get("copilotAgent").is_some(),
+                !expected.is_empty()
+            );
+        }
+    }
+
     #[test]
     fn codex_trigger_uses_the_persisted_author_and_prioritizes_schedules() {
         let mut message = json!({"createdBy":"agent","creationSource":"mcp"});

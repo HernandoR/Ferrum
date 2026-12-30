@@ -71,13 +71,21 @@ fn options(spec: &TurnSpec, provider: &ProviderTurn, id: &str) -> Value {
     params
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Attach {
+    New,
+    Resume,
+    History,
+}
+
 pub(super) async fn attach(
     client: &mut Client,
     spec: &TurnSpec,
     provider: &ProviderTurn,
     id: &str,
-    resumed: bool,
+    purpose: Attach,
 ) -> Result<(), Failure> {
+    let resumed = purpose != Attach::New;
     if resumed {
         let busy = client
             .call("sessions.checkInUse", json!({"sessionIds":[id]}))
@@ -91,9 +99,43 @@ pub(super) async fn attach(
     } else {
         "session.create"
     };
-    let opened = client.call(method, options(spec, provider, id)).await?;
+    let mut params = options(spec, provider, id);
+    let selected = provider.copilot_agent.as_str();
+    let selection = if purpose != Attach::History && !selected.is_empty() {
+        let agent = super::agents::definition(client, &spec.cwd, selected).await?;
+        let tools = agent.get("tools").cloned();
+        params["agents"] = json!({"definitions":[agent],"localDiscoveryOnly":true});
+        Some((selected, tools))
+    } else {
+        if purpose == Attach::Resume {
+            params["agents"] = json!({"definitions":[],"localDiscoveryOnly":true});
+        }
+        None
+    };
+    let opened = client.call(method, params).await?;
     if opened["sessionId"] != id {
         return Err(Failure::Closed);
+    }
+    // Keep the source session untouched when forking or rewinding. Reapply
+    // permissions below after changing the active agent.
+    if let Some((selected, tools)) = selection {
+        let result = client
+            .call(
+                "session.agent.select",
+                json!({"sessionId":id,"name":selected}),
+            )
+            .await
+            .map_err(|_| Failure::Agent)?;
+        if result["agent"]["id"] != selected {
+            return Err(Failure::Agent);
+        }
+        if tools.is_some_and(|expected| result["agent"]["tools"] != expected) {
+            return Err(Failure::Permissions);
+        }
+    } else if purpose == Attach::Resume {
+        client
+            .call("session.agent.deselect", json!({"sessionId":id}))
+            .await?;
     }
     let actual = client
         .call(
@@ -520,7 +562,8 @@ pub(in crate::local_services::provider_turns) async fn run(
         let resumed = previous.is_some();
         let id = previous.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let message = prompt(&spec, &provider, &id, &attempt)?;
-        attach(&mut client, &spec, &provider, &id, resumed).await?;
+        let purpose = if resumed { Attach::Resume } else { Attach::New };
+        attach(&mut client, &spec, &provider, &id, purpose).await?;
         // Session setup can emit idle notifications. Only a subsequent idle
         // event belongs to this prompt, including events before send returns.
         client.events.clear();

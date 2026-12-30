@@ -1,9 +1,10 @@
 //! Copilot startup probes use the same native RPC version as a turn. Run
 //! outside any checkout, so opening Settings never loads project extensions.
 use super::{
-    cli_binary, models_from_settings, now_iso, probe_env, probe_timeout, Draft, ProcessEnv,
+    cli_binary, models_from_settings, now_iso, probe_env, probe_timeout, Draft, FolderScan,
+    ProcessEnv, WorkspaceModels,
 };
-use crate::local_services::provider_turns::copilot::{Client, Failure, TOKEN_NAMES};
+use crate::local_services::provider_turns::copilot::{agents, Client, Failure, TOKEN_NAMES};
 use crate::workspace::TurnSpec;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -72,6 +73,102 @@ fn models(config: &Value, listed: &Value) -> Vec<Value> {
         all.push(json!({"slug":id,"name":name,"isCustom":false,"capabilities":capabilities}));
     }
     models_from_settings(all, &config["customModels"], default)
+}
+
+// Explicit projection: the CLI can also return private file paths, hooks,
+// instructions, MCP environment variables and tool configuration.
+fn with_agents(models: &mut [Value], agents: &[agents::Agent]) {
+    let mut choices = vec![json!({"id":"default","label":"Default","isDefault":true})];
+    for agent in agents {
+        let mut entry = json!({"id":agent.id,"label":agent.label});
+        if !agent.description.is_empty() {
+            entry["description"] = json!(agent.description);
+        }
+        choices.push(entry);
+    }
+    for model in models {
+        let descriptors = &mut model["capabilities"]["optionDescriptors"];
+        if !descriptors.is_array() {
+            *descriptors = json!([]);
+        }
+        let descriptors = descriptors.as_array_mut().unwrap();
+        descriptors.retain(|row| row["id"] != "agent");
+        if !agents.is_empty() {
+            descriptors
+                .push(json!({"id":"agent","label":"Agent","type":"select","options":choices}));
+        }
+    }
+}
+
+async fn skills(client: &mut Client, cwd: Option<&str>) -> Option<Vec<Value>> {
+    let found = client
+        .call("skills.discover", json!({"projectPaths":cwd.as_slice()}))
+        .await
+        .ok()?;
+    let project = |skill: &Value| {
+        let path = skill["path"].as_str().filter(|p| !p.is_empty())?;
+        let name = skill["commandName"]
+            .as_str()
+            .or_else(|| skill["name"].as_str())?;
+        let enabled = skill["enabled"].as_bool()?;
+        let scope = skill["source"].as_str()?;
+        let mut item = json!({"name":name,"path":path,"enabled":enabled,"scope":scope});
+        if let Some(description) = skill["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            item["description"] = json!(description);
+        }
+        if skill["userInvocable"] != true {
+            item["userInvocable"] = json!(false);
+        }
+        Some(item)
+    };
+    Some(
+        found["skills"]
+            .as_array()?
+            .iter()
+            .filter_map(project)
+            .collect(),
+    )
+}
+
+pub(super) async fn folder_scan(
+    config: &Value,
+    env: &ProcessEnv,
+    state: &Path,
+    cwd: &str,
+    row: &Value,
+) -> Option<FolderScan> {
+    let scan = async {
+        // Keep the executable in the neutral probe directory. The checkout
+        // is supplied as data to discovery, never as the process cwd.
+        let mut client = open(config, env, state).await.ok()?;
+        let skills = skills(&mut client, Some(cwd)).await?;
+        let models = match agents::discover(&mut client, Some(cwd)).await {
+            Ok(agents) => {
+                let mut models = row["models"].as_array().cloned().unwrap_or_default();
+                with_agents(&mut models, &agents);
+                if row["models"].as_array() == Some(&models) {
+                    WorkspaceModels::Same
+                } else {
+                    WorkspaceModels::Own(models)
+                }
+            }
+            Err(_) => WorkspaceModels::Pending,
+        };
+        Some(FolderScan {
+            skills,
+            slash_commands: row["slashCommands"].as_array().cloned().unwrap_or_default(),
+            slash_pending: Some(false),
+            models,
+        })
+    };
+    tokio::time::timeout(probe_timeout("copilot", 20_000, env), scan)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn limits(checked_at: &str, quota: &Value) -> Option<Value> {
@@ -160,6 +257,10 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, state: &Path) -> Dra
         if let Ok(quota) = client.call("account.getQuota", json!({})).await {
             draft.usage_limits = limits(&draft.checked_at, &quota);
         }
+        if let Ok(agents) = agents::discover(&mut client, None).await {
+            with_agents(&mut draft.models, &agents);
+        }
+        draft.skills = skills(&mut client, None).await.unwrap_or_default();
         Ok::<_, Failure>(())
     };
     let result = tokio::time::timeout(probe_timeout("copilot", 20_000, env), probe)
@@ -177,6 +278,69 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, state: &Path) -> Dra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_folder_scan_preserves_capabilities_and_projects_only_public_metadata() {
+        use crate::local_services::provider_turns::copilot::tests::fixture;
+        let dir = tempfile::tempdir().unwrap();
+        let spec = fixture(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let cwd = project.to_str().unwrap();
+        let config = json!({"binaryPath":spec.provider.unwrap().binary_path});
+        let mut env = environment(&[
+            ("TEST_COPILOT_CASE".into(), "probe".into()),
+            ("TEST_PROJECT".into(), cwd.into()),
+        ]);
+        let machine = check(&config, &env, dir.path()).await;
+        assert_eq!(machine.status, "ready");
+        assert_eq!(
+            machine.models[0]["capabilities"]["optionDescriptors"][0]["options"][1]["id"],
+            "personal"
+        );
+        let mut row = json!({"models":machine.models,"slashCommands":[]});
+        let custom = json!({"slug":"custom","isCustom":true,"capabilities":{"contextWindow":100000,
+            "optionDescriptors":[{"id":"effort"},{"id":"agent"}]}});
+        row["models"].as_array_mut().unwrap().push(custom);
+        let scan = folder_scan(&config, &env, dir.path(), cwd, &row)
+            .await
+            .unwrap();
+        assert_eq!(
+            scan.skills,
+            vec![json!({"name":"test","path":"/demo/SKILL.md","enabled":true,
+            "scope":"project","description":"A skill","userInvocable":false})]
+        );
+        let WorkspaceModels::Own(models) = scan.models else {
+            panic!("workspace models missing")
+        };
+        assert_eq!(models.len(), 3);
+        for model in &models {
+            let options = model["capabilities"]["optionDescriptors"]
+                .as_array()
+                .unwrap();
+            assert_eq!(options.iter().filter(|v| v["id"] == "agent").count(), 1);
+            assert_eq!(
+                options.last().unwrap()["options"],
+                json!([
+                    {"id":"default","label":"Default","isDefault":true},
+                    {"id":"review","label":"Review","description":"Review code"}
+                ])
+            );
+        }
+        assert_eq!(models[2]["capabilities"]["contextWindow"], 100000);
+        assert_eq!(
+            models[2]["capabilities"]["optionDescriptors"][0]["id"],
+            "effort"
+        );
+        assert!(!json!(models).to_string().contains("DO_NOT_LOG"));
+        assert!(!json!(models).to_string().contains(".agent.md"));
+        env.insert("TEST_COPILOT_CASE".into(), "probe-old".into());
+        let old = folder_scan(&config, &env, dir.path(), cwd, &row)
+            .await
+            .unwrap();
+        assert!(matches!(old.models, WorkspaceModels::Pending));
+    }
 
     #[test]
     fn copilot_honors_instance_tokens_and_filters_disabled_or_duplicate_models() {

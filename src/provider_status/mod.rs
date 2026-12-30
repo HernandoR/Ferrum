@@ -16,6 +16,9 @@
 //! - Codex: one `codex app-server` session that initializes and reads the
 //!   account, skills, models and config (20s), with `codex --version` after
 //!   a failure ([`codex`]).
+//! - GitHub Copilot: one isolated protocol 4 client reads account status,
+//!   models, quota, skills and local agents. Folder scans name the project
+//!   only as a discovery input and keep repository hooks disabled ([`copilot`]).
 //! - fx: `fx --version` (10s), then `fx status --json` and `fx models --json`
 //!   (10s each) ([`fx`]).
 //! - Kiro: `kiro-cli --version` (10s), `kiro-cli whoami --format json`, and
@@ -961,7 +964,14 @@ fn upsert_workspace_snapshot(row: &mut Value, cwd: &str, checked_at: &str, scan:
 pub(crate) fn scans_folders(driver: &str) -> bool {
     matches!(
         driver,
-        "codex" | "claudeAgent" | "pi" | "fx" | "cursor" | "antigravity" | "opencode"
+        "codex"
+            | "claudeAgent"
+            | "pi"
+            | "fx"
+            | "cursor"
+            | "antigravity"
+            | "opencode"
+            | "githubCopilot"
     )
 }
 
@@ -1031,6 +1041,16 @@ async fn scan_folder(
                 slash_pending: None,
                 models: WorkspaceModels::Same,
             })
+        }
+        "githubCopilot" => {
+            copilot::folder_scan(
+                &instance.config,
+                &copilot::environment(&instance.environment),
+                &service.state_dir,
+                cwd,
+                row,
+            )
+            .await
         }
         "opencode" => {
             let machine_models = row["models"].as_array().cloned().unwrap_or_default();

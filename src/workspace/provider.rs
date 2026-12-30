@@ -226,6 +226,9 @@ pub struct ProviderTurn {
     /// control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_session: Option<String>,
+    /// A local Copilot agent id, never a file path or its authored prompt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copilot_agent: String,
     /// Copilot forks stop at the first subsequent prompt. An absent list
     /// means the source could not be identified, so use portable history.
     /// An empty list identifies the end of the source thread.

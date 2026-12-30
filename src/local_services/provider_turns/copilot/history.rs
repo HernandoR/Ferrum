@@ -52,7 +52,7 @@ pub(super) async fn fork(
     // Separate connection: a failed or busy source cannot leave stale events
     // or partial frames in the client's fallback conversation.
     let mut client = Client::start(spec, &provider.binary_path).await?;
-    turn::attach(&mut client, spec, provider, source, true).await?;
+    turn::attach(&mut client, spec, provider, source, turn::Attach::History).await?;
     let mut params = json!({"sessionId":source});
     if let Some(event) = locate(&mut client, source, later).await? {
         params["toEventId"] = json!(event);
@@ -80,7 +80,7 @@ pub(in crate::local_services::provider_turns) async fn rollback(
             .filter(|id| !id.is_empty())
             .ok_or(Failure::Boundary)?;
         let mut client = Client::start(spec, &provider.binary_path).await?;
-        turn::attach(&mut client, spec, provider, id, true).await?;
+        turn::attach(&mut client, spec, provider, id, turn::Attach::History).await?;
         let event = locate(&mut client, id, &rewind.later)
             .await?
             .ok_or(Failure::Boundary)?;

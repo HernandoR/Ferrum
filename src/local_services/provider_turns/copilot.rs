@@ -1,6 +1,7 @@
 //! GitHub Copilot CLI, using the SDK v4 protocol over stdio. Each turn attaches
 //! to the persisted session and detaches on completion. The same framing is
 //! used by the read-only status probe and the provider sign-in flow.
+pub(crate) mod agents;
 mod history;
 mod turn;
 use super::{program, Cli, Launch};
@@ -31,6 +32,7 @@ pub(crate) enum Failure {
     Boundary,
     Permissions,
     Attachment,
+    Agent,
     Turn,
 }
 
@@ -48,6 +50,7 @@ impl Failure {
             Self::Boundary => "GitHub Copilot could not identify the requested history boundary.",
             Self::SessionBusy => "This GitHub Copilot session is already open in another client.",
             Self::Permissions => "GitHub Copilot could not apply the requested permission or interaction mode.",
+            Self::Agent => "GitHub Copilot could not load this local agent. Choose another agent or Default.",
             Self::Attachment => "Could not read an image attachment for GitHub Copilot.",
             Self::Turn => "GitHub Copilot could not complete this turn. Check your model and account in Settings.",
         }
@@ -272,4 +275,4 @@ impl Client {
     }
 }
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
