@@ -21,13 +21,15 @@ fn ordered_app_thread(row: &Value) -> Value {
 
 /// `withMessageSenderNote`: `text` as the provider reads it, after a line
 /// saying who sent `message` (a projected message row) when a person did not
-/// type it. Text starting with a slash command or a skill mention such as
+/// type it. Only this provider copy expands the composer references.
+/// Text starting with a slash command or a skill mention such as
 /// `$deploy` stays as sent, since providers parse those from the start.
 pub(crate) fn with_message_sender_note(message: &Value, text: &str) -> String {
     use std::sync::LazyLock;
     static LEADING_COMMAND: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^\s*(?:/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])").expect("pattern")
     });
+    let text = crate::composer_context::project(text, &message["context"]);
     let quoted = |value: &Value| serde_json::to_string(value).unwrap_or_default();
     let agent = message["createdBy"] == "agent";
     let linked = &message["linkedSender"];
@@ -53,14 +55,14 @@ pub(crate) fn with_message_sender_note(message: &Value, text: &str) -> String {
         None
     };
     match note {
-        Some(note) if !LEADING_COMMAND.is_match(text) => {
+        Some(note) if !LEADING_COMMAND.is_match(&text) => {
             if text.is_empty() {
                 note
             } else {
                 format!("{note}\n\n{text}")
             }
         }
-        _ => text.to_owned(),
+        _ => text.into_owned(),
     }
 }
 
@@ -395,7 +397,12 @@ fn sent_by(fields: &mut Value, message: &crate::ConversationMessage) {
     if wire["createdBy"].is_string() {
         fields["createdBy"] = wire["createdBy"].clone();
     }
-    for key in ["senderThreadId", "linkedSender", "idleCompaction"] {
+    for key in [
+        "senderThreadId",
+        "linkedSender",
+        "idleCompaction",
+        "context",
+    ] {
         if !wire[key].is_null() {
             fields[key] = wire[key].clone();
         }
@@ -742,6 +749,8 @@ impl Thread {
                             fields.insert(key.clone(), value.clone());
                         }
                     }
+                } else {
+                    sent_by(&mut item, message);
                 }
                 let after = steer[LINK_CARD_POSITION].as_u64().unwrap_or(0);
                 steers.push((index, after, item));
@@ -2200,7 +2209,9 @@ impl Thread {
                 follows_thread_selection: message["followsThreadSelection"] == true,
                 notification: None,
                 steer: None,
-                wire: None,
+                wire: message
+                    .get("context")
+                    .map(|context| Box::new(json!({"context":context}))),
             })
             .collect();
         let thread_id = text("id").unwrap_or_default();

@@ -24,7 +24,6 @@ native = [
     "dep:if-addrs",
     "dep:rusqlite",
     "dep:rustix",
-    "dep:pulldown-cmark",
     "dep:scraper",
     "dep:tokio-tungstenite",
     "dep:portable-pty",
@@ -87,7 +86,7 @@ uuid = { version = "=1.11.0", features = ["serde", "v4"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1.12"
 ryu-js = "1.0.2"
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
 scraper = { version = "0.25", default-features = false, optional = true }
 # Unpacks the preview browser (chrome-headless-shell) the server installs.
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }

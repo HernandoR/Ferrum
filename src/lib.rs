@@ -26,6 +26,7 @@ pub mod auth_service;
 #[cfg(feature = "native")]
 pub mod cloud_link;
 mod codex_models;
+mod composer_context;
 #[cfg(feature = "native")]
 pub mod config;
 #[cfg(feature = "native")]

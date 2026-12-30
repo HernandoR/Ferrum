@@ -1202,6 +1202,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
         message_id: String,
         text: String,
         attachments: Value,
+        context: Option<Value>,
         created_by: String,
         creation_source: String,
         scheduled_task_id: Option<String>,
@@ -1271,6 +1272,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                     message_id: m.id.clone(),
                     text: m.content.clone(),
                     attachments,
+                    context: wire.and_then(|w| w.get("context")).cloned(),
                     created_by,
                     creation_source,
                     scheduled_task_id: m.scheduled_task_id.clone(),
@@ -1293,6 +1295,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
             "createdBy": steer.created_by,
             "creationSource": steer.creation_source,
         });
+        if let Some(context) = steer.context {
+            command["context"] = context;
+        }
         if let Some(task_id) = steer.scheduled_task_id {
             command["scheduledTaskId"] = json!(task_id);
         }

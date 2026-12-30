@@ -914,7 +914,7 @@ impl ControlPlane {
             )?
         };
         let mut spec = crate::workspace::TurnSpec {
-            prompt,
+            prompt: crate::composer_context::for_run(self, run, prompt).await,
             cwd,
             turn_id: run.id.to_string(),
             env_remove: self.managed_env_remove(),
@@ -3724,6 +3724,179 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             },"headers":[]}),
         );
         assert_eq!(sent[0]["exit"]["_tag"], "Success", "{sent:?}");
+    }
+
+    #[test]
+    fn composer_context_keeps_a_stored_guest_message_immutable() {
+        let plane = plane();
+        let mut connection = owner(&plane);
+        seed(&plane, &mut connection);
+
+        // The server, not a client command, supplied the attribution in this
+        // shared-store snapshot. Begin at the same boundary as a reload.
+        let text = "Message from guest Ada, sent by the owner:\n\nOriginal";
+        let context = json!({"version":1,"records":[],"guest":{
+            "guestMessageId":"guest-1", "shareId":"share-1", "name":"Ada", "text":"Original"
+        }});
+        let mut stored = plane.store_now().threads["t1"].projection();
+        stored["messages"] = json!([{"id":"m1", "threadId":"t1", "role":"user",
+            "text":text, "context":context, "attachments":[], "runId":"queued"}]);
+        stored["runs"] = json!([{"id":"queued", "status":"queued","userMessageId":"m1"}]);
+        let thread = crate::Thread::from_stored(stored, Some("/workspace/one"));
+        plane
+            .store
+            .try_write()
+            .unwrap()
+            .threads
+            .insert("t1".into(), thread);
+
+        for (id, replacement) in [
+            ("keep-guest", None),
+            ("clear-guest", Some(json!({"version":1,"records":[]}))),
+        ] {
+            let mut edit = json!({"type":"queued-run.edit", "commandId":id, "threadId":"t1",
+                "runId":"queued","text":"Changed"});
+            if let Some(replacement) = replacement {
+                edit["context"] = replacement;
+            }
+            let sent = send(
+                &plane,
+                &mut connection,
+                json!({
+                    "_tag":"Request", "id":id, "tag":"orchestration.dispatchCommand",
+                    "payload":edit, "headers":[]
+                }),
+            );
+            let exit = &sent[0]["exit"];
+            assert_eq!(exit["_tag"], "Failure", "{sent:?}");
+            assert_eq!(
+                exit["cause"][0]["error"]["message"],
+                "A guest's message cannot be edited. Cancel it instead."
+            );
+            let store = plane.store_now();
+            let saved = &store.threads["t1"].messages[0];
+            assert_eq!(saved.content, text);
+            assert_eq!(saved.wire.as_deref().unwrap()["context"], context);
+        }
+    }
+
+    #[test]
+    fn composer_context_survives_a_queued_edit_and_only_expands_for_the_provider() {
+        let runtime = Arc::new(ManualRuntime::default());
+        let plane = ControlPlane::open(
+            config(),
+            Arc::new(MemoryStore::new()),
+            Box::new(MemoryLog::default()),
+            host(&runtime),
+        )
+        .unwrap();
+        let agentd = agentd_with_project_folder();
+        now(plane.workspace_connected(agentd.link(plane.workspace()))).unwrap();
+        let mut connection = owner(&plane);
+        seed(&plane, &mut connection);
+        let mut dispatch = |command: Value, expected: &str| {
+            let sent = send(
+                &plane,
+                &mut connection,
+                json!({
+                    "_tag":"Request", "id":command["commandId"], "tag":"orchestration.dispatchCommand",
+                    "payload":command, "headers":[]
+                }),
+            );
+            assert_eq!(sent[0]["exit"]["_tag"], expected, "{sent:?}");
+            runtime.run();
+        };
+        let text = "Explain [app.rs:3](t3-context://v1/review-comment/excerpt)";
+        let context = |line: &str| {
+            json!({"version":1,"records":[{
+                "version":1, "kind":"review-comment", "contextId":"excerpt", "label":"app.rs:3",
+                "sectionId":"file:app.rs", "sectionTitle":"File excerpt", "filePath":"app.rs",
+                "rangeLabel":"L3", "startIndex":2, "endIndex":2, "text":"", "diff":line, "fenceLanguage":"rs"
+            }]})
+        };
+        for (message_id, mode) in [
+            ("first", "start_immediately"),
+            ("second", "queue_after_active"),
+        ] {
+            dispatch(
+                json!({
+                    "type":"message.dispatch", "commandId":message_id, "threadId":"t1", "messageId":message_id,
+                    "text":text, "attachments":[], "createdBy":"user", "creationSource":"web",
+                    "dispatchMode":{"type":mode}, "context":context("fn original() {}")
+                }),
+                "Success",
+            );
+        }
+        let first = agentd.turns();
+        assert_eq!(first.len(), 1);
+        let (&stream, start) = first.iter().next().unwrap();
+        assert!(
+            start.prompt.contains("rs:\n  fn original() {}"),
+            "{}",
+            start.prompt
+        );
+        let run_id = thread_runs(&plane)[1].wire_id();
+        dispatch(
+            json!({"type":"queued-run.edit", "commandId":"edit", "threadId":"t1",
+            "runId":run_id, "text":text, "context":context("fn edited() {}")}),
+            "Success",
+        );
+        dispatch(
+            json!({"type":"queued-run.edit", "commandId":"keep", "threadId":"t1",
+            "runId":run_id, "text":text, "attachments":[]}),
+            "Success",
+        );
+        // Reusing a chip id in a rejected edit must not expose the old
+        // excerpt under the new text. An omitted context above remains valid.
+        for (id, invalid) in [
+            ("null", Value::Null),
+            ("version", json!({"version":2,"records":[]})),
+            ("oversize", json!({"version":1,"records":vec![0;201]})),
+        ] {
+            dispatch(
+                json!({"type":"queued-run.edit", "commandId":id, "threadId":"t1",
+                    "runId":run_id, "text":format!("Rejected {text}"), "context":invalid}),
+                "Failure",
+            );
+        }
+        agentd.emit(
+            stream,
+            WireTurnEvent::Exited {
+                success: true,
+                cancelled: false,
+                status: "exit status: 0".into(),
+            },
+        );
+        runtime.run();
+        // The control plane leaves the queue for the client to resume.
+        if thread_runs(&plane)[1].status == "queued" {
+            dispatch(
+                json!({"type":"queued-run.start", "commandId":"start", "threadId":"t1",
+                "runId":run_id}),
+                "Success",
+            );
+        }
+        // A queued turn item joins the visible timeline only when it starts.
+        let projection = plane.store_now().threads["t1"].projection();
+        for (key, id) in [("messages", "id"), ("turnItems", "messageId")] {
+            let entry = projection[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry[id] == "second")
+                .unwrap();
+            assert_eq!(entry["text"], text);
+            assert_eq!(entry["context"], context("fn edited() {}"));
+        }
+        let turns = agentd.turns();
+        assert_eq!(turns.len(), 2);
+        let next = &turns.last_key_value().unwrap().1.prompt;
+        assert!(
+            next.contains("rs:\n  fn edited() {}")
+                && !next.contains("original")
+                && !next.contains("Rejected"),
+            "{next}"
+        );
     }
 
     #[test]

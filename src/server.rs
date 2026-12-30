@@ -842,6 +842,8 @@ impl crate::orchestration::CommandHost for AppState {
                         return;
                     }
                     Ok(None) => {
+                        spec.prompt =
+                            crate::composer_context::for_run(&self, &run, spec.prompt).await;
                         spec.command = if self.provider_command.is_empty() {
                             crate::turn::echo_command()
                         } else {

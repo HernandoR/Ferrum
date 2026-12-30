@@ -201,6 +201,11 @@ pub(super) async fn steer_with<H: CommandHost>(
             sender[key] = value.clone();
         }
     }
+    if delivery.is_none() {
+        if let Some(context) = crate::composer_context::intake(command) {
+            sender["context"] = context;
+        }
+    }
     let provider_text = crate::thread_projection::with_message_sender_note(&sender, &text);
     let mut steer_meta = target.steer;
     if delivery.is_some() {
@@ -230,7 +235,9 @@ pub(super) async fn steer_with<H: CommandHost>(
             .filter(|source| *source != "web")
             .map(str::to_owned),
         notification: delivery.as_ref().map(|d| d.notification.clone()),
-        wire: delivery.map(|d| Box::new(d.wire)),
+        wire: delivery
+            .map(|d| Box::new(d.wire))
+            .or_else(|| sender["context"].is_object().then(|| Box::new(sender))),
         steer: Some(Box::new(steer_meta)),
         ..Default::default()
     };
@@ -372,6 +379,9 @@ pub(super) async fn restart_in_place<H: CommandHost>(
             sender[key] = command[key].clone();
         }
     }
+    if let Some(context) = crate::composer_context::intake(command) {
+        sender["context"] = context;
+    }
     let provider_text = crate::thread_projection::with_message_sender_note(&sender, &text);
     state.steering_restarts.lock().await.insert(
         run.id,
@@ -401,6 +411,7 @@ pub(super) async fn restart_in_place<H: CommandHost>(
             .as_str()
             .filter(|source| *source != "web")
             .map(str::to_owned),
+        wire: sender["context"].is_object().then(|| Box::new(sender)),
         steer: Some(Box::new(steer)),
         ..Default::default()
     };
