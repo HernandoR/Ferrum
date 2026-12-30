@@ -86,7 +86,20 @@ struct SshReady {
     agent: Option<AgentEndpoint>,
 }
 
+#[derive(Default)]
+struct HubListings {
+    next: u64,
+    published: HashMap<String, u64>,
+    refreshes: tokio::task::JoinSet<()>,
+}
+
+struct ListingStart {
+    sequence: u64,
+    devices: Vec<Value>,
+}
+
 pub struct DeviceService {
+    listings: Mutex<HubListings>,
     settings: Arc<Settings>,
     state: Mutex<Value>,
     events: broadcast::Sender<Value>,
@@ -134,6 +147,7 @@ impl DeviceService {
         Ok(Self {
             settings,
             state: Mutex::new(state),
+            listings: Default::default(),
             events: broadcast::channel(128).0,
             runtime: Default::default(),
             agent: Mutex::new(None),
@@ -1549,11 +1563,12 @@ impl DeviceService {
                 .map(SimlockState::summary),
         );
         state["hosts"] = Value::Array(hosts);
-        state["revision"] = json!(state["revision"].as_u64().unwrap_or(0) + 1);
-        *self.state.lock().unwrap() = state.clone();
+        let mut current = self.state.lock().unwrap();
+        state["revision"] = json!(current["revision"].as_u64().unwrap_or(0) + 1);
+        *current = state.clone();
         let _ = self.events.send(wire(state));
     }
-    pub async fn call(&self, name: &str, input: &Value, dir: &Path) -> Option<Reply> {
+    pub async fn call(self: &Arc<Self>, name: &str, input: &Value, dir: &Path) -> Option<Reply> {
         if !matches!(
             name,
             "list"
@@ -1579,7 +1594,7 @@ impl DeviceService {
         })
     }
 
-    pub async fn tool_call(&self, operation: &str, input: &Value, dir: &Path) -> Reply {
+    pub async fn tool_call(self: &Arc<Self>, operation: &str, input: &Value, dir: &Path) -> Reply {
         match operation {
             "list" => {
                 let thread_id = input["threadId"].as_str().unwrap_or("");
@@ -1678,7 +1693,7 @@ impl DeviceService {
         }
     }
 
-    async fn apply(&self, name: &str, input: &Value, dir: &Path) -> Reply {
+    async fn apply(self: &Arc<Self>, name: &str, input: &Value, dir: &Path) -> Reply {
         match name {
             "simlockIdentity" => {
                 let settings = self.settings.internal().map_err(|_| json!({"_tag":"DeviceSimlockIdentityError","reason":"Could not read the saved token."}))?;
@@ -1877,31 +1892,28 @@ impl DeviceService {
                 self.inspect_ssh_hosts(dir).await;
                 return Ok(self.current());
             }
-            if enabled
-                && input["inspectOnly"] != true
-                && fresh_host["platforms"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p["available"] == true)
-            {
-                let listing = async {
-                    let ctx = self.local_readiness(&mut runtime, dir).await?;
-                    list_hub(&ctx).await
-                }
-                .await;
-                match listing {
-                    Ok(listed) => {
-                        state = self.current();
-                        apply_list_result(&mut state, dir, LOCAL_HOST_ID, listed);
-                        self.publish(&mut state);
-                    }
-                    Err(error) => self.set_host_status("failed", Some(error_detail(&error))),
-                }
-            }
             if enabled && input["inspectOnly"] != true {
+                let local = async {
+                    if !fresh_host["platforms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["available"] == true)
+                    {
+                        return;
+                    }
+                    let listing = async {
+                        let ctx = self.local_readiness(&mut runtime, dir).await?;
+                        self.refresh_hub(&ctx, dir).await
+                    }
+                    .await;
+                    if let Err(error) = listing {
+                        self.set_host_status("failed", Some(error_detail(&error)));
+                    }
+                };
+                // Discovery on one machine need not wait for another to install its tools.
+                tokio::join!(local, self.list_ssh_hosts(dir));
                 drop(runtime);
-                self.list_ssh_hosts(dir).await;
                 let eas_hosts: Vec<String> = self
                     .eas_hosts
                     .lock()
@@ -2106,11 +2118,7 @@ impl DeviceService {
                     self.ssh_current(session_host).await
                 };
                 if let Some(ctx) = current {
-                    if let Ok(listed) = list_hub(&ctx).await {
-                        state = self.current();
-                        apply_list_result(&mut state, dir, &ctx.id, listed);
-                        self.publish(&mut state);
-                    }
+                    self.refresh_after_shutdown(ctx, dir);
                 }
             }
             return Ok(Value::Null);
@@ -2825,7 +2833,7 @@ impl DeviceService {
     }
 
     /// `device_open` (the reference's handler, `agentTarget` and `agentLauncher`).
-    pub(super) async fn tool_open(&self, input: &Value, dir: &Path) -> Reply {
+    pub(super) async fn tool_open(self: &Arc<Self>, input: &Value, dir: &Path) -> Reply {
         let thread_id = input["threadId"].as_str().unwrap_or("").to_owned();
         let state = self.apply("list", &json!({}), dir).await?;
         self.prune_launchers(dir).await;
@@ -3779,39 +3787,112 @@ impl DeviceService {
         }
     }
 
-    /// One SSH host made ready and listed, or its failure as its status.
-    async fn list_ssh_host(&self, host_id: &str, dir: &Path) {
-        let Some(config) = self.ssh_config(host_id) else {
-            return;
-        };
+    fn begin_listing(&self, id: &str) -> ListingStart {
+        let mut listings = self.listings.lock().unwrap();
+        listings.next += 1;
+        let devices = self.state.lock().unwrap()["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|device| device["hostId"] == id)
+            .cloned()
+            .collect();
+        ListingStart {
+            sequence: listings.next,
+            devices,
+        }
+    }
+
+    fn finish_listing(
+        &self,
+        ctx: &HostCtx,
+        dir: &Path,
+        start: ListingStart,
+        mut listed: HubListResult,
+    ) {
+        let mut listings = self.listings.lock().unwrap();
+        if listings
+            .published
+            .get(&ctx.id)
+            .is_some_and(|last| *last > start.sequence)
         {
-            {
-                let listed = match self.ssh_readiness(&config.id, dir).await {
-                    Ok(ctx) => list_hub(&ctx).await,
-                    Err(error) => Err(error),
-                };
-                match listed {
-                    Ok(listed) => {
-                        if self.ssh_config(&config.id).as_ref() != Some(&config) {
-                            return;
-                        }
-                        let mut state = self.current();
-                        if state["hostStatus"] == "disabled" {
-                            return;
-                        }
-                        apply_list_result(&mut state, dir, &config.id, listed);
-                        self.publish(&mut state);
-                    }
-                    Err(error) => {
-                        let detail = if error["_tag"] == "DeviceHostUnavailableError" {
-                            error["reason"].as_str().unwrap_or_default().to_owned()
-                        } else {
-                            crate::mcp_oauth::format_device_error(&error)
-                        };
-                        self.set_host_status_for(&config.id, "failed", Some(detail));
-                    }
+            return;
+        }
+        if let HostRun::Ssh { config, .. } = &ctx.run {
+            if self.ssh_config(&ctx.id).as_ref() != Some(config) {
+                return;
+            }
+        }
+        let mut state = self.current();
+        if state["hostStatus"] == "disabled" {
+            return;
+        }
+        // Discovery may have read a device just before a boot or shutdown.
+        for device in &mut listed.devices {
+            let id = &device["id"];
+            let previous = start.devices.iter().find(|old| &old["id"] == id);
+            let current = state["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|d| d["hostId"] == ctx.id && &d["id"] == id);
+            if let Some(current) = current {
+                if previous.is_none_or(|old| old["booted"] != current["booted"]) {
+                    device["booted"] = current["booted"].clone();
                 }
             }
+        }
+        listings.published.insert(ctx.id.clone(), start.sequence);
+        apply_list_result(&mut state, dir, &ctx.id, listed);
+        self.publish(&mut state);
+    }
+
+    async fn refresh_hub(&self, ctx: &HostCtx, dir: &Path) -> Result<(), Value> {
+        let start = self.begin_listing(&ctx.id);
+        let listed = list_hub(ctx).await?;
+        self.finish_listing(ctx, dir, start, listed);
+        Ok(())
+    }
+
+    /// Only the device panel needs the rediscovered id. Do not keep close
+    /// waiting on an Android SDK or hold the service open for a lost host.
+    fn refresh_after_shutdown(self: &Arc<Self>, ctx: HostCtx, dir: &Path) {
+        let start = self.begin_listing(&ctx.id);
+        let service = Arc::downgrade(self);
+        let dir = dir.to_owned();
+        let mut listings = self.listings.lock().unwrap();
+        while listings.refreshes.try_join_next().is_some() {}
+        listings.refreshes.spawn(async move {
+            match list_hub(&ctx).await {
+                Ok(listed) => {
+                    if let Some(service) = service.upgrade() {
+                        service.finish_listing(&ctx, &dir, start, listed);
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(host_id = %ctx.id, "Device discovery unavailable after shutdown")
+                }
+            }
+        });
+    }
+
+    /// One SSH host made ready and listed, or its failure as its status.
+    async fn list_ssh_host(&self, host_id: &str, dir: &Path) {
+        if self.ssh_config(host_id).is_none() {
+            return;
+        }
+        let listing = async {
+            let ctx = self.ssh_readiness(host_id, dir).await?;
+            self.refresh_hub(&ctx, dir).await
+        }
+        .await;
+        if let Err(error) = listing {
+            let detail = if error["_tag"] == "DeviceHostUnavailableError" {
+                error["reason"].as_str().unwrap_or_default().to_owned()
+            } else {
+                crate::mcp_oauth::format_device_error(&error)
+            };
+            self.set_host_status_for(host_id, "failed", Some(detail));
         }
     }
 
@@ -6366,10 +6447,72 @@ mod tests {
             .is_none());
     }
 
-    fn test_service(dir: &Path) -> DeviceService {
+    fn test_service(dir: &Path) -> Arc<DeviceService> {
         let documents = Arc::new(crate::persistence::MemoryStore::new());
         let settings = Settings::open_plane(dir, documents, None).unwrap();
-        DeviceService::new(Arc::new(settings), dir).unwrap()
+        Arc::new(DeviceService::new(Arc::new(settings), dir).unwrap())
+    }
+
+    #[test]
+    fn discovery_does_not_replace_newer_results_or_an_intervening_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let ctx = HostCtx::local(HubEndpoint {
+            origin: String::new(),
+            token: String::new(),
+        });
+        let listed = |name| HubListResult {
+            devices: vec![json!({"hostId":"local","id":"one","name":name,"booted":false})],
+            detail: None,
+            android_discovery_incomplete: false,
+            incomplete_platforms: Vec::new(),
+        };
+        let mut state = service.current();
+        state["hostStatus"] = json!("ready");
+        state["devices"] = json!(listed("initial").devices);
+        service.publish(&mut state);
+        let earlier = service.begin_listing("local");
+        let latest = service.begin_listing("local");
+        state["devices"][0]["booted"] = json!(true);
+        service.publish(&mut state);
+        let mut events = service.subscribe();
+        service.finish_listing(&ctx, dir.path(), latest, listed("latest"));
+        let updated = events.try_recv().unwrap();
+        assert_eq!(updated["devices"][0]["booted"], true);
+        assert_eq!(updated["devices"][0]["name"], "latest");
+        service.finish_listing(&ctx, dir.path(), earlier, listed("earlier"));
+        assert!(events.is_empty());
+        let pending = service.begin_listing("local");
+        let mut state = service.current();
+        state["hostStatus"] = json!("disabled");
+        state["devices"] = json!([]);
+        service.publish(&mut state);
+        service.finish_listing(&ctx, dir.path(), pending, listed("late"));
+        assert_eq!(service.current()["devices"], json!([]));
+        assert_eq!(service.current()["hostStatus"], "disabled");
+    }
+
+    #[tokio::test]
+    async fn shutdown_refresh_returns_before_the_hub_and_is_cancelled_with_the_service() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = HostCtx::local(HubEndpoint {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        });
+        service.refresh_after_shutdown(ctx, dir.path());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 512];
+            assert!(connection.read(&mut request).await.unwrap() > 0);
+            drop(service);
+            let mut remaining = Vec::new();
+            let _ = connection.read_to_end(&mut remaining).await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

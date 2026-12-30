@@ -21,7 +21,7 @@ pub struct LocalWorkspace {
     settings: std::sync::Arc<crate::settings::Settings>,
     pub(crate) terminals: TerminalService,
     pub(crate) previews: std::sync::Arc<PreviewService>,
-    pub(crate) devices: DeviceService,
+    pub(crate) devices: std::sync::Arc<DeviceService>,
     /// The provider processes kept across turns.
     providers: std::sync::Arc<crate::local_services::provider_turns::ProviderProcesses>,
     /// Clones that become projects (`clone.*`), for a server that reaches
@@ -53,7 +53,7 @@ impl LocalWorkspace {
             listings: Default::default(),
             terminals,
             previews: std::sync::Arc::new(previews),
-            devices,
+            devices: std::sync::Arc::new(devices),
             providers: std::sync::Arc::new(
                 crate::local_services::provider_turns::ProviderProcesses::with_event_log(events),
             ),
