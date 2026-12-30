@@ -4,7 +4,9 @@
 //! `beforeCacheExpires`, the thread waits until shortly before the prompt
 //! cache of Claude's last request expires, then sends `/compact` as the
 //! server's turn (`createdBy: "agent"`, `creationSource: "server"`,
-//! `idleCompaction: "beforeCacheExpires"`).
+//! `idleCompaction: "beforeCacheExpires"`). Scheduled conversations can also
+//! compact immediately in `onReturn` mode when every known continuation
+//! would miss the warm cache.
 //!
 //! The reference keeps its timers in memory only, so a restart skips the
 //! compactions still waiting. Here a start-up looks again at the threads whose
@@ -38,6 +40,7 @@ pub(crate) struct Window {
     pub(crate) run_id: String,
     pub(crate) start_ms: i128,
     pub(crate) end_ms: i128,
+    scheduled_task_id: Option<String>,
 }
 
 /// `resolveIdleCompaction`: the instance's own mode, else the global one
@@ -56,8 +59,7 @@ pub(crate) fn mode<'a>(settings: &'a Value, instance: &str) -> &'a str {
     }
 }
 
-/// Whether the thread (its row `thread`) runs on a Claude instance set to
-/// compact before the cache expires, and enabled in its project.
+/// Whether the thread runs on a Claude instance that permits automatic compaction.
 fn compacts(settings: &Value, thread: &Value) -> bool {
     let Some(instance) = thread["providerInstanceId"].as_str() else {
         return false;
@@ -67,7 +69,7 @@ fn compacts(settings: &Value, thread: &Value) -> bool {
         None => instance == "claudeAgent",
     };
     claude
-        && mode(settings, instance) == "beforeCacheExpires"
+        && matches!(mode(settings, instance), "beforeCacheExpires" | "onReturn")
         && crate::orchestration::provider_instance_enabled(
             settings,
             thread["projectId"].as_str().unwrap_or_default(),
@@ -103,12 +105,14 @@ fn pending_background_work(projection: &Value, runs: &[Value], latest: &Value) -
         )
     };
     if runs.iter().any(live)
-        || !matches!(
-            latest["status"].as_str(),
-            Some("cancelled" | "completed" | "failed" | "interrupted" | "waiting")
-        )
+        || records(latest, "restartCancelledBackgroundWork")
+            .iter()
+            .any(|work| {
+                work["awaited"] == true
+                    || !matches!(work["kind"].as_str(), Some("shell" | "monitor"))
+            })
     {
-        return false;
+        return true;
     }
     let active = &projection["thread"]["activeProviderThreadId"];
     let tasks = records(projection, "providerThreads")
@@ -145,7 +149,7 @@ pub(crate) fn window(projection: &Value, now_ms: i128) -> Option<Window> {
     if !thread["deletedAt"].is_null() || !thread["archivedAt"].is_null() {
         return None;
     }
-    if !thread["settledAt"].is_null() || thread["settledOverride"] == "settled" {
+    if !thread["settledAt"].is_null() || !thread["settledOverride"].is_null() {
         return None;
     }
     if millis(&thread["snoozedUntil"]).is_some_and(|until| until > now_ms) {
@@ -161,7 +165,11 @@ pub(crate) fn window(projection: &Value, now_ms: i128) -> Option<Window> {
     }
     let runs = records(projection, "runs");
     let latest = latest_run(runs)?;
-    if latest["status"] != "completed" || latest["completedAt"].is_null() {
+    // A fresh scheduled session does not own the thread's continuing conversation.
+    if latest["status"] != "completed"
+        || latest["completedAt"].is_null()
+        || latest["freshContext"] == true
+    {
         return None;
     }
     let message = records(projection, "messages")
@@ -200,6 +208,8 @@ pub(crate) fn window(projection: &Value, now_ms: i128) -> Option<Window> {
         || latest["providerThreadId"] != active
         || provider_thread["providerInstanceId"] != thread["providerInstanceId"]
         || latest["providerInstanceId"] != thread["providerInstanceId"]
+        // Prompt caches are model-specific. A changed or unknown selection may read cold.
+        || latest["modelSelection"]["model"].as_str()? != thread["modelSelection"]["model"].as_str()?
     {
         return None;
     }
@@ -223,6 +233,7 @@ pub(crate) fn window(projection: &Value, now_ms: i128) -> Option<Window> {
         run_id: latest["id"].as_str()?.to_owned(),
         start_ms: end_ms - LEAD_MS,
         end_ms,
+        scheduled_task_id: message["scheduledTaskId"].as_str().map(str::to_owned),
     })
 }
 
@@ -244,28 +255,139 @@ pub(crate) fn compaction_command(thread_id: &str, run_id: &str) -> Value {
     })
 }
 
-/// The window of `thread_id` now, when its settings ask for one.
-async fn due_window<H: CommandHost>(host: &H, thread_id: &str, now_ms: i128) -> Option<Window> {
-    let settings = match host.effective_settings() {
-        Ok(settings) => settings,
-        Err(error) => {
-            tracing::warn!(%thread_id, %error, "idle compaction skipped: no settings");
-            return None;
-        }
+/// The task that just ran must continue this conversation. A completed one-shot may
+/// already have disappeared. At least one future continuation must actually exist.
+fn scheduled_after_expiry(tasks: &[Value], task_id: &str, thread_id: &str, end_ms: i128) -> bool {
+    let continues = |task: &Value| {
+        task["enabled"] == true
+            && task["threadId"] == thread_id
+            && task["threadMode"].as_str().unwrap_or("continue") == "continue"
     };
-    let store = host.store.read().await;
-    let thread = store.threads.get(thread_id)?;
-    // Read before the whole history, which only an eligible thread needs.
-    if !compacts(&settings, &thread.stored_row()) {
-        return None;
-    }
-    if let Some(stored) = &thread.stored {
-        if let Err(error) = stored.try_get() {
-            tracing::warn!(%thread_id, error = %format!("{error:#}"), "idle compaction skipped");
-            return None;
+    let mut has_next = false;
+    for task in tasks {
+        if !continues(task) {
+            if task["id"] == task_id {
+                return false;
+            }
+            continue;
+        }
+        if task["lastRunStatus"] == "running" {
+            return false;
+        }
+        // An enabled webhook can reuse the cache at any time. Other missing or
+        // malformed dates are also insufficient evidence for spending a turn.
+        match millis(&task["nextRunAt"]) {
+            Some(next) if next > end_ms && task["schedule"]["type"] != "webhook" => has_next = true,
+            None if task["nextRunAt"].is_null() && task["schedule"]["type"] == "once" => {}
+            _ => return false,
         }
     }
-    window(&thread.full_projection(), now_ms)
+    has_next
+}
+
+/// The window of `thread_id` now, when its settings ask for one. Never hold a
+/// projection lock while looking up tasks or waiting for a schedule update.
+async fn due_window<H: CommandHost>(
+    host: &H,
+    thread_id: &str,
+    mut now_ms: i128,
+    may_wait: bool,
+) -> Option<Window> {
+    loop {
+        let settings = host
+            .effective_settings()
+            .map_err(|error| {
+                tracing::warn!(%thread_id, %error, "idle compaction skipped: no settings");
+            })
+            .ok()?;
+        let (mut window, before_expiry) = {
+            let store = host.store.read().await;
+            let thread = store.threads.get(thread_id)?;
+            let row = thread.stored_row();
+            if !compacts(&settings, &row) {
+                return None;
+            }
+            let before =
+                mode(&settings, row["providerInstanceId"].as_str()?) == "beforeCacheExpires";
+            // Most on-return threads have never had a scheduled message. Do not
+            // materialize their history after every interactive turn.
+            if !before
+                && !thread
+                    .messages
+                    .iter()
+                    .any(|m| m.scheduled_task_id.is_some())
+            {
+                return None;
+            }
+            if let Some(stored) = &thread.stored {
+                stored.try_get().map_err(|error| {
+                    tracing::warn!(%thread_id, error = %format!("{error:#}"), "idle compaction skipped");
+                }).ok()?;
+            }
+            let projection = thread.full_projection();
+            if host
+                .checkpoint_pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(thread_id)
+                && latest_run(records(&projection, "runs"))?["checkpointId"].is_null()
+            {
+                return None;
+            }
+            (window(&projection, now_ms)?, before)
+        };
+        let Some(task_id) = window.scheduled_task_id.as_deref() else {
+            return before_expiry.then_some(window);
+        };
+        // Subscribe before reading. A very short provider turn may finish before
+        // the scheduler has committed its next occurrence.
+        let mut changes = host.scheduled_task_events.subscribe();
+        let tasks = host
+            .scheduled_task_list()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%thread_id, %error, "idle compaction skipped: unavailable schedule");
+            })
+            .ok()?;
+        if tasks
+            .iter()
+            .any(|task| task["id"] == task_id && task["lastRunStatus"] == "running")
+        {
+            if !may_wait {
+                return None;
+            }
+            let remaining =
+                u64::try_from(window.end_ms - i128::from(crate::platform::now_ms())).ok()?;
+            match tokio::time::timeout(std::time::Duration::from_millis(remaining), changes.recv())
+                .await
+            {
+                Ok(Ok(()) | Err(RecvError::Lagged(_))) => {
+                    now_ms = i128::from(crate::platform::now_ms());
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        if scheduled_after_expiry(&tasks, task_id, thread_id, window.end_ms) {
+            window.start_ms = now_ms;
+            return Some(window);
+        }
+        return before_expiry.then_some(window);
+    }
+}
+
+/// Revalidate a system compaction under the command mutation lock. A new user
+/// message, snooze, model change or schedule edit can race the timer. Never wait
+/// for a scheduled dispatch while holding that lock.
+pub(crate) async fn still_due<H: CommandHost>(host: &H, thread_id: &str, command_id: &str) -> bool {
+    let now_ms = i128::from(crate::platform::now_ms());
+    let Some(window) = due_window(host, thread_id, now_ms, false).await else {
+        return false;
+    };
+    let now_ms = i128::from(crate::platform::now_ms());
+    window.start_ms <= now_ms
+        && now_ms < window.end_ms
+        && command_id == format!("server:idle-compact:{thread_id}:{}", window.run_id)
 }
 
 /// Waits until the window of `thread_id` opens, then sends its `/compact`.
@@ -273,7 +395,7 @@ async fn due_window<H: CommandHost>(host: &H, thread_id: &str, now_ms: i128) -> 
 async fn compact_when_due<H: CommandHost + 'static>(host: Arc<H>, thread_id: String) {
     loop {
         let now_ms = i128::from(crate::platform::now_ms());
-        let Some(window) = due_window(&*host, &thread_id, now_ms).await else {
+        let Some(window) = due_window(&*host, &thread_id, now_ms, true).await else {
             return;
         };
         if now_ms < window.start_ms {
@@ -355,6 +477,9 @@ impl<H: CommandHost + 'static> Scheduler<H> {
                     row["deletedAt"].is_null()
                         && row["archivedAt"].is_null()
                         && compacts(&settings, &row)
+                        // Startup recovery preserves explicit before-expiry timers. An on-return
+                        // scheduled compaction requires observing the actual completion.
+                        && mode(&settings, row["providerInstanceId"].as_str().unwrap_or_default()) == "beforeCacheExpires"
                         && latest_run(&thread.run_records()).is_some_and(|run| {
                             run["status"] == "completed"
                                 && millis(&run["completedAt"])

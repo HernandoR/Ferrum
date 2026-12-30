@@ -614,6 +614,11 @@ async fn dispatch_command<H: CommandHost>(
         )
     };
     let guard = state.mutation_lock().lock().await;
+    #[cfg(feature = "native")]
+    let stale_compaction = kind == "message.dispatch"
+        && command["idleCompaction"] == "beforeCacheExpires"
+        && command_id.starts_with("server:idle-compact:")
+        && !crate::idle_compaction::still_due(&*state, id, command_id).await;
     let store = state.store.read().await;
     if let Some((prior_id, seq)) = store.command_receipts.get(command_id) {
         if id == prior_id {
@@ -624,6 +629,12 @@ async fn dispatch_command<H: CommandHost>(
             msg.clone(),
             json!({"name":"OrchestratorCommandIdConflictError","message":msg}),
         ));
+    }
+    #[cfg(feature = "native")]
+    if stale_compaction {
+        return Err(dispatch_error(format!(
+            "Thread {id} is no longer eligible for automatic compaction."
+        )));
     }
     if matches!(kind, "thread.fork" | "delegated_task.request") {
         let target = command["targetThreadId"]

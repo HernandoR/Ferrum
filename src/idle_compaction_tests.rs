@@ -25,6 +25,7 @@ fn projection(used_tokens: u64, cache_expires_in_ms: Option<i128>) -> Value {
         "thread": {
             "id": THREAD, "projectId": "project", "providerInstanceId": "claudeAgent",
             "activeProviderThreadId": "provider-thread",
+            "modelSelection": {"instanceId":"claudeAgent","model":"claude-opus-5-5"},
             "lineage": {"rootThreadId": THREAD, "parentThreadId": null, "relationshipToParent": null},
             "archivedAt": null, "deletedAt": null, "settledAt": null, "settledOverride": null,
             "snoozedUntil": null,
@@ -32,6 +33,7 @@ fn projection(used_tokens: u64, cache_expires_in_ms: Option<i128>) -> Value {
         "runs": [{
             "id": "run-1", "ordinal": 1, "status": "completed", "providerInstanceId": "claudeAgent",
             "providerThreadId": "provider-thread", "userMessageId": "message-1",
+            "modelSelection": {"instanceId":"claudeAgent","model":"claude-opus-5-5"},
             "startedAt": at(-MINUTE_MS), "completedAt": at(0),
         }],
         "messages": [{"id": "message-1", "role": "user", "text": "Explain this code", "attachments": []}],
@@ -54,6 +56,7 @@ fn the_window_closes_two_minutes_before_the_cache_expires() {
             run_id: "run-1".into(),
             start_ms: NOW_MS + 58 * MINUTE_MS,
             end_ms: NOW_MS + 60 * MINUTE_MS,
+            scheduled_task_id: None,
         })
     );
     // The latest usage counts, not an older and larger one.
@@ -91,6 +94,21 @@ fn the_window_skips_threads_that_should_not_compact() {
         &|p| p["thread"]["providerInstanceId"] = json!("codex")
     ));
     assert!(skipped(&|p| p["messages"][0]["text"] = json!(" /COMPACT ")));
+    assert!(skipped(
+        &|p| p["thread"]["modelSelection"]["model"] = json!("other")
+    ));
+    assert!(skipped(&|p| p["runs"][0]["modelSelection"] = Value::Null));
+    assert!(skipped(&|p| p["runs"][0]["freshContext"] = json!(true)));
+    assert!(skipped(
+        &|p| p["thread"]["settledOverride"] = json!("active")
+    ));
+    assert!(skipped(&|p| p["runs"][0]
+        ["restartCancelledBackgroundWork"] =
+        json!([{"kind":"shell", "awaited": true}])));
+    assert!(skipped(&|p| p["runs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ordinal": 0, "status": "running"}))));
     assert!(skipped(&|p| p["thread"]["archivedAt"] = at(0)));
     assert!(skipped(
         &|p| p["thread"]["settledOverride"] = json!("settled")
@@ -288,15 +306,27 @@ async fn dispatch(host: &Arc<Host>, command: Value) {
 /// Sends `text` and completes its run, whose request used 250K tokens and
 /// wrote a cache expiring `cache_expires_in_ms` from now.
 async fn complete_turn(host: &Arc<Host>, text: &str, cache_expires_in_ms: i64) {
+    complete_turn_for(host, text, cache_expires_in_ms, None).await;
+}
+
+async fn complete_turn_for(
+    host: &Arc<Host>,
+    text: &str,
+    cache_expires_in_ms: i64,
+    task_id: Option<&str>,
+) {
     let id = format!("message:{}", host.store_now().threads[THREAD].runs.len());
-    dispatch(
-        host,
-        json!({"type": "message.dispatch", "commandId": format!("c:{id}"), "threadId": THREAD,
-            "messageId": id, "text": text, "attachments": [],
-            "createdBy": "user", "creationSource": "web",
-            "dispatchMode": {"type": "start_immediately"}}),
-    )
-    .await;
+    let mut command = json!({
+        "type": "message.dispatch", "commandId": format!("c:{id}"), "threadId": THREAD,
+        "messageId": id, "text": text, "attachments": [],
+        "createdBy": "user", "creationSource": "web",
+        "dispatchMode": {"type": "start_immediately"}
+    });
+    if let Some(task_id) = task_id {
+        command["scheduledTaskId"] = json!(task_id);
+        command["dispatchMode"]["type"] = json!("queue_after_active");
+    }
+    dispatch(host, command).await;
     let run = host.store_now().threads[THREAD].runs.last().unwrap().id;
     let provider = |event| Event::RunProvider {
         visible_text: None,
@@ -443,7 +473,7 @@ async fn a_new_message_cancels_the_waiting_compaction() {
     let mut signals = host.run_signals.subscribe();
     complete_turn(&host, "Explain this code", 30 * 60_000).await;
     let now_ms = i128::from(crate::platform::now_ms());
-    let due = due_window(&*host, THREAD, now_ms).await.unwrap();
+    let due = due_window(&*host, THREAD, now_ms, true).await.unwrap();
     assert!(due.start_ms > now_ms, "opens in about 28 minutes");
     observe_signals(&mut scheduler, &mut signals);
     tokio::task::yield_now().await;
@@ -489,4 +519,166 @@ async fn the_scheduler_leaves_the_committed_events_unwatched() {
     assert_eq!(host.run_signals.receiver_count(), 1);
     assert_eq!(host.events.receiver_count(), 0);
     scheduler.abort();
+}
+
+fn scheduled(id: &str, next_run_at: Value) -> Value {
+    json!({
+        "id": id, "enabled": true, "threadId": THREAD, "threadMode": "continue",
+        "schedule": {"type": "interval", "everyMs": 7_200_000},
+        "lastRunStatus": "succeeded", "nextRunAt": next_run_at,
+    })
+}
+
+#[test]
+fn early_compaction_requires_every_continuation_to_miss_the_warm_cache() {
+    let after = |tasks: &[Value]| scheduled_after_expiry(tasks, "mine", THREAD, NOW_MS);
+    let mine = scheduled("mine", at(1));
+    let late = scheduled("other", at(1));
+    assert!(after(std::slice::from_ref(&mine)));
+    assert!(!after(&[scheduled("mine", at(0))]));
+    assert!(!after(&[scheduled("mine", at(-1))]));
+    assert!(!after(&[mine.clone(), scheduled("other", at(0))]));
+    let mut legacy = mine.clone();
+    legacy.as_object_mut().unwrap().remove("threadMode");
+    assert!(after(&[legacy]));
+    let mut irrelevant = scheduled("other", at(-1));
+    irrelevant["threadId"] = json!("elsewhere");
+    assert!(after(&[mine.clone(), irrelevant]));
+    for (key, value) in [
+        ("enabled", json!(false)),
+        ("threadId", json!("elsewhere")),
+        ("threadMode", json!("fresh_session")),
+        ("threadMode", json!("new_thread")),
+        ("nextRunAt", Value::Null),
+        ("nextRunAt", json!("invalid")),
+        ("lastRunStatus", json!("running")),
+    ] {
+        let mut changed = mine.clone();
+        changed[key] = value;
+        assert!(!after(&[changed, late.clone()]), "{key}");
+    }
+    let mut once = scheduled("mine", Value::Null);
+    once["schedule"] = json!({"type":"once"});
+    assert!(!after(std::slice::from_ref(&once)));
+    assert!(!after(&[]));
+    assert!(after(&[once, late.clone()]));
+    assert!(after(std::slice::from_ref(&late)));
+    let mut hook = scheduled("mine", Value::Null);
+    hook["schedule"] = json!({"type":"webhook"});
+    assert!(!after(&[hook.clone(), late]));
+    hook["id"] = json!("other");
+    assert!(!after(&[mine, hook]));
+}
+
+fn run_in(minutes: i64) -> Value {
+    json!(crate::auth_service::iso(
+        crate::platform::now_ms() + minutes * 60_000
+    ))
+}
+
+#[tokio::test]
+async fn only_a_scheduled_continuation_can_compact_early_on_return() {
+    for (mode, minutes, count) in [("onReturn", 120, 2), ("onReturn", 15, 1), ("off", 120, 1)] {
+        let host = host(mode).await;
+        let mut scheduler = Scheduler::new(host.clone());
+        let mut signals = host.run_signals.subscribe();
+        host.scheduled_task_upsert(scheduled("mine", run_in(minutes)))
+            .await
+            .unwrap();
+        complete_turn_for(&host, "Run report", 30 * 60_000, Some("mine")).await;
+        observe_signals(&mut scheduler, &mut signals);
+        settle(&mut scheduler).await;
+        let rows = messages(&host);
+        assert_eq!(rows.len(), count, "{mode} {minutes} minutes: {rows:?}");
+        if count == 2 {
+            assert_eq!(rows[1]["text"], "/compact");
+            assert_eq!(rows[1]["idleCompaction"], "beforeCacheExpires");
+        }
+    }
+}
+
+#[tokio::test]
+async fn waits_for_the_scheduler_to_record_the_next_occurrence() {
+    let host = host("onReturn").await;
+    let mut scheduler = Scheduler::new(host.clone());
+    let mut signals = host.run_signals.subscribe();
+    let mut running = scheduled("mine", run_in(-1));
+    running["lastRunStatus"] = json!("running");
+    host.scheduled_task_upsert(running).await.unwrap();
+    complete_turn_for(&host, "Run report", 30 * 60_000, Some("mine")).await;
+    observe_signals(&mut scheduler, &mut signals);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while host.scheduled_task_events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the short run waits for its settled schedule");
+    assert_eq!(messages(&host).len(), 1);
+    host.scheduled_task_upsert(scheduled("mine", run_in(120)))
+        .await
+        .unwrap();
+    settle(&mut scheduler).await;
+    assert_eq!(messages(&host).len(), 2);
+}
+
+#[tokio::test]
+async fn rechecks_the_schedule_and_checkpoint_at_dispatch() {
+    let host = host("onReturn").await;
+    host.scheduled_task_upsert(scheduled("mine", run_in(120)))
+        .await
+        .unwrap();
+    complete_turn_for(&host, "Run report", 30 * 60_000, Some("mine")).await;
+    let now = i128::from(crate::platform::now_ms());
+    let due = due_window(&*host, THREAD, now, true).await.unwrap();
+    let command = compaction_command(THREAD, &due.run_id);
+    host.checkpoint_pending
+        .lock()
+        .unwrap()
+        .insert(THREAD.into(), std::time::Instant::now());
+    assert!(
+        dispatch_orchestration_command(host.clone(), command.clone())
+            .await
+            .is_err()
+    );
+    host.checkpoint_pending.lock().unwrap().clear();
+    host.scheduled_task_upsert(scheduled("other", run_in(5)))
+        .await
+        .unwrap();
+    assert!(
+        dispatch_orchestration_command(host.clone(), command.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(messages(&host).len(), 1);
+    host.scheduled_task_delete("other").await.unwrap();
+    dispatch(&host, command.clone()).await;
+    dispatch(&host, command).await;
+    assert_eq!(messages(&host).len(), 2, "one command per completed run");
+}
+
+#[tokio::test]
+async fn stale_timer_cannot_wake_a_snoozed_thread_or_compact_a_newer_run() {
+    let host = host("beforeCacheExpires").await;
+    complete_turn(&host, "Earlier turn", 60_000).await;
+    let due = due_window(&*host, THREAD, i128::from(crate::platform::now_ms()), true)
+        .await
+        .unwrap();
+    complete_turn(&host, "Newer turn", 60_000).await;
+    assert!(
+        dispatch_orchestration_command(host.clone(), compaction_command(THREAD, &due.run_id))
+            .await
+            .is_err()
+    );
+    let due = due_window(&*host, THREAD, i128::from(crate::platform::now_ms()), true)
+        .await
+        .unwrap();
+    dispatch(&host, json!({"type": "thread.snooze","threadId": THREAD, "commandId":"snooze", "snoozedUntil": run_in(10)})).await;
+    assert!(
+        dispatch_orchestration_command(host.clone(), compaction_command(THREAD, &due.run_id))
+            .await
+            .is_err()
+    );
+    assert_eq!(messages(&host).len(), 2);
+    assert!(host.store_now().threads[THREAD].stored_row()["snoozedUntil"].is_string());
 }
