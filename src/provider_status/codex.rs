@@ -1099,7 +1099,7 @@ pub(crate) async fn sign_in_session(
         )
         .await;
     if let Err(error) = initialize {
-        session.stop().await;
+        session.terminate().await;
         return Err(error);
     }
     session.notify("initialized").await;

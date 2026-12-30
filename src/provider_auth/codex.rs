@@ -46,42 +46,88 @@ impl Authenticator for CodexAuth {
     ) -> BoxFuture<'static, Result<(), SetupError>> {
         let this = self.clone();
         Box::pin(async move {
-            let (mut session, notifications) = this.open("start").await?;
-            let result = if method_id == "apiKey" {
-                this.sign_in_with_api_key(&mut session, &context).await
-            } else {
-                this.sign_in_with_chatgpt(&mut session, notifications, &context, &method_id)
-                    .await
+            let (session, notifications) = this.open("start").await?;
+            // Use the same deferred cleanup on success and interruption. A
+            // concurrent cancel must not interrupt account/login/cancel itself.
+            let mut client = Client {
+                session: Some(session),
+                pending_login: None,
+                context: context.clone(),
             };
-            session.terminate().await;
-            result
+            if method_id == "apiKey" {
+                this.sign_in_with_api_key(client.session(), &context).await
+            } else {
+                this.sign_in_with_chatgpt(&mut client, notifications, &context, &method_id)
+                    .await
+            }
         })
     }
 
     fn logout(&self) -> BoxFuture<'static, Result<String, SetupError>> {
         let this = self.clone();
         Box::pin(async move {
-            let run = async {
-                let (mut session, _notifications) = this.open("logout").await?;
-                let result = session.request("account/logout", Value::Null).await;
-                session.terminate().await;
-                result
-                    .map(drop)
-                    .map_err(|_| SetupError::new("logout", "Codex could not sign out. Try again."))
-            };
-            match tokio::time::timeout(LOGOUT_TIMEOUT, run).await {
-                Err(_) => Err(SetupError::new(
-                    "logout",
-                    "Codex did not finish signing out in time.",
-                )),
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(())) => {
-                    (this.on_changed)().await;
-                    Ok("Signed out of Codex.".to_owned())
+            let deadline = tokio::time::Instant::now() + LOGOUT_TIMEOUT;
+            let timed_out =
+                || SetupError::new("logout", "Codex did not finish signing out in time.");
+            let (mut session, _notifications) =
+                match tokio::time::timeout_at(deadline, this.open("logout")).await {
+                    Err(_) => return Err(timed_out()),
+                    Ok(opened) => opened?,
+                };
+            let result =
+                tokio::time::timeout_at(deadline, session.request("account/logout", Value::Null))
+                    .await;
+            // The scope closes with the server stopped, whatever the request did.
+            session.terminate().await;
+            match result {
+                Err(_) => return Err(timed_out()),
+                Ok(Err(_)) => {
+                    return Err(SetupError::new(
+                        "logout",
+                        "Codex could not sign out. Try again.",
+                    ))
                 }
+                Ok(Ok(_)) => {}
             }
+            (this.on_changed)().await;
+            Ok("Signed out of Codex.".to_owned())
         })
     }
+}
+
+/// The flow's `codex app-server`, stopped however the sign-in ends, as the
+/// reference's scope: a ChatGPT login still pending is first cancelled with
+/// `account/login/cancel` (5 s, its failure ignored), then the server stops.
+/// Dropped with the sign-in (cancel, expiry, logout), it does this through
+/// [`Context::defer`], so the flow waits for it.
+struct Client {
+    session: Option<Session>,
+    /// The `loginId` of a started ChatGPT login not yet completed.
+    pending_login: Option<Value>,
+    context: Context,
+}
+
+impl Client {
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("open until closed")
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.context
+                .defer(close(session, self.pending_login.take()));
+        }
+    }
+}
+
+async fn close(mut session: Session, pending_login: Option<Value>) {
+    if let Some(login_id) = pending_login {
+        let cancel = session.request("account/login/cancel", json!({"loginId": login_id}));
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel).await;
+    }
+    session.terminate().await;
 }
 
 fn login_failure(message: Option<&str>) -> SetupError {
@@ -172,7 +218,7 @@ impl CodexAuth {
 
     async fn sign_in_with_chatgpt(
         &self,
-        session: &mut Session,
+        client: &mut Client,
         mut notifications: mpsc::UnboundedReceiver<Value>,
         context: &Context,
         method: &str,
@@ -184,7 +230,8 @@ impl CodexAuth {
         } else {
             json!({"type": "chatgptDeviceCode"})
         };
-        let started = session
+        let started = client
+            .session()
             .request("account/login/start", params)
             .await
             .map_err(|error| match error {
@@ -199,7 +246,9 @@ impl CodexAuth {
             ));
         }
         let login_id = started["loginId"].clone();
-        let result = async {
+        client.pending_login = Some(login_id.clone());
+        let session = client.session();
+        let completed = async {
             let url = if kind == "chatgpt" {
                 started["authUrl"].as_str()
             } else {
@@ -253,19 +302,13 @@ impl CodexAuth {
                 () = session.closed() => Err(stopped()),
             }
         }
-        .await;
-        let completed = match result {
-            Ok(completed) => completed,
-            Err(error) => {
-                let cancel = session.request("account/login/cancel", json!({"loginId": login_id}));
-                let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel).await;
-                return Err(error);
-            }
-        };
+        .await?;
+        client.pending_login = None;
         if completed["success"] != true {
             return Err(login_failure(completed["error"].as_str()));
         }
-        self.confirm(session, context, selected.as_deref()).await
+        self.confirm(client.session(), context, selected.as_deref())
+            .await
     }
 
     async fn sign_in_with_api_key(

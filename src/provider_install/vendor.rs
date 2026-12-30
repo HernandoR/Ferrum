@@ -30,6 +30,12 @@ static VERSION_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Downloading,
+    Verifying,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VendorKind {
     Claude,
     Codex,
@@ -92,21 +98,21 @@ impl Vendor {
         }
     }
 
-    /// Installs with the vendor script when no usable CLI is already on
-    /// `env`'s PATH. `verifying` runs after the script succeeds and before the
-    /// installed CLI is verified, as the reference publishes its `verifying`
-    /// install state.
+    /// The initial probe runs before we report a download. Both the script
+    /// and probes run in the host home. The provider's HOME still determines
+    /// where the vendor installs the CLI.
     pub(crate) async fn install(
         &self,
         env: &ProcessEnv,
-        verifying: impl FnOnce(),
+        mut progress: impl FnMut(Step),
     ) -> Result<(String, String), String> {
-        let home = home_directory(env).ok_or_else(|| self.home_missing())?;
+        let home = host_home().ok_or_else(|| self.home_missing())?;
         if let Ok(existing) = self.probe(env, &home).await {
             return Ok(existing);
         }
+        progress(Step::Downloading);
         self.run_installer(env, &home).await?;
-        verifying();
+        progress(Step::Verifying);
         self.probe(env, &home)
             .await
             .map_err(|failure| self.probe_failure(failure))
@@ -114,7 +120,7 @@ impl Vendor {
 
     /// The provider environment with this vendor's user-level install
     /// directory appended, as `vendorCliInstallDirectories` does. Existing PATH
-    /// entries keep their order and spelling; duplicates are dropped.
+    /// entries retain their order, spelling and duplicates.
     pub(crate) fn with_vendor_path(&self, env: &ProcessEnv) -> ProcessEnv {
         let Some(home) = home_directory(env) else {
             return env.clone();
@@ -139,52 +145,36 @@ pub(crate) fn with_vendor_paths(env: &ProcessEnv) -> ProcessEnv {
 }
 
 fn append_paths(env: &ProcessEnv, directories: &[PathBuf]) -> ProcessEnv {
-    let mut next = env.clone();
-    let delimiter = path_delimiter();
-    let current = if cfg!(windows) {
-        env.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| value.as_str())
+    let key = if cfg!(windows) {
+        env.keys()
+            .rev()
+            .find(|key| key.eq_ignore_ascii_case("PATH"))
     } else {
-        env.get("PATH").map(String::as_str)
+        env.get_key_value("PATH").map(|(key, _)| key)
     };
-    let mut entries = Vec::new();
-    let mut seen = Vec::new();
-    let mut push = |raw: &str| {
-        let entry = if cfg!(windows) {
-            raw.trim().replace('"', "")
-        } else {
-            raw.to_owned()
-        };
-        if entry.is_empty() {
-            return;
-        }
-        let key = if cfg!(windows) {
-            entry.to_lowercase()
-        } else {
-            entry.clone()
-        };
-        if seen.contains(&key) {
-            return;
-        }
-        seen.push(key);
-        entries.push(entry);
+    let Some(key) = key else {
+        return env.clone();
     };
-    if let Some(current) = current {
-        for entry in current.split(delimiter) {
-            push(entry);
+    let normalize = |entry: &str| {
+        let trimmed = entry.trim_end_matches(['/', '\\']);
+        if cfg!(windows) {
+            trimmed.to_lowercase()
+        } else {
+            trimmed.to_owned()
         }
-    }
+    };
+    let delimiter = path_delimiter();
+    let mut path = env[key].clone();
+    let mut seen: std::collections::HashSet<_> = path.split(delimiter).map(normalize).collect();
     for directory in directories {
-        push(&directory.display().to_string());
+        let directory = directory.to_string_lossy();
+        if seen.insert(normalize(&directory)) {
+            path.push(delimiter);
+            path.push_str(&directory);
+        }
     }
-    if entries.is_empty() {
-        return next;
-    }
-    if cfg!(windows) {
-        next.retain(|name, _| !name.eq_ignore_ascii_case("PATH"));
-    }
-    next.insert("PATH".into(), entries.join(&delimiter.to_string()));
+    let mut next = env.clone();
+    next.insert(key.clone(), path);
     next
 }
 
@@ -205,6 +195,7 @@ fn vendor_directory(kind: VendorKind, home: &Path, env: &ProcessEnv) -> PathBuf 
     };
     let local_app_data = if cfg!(windows) {
         env.iter()
+            .rev()
             .find(|(name, _)| name.eq_ignore_ascii_case("LOCALAPPDATA"))
             .map(|(_, value)| value.trim())
             .filter(|value| !value.is_empty())
@@ -283,7 +274,16 @@ fn path_delimiter() -> char {
     }
 }
 
-pub(crate) fn home_directory(env: &ProcessEnv) -> Option<PathBuf> {
+pub(super) fn host_home() -> Option<PathBuf> {
+    let value = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    };
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn home_directory(env: &ProcessEnv) -> Option<PathBuf> {
     let home = if cfg!(windows) {
         env.iter()
             .rev()
@@ -295,15 +295,7 @@ pub(crate) fn home_directory(env: &ProcessEnv) -> Option<PathBuf> {
     .map(str::trim)
     .filter(|value| !value.is_empty())
     .map(PathBuf::from);
-    home.or_else(|| {
-        let value = if cfg!(windows) {
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-        } else {
-            std::env::var_os("HOME")
-        };
-        value.map(PathBuf::from)
-    })
-    .filter(|path| !path.as_os_str().is_empty())
+    home.or_else(host_home)
 }
 
 fn resolve_executables(command: &str, env: &ProcessEnv) -> Vec<String> {
@@ -627,6 +619,16 @@ mod tests {
         let with = with_vendor_paths(&env);
         assert_eq!(with["PATH"], format!("/usr/bin:/bin:{directory}"));
         assert_eq!(with_vendor_paths(&with)["PATH"], with["PATH"]);
+
+        let mut custom = env_with(home, "/bin::/bin:");
+        assert_eq!(
+            with_vendor_paths(&custom)["PATH"],
+            format!("/bin::/bin::{directory}")
+        );
+        custom.insert("PATH".into(), format!("{directory}/:/bin:"));
+        assert_eq!(with_vendor_paths(&custom), custom);
+        custom.remove("PATH");
+        assert_eq!(with_vendor_paths(&custom), custom);
     }
 
     #[cfg(unix)]
@@ -662,12 +664,12 @@ chmod +x "$HOME/.local/bin/codex"
         let mut env = env;
         env.insert("T3_TEST_LOG".into(), log.display().to_string());
         env.insert("T3_TEST_UNTRUSTED".into(), "'; touch /pwned; echo '".into());
-        let mut verifying = false;
+        let mut steps = Vec::new();
         let (path, version) = Vendor::codex()
-            .install(&env, || verifying = true)
+            .install(&env, |step| steps.push(step))
             .await
             .unwrap();
-        assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
         assert_eq!(version, "0.166.0");
         assert_eq!(
             path,
@@ -709,12 +711,12 @@ chmod +x "$HOME/.local/bin/codex"
             &tools.join("bash"),
             "#!/bin/sh\nset -eu\ncat >/dev/null\nmkdir -p \"$HOME/.local/bin\"\ncat > \"$HOME/.local/bin/agy\" <<'SCRIPT'\n#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'agy_acp_server_1.5.22\\n'; exit 0; fi\nif [ \"$1\" = acp ] && [ \"$2\" = --help ]; then exit 0; fi\nexit 1\nSCRIPT\nchmod +x \"$HOME/.local/bin/agy\"\n",
         );
-        let mut verifying = false;
+        let mut steps = Vec::new();
         let (path, version) = Vendor::antigravity()
-            .install(&env, || verifying = true)
+            .install(&env, |step| steps.push(step))
             .await
             .unwrap();
-        assert!(verifying);
+        assert_eq!(steps, [Step::Downloading, Step::Verifying]);
         assert_eq!(version, "1.5.22");
         assert_eq!(
             path,
@@ -734,7 +736,7 @@ chmod +x "$HOME/.local/bin/codex"
             "#!/bin/sh\nset -eu\ncat >/dev/null\ncat > \"$HOME/.local/bin/agy\" <<'SCRIPT'\n#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'agy_acp_server_1.5.0\\n'; exit 0; fi\nexit 0\nSCRIPT\nchmod +x \"$HOME/.local/bin/agy\"\n",
         );
         let error = Vendor::antigravity()
-            .install(&env, || {})
+            .install(&env, |_| {})
             .await
             .unwrap_err();
         assert_eq!(error, "No compatible Antigravity CLI is on PATH.");
@@ -746,7 +748,7 @@ chmod +x "$HOME/.local/bin/codex"
             "#!/bin/sh\nset -eu\ncat >/dev/null\ncat > \"$HOME/.local/bin/agy\" <<'SCRIPT'\n#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'agy_acp_server_1.5.22\\n'; exit 0; fi\nexit 1\nSCRIPT\nchmod +x \"$HOME/.local/bin/agy\"\n",
         );
         let error = Vendor::antigravity()
-            .install(&env, || {})
+            .install(&env, |_| {})
             .await
             .unwrap_err();
         assert_eq!(error, "No compatible Antigravity CLI is on PATH.");

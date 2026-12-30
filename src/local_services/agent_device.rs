@@ -156,10 +156,14 @@ pub(super) async fn ensure_directory(root: &Path, path: &Path) -> std::io::Resul
     let mut current = root.to_owned();
     for part in path.strip_prefix(root).map_err(|_| invalid())? {
         current.push(part);
-        let mut builder = tokio::fs::DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&current).await {
+        let created = tokio::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&current)
+            .await;
+        #[cfg(not(unix))]
+        let created = tokio::fs::create_dir(&current).await;
+        match created {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }

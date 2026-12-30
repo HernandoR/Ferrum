@@ -277,6 +277,17 @@ where
     }
     let auth = &state.provider_auth;
     let (controller, credential_key) = auth.controller(state, instance_id).ok()?;
+    let stop_sessions = || -> BoxFuture<'static, ()> {
+        let state = state.clone();
+        let instance_id = instance_id.to_owned();
+        let credential_key = credential_key.clone();
+        Box::pin(async move {
+            state
+                .provider_auth
+                .invalidate_siblings(&instance_id, &credential_key)
+                .await;
+        })
+    };
     let codex = credential_key.starts_with("codex:");
     if matches!(operation, "export" | "import") && !codex {
         return None;
@@ -308,9 +319,13 @@ where
                     ));
                 }
                 let started = controller
-                    .start(owner, Some(method), Some("handoff".into()))
+                    .start_with_sessions(
+                        owner,
+                        stop_sessions(),
+                        Some(method),
+                        Some("handoff".into()),
+                    )
                     .await?;
-                auth.invalidate_siblings(instance_id, &credential_key).await;
                 drop(changing);
                 let id = text(&started, "flowId");
                 let waiting = handoff::ready(&controller, owner, &id, "waiting").await?;
@@ -326,17 +341,14 @@ where
             match auth.check_shared_binding(instance_id, &credential_key, "start") {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    let started = controller
-                        .start(
+                    controller
+                        .start_with_sessions(
                             owner,
+                            stop_sessions(),
                             params["methodId"].as_str().map(str::to_owned),
                             params["callbackMode"].as_str().map(str::to_owned),
                         )
-                        .await;
-                    if started.is_ok() {
-                        auth.invalidate_siblings(instance_id, &credential_key).await;
-                    }
-                    started
+                        .await
                 }
             }
         }
@@ -450,5 +462,5 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
