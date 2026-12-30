@@ -40,7 +40,7 @@ import tempfile
 import time
 import urllib.request
 
-from fork_additions import without_fork_divergences
+from fork_additions import OPTIONAL_CAPABILITY_GAPS, without_fork_divergences
 from parity_harness import RELAY_TOOLS, encode, isolated_git_env, managed_server, path_without, run_concurrently, session_cookie, recv_frame
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,6 +278,8 @@ class Normalizer:
         if isinstance(value, list):
             return [self(v, key) for v in value]
         if isinstance(value, str):
+            if key == "eventLogId" and re.fullmatch("[0-9a-f]{16}", value):
+                return self.placeholder("eventLog", value)
             return value if key in ("_tag", "type", "kind", "diffHash") else self.text(value)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and VOLATILE_KEYS.search(key):
             return "<number>"
@@ -344,6 +346,23 @@ def plan_modes(cases):
     for step in json.loads(cases.read_text())["steps"]:
         visit(step)
     return modes
+
+
+def compare_lifecycle_capabilities(original, rust):
+    """Compare the full lifecycle shape except the exact omissions checked in peer_link_parity."""
+    def capabilities(reply):
+        return reply["shape"]["items"][0]["payload"]["environment"]["capabilities"]
+
+    try:
+        expected, actual = capabilities(original), capabilities(rust)
+    except (KeyError, IndexError, TypeError):
+        return
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return
+    for key in OPTIONAL_CAPABILITY_GAPS:
+        if expected.get(key) == "bool" and key not in actual:
+            print(f"  descriptor capability {key}: checked separately in peer_link_parity")
+            del expected[key]
 
 
 def raw_frames(url, cookie, variables, normalizer_args, asset_key):
@@ -437,6 +456,8 @@ def main():
                view(results["rust"].get(name), modes.get(name, "value"))) for name in names]
     checks += [(name, original, rust) for (name, original), (_, rust) in zip(frames["original"], frames["rust"])]
     for name, original, rust in checks:
+        if name == "connect.subscribeServerLifecycle":
+            compare_lifecycle_capabilities(original, rust)
         same = original is not None and without_fork_divergences(original) == without_fork_divergences(rust)
         # A client that never connects or a driver failure is never parity.
         if name in ("environment.initialSync", "driver") and (rust or {}).get("outcome") != "reply":

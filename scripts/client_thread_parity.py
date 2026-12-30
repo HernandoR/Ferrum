@@ -1796,9 +1796,17 @@ def agent_mcp(log, root):
                         **{
                             k: "<num>"
                             for k in ("cpuUsedPercent", "memoryAvailableGb", "diskFreeGb")
-                            if isinstance(text["machine"].get(k), (int, float))
+                            if type(text["machine"].get(k)) in (int, float)
                         },
                     }
+                    # Linux PSI levels are live too. Only mask legal levels on
+                    # known signals. Missing, extra or invalid fields still differ.
+                    # host_resources/tests.rs checks grading with fixed readings.
+                    pressure = text["machine"].get("pressure")
+                    if isinstance(pressure, dict):
+                        for signal in ("cpu", "memory", "disk", "io"):
+                            if pressure.get(signal) in ("none", "elevated", "severe"):
+                                pressure[signal] = "<pressure>"
                 answer = {"isError": result.get("isError", False), "content": text}
         out.append(json.dumps(mask({**record, "answer": answer}), sort_keys=True))
     return out

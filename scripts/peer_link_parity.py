@@ -20,6 +20,7 @@ import shlex
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from fork_additions import OPTIONAL_CAPABILITY_GAPS
 from parity_gaps import Gaps
 from parity_harness import encode, http, managed_server
 
@@ -94,11 +95,6 @@ def descriptor(url):
     return status, headers.get("content-type"), json.loads(body)
 
 
-# Descriptor capabilities for features Rust does not have yet (each a known
-# difference in parity_gaps.json): they are compared apart from the rest.
-ADDED_CAPABILITIES = ("cloudMintKeyManifests", "deleteOldToolCalls", "fastWorktreeCheckout", "telemetryTiers")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original-command", required=True)
@@ -123,7 +119,7 @@ def main():
             """The descriptor's capabilities the reference gained upstream
             (named in parity_gaps.json), apart from the rest of it."""
             status, kind, body = json.loads(json.dumps(found))
-            added = {key: body["capabilities"].pop(key, None) for key in ADDED_CAPABILITIES}
+            added = {key: body["capabilities"].pop(key, None) for key in OPTIONAL_CAPABILITY_GAPS}
             return [status, kind, body], added
 
         with running(reference, home, secret, key) as (url, cookie):
@@ -141,7 +137,7 @@ def main():
             rust_migration = rust_rest[2].pop("databaseMigration", None)
             same("descriptor on the same home", reference_rest, rust_rest)
             same("descriptor database migration", reference_migration, rust_migration)
-            for key in ADDED_CAPABILITIES:
+            for key in OPTIONAL_CAPABILITY_GAPS:
                 # A policy gap is a missing flag only. A new value or a stale
                 # exception still fails instead of hiding an unrelated mismatch.
                 assert reference_added[key] is True, (key, reference_added[key])
