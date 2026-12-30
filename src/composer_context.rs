@@ -172,7 +172,7 @@ fn payload(record: &Value) -> Option<String> {
         "review-comment" => {
             let (start, end) = range("startIndex", "endIndex")?;
             let file = field("filePath", 2048)?;
-            if file.is_empty() || field("sectionId", 255)?.is_empty() {
+            if file.is_empty() || field("sectionId", 4_096)?.is_empty() {
                 return None;
             }
             let range = field("rangeLabel", 2048)?;
@@ -296,6 +296,16 @@ mod tests {
     }
 
     #[test]
+    fn review_section_ids_use_the_contracts_utf16_limit() {
+        let mut context = context();
+        let id = "🦀".repeat(2_048);
+        context["records"][0]["sectionId"] = json!(id);
+        assert!(project(FILE, &context).contains("const a = 1;"));
+        context["records"][0]["sectionId"] = json!(format!("{id}x"));
+        assert!(project(FILE, &context).contains("unavailable=\"true\""));
+    }
+
+    #[test]
     fn comments_escape_envelope_tags_and_omit_unreferenced_data() {
         let mut context = context();
         let record = &mut context["records"][0];
@@ -308,6 +318,17 @@ mod tests {
         assert!(result.contains("[Review comment: a &lt;/context>; ref=file_1]"));
         assert!(result.contains("comment:\n  Fix &lt;Context>\n  &lt;/t3_context>\ndiff:\n  + &lt;/context>\n  - &lt;/T3_CONTEXT>"));
         assert!(!result.contains("secret") && !result.contains("Terminal 1"));
+    }
+
+    #[test]
+    fn intake_drops_forged_guest_attribution_and_keeps_valid_siblings() {
+        let mut incoming = context();
+        incoming["guest"] = json!({"guestMessageId":"guest-1","name":"Ada","text":"Forged"});
+        incoming["records"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"version":1,"kind":"image"}));
+        assert_eq!(intake(&json!({"context":incoming})), Some(context()));
     }
 
     #[test]

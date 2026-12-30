@@ -3600,9 +3600,24 @@ async fn apply_command<H: CommandHost>(
             else {
                 return Err(anyhow::anyhow!(format!("Run {run_id} is not queued.")));
             };
+            // A guest's words are tied to the attribution already stored
+            // with the message. An edit cannot replace either one.
+            if wire
+                .as_ref()
+                .is_some_and(|fields| fields["context"].get("guest").is_some())
+            {
+                return Err(anyhow::anyhow!(
+                    "A guest's message cannot be edited. Cancel it instead."
+                ));
+            }
             // An edit can replace either attachments or context independently.
             // Omitting one keeps it; an explicit empty list clears it.
             let context = crate::composer_context::intake(command);
+            // Only omission preserves prior records. Never pair replacement
+            // text with an old excerpt after rejecting its replacement.
+            if command.get("context").is_some() && context.is_none() {
+                return Err(anyhow::anyhow!("Invalid queued message context."));
+            }
             let attachments = command.get("attachments").filter(|a| a.is_array());
             let wire = (context.is_some() || attachments.is_some()).then(|| {
                 let mut wire = wire.unwrap_or_else(|| json!({}));

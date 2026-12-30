@@ -3709,6 +3709,60 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
     }
 
     #[test]
+    fn composer_context_keeps_a_stored_guest_message_immutable() {
+        let plane = plane();
+        let mut connection = owner(&plane);
+        seed(&plane, &mut connection);
+
+        // The server, not a client command, supplied the attribution in this
+        // shared-store snapshot. Begin at the same boundary as a reload.
+        let text = "Message from guest Ada, sent by the owner:\n\nOriginal";
+        let context = json!({"version":1,"records":[],"guest":{
+            "guestMessageId":"guest-1", "shareId":"share-1", "name":"Ada", "text":"Original"
+        }});
+        let mut stored = plane.store_now().threads["t1"].projection();
+        stored["messages"] = json!([{"id":"m1", "threadId":"t1", "role":"user",
+            "text":text, "context":context, "attachments":[], "runId":"queued"}]);
+        stored["runs"] = json!([{"id":"queued", "status":"queued","userMessageId":"m1"}]);
+        let thread = crate::Thread::from_stored(stored, Some("/workspace/one"));
+        plane
+            .store
+            .try_write()
+            .unwrap()
+            .threads
+            .insert("t1".into(), thread);
+
+        for (id, replacement) in [
+            ("keep-guest", None),
+            ("clear-guest", Some(json!({"version":1,"records":[]}))),
+        ] {
+            let mut edit = json!({"type":"queued-run.edit", "commandId":id, "threadId":"t1",
+                "runId":"queued","text":"Changed"});
+            if let Some(replacement) = replacement {
+                edit["context"] = replacement;
+            }
+            let sent = send(
+                &plane,
+                &mut connection,
+                json!({
+                    "_tag":"Request", "id":id, "tag":"orchestration.dispatchCommand",
+                    "payload":edit, "headers":[]
+                }),
+            );
+            let exit = &sent[0]["exit"];
+            assert_eq!(exit["_tag"], "Failure", "{sent:?}");
+            assert_eq!(
+                exit["cause"][0]["error"]["message"],
+                "A guest's message cannot be edited. Cancel it instead."
+            );
+            let store = plane.store_now();
+            let saved = &store.threads["t1"].messages[0];
+            assert_eq!(saved.content, text);
+            assert_eq!(saved.wire.as_deref().unwrap()["context"], context);
+        }
+    }
+
+    #[test]
     fn composer_context_survives_a_queued_edit_and_only_expands_for_the_provider() {
         let runtime = Arc::new(ManualRuntime::default());
         let plane = ControlPlane::open(
@@ -3722,7 +3776,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         now(plane.workspace_connected(agentd.link(plane.workspace()))).unwrap();
         let mut connection = owner(&plane);
         seed(&plane, &mut connection);
-        let mut dispatch = |command: Value| {
+        let mut dispatch = |command: Value, expected: &str| {
             let sent = send(
                 &plane,
                 &mut connection,
@@ -3731,7 +3785,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
                     "payload":command, "headers":[]
                 }),
             );
-            assert_eq!(sent[0]["exit"]["_tag"], "Success", "{sent:?}");
+            assert_eq!(sent[0]["exit"]["_tag"], expected, "{sent:?}");
             runtime.run();
         };
         let text = "Explain [app.rs:3](t3-context://v1/review-comment/excerpt)";
@@ -3746,11 +3800,14 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             ("first", "start_immediately"),
             ("second", "queue_after_active"),
         ] {
-            dispatch(json!({
-                "type":"message.dispatch", "commandId":message_id, "threadId":"t1", "messageId":message_id,
-                "text":text, "attachments":[], "createdBy":"user", "creationSource":"web",
-                "dispatchMode":{"type":mode}, "context":context("fn original() {}")
-            }));
+            dispatch(
+                json!({
+                    "type":"message.dispatch", "commandId":message_id, "threadId":"t1", "messageId":message_id,
+                    "text":text, "attachments":[], "createdBy":"user", "creationSource":"web",
+                    "dispatchMode":{"type":mode}, "context":context("fn original() {}")
+                }),
+                "Success",
+            );
         }
         let first = agentd.turns();
         assert_eq!(first.len(), 1);
@@ -3764,11 +3821,26 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         dispatch(
             json!({"type":"queued-run.edit", "commandId":"edit", "threadId":"t1",
             "runId":run_id, "text":text, "context":context("fn edited() {}")}),
+            "Success",
         );
         dispatch(
             json!({"type":"queued-run.edit", "commandId":"keep", "threadId":"t1",
             "runId":run_id, "text":text, "attachments":[]}),
+            "Success",
         );
+        // Reusing a chip id in a rejected edit must not expose the old
+        // excerpt under the new text. An omitted context above remains valid.
+        for (id, invalid) in [
+            ("null", Value::Null),
+            ("version", json!({"version":2,"records":[]})),
+            ("oversize", json!({"version":1,"records":vec![0;201]})),
+        ] {
+            dispatch(
+                json!({"type":"queued-run.edit", "commandId":id, "threadId":"t1",
+                    "runId":run_id, "text":format!("Rejected {text}"), "context":invalid}),
+                "Failure",
+            );
+        }
         agentd.emit(
             stream,
             WireTurnEvent::Exited {
@@ -3783,6 +3855,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             dispatch(
                 json!({"type":"queued-run.start", "commandId":"start", "threadId":"t1",
                 "runId":run_id}),
+                "Success",
             );
         }
         // A queued turn item joins the visible timeline only when it starts.
@@ -3801,7 +3874,9 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         assert_eq!(turns.len(), 2);
         let next = &turns.last_key_value().unwrap().1.prompt;
         assert!(
-            next.contains("rs:\n  fn edited() {}") && !next.contains("original"),
+            next.contains("rs:\n  fn edited() {}")
+                && !next.contains("original")
+                && !next.contains("Rejected"),
             "{next}"
         );
     }
