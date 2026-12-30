@@ -9,7 +9,7 @@
 //!   unarchived thread.
 //!
 //! Merged pull requests are not reread by the detail or periodic passes; they cannot change.
-//! A pull request is read from its host at most once per [`FRESH_FOR`]: a detail or periodic
+//! Within a project, a read is reused for [`FRESH_FOR`]: a detail or periodic
 //! reread inside that window takes the answer already read, and two rereads of one pull request
 //! at the same time share one read. Report-driven rereads read past that answer, and overlapping
 //! reports for one pull request coalesce into one running pass and one following pass. Every read
@@ -18,11 +18,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use serde_json::{json, Map, Value};
+use crate::thread_projection::{
+    active_pull_request_link, pull_request_snapshot, pull_request_stack, SNAPSHOT_FIELDS,
+};
+use serde_json::{json, Value};
 
 /// How long one read of a pull request is reused instead of asking the host again.
 const FRESH_FOR: Duration = Duration::from_secs(30);
@@ -33,26 +36,6 @@ const FIRST_PASS_DELAY: Duration = Duration::from_secs(30);
 const OFF_RECHECK: Duration = Duration::from_secs(60);
 /// The read cache is pruned when it holds more pull requests than this.
 const CACHE_PRUNE_AT: usize = 1_024;
-
-/// The snapshot fields a summary read gives a link.
-const SNAPSHOT_FIELDS: [&str; 16] = [
-    "state",
-    "title",
-    "headBranch",
-    "baseBranch",
-    "isDraft",
-    "updatedAt",
-    "closedAt",
-    "mergedAt",
-    "author",
-    "additions",
-    "deletions",
-    "changedFiles",
-    "reviewDecision",
-    "checksState",
-    "mergeability",
-    "rebaseRequired",
-];
 
 fn parse_iso(value: &str) -> Option<i64> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
@@ -91,6 +74,8 @@ fn needs_refresh(link: &Value, now_ms: i64) -> bool {
 }
 
 type PullRequestKey = (String, String, u64);
+/// Projects may route the same repository to different accounts.
+type ProjectKey = (String, PullRequestKey);
 
 fn key_of(target: &Value) -> Option<PullRequestKey> {
     Some((
@@ -105,58 +90,56 @@ fn key_of(target: &Value) -> Option<PullRequestKey> {
 struct Due {
     target: Value,
     project_id: String,
-    thread_ids: Vec<String>,
+    /// Link time for each thread, to distinguish unlinking and linking again
+    /// while the host request is in progress.
+    links: BTreeMap<String, Value>,
 }
 
-/// The links a reported state makes due: every unarchived thread linking `key`, whether its
-/// snapshot is merged or was read within [`FRESH_FOR`].
+/// Reports make even merged and recently read links due. A report is a
+/// trigger only: each project reads with its own credentials.
 fn due_reported<'a>(
     threads: impl IntoIterator<Item = (&'a str, &'a str, bool, &'a Value)>,
     key: &PullRequestKey,
-) -> Option<Due> {
-    let mut due: Option<Due> = None;
-    for (thread_id, project_id, archived, row) in threads {
-        if archived {
-            continue;
-        }
-        if !visible(row).any(|link| key_of(link).as_ref() == Some(key)) {
-            continue;
-        }
-        let entry = due.get_or_insert_with(|| Due {
-            target: json!({"host": key.0, "repository": key.1, "number": key.2}),
-            project_id: project_id.to_owned(),
-            thread_ids: Vec::new(),
-        });
-        if !entry.thread_ids.iter().any(|id| id == thread_id) {
-            entry.thread_ids.push(thread_id.to_owned());
-        }
-    }
-    due
+) -> Vec<Due> {
+    collect_due(
+        threads,
+        |_, _| true,
+        |link| key_of(link).as_ref() == Some(key),
+    )
 }
 
-/// Every link to reread in the unarchived threads `include` accepts, one entry per pull request.
 fn due_links<'a>(
     threads: impl IntoIterator<Item = (&'a str, &'a str, bool, &'a Value)>,
     include: impl Fn(&str, &Value) -> bool,
     now_ms: i64,
 ) -> Vec<Due> {
-    let mut due = BTreeMap::<PullRequestKey, Due>::new();
+    collect_due(threads, include, |link| needs_refresh(link, now_ms))
+}
+
+fn collect_due<'a>(
+    threads: impl IntoIterator<Item = (&'a str, &'a str, bool, &'a Value)>,
+    include: impl Fn(&str, &Value) -> bool,
+    due_link: impl Fn(&Value) -> bool,
+) -> Vec<Due> {
+    let mut due = BTreeMap::<ProjectKey, Due>::new();
     for (thread_id, project_id, archived, row) in threads {
         if archived || !include(thread_id, row) {
             continue;
         }
-        for link in visible(row).filter(|link| needs_refresh(link, now_ms)) {
+        for link in visible(row).filter(|link| due_link(link)) {
             let Some(key) = key_of(link) else {
                 continue;
             };
-            let entry = due.entry(key.clone()).or_insert_with(|| Due {
-                target: json!({"host": key.0, "repository": key.1, "number": key.2}),
-                project_id: project_id.to_owned(),
-                thread_ids: Vec::new(),
-            });
-            if !entry.thread_ids.iter().any(|id| id == thread_id) {
-                entry.thread_ids.push(thread_id.to_owned());
-            }
+            let entry = due
+                .entry((project_id.to_owned(), key.clone()))
+                .or_insert_with(|| Due {
+                    target: json!({"host": key.0, "repository": key.1, "number": key.2}),
+                    project_id: project_id.to_owned(),
+                    links: BTreeMap::new(),
+                });
+            entry
+                .links
+                .insert(thread_id.to_owned(), link["linkedAt"].clone());
         }
     }
     due.into_values().collect()
@@ -168,10 +151,12 @@ fn linking(opened: &Value) -> impl Fn(&str, &Value) -> bool + '_ {
 }
 
 /// A read of one pull request, kept for [`FRESH_FOR`].
+#[derive(Debug)]
 struct Read {
     at: Instant,
     snapshot: Value,
-    stack: Value,
+    /// An omitted field leaves the current stack alone. JSON null clears it.
+    stack: Option<Value>,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Read>>>;
@@ -181,6 +166,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<Read>>>;
 #[derive(Default, Debug)]
 pub(crate) struct ReportedSyncs {
     inner: tokio::sync::Mutex<HashMap<PullRequestKey, ReportedSync>>,
+    /// Kept on this AppState, never shared with other servers in the process.
+    slots: Mutex<HashMap<ProjectKey, Slot>>,
 }
 
 #[derive(Default, Debug)]
@@ -220,22 +207,22 @@ impl ReportedSyncs {
     }
 }
 
-fn slots() -> &'static Mutex<HashMap<PullRequestKey, Slot>> {
-    static SLOTS: OnceLock<Mutex<HashMap<PullRequestKey, Slot>>> = OnceLock::new();
-    SLOTS.get_or_init(Mutex::default)
-}
-
-fn slot(key: PullRequestKey) -> Slot {
-    let mut slots = slots().lock().unwrap_or_else(|e| e.into_inner());
-    if slots.len() >= CACHE_PRUNE_AT {
-        // Drop reads that are no longer reused and that no reread is holding.
-        slots.retain(|_, slot| {
-            slot.try_lock()
-                .map(|read| read.as_ref().is_some_and(|r| r.at.elapsed() < FRESH_FOR))
-                .unwrap_or(true)
-        });
+impl ReportedSyncs {
+    fn slot(&self, project_id: &str, key: PullRequestKey) -> Slot {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= CACHE_PRUNE_AT {
+            // Drop reads that are no longer reused and that no reread is holding.
+            slots.retain(|_, slot| {
+                slot.try_lock()
+                    .map(|read| read.as_ref().is_some_and(|r| r.at.elapsed() < FRESH_FOR))
+                    .unwrap_or(true)
+            });
+        }
+        slots
+            .entry((project_id.to_owned(), key))
+            .or_default()
+            .clone()
     }
-    slots.entry(key).or_default().clone()
 }
 
 /// Reads one pull request from its host as a link snapshot and its stack.
@@ -243,7 +230,7 @@ async fn read_from_host(
     state: &crate::AppState,
     project_id: &str,
     target: &Value,
-) -> Option<(Value, Value)> {
+) -> Option<(Value, Option<Value>)> {
     let query = json!({
         "host": target["host"],
         "repository": target["repository"],
@@ -256,24 +243,23 @@ async fn read_from_host(
     else {
         return None;
     };
-    let mut snapshot = Map::new();
-    for key in SNAPSHOT_FIELDS {
-        if let Some(value) = summary.get(key) {
-            snapshot.insert(key.to_owned(), value.clone());
+    // Summary.stack is only a membership badge. A thread link carries the
+    // complete native stack, including its base and ordered layers.
+    let stack = match summary.get("stack") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(_) => {
+            let stack = crate::provider_rpc::dispatch(state, "pullRequests.stack", &query)
+                .await?
+                .ok()?;
+            Some(pull_request_stack(&stack)?)
         }
-    }
-    snapshot.insert(
-        "syncedAt".into(),
-        json!(crate::auth_service::iso(crate::auth_service::now())),
-    );
-    Some((
-        Value::Object(snapshot),
-        summary.get("stack").cloned().unwrap_or(Value::Null),
-    ))
+    };
+    Some((pull_request_snapshot(&summary), stack))
 }
 
 /// The kept read, when it is still fresh at `now`.
-fn reuse(kept: Option<&Read>, now: Instant) -> Option<(Value, Value)> {
+fn reuse(kept: Option<&Read>, now: Instant) -> Option<(Value, Option<Value>)> {
     kept.filter(|r| now.saturating_duration_since(r.at) < FRESH_FOR)
         .map(|r| (r.snapshot.clone(), r.stack.clone()))
 }
@@ -286,14 +272,19 @@ async fn read_at(
     project_id: &str,
     target: &Value,
     fresh: bool,
-) -> Option<(Value, Value)> {
-    let slot = slot(key_of(target)?);
+) -> Option<(Value, Option<Value>)> {
+    let slot = state
+        .pull_requests
+        .reported_syncs
+        .slot(project_id, key_of(target)?);
     let mut kept = slot.lock().await;
     if fresh {
         if let Some(reused) = reuse(kept.as_ref(), Instant::now()) {
             return Some(reused);
         }
     }
+    // A failed forced read must not leave an old authorization result reusable.
+    *kept = None;
     let (snapshot, stack) = read_from_host(state, project_id, target).await?;
     *kept = Some(Read {
         at: Instant::now(),
@@ -303,7 +294,11 @@ async fn read_at(
     Some((snapshot, stack))
 }
 
-async fn read(state: &crate::AppState, project_id: &str, target: &Value) -> Option<(Value, Value)> {
+async fn read(
+    state: &crate::AppState,
+    project_id: &str,
+    target: &Value,
+) -> Option<(Value, Option<Value>)> {
     read_at(state, project_id, target, true).await
 }
 
@@ -312,42 +307,106 @@ async fn read_fresh(
     state: &crate::AppState,
     project_id: &str,
     target: &Value,
-) -> Option<(Value, Value)> {
+) -> Option<(Value, Option<Value>)> {
     read_at(state, project_id, target, false).await
+}
+
+/// Preserve a stack when a provider omitted it, and avoid publishing a change
+/// just because the same snapshot was read at a later time.
+fn changed(link: &Value, mut snapshot: Value, stack: Option<&Value>) -> Option<(Value, Value)> {
+    let old = &link["snapshot"];
+    if link["host"] == "github.com"
+        && snapshot["state"] == "open"
+        && old["state"] == "open"
+        && snapshot["mergeability"] == "unknown"
+        && old["mergeability"].is_string()
+        && snapshot["updatedAt"] == old["updatedAt"]
+    {
+        snapshot["mergeability"] = old["mergeability"].clone();
+    }
+    let stack = stack.unwrap_or(&link["stack"]);
+    let same = SNAPSHOT_FIELDS.iter().all(|&k| old[k] == snapshot[k]);
+    (!same || *stack != link["stack"]).then(|| (snapshot, stack.clone()))
 }
 
 async fn store(
     state: Arc<crate::AppState>,
+    item: &Due,
     thread_id: &str,
-    target: &Value,
+    linked_at: &Value,
     snapshot: &Value,
-    stack: &Value,
+    stack: Option<&Value>,
 ) {
-    let command = json!({
-        "type": "thread.pull-request-link.sync",
-        "commandId": format!("server:pr-sync:{thread_id}:{}", crate::platform::uuid_v4()),
-        "threadId": thread_id,
-        "host": target["host"],
-        "repository": target["repository"],
-        "number": target["number"],
-        "snapshot": snapshot,
-        "stack": stack,
-    });
+    let command = {
+        let store = state.store.read().await;
+        let Some(thread) = store.threads.get(thread_id) else {
+            return;
+        };
+        let Some(link) = active_pull_request_link(thread, &item.project_id, &item.target)
+            .filter(|link| link["linkedAt"] == *linked_at)
+        else {
+            return;
+        };
+        let Some((snapshot, stack)) = changed(link, snapshot.clone(), stack) else {
+            return;
+        };
+        json!({
+            "type": "thread.pull-request-link.sync",
+            "commandId": format!("server:pr-sync:{thread_id}:{}", crate::platform::uuid_v4()),
+            "threadId": thread_id,
+            "expectedProjectId": item.project_id,
+            "expectedLinkedAt": linked_at,
+            "expectedSyncedAt": link["snapshot"]["syncedAt"],
+            "host": item.target["host"],
+            "repository": item.target["repository"],
+            "number": item.target["number"],
+            "snapshot": snapshot,
+            "stack": stack,
+        })
+    };
     let _ = crate::dispatch_orchestration_command(state, command).await;
 }
 
 /// Reads a newly linked pull request and stores the result on the link.
 pub(crate) async fn sync(state: Arc<crate::AppState>, thread_id: String, target: Value) {
-    let project_id = {
+    let item = {
         let store = state.store.read().await;
         let Some(thread) = store.threads.get(&thread_id) else {
             return;
         };
-        thread.project_id.clone()
+        let Some(link) = active_pull_request_link(thread, &thread.project_id, &target) else {
+            return;
+        };
+        Due {
+            project_id: thread.project_id.clone(),
+            target,
+            links: BTreeMap::from([(thread_id, link["linkedAt"].clone())]),
+        }
     };
     // Foreground: a person just linked it.
-    if let Some((snapshot, stack)) = read(&state, &project_id, &target).await {
-        store(state, &thread_id, &target, &snapshot, &stack).await;
+    reread_one(&state, &item, false).await;
+}
+
+async fn reread_one(state: &Arc<crate::AppState>, item: &Due, force: bool) {
+    let loaded = if force {
+        read_fresh(state, &item.project_id, &item.target).await
+    } else {
+        read(state, &item.project_id, &item.target).await
+    };
+    // A failed or refused read leaves the link as it is until the next trigger.
+    let Some((snapshot, stack)) = loaded else {
+        return;
+    };
+    for (thread_id, linked_at) in &item.links {
+        store(
+            state.clone(),
+            item,
+            thread_id,
+            linked_at,
+            &snapshot,
+            stack.as_ref(),
+        )
+        .await;
     }
 }
 
@@ -356,18 +415,7 @@ pub(crate) async fn sync(state: Arc<crate::AppState>, thread_id: String, target:
 async fn reread(state: Arc<crate::AppState>, due: Vec<Due>, force: bool) {
     crate::github_rate::in_background(async {
         for item in due {
-            let loaded = if force {
-                read_fresh(&state, &item.project_id, &item.target).await
-            } else {
-                read(&state, &item.project_id, &item.target).await
-            };
-            // A failed or refused read leaves the link as it is until the next trigger.
-            let Some((snapshot, stack)) = loaded else {
-                continue;
-            };
-            for thread_id in &item.thread_ids {
-                store(state.clone(), thread_id, &item.target, &snapshot, &stack).await;
-            }
+            reread_one(&state, &item, force).await;
         }
     })
     .await;
@@ -429,9 +477,7 @@ async fn sync_reported_key(state: &Arc<crate::AppState>, key: &PullRequestKey) {
             key,
         )
     };
-    if let Some(item) = due {
-        reread(state.clone(), vec![item], true).await;
-    }
+    reread(state.clone(), due, true).await;
 }
 
 /// Returns at once; the reread runs in the background. Reports for one pull request key
@@ -536,7 +582,10 @@ mod tests {
         ]});
         let due = due_links([("t1", "p", false, &row)], linking(&opened(1)), NOW);
         assert_eq!(numbers(&due), vec![1, 2, 3]);
-        assert_eq!(due[0].thread_ids, vec!["t1".to_owned()]);
+        assert_eq!(
+            due[0].links.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["t1"]
+        );
     }
 
     #[test]
@@ -547,8 +596,13 @@ mod tests {
             link(2, json!({"state":"open","syncedAt":recent})),
         ]});
         let key = ("github.com".to_owned(), "o/r".to_owned(), 1);
-        let due = due_reported([("t1", "p1", false, &row)], &key).expect("the link is due");
-        assert_eq!(due.thread_ids, vec!["t1".to_owned()]);
+        let due = due_reported([("t1", "p1", false, &row)], &key)
+            .pop()
+            .expect("the link is due");
+        assert_eq!(
+            due.links.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["t1"]
+        );
         assert_eq!(due.project_id, "p1");
         assert_eq!(
             due.target,
@@ -558,16 +612,102 @@ mod tests {
         // The host and repository match case-insensitively.
         let upper = json!({"pullRequests":[{"host":"GitHub.com","repository":"O/R",
             "number":1,"source":"agent","snapshot":{"state":"merged","syncedAt":recent}}]});
-        assert!(due_reported([("t1", "p1", false, &upper)], &key).is_some());
+        assert!(!due_reported([("t1", "p1", false, &upper)], &key).is_empty());
 
         // Other pull requests, archived threads and dismissed links are skipped.
         let other = json!({"pullRequests":[link(2, Value::Null)]});
-        assert!(due_reported([("t1", "p1", false, &other)], &key).is_none());
-        assert!(due_reported([("t1", "p1", true, &row)], &key).is_none());
+        assert!(due_reported([("t1", "p1", false, &other)], &key).is_empty());
+        assert!(due_reported([("t1", "p1", true, &row)], &key).is_empty());
         let mut dismissed = link(1, Value::Null);
         dismissed["source"] = json!("stack-dismissed");
         let only_dismissed = json!({"pullRequests":[dismissed]});
-        assert!(due_reported([("t1", "p1", false, &only_dismissed)], &key).is_none());
+        assert!(due_reported([("t1", "p1", false, &only_dismissed)], &key).is_empty());
+    }
+
+    #[test]
+    fn reads_are_grouped_within_a_project_and_never_shared_between_servers() {
+        let row = json!({"pullRequests":[link(1, Value::Null)]});
+        let threads = [("a", "p-a", false, &row), ("b", "p-b", false, &row)];
+        let key = key_of(&opened(1)).unwrap();
+        for due in [
+            due_links(threads, |_, _| true, NOW),
+            due_reported(threads, &key),
+        ] {
+            assert_eq!(due.len(), 2);
+            assert_eq!(due[0].project_id, "p-a");
+            assert!(due[0].links.contains_key("a"));
+            assert!(!due[0].links.contains_key("b"));
+            assert_eq!(due[1].project_id, "p-b");
+            assert!(due[1].links.contains_key("b"));
+            assert!(!due[1].links.contains_key("a"));
+        }
+        let first = ReportedSyncs::default();
+        let second = ReportedSyncs::default();
+        let cached = first.slot("p-a", key.clone());
+        assert!(Arc::ptr_eq(&cached, &first.slot("p-a", key.clone())));
+        assert!(!Arc::ptr_eq(&cached, &first.slot("p-b", key.clone())));
+        assert!(!Arc::ptr_eq(&cached, &second.slot("p-a", key)));
+    }
+
+    #[test]
+    fn absent_stack_preserves_layers_and_identical_reads_do_not_emit_events() {
+        let old = json!({"host":"github.com","stack":{"kind":"native","layers":[]},
+            "snapshot":{"state":"open","mergeability":"mergeable","syncedAt":"before"}});
+        let mut snapshot = json!({"state":"open","mergeability":"unknown","syncedAt":"after"});
+        assert!(changed(&old, snapshot.clone(), None).is_none());
+        assert_eq!(
+            changed(&old, snapshot.clone(), Some(&Value::Null))
+                .unwrap()
+                .1,
+            Value::Null
+        );
+        snapshot["state"] = json!("closed");
+        assert_eq!(changed(&old, snapshot, None).unwrap().1, old["stack"]);
+    }
+
+    #[tokio::test]
+    async fn stale_background_sync_is_rejected_under_the_dispatch_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::AppState::new(root.path(), vec![]).await.unwrap();
+        let mut thread = crate::Thread::from_stored(
+            json!({
+                "thread": {"id":"t","projectId":"p","title":"Example"}
+            }),
+            root.path().to_str(),
+        );
+        let mut original = link(1, json!({"state":"open","syncedAt":"previous"}));
+        original["linkedAt"] = json!("first");
+        thread.row["pullRequests"] = json!([original]);
+        state.store.write().await.threads.insert("t".into(), thread);
+        for change in ["move", "archive", "dismiss", "relink", "newer"] {
+            {
+                let mut store = state.store.write().await;
+                let thread = store.threads.get_mut("t").unwrap();
+                thread.project_id = if change == "move" { "other" } else { "p" }.to_owned();
+                thread.archived = change == "archive";
+                let link = &mut thread.row["pullRequests"][0];
+                *link = original.clone();
+                match change {
+                    "dismiss" => link["source"] = json!("stack-dismissed"),
+                    "relink" => link["linkedAt"] = json!("again"),
+                    "newer" => link["snapshot"]["syncedAt"] = json!("newer"),
+                    _ => {}
+                }
+            }
+            let command = json!({
+                "commandId": format!("server:pr-sync:t:{change}"),
+                "threadId":"t","type":"thread.pull-request-link.sync",
+                "expectedProjectId":"p","expectedLinkedAt":"first","expectedSyncedAt":"previous",
+                "host":"github.com","repository":"o/r","number":1,
+                "snapshot":{"state":"merged","syncedAt":"stale"},"stack":null
+            });
+            let result = crate::dispatch_orchestration_command(state.clone(), command).await;
+            assert!(result.is_err(), "accepted a stale read after {change}");
+            assert_eq!(
+                state.store.read().await.threads["t"].row["pullRequests"][0]["snapshot"]["state"],
+                "open"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -597,7 +737,7 @@ mod tests {
             "closedAt":"2026-01-02T00:00:00Z","headRefName":"fix","baseRefName":"main",
             "author":{"__typename":"User","login":"demo","name":null,"avatarUrl":null},
             "latestReviews":{"nodes":[]},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]},
-            "stack":null,"stackEntry":null
+            "stack":{"number":18,"baseRefName":"main","size":2},"stackEntry":{"position":2}
         }}}});
         let response_file = root.join("summary.json");
         tokio::fs::write(&response_file, response.to_string())
@@ -606,10 +746,18 @@ mod tests {
         let fake = root.join("gh");
         tokio::fs::write(
             &fake,
-            format!(
-                "#!/bin/sh\nset -eu\nif [ \"$1\" = auth ]; then printf fixture-token; exit 0; fi\nfor endpoint do :; done\ncase \"$endpoint\" in\n  graphql) cat >/dev/null; cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
-                response_file.display()
-            ),
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = auth ]; then printf fixture-token; exit 0; fi
+for endpoint do :; done
+case "$endpoint" in
+  user) printf '%s' '{"id":72,"login":"demo"}' ;;
+  graphql) cat >/dev/null; cat summary.json ;;
+  'repos/acme/web/stacks?pull_request=7') printf '%s' '[{"number":18}]' ;;
+  repos/acme/web/stacks/18) printf '%s' '{"id":88,"number":18,"html_url":"https://github.com/acme/web/stack/18","base":"main","pull_requests":[{"number":6,"head":{"ref":"before"},"state":"closed"},{"number":7,"head":{"ref":"fix"},"merged_at":"2026-01-02T00:00:00Z"}]}' ;;
+  *) exit 1 ;;
+esac
+"#,
         )
         .await
         .unwrap();
@@ -669,6 +817,14 @@ mod tests {
             ["snapshot"]["state"]
             .clone();
         assert_eq!(stored, json!("merged"));
+        let stack = state.store.read().await.threads["t1"].row["pullRequests"][0]["stack"].clone();
+        assert_eq!(
+            stack,
+            json!({
+                "kind":"native","number":18,"id":"88","url":"https://github.com/acme/web/stack/18","base":"main",
+                "layers":[{"number":6,"headBranch":"before","state":"closed"},{"number":7,"headBranch":"fix","state":"merged"}]
+            })
+        );
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
@@ -710,7 +866,10 @@ mod tests {
             NOW,
         );
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].thread_ids, vec!["t1".to_owned(), "t2".to_owned()]);
+        assert_eq!(
+            due[0].links.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["t1", "t2"]
+        );
     }
 
     #[test]
@@ -782,11 +941,11 @@ mod tests {
         let kept = Read {
             at,
             snapshot: json!({"state":"open"}),
-            stack: Value::Null,
+            stack: Some(Value::Null),
         };
         assert_eq!(
             reuse(Some(&kept), at + FRESH_FOR - Duration::from_millis(1)),
-            Some((json!({"state":"open"}), Value::Null))
+            Some((json!({"state":"open"}), Some(Value::Null)))
         );
         assert_eq!(reuse(Some(&kept), at + FRESH_FOR), None);
         assert_eq!(reuse(None, at), None);

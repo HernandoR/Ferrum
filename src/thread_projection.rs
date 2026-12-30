@@ -1697,6 +1697,57 @@ pub(crate) fn pull_request_snapshot(summary: &Value) -> Value {
     Value::Object(snapshot)
 }
 
+/// Only a complete native stack belongs on a thread. Summary membership
+/// badges and provider-only fields are not part of ThreadPullRequestStack.
+pub(crate) fn pull_request_stack(stack: &Value) -> Option<Value> {
+    if stack.is_null() {
+        return Some(Value::Null);
+    }
+    let nonempty = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let positive = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let mut layers = Vec::new();
+    for layer in stack["layers"].as_array()? {
+        let state = layer["state"].as_str()?;
+        if !matches!(state, "open" | "closed" | "merged") {
+            return None;
+        }
+        layers.push(json!({
+            "number":positive(&layer["number"])?,
+            "headBranch":nonempty(&layer["headBranch"])?,
+            "state":state
+        }));
+    }
+    Some(json!({
+        "kind":"native",
+        "id":nonempty(&stack["id"])?,
+        "number":positive(&stack["number"])?,
+        "url":nonempty(&stack["url"])?,
+        "base":nonempty(&stack["base"])?,
+        "layers":layers
+    }))
+}
+
+/// A refresh is bound to the visible link in the project whose credentials
+/// were used to read it. A dismissal stays hidden until an explicit relink.
+pub(crate) fn active_pull_request_link<'a>(
+    thread: &'a Thread,
+    project_id: &str,
+    target: &Value,
+) -> Option<&'a Value> {
+    if thread.archived || thread.project_id != project_id {
+        return None;
+    }
+    thread.row["pullRequests"]
+        .as_array()?
+        .iter()
+        .find(|link| link["source"] != "stack-dismissed" && same_link(link, target, false))
+}
+
 pub(crate) fn same_link(a: &Value, b: &Value, issue: bool) -> bool {
     field(a, "host").eq_ignore_ascii_case(field(b, "host"))
         && if issue {
@@ -2708,6 +2759,29 @@ fn run_handoff(handoff: &Value) -> bool {
 #[cfg(test)]
 mod pull_request_tests {
     use super::*;
+
+    #[test]
+    fn thread_stacks_require_complete_layers_and_discard_provider_extras() {
+        let badge = json!({"number":5,"position":2,"size":2,"base":"main"});
+        assert!(pull_request_stack(&badge).is_none());
+        assert_eq!(pull_request_stack(&Value::Null), Some(Value::Null));
+        let mut stack = json!({
+            "number":5,"id":"n5","url":"https://github.com/o/r/stack/5","base":"main",
+            "layers":[{"number":8,"headBranch":"a","state":"merged","title":"private"},
+                      {"number":9,"headBranch":"b","state":"open","headSha":"abc"}]
+        });
+        let stored = pull_request_stack(&stack).unwrap();
+        assert_eq!(stored["kind"], "native");
+        assert_eq!(
+            stored["layers"],
+            json!([
+                {"number":8,"headBranch":"a","state":"merged"},
+                {"number":9,"headBranch":"b","state":"open"}
+            ])
+        );
+        stack["layers"][0]["number"] = json!(0);
+        assert!(pull_request_stack(&stack).is_none());
+    }
 
     #[test]
     fn unlink_keeps_a_dismissal_and_watch_history_until_explicit_relink() {

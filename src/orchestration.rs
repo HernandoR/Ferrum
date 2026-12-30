@@ -2622,6 +2622,23 @@ async fn apply_command<H: CommandHost>(
                 .threads
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+            if command_type == "thread.pull-request-link.sync" {
+                // A host read may have waited for the dispatch lock after the
+                // thread moved or its link changed. Only background refreshes
+                // carry these preconditions; explicit link commands are unchanged.
+                if let Some(project_id) = command["expectedProjectId"].as_str() {
+                    let current = crate::thread_projection::active_pull_request_link(
+                        thread, project_id, command,
+                    );
+                    anyhow::ensure!(
+                        current.is_some_and(|link| {
+                            link["linkedAt"] == command["expectedLinkedAt"]
+                                && link["snapshot"]["syncedAt"] == command["expectedSyncedAt"]
+                        }),
+                        "The pull request link changed while it was being refreshed."
+                    );
+                }
+            }
             let at = crate::auth_service::iso(crate::auth_service::now());
             let row = if command_type == "thread.pull-request.watch" {
                 crate::thread_projection::watch_patch(thread, command, &at)
