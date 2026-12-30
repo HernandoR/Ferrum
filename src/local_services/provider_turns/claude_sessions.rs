@@ -530,6 +530,9 @@ impl Sessions {
 
     /// Close `session`'s CLI, if it runs (a detach).
     pub(crate) fn close(&self, session: &str) {
+        // Stopping the reader is asynchronous. Detach the route first so
+        // a new sign-in cannot reach a CLI that is already closing.
+        self.unregister(session);
         self.clear_session_sign_in_notices(session);
         self.take_retained_context(session);
         if let Some(live) = self.lock().remove(session) {
@@ -747,6 +750,22 @@ mod tests {
         let no_effort = json!({"model": "claude-haiku-5-5", "effort": null, "settings": {}});
         assert!(!can_apply_live(&live, &no_effort));
         assert!(can_apply_live(&no_effort, &sonnet));
+    }
+
+    #[test]
+    fn detach_revokes_the_route_before_the_cli_reader_exits() {
+        let sessions = Sessions::default();
+        let closing = sessions.control_channel(Some("closing"));
+        let other = sessions.control_channel(Some("other"));
+
+        sessions.close("closing");
+        let routes = sessions.controls.lock().unwrap();
+        assert!(!routes.contains_key("closing"));
+        assert_eq!(routes["other"].0, other.id);
+        assert!(
+            !closing.sender.is_closed(),
+            "the reader is deliberately still live"
+        );
     }
 
     #[test]
