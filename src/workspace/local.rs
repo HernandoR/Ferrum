@@ -113,10 +113,10 @@ impl Workspace for LocalWorkspace {
         self.listings.search_contents(input).boxed()
     }
     fn read_file<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
-        files::read_file(input).boxed()
+        files::read_file(input, &self.data_dir, self.settings.database_dir()).boxed()
     }
     fn write_file<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
-        files::write_file(input).boxed()
+        files::write_file(input, &self.data_dir, self.settings.database_dir()).boxed()
     }
     fn file_metadata<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
         files::metadata(input).boxed()

@@ -1,5 +1,7 @@
 mod listing;
+mod transfer;
 pub use listing::{list_ignored_files, ListingIndexes};
+pub(crate) use transfer::{authorize_write, read_file, write_file};
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -10,38 +12,11 @@ fn error(kind: &str, message: String) -> Value {
     json!({"_tag": kind, "message": message})
 }
 
-fn root(input: &Value) -> Result<PathBuf, Value> {
-    let cwd = input["cwd"].as_str().ok_or_else(|| {
-        error(
-            "ProjectEntriesError",
-            "A workspace root is required.".into(),
-        )
-    })?;
-    let path = PathBuf::from(cwd);
-    if !path.is_dir() {
-        return Err(error(
-            "ProjectEntriesError",
-            format!("Workspace root is not a directory: {cwd}"),
-        ));
-    }
-    Ok(path)
-}
-
 fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-fn within(root: &Path, path: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else {
-        return false;
-    };
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    path.starts_with(root)
 }
 
 fn entry(root: &Path, path: &Path, ignored: bool) -> Option<Value> {
@@ -90,69 +65,6 @@ fn sorted_entries(root: &Path, directory: &Path) -> std::io::Result<Vec<Value>> 
         .collect::<Vec<_>>();
     values.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     Ok(values)
-}
-
-pub async fn read_file(input: &Value) -> Option<Reply> {
-    input.get("cwd")?;
-    let result = (|| {
-        let root = root(input)?;
-        let relative_path = input["relativePath"].as_str().unwrap_or_default();
-        let path = if Path::new(relative_path).is_absolute() {
-            PathBuf::from(relative_path)
-        } else {
-            root.join(relative_path)
-        };
-        if !Path::new(relative_path).is_absolute() && !within(&root, &path) {
-            return Err(error(
-                "ProjectReadFileError",
-                "The path is outside the workspace.".into(),
-            ));
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && input["allowMissing"] == true => {
-                return Ok(
-                    json!({"relativePath": relative_path, "contents":"", "byteLength":0, "truncated":false, "exists":false}),
-                );
-            }
-            Err(e) => return Err(error("ProjectReadFileError", e.to_string())),
-        };
-        let text = String::from_utf8(bytes.clone()).map_err(|_| {
-            error(
-                "ProjectReadFileError",
-                "Binary files cannot be read.".into(),
-            )
-        })?;
-        Ok(
-            json!({"relativePath": relative_path, "contents":text, "byteLength":bytes.len(), "truncated":false}),
-        )
-    })();
-    Some(result)
-}
-
-pub async fn write_file(input: &Value) -> Option<Reply> {
-    input.get("cwd")?;
-    let result = (|| {
-        let root = root(input)?;
-        let relative_path = input["relativePath"].as_str().unwrap_or_default();
-        if Path::new(relative_path).is_absolute()
-            || relative_path.split('/').any(|part| part == "..")
-        {
-            return Err(error(
-                "ProjectWriteFileError",
-                "The path is outside the workspace.".into(),
-            ));
-        }
-        let path = root.join(relative_path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| error("ProjectWriteFileError", e.to_string()))?;
-        }
-        std::fs::write(&path, input["contents"].as_str().unwrap_or_default())
-            .map_err(|e| error("ProjectWriteFileError", e.to_string()))?;
-        Ok(json!({"relativePath": relative_path}))
-    })();
-    Some(result)
 }
 
 pub async fn metadata(input: &Value) -> Option<Reply> {

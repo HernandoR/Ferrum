@@ -113,6 +113,11 @@ fn sparse_order(sparse: Value, normalized: &Value) -> Value {
     }
 }
 impl Settings {
+    #[cfg(feature = "native")]
+    pub(crate) fn database_dir(&self) -> Option<&Path> {
+        self.history_dir.as_deref()
+    }
+
     /// The settings service over `documents`, which holds settings.json.
     #[cfg(feature = "native")]
     pub(crate) fn open_in(

@@ -160,6 +160,27 @@ async fn file_operations_match_the_local_workspace() {
 }
 
 #[tokio::test]
+async fn base64_file_transfer_respects_remote_confinement() {
+    let s = setup().await;
+    let read = json!({"cwd":s.root,"relativePath":"asset.bin","encoding":"base64"});
+    let mut write = read.clone();
+    write["contents"] = json!("AP8BCg==");
+    s.remote.write_file(&write).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(s.root.join("asset.bin")).unwrap(),
+        [0, 255, 1, 10]
+    );
+    let result = s.remote.read_file(&read).await.unwrap().unwrap();
+    assert_eq!(result["contents"], write["contents"]);
+    assert_eq!(result["byteLength"], 4);
+    assert_eq!(s.local.read_file(&read).await.unwrap().unwrap(), result);
+    write["relativePath"] = json!("../escape.bin");
+    let error = s.remote.write_file(&write).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("outside"), "{error}");
+    assert!(!s.root.parent().unwrap().join("escape.bin").exists());
+}
+
+#[tokio::test]
 async fn vcs_status_matches_the_local_workspace() {
     let s = setup().await;
     git(&s.root, &["init", "-q", "-b", "main"]);

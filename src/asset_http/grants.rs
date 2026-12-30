@@ -475,7 +475,9 @@ fn attachment_grant(
         .filter(|_| resource["disposition"] == "inline")
         .and_then(inline_mime);
     let mut claims = json!({"version":1,"kind":"attachment","attachmentId":id});
-    if ext.is_some() && inline.is_none() && video.is_none() {
+    if resource["disposition"] == "attachment"
+        || (ext.is_some() && inline.is_none() && video.is_none())
+    {
         claims["download"] = json!(true);
     }
     if let Some(name) = resource["fileName"].as_str() {
@@ -573,6 +575,40 @@ fn draft_image_grant(
 mod download_tests {
     use super::*;
     use axum::http::{header, HeaderMap, Method, StatusCode};
+
+    #[tokio::test]
+    async fn a_video_download_is_an_attachment_while_a_player_can_request_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::from_base(tmp.path().join("app"));
+        std::fs::create_dir_all(&paths.attachments).unwrap();
+        let id = "thread-34b44439-86e3-49f3-b2e5-bf4e2a86e45b-mp4";
+        std::fs::write(paths.attachments.join(format!("{id}.mp4")), b"video").unwrap();
+        for (disposition, download) in [("attachment", true), ("inline", false)] {
+            let grant = prepare(
+                &paths,
+                &json!({"resource": {
+                    "_tag": "attachment", "attachmentId": id, "fileName": "clip.mp4",
+                    "mimeType": "video/mp4", "disposition": disposition
+                }}),
+            )
+            .unwrap();
+            assert_eq!(grant.claims["download"] == true, download);
+            let response = crate::asset_http::serve(
+                &paths,
+                &grant.claims,
+                &grant.name,
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await;
+            let header = response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(header.starts_with("attachment"), download, "{header}");
+        }
+    }
 
     #[tokio::test]
     async fn attachments_use_safe_headers_and_reject_a_replaced_target() {
