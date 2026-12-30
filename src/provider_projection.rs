@@ -1525,8 +1525,8 @@ impl Thread {
         {
             session["status"] = json!("waiting");
         }
-        let antigravity = thread.driver == provider::ANTIGRAVITY;
-        if (claude || antigravity) && stopped.is_none() && !crashed {
+        let acp_restart = matches!(thread.driver.as_str(), provider::ANTIGRAVITY | provider::FX);
+        if (claude || acp_restart) && stopped.is_none() && !crashed {
             if let Some((phase, at)) = &self.provider.session_startup {
                 session["updatedAt"] = json!(iso((*at).max(thread.created_at)));
                 if let Some(phase) = phase {

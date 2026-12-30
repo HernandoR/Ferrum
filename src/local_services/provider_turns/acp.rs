@@ -1847,6 +1847,12 @@ pub(super) async fn run(
         .run(&mut agent, &mut cancel, resumed, provider.continuation)
         .await;
     match outcome {
+        Ended::Settled(end) if agent.flavor == Flavor::Fx && turn.interrupting => {
+            // Cancelling the prompt only stops waiting for child jobs. Close
+            // the session on explicit Stop so those jobs cannot outlive it.
+            agent.close().await;
+            sink.finish(end);
+        }
         Ended::Settled(end) => {
             sink.finish(end);
             sessions.keep(thread, provider.driver, agent, wakes);
@@ -1860,7 +1866,11 @@ pub(super) async fn run(
                 },
             );
             sink.finish(TurnEnd::interrupted(true));
-            agent.stop().await;
+            if agent.flavor == Flavor::Fx {
+                agent.close().await;
+            } else {
+                agent.stop().await;
+            }
         }
         Ended::Detached => {
             sink.finish(TurnEnd::failed(
@@ -2098,6 +2108,14 @@ async fn fx_default_choice(spec: &TurnSpec, provider: &ProviderTurn) -> Option<(
         return None;
     }
     crate::provider_status::fx::default_choice(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The ACP reasoning level, after applying session options.
+fn thought_level(options: &[Value]) -> Option<&str> {
+    options
+        .iter()
+        .find(|option| option["type"] == "select" && option["category"] == "thought_level")
+        .and_then(|option| option["currentValue"].as_str())
 }
 
 /// A select option's values, its groups' included.
@@ -2824,6 +2842,20 @@ impl<'a> Turn<'a> {
         }
     }
 
+    fn finish_cancel(&mut self, agent: &mut Agent, last_usage: Option<Value>) {
+        if matches!(self.flavor, Flavor::Antigravity | Flavor::Fx) {
+            self.sink.send(ProviderEvent::SessionStartup {
+                phase: Some("launch".into()),
+            });
+        }
+        // fx reports its final context window after the session enters
+        // restart, before the provider turn completes.
+        if let Some(params) = last_usage {
+            self.fx_update(agent, &params);
+        }
+        self.finalize(TurnStatus::Interrupted);
+    }
+
     /// The generic flavor's Stop: `session/cancel`, then the prompt's answer
     /// (any stop reason) ends the turn interrupted, the agent kept for the
     /// thread's next turn. One that does not answer is stopped.
@@ -2841,30 +2873,21 @@ impl<'a> Turn<'a> {
             STOP_CONFIRM_TIMEOUT
         };
         let deadline = Instant::now() + timeout;
+        let mut last_usage = None;
         loop {
             let line = tokio::select! {
                 line = agent.cli.next_line() => line,
                 _ = tokio::time::sleep_until(deadline) => None,
             };
             let Some(line) = line else {
-                if self.flavor == Flavor::Antigravity {
-                    self.sink.send(ProviderEvent::SessionStartup {
-                        phase: Some("launch".into()),
-                    });
-                }
-                self.finalize(TurnStatus::Interrupted);
+                self.finish_cancel(agent, last_usage);
                 return Ended::Stopped;
             };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if message.get("method").is_none() && message["id"].as_u64() == Some(self.prompt_rpc) {
-                if self.flavor == Flavor::Antigravity {
-                    self.sink.send(ProviderEvent::SessionStartup {
-                        phase: Some("launch".into()),
-                    });
-                }
-                self.finalize(TurnStatus::Interrupted);
+                self.finish_cancel(agent, last_usage);
                 return Ended::Settled(TurnEnd::interrupted(true));
             }
             if message.get("id").is_some() && message.get("method").is_some() {
@@ -2873,7 +2896,15 @@ impl<'a> Turn<'a> {
                 if self.flavor == Flavor::Kiro {
                     self.kiro_update(agent, &message["params"]);
                 } else if self.flavor == Flavor::Fx {
-                    self.fx_update(agent, &message["params"]);
+                    let params = &message["params"];
+                    if params["update"]["sessionUpdate"] == "usage_update"
+                        && params["sessionId"] == self.session
+                        && params["update"]["_meta"]["isReplay"] != true
+                    {
+                        last_usage = Some(params.clone());
+                    } else {
+                        self.fx_update(agent, params);
+                    }
                 } else {
                     let update = message["params"]["update"].clone();
                     self.update(&update);
@@ -2932,13 +2963,15 @@ impl<'a> Turn<'a> {
         };
         // An agent whose session took the pull request text has notes
         // without it.
+        // Include the live selection, which may be a provider default.
+        let effort = thought_level(&agent.config_options);
         let notes = if self.system_prompt_append {
             crate::agent_instructions::with_feedback(
-                crate::agent_instructions::runtime_info(self.flavor.harness(), model, None),
+                crate::agent_instructions::runtime_info(self.flavor.harness(), model, effort),
                 &self.feedback,
             )
         } else {
-            crate::agent_instructions::runtime(self.flavor.harness(), model, None, &self.feedback)
+            crate::agent_instructions::runtime(self.flavor.harness(), model, effort, &self.feedback)
         };
         let runtime_digest = instruction_digest(&notes);
         let send_runtime = !slash
@@ -4567,6 +4600,17 @@ fn unified_diff(tool: &Tool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_effort_uses_the_live_select_category_only() {
+        let options = [
+            json!({"id": "effort", "type": "select", "currentValue": "low"}),
+            json!({"type": "boolean", "category": "thought_level", "currentValue": "yes"}),
+            json!({"type": "select", "category": "thought_level", "currentValue": "medium"}),
+        ];
+        assert_eq!(thought_level(&options[..2]), None);
+        assert_eq!(thought_level(&options), Some("medium"));
+    }
 
     #[test]
     fn unnamed_text_only_continues_across_tools_inside_code() {

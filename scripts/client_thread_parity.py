@@ -629,7 +629,7 @@ PROVIDER_SCENARIOS = [
     # fx 0.0.13 advertises no full-access mode: the session does not open.
     {"name": "fx no full access", "instance": "fx", "enable": "fx", "model": "default",
      "scenario": "fx_no_full_access.json"},
-    # Stop mid-command: `session/cancel`, fx's cancelled answer, and the agent is kept.
+    # Stop mid-command: cancel the prompt, then close the fx session and its children.
     {"name": "fx interrupt", "instance": "fx", "enable": "fx", "model": "default", "scenario": "fx_interrupt.json",
      "interrupt": "command"},
     # A steer: the reference cancels and prompts again with it; Rust queues it for the next turn.
