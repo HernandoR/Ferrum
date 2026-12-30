@@ -197,6 +197,22 @@ fn event(thread_id: &str, kind: &str, payload: &Value, occurred_at: &str) -> Val
     event
 }
 
+/// An acknowledgement from a CLI retiring after its session was detached.
+/// The session update and detach share one sequence and leave no live session.
+pub(crate) fn session_stop_events(thread_id: &str, session: &Value, at: &str) -> [Value; 2] {
+    let updated = event(thread_id, "provider-session.updated", session, at);
+    let mut detached = event(
+        thread_id,
+        "provider-session.detached",
+        &json!({"providerSessionId":session["id"],"detachedAt":at}),
+        at,
+    );
+    for key in ["driver", "providerInstanceId"] {
+        detached[key] = session[key].clone();
+    }
+    [updated, detached]
+}
+
 /// The order a commit's domain events go in: the order the reference's
 /// writes of that kind put their records in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

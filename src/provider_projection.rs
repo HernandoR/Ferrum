@@ -1339,6 +1339,25 @@ impl Thread {
         self.session_row(instance)
     }
 
+    /// The CLI can acknowledge an interrupt after archive already detached
+    /// it. Report that final state to live subscribers without reattaching a
+    /// stopped session to the durable projection.
+    pub(crate) fn detached_claude_stop(&self, run: &uuid::Uuid, at: &str) -> Option<Value> {
+        if self.provider.session_detached_at.is_none()
+            || !self.provider.detached_runs.contains(run)
+            || self.provider.thread.as_ref()?.driver != provider::CLAUDE_AGENT
+            || self.provider.terminals.contains_key(run)
+        {
+            return None;
+        }
+        let mut session = self.session_row(&self.instance_id())?;
+        session["status"] = json!("stopped");
+        session["updatedAt"] = json!(at);
+        session["lastError"] = Value::Null;
+        session.as_object_mut()?.remove("startupPhase");
+        Some(session)
+    }
+
     /// [`Self::provider_session`], detached or not.
     fn session_row(&self, instance: &str) -> Option<Value> {
         let thread = self.provider.thread.as_ref()?;
@@ -3048,6 +3067,29 @@ mod tests {
             5,
         );
         assert_eq!(thread_record(&live)["status"], "idle");
+    }
+
+    #[test]
+    fn a_detached_claude_session_reports_its_stop_without_becoming_current() {
+        let id = Uuid::new_v4();
+        let mut live = thread(
+            serde_json::from_value(json!({
+                "id":id,"thread_id":"t1","provider":"claudeAgent","status":"running",
+                "started_at":1,"finished_at":null,"error":null,"user_message_id":null
+            }))
+            .unwrap(),
+        );
+        live.row["modelSelection"]["instanceId"] = json!("claudeAgent");
+        live.provider.apply(id, &serde_json::from_value(json!({
+            "type":"provider_thread.updated","driver":"claudeAgent","nativeThreadId":"s","resumed":false
+        })).unwrap(), 2);
+        assert!(live.detached_claude_stop(&id, "at").is_none());
+        live.provider.detach_session(3, &[id], false);
+        assert!(live.detached_claude_stop(&Uuid::new_v4(), "at").is_none());
+        let stopped = live.detached_claude_stop(&id, "at").unwrap();
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(stopped["updatedAt"], "at");
+        assert!(live.provider_session("claudeAgent").is_none());
     }
 
     #[test]

@@ -1073,7 +1073,8 @@ fn thread_events(
     suppress: &[String],
 ) -> Option<crate::thread_events::ThreadEvents> {
     let thread_id = record.event.thread_id()?.to_owned();
-    let revision = store.threads.get(&thread_id)?.revision;
+    let live_thread = store.threads.get(&thread_id)?;
+    let revision = live_thread.revision;
     let at = crate::thread_projection::iso(record.at);
     let order = crate::thread_events::Order::of(&record.event);
     let command_type = record
@@ -1098,6 +1099,18 @@ fn thread_events(
     let after = revision + u64::from(!matches!(record.event, Event::RunOutput { .. }));
     let finish = |items: Option<Vec<Value>>| {
         let items = items.map(|mut items| {
+            if let Event::RunProvider {
+                run_id,
+                event: crate::workspace::ProviderEvent::TurnTerminal { .. },
+                ..
+            } = &record.event
+            {
+                if let Some(session) = live_thread.detached_claude_stop(run_id, &at) {
+                    items.extend(crate::thread_events::session_stop_events(
+                        &thread_id, &session, &at,
+                    ));
+                }
+            }
             if !suppress.is_empty() {
                 items.retain(|item| snapshot_key(item).is_none_or(|key| !suppress.contains(&key)));
             }

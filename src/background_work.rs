@@ -221,6 +221,7 @@ fn source(reports: &[Report]) -> Value {
         (Kind::Subagent, Some(child)) if reports.len() == 1 => {
             json!({"kind": "subagent", "childThreadId": child})
         }
+        (Kind::Command, _) => json!({"kind":"command", "commandCount":reports.len()}),
         (kind, _) => json!({"kind": kind.wire()}),
     }
 }
@@ -266,7 +267,7 @@ mod tests {
         assert_eq!(
             notification(&[command("npm test", "completed")]),
             Some(
-                json!({"source": {"kind": "command"}, "outcome": "completed",
+                json!({"source": {"kind": "command", "commandCount": 1}, "outcome": "completed",
                 "summary": "Command \"npm test\" finished"})
             )
         );
@@ -297,6 +298,7 @@ mod tests {
         );
         let mixed = [command("build", "completed"), command("lint", "failed")];
         let n = notification(&mixed).unwrap();
+        assert_eq!(n["source"], json!({"kind":"command","commandCount":2}));
         assert_eq!(
             n["summary"],
             "Command \"build\" finished and command \"lint\" failed"

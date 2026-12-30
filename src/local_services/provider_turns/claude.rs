@@ -735,7 +735,7 @@ impl<'a> Attempt<'a> {
                             phase: Some(phase.into()),
                         });
                     };
-                    report(open);
+                    // The opening session already carries the initial phase.
                     if has_mcp(provider) {
                         report("mcp");
                         report(open);
@@ -1140,15 +1140,23 @@ impl<'a> Attempt<'a> {
             match message["type"].as_str() {
                 Some("stream_event" | "assistant") => queued.push(message),
                 Some("control_request" | "control_cancel_request") => {
-                    // The reference's adapter has taken the new model call's
-                    // start (and its usage) off the queue by the time the
-                    // SDK fires the callback; the call's blocks wait.
-                    if queued.first().is_some_and(|first: &Value| {
-                        first["type"] == "stream_event" && first["event"]["type"] == "message_start"
-                    }) {
-                        let start = queued.remove(0);
-                        if let Some(end) = self.handle(start).await {
-                            return Some(end);
+                    // Streamed tools become visible as soon as the block
+                    // opens. Preserve the causal order before a permission
+                    // callback, without processing the entire queued turn.
+                    let visible = queued.iter().rposition(|frame: &Value| {
+                        frame["type"] == "stream_event"
+                            && (frame["event"]["type"] == "message_start"
+                                || (frame["event"]["type"] == "content_block_start"
+                                    && matches!(
+                                        frame["event"]["content_block"]["type"].as_str(),
+                                        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                                    )))
+                    });
+                    if let Some(last) = visible {
+                        for frame in queued.drain(..=last) {
+                            if let Some(end) = self.handle(frame).await {
+                                return Some(end);
+                            }
                         }
                     }
                     self.handle(message).await;

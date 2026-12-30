@@ -1589,10 +1589,10 @@ def missing_claude_startup(live, reference):
     events = [item.get("event", {}) for item in items]
     sessions = [i for i, event in enumerate(events) if event.get("type") == "provider-session.updated"]
     phases = [events[i]["payload"].get("startupPhase") for i in sessions]
-    if phases != ["launch", "launch", "mcp", "launch"]:
+    if phases != ["launch", "mcp", "launch"]:
         raise ValueError(f"unexpected startup phases {phases}")
-    start = sessions[2] + 1
-    restore = sessions[3]
+    start = sessions[1] + 1
+    restore = sessions[2]
     failure = start + 1 if restore == start else start
     batch = events[failure:failure + 5]
     if [event.get("type") for event in batch] != [
