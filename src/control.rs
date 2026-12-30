@@ -1564,6 +1564,13 @@ impl ControlPlane {
             }
             // As native before any refresh: the stream stays open and silent.
             "pullRequests.subscribeRefreshes" => Call::Stream(Vec::new()),
+            // Only the native server has the statev2 history database. Keep
+            // wrappedHistory absent from this descriptor and handle direct calls
+            // with the contract's typed error instead of returning an empty year.
+            "server.getWrappedHistory" => Call::result(Err(json!({
+                "_tag": "WrappedReadError",
+                "cause": "Annual history requires the native server's local database."
+            }))),
             "server.getSettings" => Call::result(self.settings.client(references)),
             "server.updateSettings" => Call::result(self.settings.update(params, references)),
             "orchestration.getOlderSettledThreads" => {

@@ -1280,6 +1280,18 @@ async fn no_contract_newly_answers_registered_but_unavailable_in_the_control_pla
         let payload =
             desktop_payload(contract.tag).unwrap_or_else(|| placeholder_payload(contract.tag));
         let replies = request(&server, contract.tag, payload).await;
+        if contract.tag == "server.getWrappedHistory" {
+            let result = exit(&replies);
+            assert_eq!(result["_tag"], "Failure", "{result}");
+            assert_eq!(
+                result["cause"][0]["error"]["_tag"], "WrappedReadError",
+                "{result}"
+            );
+            let config = exit(&request(&server, "server.getConfig", json!({})).await);
+            assert_eq!(config["_tag"], "Success", "{config}");
+            let capabilities = &config["value"]["environment"]["capabilities"];
+            assert!(capabilities.is_object() && capabilities.get("wrappedHistory").is_none());
+        }
         // These methods answer in the plane but cannot perform OAuth there.
         if matches!(
             contract.tag,
