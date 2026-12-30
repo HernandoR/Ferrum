@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(
             notification,
             Some(
-                json!({"source": {"kind": "command"}, "outcome": "completed",
+                json!({"source": {"kind": "command", "commandCount": 1}, "outcome": "completed",
                 "summary": "Command \"npm test\" finished"})
             )
         );
