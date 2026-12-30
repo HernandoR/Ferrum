@@ -1331,6 +1331,29 @@ struct Tool {
     input: Value,
 }
 
+impl Tool {
+    /// A shell can only be moved once OpenCode has announced the job id.
+    fn job_started(&mut self, metadata: &Value) -> bool {
+        match self.name.as_str() {
+            "shell"
+                if self.input["background"] != true
+                    && metadata["shellID"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                self.can_background = true;
+                true
+            }
+            "execute" => {
+                let previous = self.can_background;
+                self.can_background = metadata["background"] == true;
+                self.can_background && !previous
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What a request T3 shows asked of OpenCode.
 enum Native {
     Permission {
@@ -1538,7 +1561,6 @@ impl Turn<'_> {
         let title = provider.thread_title.trim();
         // A session created with a title is never titled by OpenCode. The
         // reference's client sends the optional fields it leaves out as null.
-        // A session created with a title is never titled by OpenCode's own model, so leave it unset.
         let body = json!({
             "id": null,
             "parentID": null,
@@ -2217,8 +2239,6 @@ impl Turn<'_> {
                     if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
                         if data["input"].is_object() {
                             tool.input = data["input"].clone();
-                            tool.can_background =
-                                tool.name == "shell" && tool.input["background"] != true;
                         }
                         self.emit_tool(id, "running", None, &Value::Null);
                     }
@@ -2226,12 +2246,13 @@ impl Turn<'_> {
             }
             "session.tool.progress" => {
                 let id = data["id"].as_str()?;
-                if let Some(tool) = self
+                if self
                     .tools
                     .iter_mut()
-                    .find(|tool| tool.id == id && tool.name == "execute")
+                    .find(|tool| tool.id == id)
+                    .is_some_and(|tool| tool.job_started(&data["metadata"]))
                 {
-                    tool.can_background = data["metadata"]["background"] == true;
+                    self.background_for_steers();
                 }
             }
             "session.tool.success" => {
@@ -2604,16 +2625,27 @@ impl Turn<'_> {
             if !error.clear_rejection() {
                 self.state.stranded.push(inbox);
             }
-        } else if self.tools.iter().any(|tool| tool.can_background) {
-            // The steer was accepted. A failed move must not resend or reject it.
-            let shared = Arc::clone(self.shared);
-            let path = self.sessions_path("/background");
-            tokio::spawn(async move {
-                let _ = shared
-                    .call(reqwest::Method::POST, &path, None, None, REQUEST_TIMEOUT)
-                    .await;
-            });
+        } else {
+            self.background_for_steers();
         }
+    }
+
+    /// Either the steer or the first progress event may arrive first.
+    fn background_for_steers(&self) {
+        if self.interrupted
+            || self.steers.is_empty()
+            || !self.tools.iter().any(|tool| tool.can_background)
+        {
+            return;
+        }
+        // The steer was accepted. A failed move must not resend or reject it.
+        let shared = Arc::clone(self.shared);
+        let path = self.sessions_path("/background");
+        tokio::spawn(async move {
+            let _ = shared
+                .call(reqwest::Method::POST, &path, None, None, REQUEST_TIMEOUT)
+                .await;
+        });
     }
 
     /// Stop (`interruptTurn`): OpenCode interrupts the execution, whose end
@@ -2761,6 +2793,29 @@ fn emit_text(sink: &Sink, text: &Text, completed: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_waits_for_a_shell_id_or_an_execute_job() {
+        let mut tool = Tool {
+            id: "call".into(),
+            name: "shell".into(),
+            input: json!({}),
+            can_background: false,
+        };
+        assert!(!tool.job_started(&json!({"shellID": "  "})));
+        assert!(!tool.job_started(&json!({"background": true})));
+        assert!(!tool.can_background);
+        assert!(tool.job_started(&json!({"shellID": "job"})));
+        assert!(tool.can_background);
+        tool.input["background"] = json!(true);
+        tool.can_background = false;
+        assert!(!tool.job_started(&json!({"shellID": "job"})));
+        tool.name = "execute".into();
+        assert!(tool.job_started(&json!({"background": true})));
+        assert!(!tool.job_started(&json!({"background": true})));
+        assert!(!tool.job_started(&json!({"background": false})));
+        assert!(!tool.can_background);
+    }
 
     #[test]
     fn managed_opencode_rules_keep_follow_ups_in_the_thread() {

@@ -147,6 +147,11 @@ pub(crate) fn thread_row(
         "createdBy": created_by,
         "creationSource": creation_source,
         "titleRegeneration": Value::Null,
+        "lastTitleRegeneration": Value::Null,
+        "limitRecovery": Value::Null,
+        "rollbackFailure": Value::Null,
+        "rollbackUnrestored": Value::Null,
+        "unsettledAt": Value::Null,
         "titleRenamed": false,
         "activeProviderThreadId": Value::Null,
         "lineage": lineage,
@@ -397,6 +402,7 @@ mod tests {
             "thread:s",
             "Thread",
             json!({"id": "thread:s", "title": "Thread", "pinnedAt": "x", "pullRequests":[{"number":7,"watch":{},"reviewTarget":true},{"number":9}],
+                "rollbackFailure": {"message": "prior error"}, "limitRecovery": {"autoResume": true},
                 "lineage": {"rootThreadId": "thread:root"}}),
         );
         let row = thread_row(
@@ -414,6 +420,15 @@ mod tests {
         assert_eq!(row["title"], "Thread fork");
         assert_eq!(row["pinnedAt"], Value::Null);
         assert_eq!(row["titleRenamed"], false);
+        for key in [
+            "lastTitleRegeneration",
+            "limitRecovery",
+            "rollbackFailure",
+            "rollbackUnrestored",
+            "unsettledAt",
+        ] {
+            assert_eq!(row.get(key), Some(&Value::Null), "{key}");
+        }
         assert_eq!(
             row["lineage"],
             json!({"parentThreadId": "thread:s", "relationshipToParent": "fork",

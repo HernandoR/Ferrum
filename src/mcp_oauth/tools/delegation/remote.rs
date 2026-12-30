@@ -815,6 +815,27 @@ async fn follow<S: McpHost>(host: &Arc<S>, parent_id: &str, task_id: &str) {
     let _ = sync_questions(host, parent_id, task_id, &mut questions, &[]).await;
 }
 
+fn question_notification(task_id: &str, task: &Value) -> Value {
+    let remote = &task["remoteChild"];
+    let mut link = json!({
+        "environmentId": remote["environmentId"],
+        "threadId": remote["threadId"],
+    });
+    if let Some(title) = remote["title"].as_str() {
+        link["title"] = json!(title);
+    }
+    let mut notice = json!({
+        "source": {"kind": "delegated_task", "taskIds": [task_id]},
+        "outcome": "updated",
+        "summary": "Delegated task has a question",
+        "threads": [link],
+    });
+    if !task["runId"].is_null() {
+        notice["sourceRunId"] = task["runId"].clone();
+    }
+    notice
+}
+
 async fn sync_questions<S: McpHost>(
     host: &Arc<S>,
     parent_id: &str,
@@ -861,10 +882,7 @@ async fn sync_questions<S: McpHost>(
         if parent["archivedAt"].is_null() && parent["deletedAt"].is_null() {
             let target = json!({"environmentId":remote["environmentId"],"threadId":remote["threadId"],"requestId":id});
             let text=format!("Delegated task {task_id} is blocked on a question. Use t3_pending_request with {target} for both actions. Read it with action read. If still pending, answer with action respond when the answer follows from the task or the user's instructions. Otherwise ask the user first.");
-            let mut notice = json!({"source":{"kind":"delegated_task","taskIds":[task_id]},"outcome":"updated","summary":"Delegated task has a question"});
-            if !task["runId"].is_null() {
-                notice["sourceRunId"] = task["runId"].clone();
-            }
+            let notice = question_notification(task_id, &task);
             host.dispatch(json!({"type":"message.dispatch","commandId":format!("server:{prefix}{id}"),"threadId":parent_id,
                 "messageId":format!("message:{prefix}{id}"),"text":text,"notification":notice,"attachments":[],
                 "dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"})).await?;
@@ -1457,6 +1475,24 @@ pub(super) async fn cancel<S: McpHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_questions_link_only_the_child_identity_and_title() {
+        let mut task = json!({"remoteChild": {
+            "environmentId": "env-peer", "threadId": "thread:there", "stopCount": 1
+        }});
+        let notification = question_notification("task", &task);
+        assert_eq!(
+            notification["threads"],
+            json!([{"environmentId": "env-peer", "threadId": "thread:there"}])
+        );
+        assert!(notification.get("sourceRunId").is_none());
+        task["runId"] = json!("run");
+        task["remoteChild"]["title"] = json!("Remote task");
+        let notification = question_notification("task", &task);
+        assert_eq!(notification["threads"][0]["title"], "Remote task");
+        assert_eq!(notification["sourceRunId"], "run");
+    }
 
     #[test]
     fn only_a_gone_link_thread_or_run_ends_following() {
