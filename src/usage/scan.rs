@@ -136,7 +136,14 @@ fn scan_source(cache: &Mutex<FileCache>, source: Source, window_start_ms: i64) -
             unread: 0,
         };
     };
-    let listing = list_transcript_files(&source.dir, window_start_ms);
+    let mut listing = list_transcript_files(&source.dir, window_start_ms);
+    if provider == Provider::Copilot {
+        listing.files.retain(|file| {
+            file.path
+                .file_name()
+                .is_some_and(|name| name == "events.jsonl")
+        });
+    }
     let previous: Vec<Option<Arc<CachedFile>>> = {
         let cache = lock();
         listing

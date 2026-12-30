@@ -10,6 +10,7 @@ use std::{
 pub(crate) enum Provider {
     Claude,
     Codex,
+    Copilot,
 }
 
 impl Provider {
@@ -17,6 +18,7 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Copilot => "githubCopilot",
         }
     }
 }

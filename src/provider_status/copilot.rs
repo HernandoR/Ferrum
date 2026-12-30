@@ -1,0 +1,175 @@
+//! Copilot startup probes use the same native RPC version as a turn. Run
+//! outside any checkout, so opening Settings never loads project extensions.
+use super::{
+    cli_binary, models_from_settings, now_iso, probe_env, probe_timeout, Draft, ProcessEnv,
+};
+use crate::local_services::provider_turns::copilot::{Client, Failure, TOKEN_NAMES};
+use crate::workspace::TurnSpec;
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn token_name(key: &str) -> bool {
+    TOKEN_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
+}
+
+pub(crate) fn environment(instance: &[(String, String)]) -> ProcessEnv {
+    let mut env = super::base_env(&[]);
+    env.retain(|key, _| !token_name(key));
+    env.extend(instance.iter().cloned());
+    env
+}
+
+pub(crate) fn has_token(env: &ProcessEnv) -> bool {
+    env.iter()
+        .any(|(key, value)| token_name(key) && !value.trim().is_empty())
+}
+
+pub(crate) async fn open(
+    config: &Value,
+    env: &ProcessEnv,
+    state: &Path,
+) -> Result<Client, Failure> {
+    let dir = state.join("copilot-status-probe");
+    tokio::fs::create_dir_all(&dir).await?;
+    let spec = TurnSpec {
+        cwd: dir.to_string_lossy().into_owned(),
+        env: probe_env(env).into_iter().collect(),
+        ..TurnSpec::default()
+    };
+    Client::start(&spec, &cli_binary(config, "copilot")).await
+}
+
+fn models(config: &Value, listed: &Value) -> Vec<Value> {
+    let default = json!({"optionDescriptors":[]});
+    let mut all = vec![
+        json!({"slug":"auto","name":"Auto","isCustom":false,"isDefault":true,"capabilities":default}),
+    ];
+    for model in listed["models"].as_array().into_iter().flatten() {
+        let Some(id) = model["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if all.iter().any(|entry| entry["slug"] == id) || model["policy"]["state"] == "disabled" {
+            continue;
+        }
+        let mut capabilities = default.clone();
+        if let Some(tokens) = model["capabilities"]["limits"]["max_context_window_tokens"]
+            .as_u64()
+            .filter(|n| *n > 0)
+        {
+            capabilities["contextWindow"] = json!(tokens);
+        }
+        let name = model["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        all.push(json!({"slug":id,"name":name,"isCustom":false,"capabilities":capabilities}));
+    }
+    models_from_settings(all, &config["customModels"], default)
+}
+
+fn limits(checked_at: &str, quota: &Value) -> Option<Value> {
+    let mut windows = Vec::new();
+    for (id, label) in [
+        ("premium_interactions", "Monthly"),
+        ("chat", "Monthly chat"),
+    ] {
+        let entry = &quota["quotaSnapshots"][id];
+        if entry["isUnlimitedEntitlement"] == true || entry["entitlementRequests"] == 0 {
+            continue;
+        }
+        let Some(left) = entry["remainingPercentage"].as_f64() else {
+            continue;
+        };
+        let mut window = json!({"id":id,"kind":"monthly","label":label,
+          "usedPercent":super::js_number(super::clamp_percent(100.0 - left))});
+        if let Some(reset) = entry["resetDate"]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        {
+            if reset.timestamp_millis() > crate::platform::now_ms() {
+                window["resetsAt"] = json!(crate::auth_service::iso(reset.timestamp_millis()));
+                if let Some(start) = reset.checked_sub_months(chrono::Months::new(1)) {
+                    window["windowDurationMins"] = json!((reset - start).num_minutes());
+                }
+            }
+        }
+        if entry["usageAllowedWithExhaustedQuota"] == true
+            || entry["overageAllowedWithExhaustedQuota"] == true
+        {
+            window["overageAllowed"] = json!(true);
+        }
+        windows.push(window);
+    }
+    (!windows.is_empty()).then(|| super::usage_limits(checked_at, windows))
+}
+
+pub(super) async fn check(config: &Value, env: &ProcessEnv, state: &Path) -> Draft {
+    let mut draft = Draft {
+        checked_at: now_iso(),
+        status: "error",
+        auth: json!({"status":"unknown"}),
+        models: models(config, &Value::Null),
+        extra: vec![(
+            "setup",
+            json!({"canAuthenticate":!has_token(env),"canInstall":false}),
+        )],
+        ..Draft::default()
+    };
+    let probe = async {
+        let mut client = open(config, env, state).await?;
+        draft.installed = true;
+        draft.version = client.version.clone();
+        let status = client.call("auth.getStatus", json!({})).await?;
+        if status["isAuthenticated"] != true {
+            draft.auth = json!({"status":"unauthenticated"});
+            draft.message = Some(if has_token(env) {
+                "GitHub Copilot did not accept the configured GitHub token.".into()
+            } else {
+                "Sign in to GitHub Copilot in Settings or run copilot login on this environment."
+                    .into()
+            });
+            return Ok(());
+        }
+        draft.auth = json!({"status":"authenticated","canLogout":status["authType"]=="user" && !has_token(env)});
+        if let Some(login) = status["login"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            draft.auth["email"] = json!(login);
+        }
+        let listed = client.call("models.list", json!({})).await?;
+        draft.models = models(config, &listed);
+        if draft.models.len() > 1
+            || listed["models"]
+                .as_array()
+                .is_some_and(|models| !models.is_empty())
+        {
+            draft.status = "ready";
+        } else {
+            draft.status = "warning";
+            draft.message = Some("GitHub Copilot returned no models.".into());
+        }
+        if let Ok(quota) = client.call("account.getQuota", json!({})).await {
+            draft.usage_limits = limits(&draft.checked_at, &quota);
+        }
+        Ok::<_, Failure>(())
+    };
+    let result = tokio::time::timeout(probe_timeout("copilot", 20_000, env), probe)
+        .await
+        .unwrap_or(Err(Failure::Timeout));
+    if let Err(error) = result {
+        if !matches!(draft.status, "ready" | "warning") {
+            draft.installed = error != Failure::Missing;
+            draft.message = Some(error.message().to_owned());
+        }
+    }
+    draft
+}

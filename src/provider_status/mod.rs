@@ -67,6 +67,7 @@ mod claude_credits;
 mod claude_skills;
 pub(crate) use claude_skills::lenient_json;
 pub(crate) mod codex;
+pub(crate) mod copilot;
 mod cursor;
 mod cursor_skills;
 pub(crate) mod fx;
@@ -89,10 +90,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The drivers this server checks.
-const CHECKED_DRIVERS: [&str; 9] = [
+const CHECKED_DRIVERS: [&str; 10] = [
     "codex",
     "claudeAgent",
     "fx",
+    "githubCopilot",
     "kiro",
     "pi",
     "cursor",
@@ -532,6 +534,14 @@ async fn check_instance(
         }
         "codex" => codex::check(&instance.config, &env, &manifest).await,
         "fx" => fx::check(&instance.config, &env).await,
+        "githubCopilot" => {
+            copilot::check(
+                &instance.config,
+                &copilot::environment(&instance.environment),
+                &service.state_dir,
+            )
+            .await
+        }
         "kiro" => kiro::check(&instance.config, &env).await,
         "antigravity" => {
             let session = service.antigravity_session(&instance.id, &instance.fingerprint);

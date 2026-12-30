@@ -18,6 +18,7 @@ mod codex;
 mod codex_audio;
 mod codex_server;
 mod codex_subagents;
+pub(crate) mod copilot;
 mod muse;
 mod opencode;
 mod opencode2;
@@ -231,6 +232,8 @@ pub(crate) fn start(
                 processes.pi.clone(),
             ))
             .await;
+        } else if provider.driver == crate::workspace::provider::COPILOT {
+            Box::pin(copilot::run(spec, provider, cancel, responses, sink)).await;
         } else if provider.driver == crate::workspace::provider::MUSE {
             Box::pin(muse::run(
                 spec,
@@ -342,6 +345,7 @@ pub(crate) async fn rollback(
         )
         .await
         .map(|()| crate::workspace::ProviderRewound::default()),
+        crate::workspace::provider::COPILOT => copilot::rollback(&spec, &provider, &rewind).await,
         crate::workspace::provider::OPENCODE => {
             opencode::rollback(
                 spec.clone(),

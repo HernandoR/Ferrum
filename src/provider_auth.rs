@@ -10,6 +10,7 @@
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
+mod copilot;
 pub(crate) mod flow;
 mod handoff;
 mod profiles;
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) type OnChanged = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The drivers whose sign-in this module runs.
-pub(crate) const DRIVERS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
+pub(crate) const DRIVERS: [&str; 4] = ["claudeAgent", "codex", "antigravity", "githubCopilot"];
 
 struct Entry {
     /// What the controller was built from; other settings rebuild it.
@@ -114,6 +115,14 @@ impl ProviderAuth {
                     Arc::new(authenticator),
                 ),
                 crate::server_config::providers::continuation(instance_id, driver, &config),
+            )
+        } else if driver == "githubCopilot" {
+            copilot::controller(
+                instance_id,
+                config,
+                &environment,
+                state.data_dir.clone(),
+                on_changed,
             )
         } else if driver == "antigravity" {
             (

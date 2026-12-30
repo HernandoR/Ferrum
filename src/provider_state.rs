@@ -1197,6 +1197,7 @@ pub(crate) fn provider_turn(
         turn_ordinal: Some(state.provider_turns() as u64 + 1),
         recovery_prompt: None,
         fork_session: None,
+        fork_later_turns: None,
         // A Claude conversation a rollback cut goes on from its head.
         resume_at: (driver == provider::CLAUDE_AGENT)
             .then(|| {

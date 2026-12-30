@@ -574,6 +574,103 @@
       "terminalStatusQuality": "strong"
     }
   },
+  "githubCopilot": {
+    "approvals": {
+      "approvalCallbacksAreLiveOnly": true,
+      "approvalsCanOriginateFromSubagents": true,
+      "approvalsHaveNativeRequestIds": true,
+      "supportsApplyPatchApproval": false,
+      "supportsCommandApproval": true,
+      "supportsFileChangeApproval": true,
+      "supportsFileReadApproval": true
+    },
+    "checkpointing": {
+      "appCanCheckpointFilesystem": true,
+      "providerCanReadConversationSnapshot": false,
+      "providerCanRollbackConversation": true,
+      "providerRollbackReturnsSnapshot": false,
+      "supportsNestedCheckpointScopes": true
+    },
+    "context": {
+      "acceptsDeveloperContext": false,
+      "acceptsSyntheticUserContext": true,
+      "acceptsSystemContext": true,
+      "canConsumeHandoffSummaries": true,
+      "canGenerateSummaries": false,
+      "maxRecommendedHandoffChars": null,
+      "supportsDeltaHandoff": true,
+      "supportsFullThreadHandoff": true
+    },
+    "identity": {
+      "nativeItemIds": "strong",
+      "nativeRequestIds": "strong",
+      "nativeThreadIds": "strong",
+      "nativeTurnIds": "strong"
+    },
+    "planning": {
+      "emitsPlanUpdated": false,
+      "emitsProposedPlan": false,
+      "emitsTodoList": false,
+      "planDeltasHaveItemIds": false,
+      "supportsStructuredQuestions": true
+    },
+    "runtimePolicy": {
+      "enforcement": "native"
+    },
+    "sessions": {
+      "pendingRequestsSurviveRestart": false,
+      "supportsModelSwitchInSession": true,
+      "supportsMultipleProviderThreadsPerSession": false,
+      "supportsProviderSwitchingViaHandoff": true,
+      "supportsRuntimeModeSwitchInSession": true
+    },
+    "streaming": {
+      "emitsMessageCompleted": true,
+      "streamsAssistantText": true,
+      "streamsPlanText": false,
+      "streamsReasoning": true,
+      "streamsToolOutput": false
+    },
+    "subagents": {
+      "canCloseSubagents": false,
+      "canForkSubagentThread": false,
+      "canWaitForSubagents": false,
+      "emitsSubagentLifecycle": false,
+      "exposesSubagentThreadIds": false,
+      "supportsSubagents": false
+    },
+    "threads": {
+      "canCreateEmptyThread": false,
+      "canForkFromSubagentThread": false,
+      "canForkFromTurn": true,
+      "canForkThread": true,
+      "canReadThreadSnapshot": false,
+      "canRollbackThread": true,
+      "exposesNativeThreadId": true
+    },
+    "tools": {
+      "emitsToolCompleted": true,
+      "emitsToolOutput": true,
+      "emitsToolStarted": true,
+      "exposesToolItemIds": true,
+      "supportsBackgroundWait": false,
+      "supportsDynamicToolCallbacks": false,
+      "supportsMcpTools": true
+    },
+    "turns": {
+      "activeSteeringAcceptsAttachments": false,
+      "activeSteeringInterruptsTools": false,
+      "emitsTurnCompleted": true,
+      "emitsTurnStarted": true,
+      "exposesNativeTurnId": true,
+      "supportsActiveSteering": false,
+      "supportsInterrupt": true,
+      "supportsNativeResume": true,
+      "supportsQueuedMessages": true,
+      "supportsSteeringByInterruptRestart": true,
+      "terminalStatusQuality": "strong"
+    }
+  },
   "kiro": {
     "approvals": {
       "approvalCallbacksAreLiveOnly": true,

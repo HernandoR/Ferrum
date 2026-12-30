@@ -1673,7 +1673,7 @@ pub(crate) fn prepare_fork(
     source: &Thread,
     run: &Run,
     user_text: &str,
-    provider: &ProviderTurn,
+    provider: &mut ProviderTurn,
     now_ms: u64,
 ) -> Option<(Recovery, Option<String>)> {
     let transfer = thread.context_transfers.iter().find(|transfer| {
@@ -1797,6 +1797,38 @@ pub(crate) fn prepare_fork(
         .find(|candidate| candidate["id"] == source_provider_thread)
         .and_then(|candidate| candidate["nativeThreadRef"]["nativeId"].as_str())
         .map(str::to_owned);
+    if provider.driver == crate::workspace::provider::COPILOT && source_instance == to_instance {
+        // A native fork may copy the source only through the selected run.
+        // Preserve unknown turn boundaries to let the adapter fail closed.
+        provider.fork_later_turns = source_native.as_deref().and_then(|native| {
+            let position = source
+                .runs
+                .iter()
+                .position(|r| source_run["id"] == r.wire_id())?;
+            let selected = source.provider.runs.get(&source.runs[position].id)?;
+            if selected.driver != provider.driver
+                || selected.native_thread_id.as_deref() != Some(native)
+            {
+                return None;
+            }
+            Some(
+                source
+                    .runs
+                    .iter()
+                    .skip(position + 1)
+                    .filter(|r| r.status != "rolled_back")
+                    .filter_map(|r| source.provider.runs.get(&r.id))
+                    .filter(|r| r.native_thread_id.as_deref() == Some(native))
+                    .map(|r| {
+                        r.native_turn_ref
+                            .as_ref()
+                            .and_then(|v| v["nativeId"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect(),
+            )
+        });
+    }
     Some((
         Recovery {
             handoff,

@@ -37,12 +37,24 @@ pub const KIRO: &str = "kiro";
 pub const FX: &str = "fx";
 /// Muse Code, whose turns run over its own protocol (MSP) on `muse serve`.
 pub const MUSE: &str = "muse";
+/// GitHub Copilot CLI, using native stdio JSON-RPC.
+pub const COPILOT: &str = "githubCopilot";
 
 /// Whether the workspace runs turns of `driver`'s CLI.
 pub fn runs_turns(driver: &str) -> bool {
     matches!(
         driver,
-        CODEX | CLAUDE_AGENT | GROK | ACP_REGISTRY | PI | OPENCODE | ANTIGRAVITY | KIRO | FX | MUSE
+        CODEX
+            | CLAUDE_AGENT
+            | GROK
+            | ACP_REGISTRY
+            | PI
+            | OPENCODE
+            | ANTIGRAVITY
+            | KIRO
+            | FX
+            | MUSE
+            | COPILOT
     )
 }
 
@@ -62,7 +74,7 @@ pub fn failed_turn_keeps_tools_running(driver: &str) -> bool {
 /// session of its own, named after the thread and a random id (the ACP
 /// agents, Pi, OpenCode 1.x and Muse).
 pub fn thread_session(driver: &str) -> bool {
-    is_acp(driver) || driver == PI || driver == OPENCODE || driver == MUSE
+    is_acp(driver) || matches!(driver, PI | OPENCODE | MUSE | COPILOT)
 }
 
 /// Whether `driver`'s adapter resolves the requests it asks itself, with no
@@ -188,6 +200,11 @@ pub struct ProviderTurn {
     /// control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_session: Option<String>,
+    /// Copilot forks stop at the first subsequent prompt. An absent list
+    /// means the source could not be identified, so use portable history.
+    /// An empty list identifies the end of the source thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_later_turns: Option<Vec<Option<String>>>,
     /// Claude: the message the resumed conversation goes on from, after a rollback cut it
     /// there (`resumeSessionAt`). Optional and omitted when unset, so an agentd or control
     /// plane that predates it sees the same wire bytes.

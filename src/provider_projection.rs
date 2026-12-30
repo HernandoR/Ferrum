@@ -1659,8 +1659,8 @@ impl Thread {
                 .clone()
                 .unwrap_or_else(|| native_ref(driver, &native_turn, "weak"));
         }
-        // Muse's turn is named by the id T3 minted for it.
-        if driver == provider::MUSE {
+        // Muse and Copilot use the client turn id T3 minted for them.
+        if matches!(driver, provider::MUSE | provider::COPILOT) {
             if let Some(reference) = &record.native_turn_ref {
                 turn["nativeTurnRef"] = reference.clone();
             }

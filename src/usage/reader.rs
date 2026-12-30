@@ -2,7 +2,7 @@
 //! the last line it parsed (`usage/usageTranscriptReader.ts`).
 use super::codex::CodexState;
 use super::record::{Interner, Provider, UsageRecord};
-use super::{claude, codex, project::project};
+use super::{claude, codex, copilot, project::project};
 use std::{
     borrow::Cow,
     fs::File,
@@ -20,6 +20,7 @@ const READ_CHUNK_BYTES: usize = 256 * 1024;
 pub(crate) enum ScanState {
     Claude,
     Codex(Box<CodexState>),
+    Copilot,
 }
 
 impl ScanState {
@@ -27,13 +28,14 @@ impl ScanState {
         match provider {
             Provider::Claude => Self::Claude,
             Provider::Codex => Self::Codex(Box::default()),
+            Provider::Copilot => Self::Copilot,
         }
     }
 
     /// Timestamps of malformed or inconsistent usage records, including skipped ones.
     pub(crate) fn malformed_records(&self) -> &[i64] {
         match self {
-            Self::Claude => &[],
+            Self::Claude | Self::Copilot => &[],
             Self::Codex(state) => state.malformed_records(),
         }
     }
@@ -42,6 +44,7 @@ impl ScanState {
         let markers = match self {
             Self::Claude => claude::MARKERS,
             Self::Codex(_) => codex::MARKERS,
+            Self::Copilot => copilot::MARKERS,
         };
         // ASCII markers cannot false-match inside a UTF-8 sequence.
         if !markers
@@ -59,6 +62,11 @@ impl ScanState {
             Self::Claude => {
                 if let Some(parsed) = project(&text, &claude::SELECT) {
                     claude::parse(&parsed, strings, out);
+                }
+            }
+            Self::Copilot => {
+                if let Some(parsed) = project(&text, &copilot::SELECT) {
+                    copilot::parse(&parsed, strings, out);
                 }
             }
             Self::Codex(state) => {

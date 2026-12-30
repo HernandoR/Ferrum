@@ -337,6 +337,13 @@ async fn rewind_provider(
                 later: codex_later_turn_ids(thread, effect.target, &native),
                 ..Default::default()
             },
+            crate::workspace::provider::COPILOT if runs_to_roll_back(thread, effect.target) => {
+                crate::workspace::ProviderRewind {
+                    turns: turns_to_drop(thread, effect.target, &native),
+                    later: later_turn_refs(thread, effect.target, &native),
+                    ..Default::default()
+                }
+            }
             crate::workspace::provider::OPENCODE if runs_to_roll_back(thread, effect.target) => {
                 crate::workspace::ProviderRewind {
                     // The turns to drop: something to send.

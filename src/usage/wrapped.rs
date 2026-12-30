@@ -104,6 +104,7 @@ fn family(driver: &str, model: &str) -> &'static str {
         "antigravity" => "gemini",
         "codex" => "codex",
         "cursor" => "cursor",
+        "githubCopilot" => "githubCopilot",
         "opencode" => "opencode",
         "kiro" => "kiro",
         "muse" => "muse",

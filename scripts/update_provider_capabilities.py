@@ -21,6 +21,7 @@ CONSTANTS = {
     "codex": ("CodexProviderCapabilities", f"{SERVER}/orchestration-v2/Adapters/CodexAdapterSupport.ts"),
     "cursor": ("CursorProviderCapabilities", "packages/provider-cursor/src/server/capabilities.ts"),
     "fx": ("FxProviderCapabilities", "packages/provider-fx/src/server/constants.ts"),
+    "githubCopilot": ("CopilotProviderCapabilities", "packages/provider-copilot/src/server/capabilities.ts"),
     "kiro": ("KiroProviderCapabilities", "packages/provider-kiro/src/server/constants.ts"),
     "muse": ("MuseProviderCapabilities", "packages/provider-muse/src/server/capabilities.ts"),
     "opencode": ("OpenCodeProviderCapabilities", "packages/provider-opencode/src/server/capabilities.ts"),
@@ -37,6 +38,22 @@ def capabilities(checkout: pathlib.Path) -> dict:
             ["node", "--input-type=module", "-e",
              f"const {{ {name} }} = await import({url});process.stdout.write(JSON.stringify({name}))"],
             check=True, stdout=subprocess.PIPE, text=True, cwd=checkout).stdout)
+    # This adapter starts a dedicated CLI per turn. It cannot keep live
+    # background tasks or steer a running turn, and exposes no plan deltas.
+    copilot = out["githubCopilot"]
+    for section, features in {
+        "turns": ("supportsActiveSteering", "activeSteeringInterruptsTools", "activeSteeringAcceptsAttachments"),
+        "streaming": ("streamsToolOutput", "streamsPlanText"),
+        "tools": ("supportsBackgroundWait",),
+        "planning": ("emitsPlanUpdated", "emitsTodoList", "emitsProposedPlan", "planDeltasHaveItemIds"),
+        "subagents": ("supportsSubagents", "emitsSubagentLifecycle", "canWaitForSubagents", "canCloseSubagents"),
+        "context": ("canGenerateSummaries",),
+        "threads": ("canCreateEmptyThread", "canReadThreadSnapshot"),
+        "checkpointing": ("providerCanReadConversationSnapshot", "providerRollbackReturnsSnapshot"),
+    }.items():
+        for feature in features:
+            assert feature in copilot[section], feature
+            copilot[section][feature] = False
     return out
 
 
