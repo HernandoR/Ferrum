@@ -195,13 +195,31 @@ impl Workspace for LocalWorkspace {
         }
         .boxed()
     }
+    fn restore_git_trees(
+        &self,
+        targets: Vec<super::CheckpointTree>,
+    ) -> WorkspaceFuture<'_, Result<(), super::GitRestoreError>> {
+        super::index_snapshot::restore(targets).boxed()
+    }
     fn restore_git_tree<'a>(
         &'a self,
         cwd: &'a str,
         tree: &'a str,
         nested: &'a [String],
     ) -> WorkspaceFuture<'a, Result<(), String>> {
-        restore_git_tree(cwd, tree, nested).boxed()
+        async move {
+            self.restore_git_trees(vec![super::CheckpointTree {
+                cwd: cwd.to_owned(),
+                tree: tree.to_owned(),
+                nested: nested.to_vec(),
+            }])
+            .await
+            .map_err(|error| match error {
+                super::GitRestoreError::Retryable(message)
+                | super::GitRestoreError::Stop(message) => message,
+            })
+        }
+        .boxed()
     }
     fn checkpoint_repositories<'a>(
         &'a self,
@@ -581,7 +599,7 @@ mod tests {
 /// those its `.gitmodules` lists (a submodule's commit is the outer repository's change) and
 /// those Git ignores there (`git add` refuses a pathspec naming an ignored folder)
 /// (`nestedScopePaths`, `filterIgnoredPaths`).
-async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
+pub(super) async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
     let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let submodules = crate::task_folders::submodule_relative_paths(&root).await;
     let mut relative = Vec::new();
@@ -602,9 +620,9 @@ async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
     if relative.is_empty() {
         return relative;
     }
-    let mut check = crate::login_shell::tokio_command("git");
+    let mut check = checkpoint_git(cwd);
     check
-        .args(["-C", cwd, "check-ignore", "--no-index", "-z", "--stdin"])
+        .args(["check-ignore", "--no-index", "-z", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -634,12 +652,41 @@ async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
 pub(crate) const GIT_INDEX_LOCKED: &str =
     "Git's index is locked. Wait for other Git operations to finish, then try again.";
 
-/// A Git command for a restore: its success, standard output and the detail of a failure.
-async fn restore_git(cwd: &str, args: &[String]) -> Result<String, String> {
-    let output = crate::login_shell::tokio_command("git")
-        .args(["-C", cwd])
+/// A checkpoint must never use the repository or alternate index Ferrum inherited from
+/// a parent Git process. A scratch index must not expire the real index's shared file.
+pub(super) fn checkpoint_git(cwd: &str) -> tokio::process::Command {
+    let mut command = crate::login_shell::tokio_command("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command.kill_on_drop(true).env("LC_ALL", "C").args([
+        "-C",
+        cwd,
+        "-c",
+        "core.splitIndex=false",
+        "-c",
+        "splitIndex.sharedIndexExpire=never",
+    ]);
+    command
+}
+
+/// Only the private index changes until every repository has been restored.
+pub(super) async fn restore_git(
+    cwd: &str,
+    index: &Path,
+    args: &[String],
+) -> Result<String, String> {
+    let output = checkpoint_git(cwd)
         .args(args)
-        .env("LC_ALL", "C")
+        .env("GIT_INDEX_FILE", index)
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -653,9 +700,16 @@ async fn restore_git(cwd: &str, args: &[String]) -> Result<String, String> {
     Err(stderr.trim().to_owned())
 }
 
-/// `restoreCheckpoint` against a tree: the checkpoint's tracked files back into the working
-/// tree and the index, the files it lacks cleaned away, and the index put back to HEAD.
-async fn apply_git_tree(cwd: &str, tree: &str, excluded: &[String]) -> Result<(), String> {
+/// The files index contains exactly the visible worktree. Restore removes its surplus
+/// files, without a clean under the new (possibly less restrictive) ignore rules.
+/// Only a forward restore prepares an index for publication.
+pub(super) async fn apply_git_tree(
+    cwd: &str,
+    index: &Path,
+    tree: &str,
+    excluded: &[String],
+    publish_index: Option<&Path>,
+) -> Result<(), String> {
     let mut scope = vec![".".to_owned()];
     scope.extend(
         excluded
@@ -668,9 +722,14 @@ async fn apply_git_tree(cwd: &str, tree: &str, excluded: &[String]) -> Result<()
         all.extend(scope.iter().cloned());
         all
     };
-    let reset = with(&["reset", "--quiet"]);
+    if publish_index.is_some() {
+        // All visible files are already indexed. Clean empty folders under the old rules only.
+        restore_git(cwd, index, &with(&["clean", "-fd"])).await?;
+        std::fs::create_dir_all(cwd).map_err(|e| e.to_string())?;
+    }
     let tracked = restore_git(
         cwd,
+        index,
         &with(&["ls-files", "--cached", &format!("--with-tree={tree}"), "-z"]),
     )
     .await?;
@@ -678,6 +737,7 @@ async fn apply_git_tree(cwd: &str, tree: &str, excluded: &[String]) -> Result<()
     if !tracked.is_empty() {
         restore_git(
             cwd,
+            index,
             &with(&[
                 "restore",
                 "--source",
@@ -690,59 +750,11 @@ async fn apply_git_tree(cwd: &str, tree: &str, excluded: &[String]) -> Result<()
         .await?;
     }
     // Restoring away the last tracked file can remove a nested folder.
-    let _ = std::fs::create_dir_all(cwd);
-    // Removing a new `.gitignore` shows the files it hid: clean until nothing more goes.
-    for _ in 0..4 {
-        match restore_git(cwd, &with(&["clean", "-fd"])).await {
-            Ok(out) if out.lines().any(|line| line.starts_with("Removing ")) => continue,
-            Ok(_) => break,
-            Err(error) => {
-                let _ = restore_git(cwd, &reset).await;
-                return Err(error);
-            }
-        }
+    std::fs::create_dir_all(cwd).map_err(|e| e.to_string())?;
+    if let Some(publish) = publish_index {
+        restore_git(cwd, publish, &with(&["reset", "--quiet"])).await?;
     }
-    let left = restore_git(cwd, &with(&["clean", "-dn"]))
-        .await
-        .unwrap_or_default();
-    if left.lines().any(|line| line.starts_with("Would remove")) {
-        let _ = restore_git(cwd, &reset).await;
-        return Err("Could not clean the checkpoint workspace: untracked files remain.".into());
-    }
-    restore_git(cwd, &reset).await.map(|_| ())
-}
-
-/// [`Workspace::restore_git_tree`](super::Workspace::restore_git_tree) here: checked first, so
-/// nothing is written for a checkpoint that is gone, and undone from a snapshot taken just
-/// before when it fails part way.
-pub(crate) async fn restore_git_tree(
-    cwd: &str,
-    tree: &str,
-    nested: &[String],
-) -> Result<(), String> {
-    let resolved = restore_git(
-        cwd,
-        &[
-            "rev-parse".into(),
-            "--verify".into(),
-            "--quiet".into(),
-            format!("{tree}^{{tree}}"),
-        ],
-    )
-    .await
-    .map(|out| out.trim().to_owned())
-    .ok()
-    .filter(|id| !id.is_empty())
-    .ok_or_else(|| "Checkpoint ref is unavailable.".to_owned())?;
-    let excluded = nested_exclusions(cwd, nested).await;
-    let before = capture_git_tree_without(cwd, &excluded).await;
-    let restored = apply_git_tree(cwd, &resolved, &excluded).await;
-    if restored.is_err() {
-        if let Some(before) = before {
-            let _ = apply_git_tree(cwd, &before, &excluded).await;
-        }
-    }
-    restored
+    Ok(())
 }
 
 /// `git diff --numstat` between two trees, as checkpoint file summaries.
@@ -791,51 +803,65 @@ pub(crate) async fn capture_git_tree(cwd: &str) -> Option<String> {
 
 /// [`capture_git_tree`] leaving out `excluded` (relative paths).
 async fn capture_git_tree_without(cwd: &str, excluded: &[String]) -> Option<String> {
-    let cwd = std::path::Path::new(cwd);
-    if !cwd.is_dir() {
+    if !Path::new(cwd).is_dir() {
         return None;
     }
-    let probe = crate::login_shell::tokio_command("git")
-        .args(["-C", cwd.to_str()?, "rev-parse", "--show-toplevel"])
+    let probe = checkpoint_git(cwd)
+        .args(["rev-parse", "--show-toplevel"])
         .output()
         .await
         .ok()?;
     if !probe.status.success() {
         return None;
     }
-    let index = tempfile::NamedTempFile::new().ok()?;
-    let index_path = index.path().to_path_buf();
-    drop(index);
-    let _ = tokio::fs::remove_file(&index_path).await;
-    let index_text = index_path.to_str()?.to_owned();
-    let mut command = crate::login_shell::tokio_command("git");
-    command
-        .args(["-C", cwd.to_str()?, "read-tree", "HEAD"])
-        .env("GIT_INDEX_FILE", &index_text);
-    if !command.status().await.ok()?.success() {
-        let _ = tokio::fs::remove_file(&index_path).await;
+    let directory = tempfile::tempdir().ok()?;
+    let index = directory.path().join("index");
+    let status = checkpoint_git(cwd)
+        .args(["read-tree", "HEAD"])
+        .env("GIT_INDEX_FILE", &index)
+        .status()
+        .await
+        .ok()?;
+    if !status.success() {
         return None;
     }
-    let mut add = crate::login_shell::tokio_command("git");
-    add.args(["-C", cwd.to_str()?, "add", "-A", "--"])
-        .arg(".")
+    capture_indexed_tree(cwd, &index, excluded, false).await
+}
+
+/// Capture using a disposable index. For rollback, seed it from staging so a force-added,
+/// ignored file's current contents survive a failed rewind too.
+pub(super) async fn capture_indexed_tree(
+    cwd: &str,
+    index: &Path,
+    excluded: &[String],
+    for_restore: bool,
+) -> Option<String> {
+    let mut add = checkpoint_git(cwd);
+    if for_restore {
+        // The undo tree must also reflect absent and edited files outside a sparse checkout.
+        add.args([
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.ignoreStat=false",
+        ]);
+    }
+    add.args(["add", "-A", "--", "."])
         .args(
             excluded
                 .iter()
                 .map(|path| format!(":(exclude,literal){path}")),
         )
-        .env("GIT_INDEX_FILE", &index_text);
+        .env("GIT_INDEX_FILE", index);
     if !add.status().await.ok()?.success() {
-        let _ = tokio::fs::remove_file(&index_path).await;
         return None;
     }
-    let output = crate::login_shell::tokio_command("git")
-        .args(["-C", cwd.to_str()?, "write-tree"])
-        .env("GIT_INDEX_FILE", &index_text)
+    let output = checkpoint_git(cwd)
+        .arg("write-tree")
+        .env("GIT_INDEX_FILE", index)
         .output()
         .await
         .ok()?;
-    let _ = tokio::fs::remove_file(&index_path).await;
     output
         .status
         .success()

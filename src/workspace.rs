@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[cfg(feature = "native")]
+mod index_snapshot;
+#[cfg(feature = "native")]
 mod local;
 #[cfg(feature = "native")]
 pub use local::LocalWorkspace;
@@ -69,6 +71,22 @@ pub struct ProviderRewound {
     /// The conversation's head after it (`nativeConversationHeadRef`), when the rewind says:
     /// `Some(None)` clears it.
     pub head: Option<Option<String>>,
+}
+
+/// One restore in a task folder. Nested repositories are restored separately.
+#[cfg(feature = "native")]
+pub struct CheckpointTree {
+    pub cwd: String,
+    pub tree: String,
+    pub nested: Vec<String>,
+}
+
+/// Never start a fresh attempt on a partially published or uncompensated restore.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub enum GitRestoreError {
+    Retryable(String),
+    Stop(String),
 }
 
 /// A repository a thread checkpoints in its own scope (see
@@ -348,6 +366,26 @@ pub trait Workspace: MaybeSendSync {
     ) -> WorkspaceFuture<'a, Option<String>> {
         let _ = nested;
         self.capture_git_tree(cwd)
+    }
+    /// Restore a task folder as one operation. Only the workspace owning the repositories
+    /// may lock their indexes. A remote workspace never touches the server's filesystem.
+    #[cfg(feature = "native")]
+    fn restore_git_trees(
+        &self,
+        targets: Vec<CheckpointTree>,
+    ) -> WorkspaceFuture<'_, Result<(), GitRestoreError>> {
+        boxed_future(async move {
+            match targets.as_slice() {
+                [] => Ok(()),
+                [target] => self
+                    .restore_git_tree(&target.cwd, &target.tree, &target.nested)
+                    .await
+                    .map_err(GitRestoreError::Retryable),
+                _ => Err(GitRestoreError::Stop(
+                    "This workspace cannot restore multiple repositories.".into(),
+                )),
+            }
+        })
     }
     /// Puts `cwd`'s working tree back to the checkpoint `tree` (a tree id, or a name that
     /// resolves to one), leaving out the repositories at `nested` as the capture did
