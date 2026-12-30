@@ -14,30 +14,41 @@ query ReviewerCandidates($owner: String!, $name: String!, $number: Int!, $query:
       }
     }
     pullRequest(number: $number) {
-      author {
-        __typename
-        login
-      }
+      ...ReviewerCandidatesFields
       reviewRequests(first: 100) {
         nodes {
           requestedReviewer {
             __typename
-            ... on User {
-              login
-              name
-              avatarUrl
-            }
-            ... on Team {
-              slug
-              combinedSlug
-              teamName: name
-              teamAvatarUrl: avatarUrl
-            }
             ... on Bot {
               login
               avatarUrl
             }
           }
+        }
+      }
+    }
+  }
+}
+
+fragment ReviewerCandidatesFields on PullRequest {
+  author {
+    __typename
+    login
+  }
+  reviewRequests(first: 100) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on User {
+          login
+          name
+          avatarUrl
+        }
+        ... on Team {
+          slug
+          combinedSlug
+          teamName: name
+          teamAvatarUrl: avatarUrl
         }
       }
     }

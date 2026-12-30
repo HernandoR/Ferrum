@@ -3,14 +3,19 @@ query ViewerPermissions($owner: String!, $name: String!, $number: Int!) {
     cost
   }
   repository(owner: $owner, name: $name) {
-    autoMergeAllowed
-    viewerPermission
-    pullRequest(number: $number) {
-      viewerCanUpdate
-      viewerDidAuthor
-      headRepository {
-        viewerPermission
-      }
+    ...ViewerPermissionsFields
+  }
+}
+
+fragment ViewerPermissionsFields on Repository {
+  autoMergeAllowed
+  viewerPermission
+  pullRequest(number: $number) {
+    headRefOid
+    viewerCanUpdate
+    viewerDidAuthor
+    headRepository {
+      viewerPermission
     }
   }
 }

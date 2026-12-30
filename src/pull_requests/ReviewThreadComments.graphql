@@ -26,6 +26,7 @@ query ReviewThreadComments(
         }
         nodes {
           ...ThreadComment
+          ...Reactors
         }
       }
     }
@@ -52,11 +53,20 @@ fragment ThreadComment on PullRequestReviewComment {
 }
 
 fragment Reactions on Reactable {
+  __typename
   reactionGroups {
     content
     viewerHasReacted
-    reactors(first: 10) {
+    reactors {
       totalCount
+    }
+  }
+}
+
+fragment Reactors on Reactable {
+  __typename
+  reactionGroups {
+    named: reactors(first: 10) {
       nodes {
         ... on User {
           login

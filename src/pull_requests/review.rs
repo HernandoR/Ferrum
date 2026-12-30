@@ -11,6 +11,7 @@ pub(super) fn handles(op: &str) -> bool {
             | "comment"
             | "updateComment"
             | "submitReview"
+            | "respondToThread"
             | "replyToThread"
             | "setThreadResolution"
             | "setReaction"
@@ -144,6 +145,95 @@ pub(super) async fn node_id(
     })
 }
 
+/// A single checked subject, optionally followed by two ordered mutations.
+/// Extra fields on the standalone reply/resolve RPCs must not cause a second write.
+pub(super) struct ThreadResponse<'a> {
+    pub thread: &'a str,
+    pub body: Option<&'a str>,
+    pub resolved: Option<bool>,
+}
+
+impl<'a> ThreadResponse<'a> {
+    pub fn parse(op: &str, input: &'a Value) -> Result<Self, Value> {
+        let thread = trimmed(&input["threadId"]).ok_or_else(|| error(op, "Invalid subject."))?;
+        let body = if op == "setThreadResolution" {
+            None
+        } else {
+            Some(
+                input["body"]
+                    .as_str()
+                    .filter(|body| !body.trim().is_empty())
+                    .ok_or_else(|| error("replyToThread", "A reply cannot be empty."))?,
+            )
+        };
+        let resolved = if op == "replyToThread" {
+            None
+        } else {
+            Some(
+                input["resolved"]
+                    .as_bool()
+                    .ok_or_else(|| error("setThreadResolution", "Invalid thread resolution."))?,
+            )
+        };
+        Ok(Self {
+            thread,
+            body,
+            resolved,
+        })
+    }
+
+    pub fn finish(&self, result: Reply) -> Reply {
+        match result {
+            Err(error) if self.body.is_some() => Ok(json!({"resolutionError":error})),
+            result => result,
+        }
+    }
+}
+
+async fn respond(gh: &Github<'_>, mut vars: Value, op: &str, input: &Value) -> Reply {
+    let reply = ThreadResponse::parse(op, input)?;
+    vars["subjectId"] = json!(reply.thread);
+    let access = gh
+        .graphql(include_str!("SubjectPermissions.graphql"), vars)
+        .await
+        .map_err(|e| failure(op, e))?;
+    let repo = &access["repository"];
+    let pr = &repo["pullRequest"];
+    let node = &access["node"];
+    if trimmed(&pr["id"]).is_none()
+        || node["__typename"] != "PullRequestReviewThread"
+        || node["id"] != reply.thread
+        || node["threadPullRequest"]["id"] != pr["id"]
+    {
+        return Err(error(
+            op,
+            "The named subject did not belong to the named pull request.",
+        ));
+    }
+    if let Some(body) = reply.body {
+        gh.graphql("mutation AddReviewThreadReply($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {comment {id}} }",
+            json!({"threadId":reply.thread, "body":body}))
+            .await.map_err(|e| failure("replyToThread", e))?;
+    }
+    let Some(resolved) = reply.resolved else {
+        return Ok(Value::Null);
+    };
+    if pr["viewerDidAuthor"] != true && !super::detail::can_write(repo) {
+        return reply.finish(Err(error("setThreadResolution","You need write access on this repository, or to have opened this change request, to resolve a review conversation.")));
+    }
+    let mutation = if resolved {
+        "mutation ResolveReviewThread($threadId: ID!) {resolveReviewThread(input: {threadId: $threadId}) {thread {isResolved}}}"
+    } else {
+        "mutation UnresolveReviewThread($threadId: ID!) {unresolveReviewThread(input: {threadId: $threadId}) {thread {isResolved}}}"
+    };
+    reply.finish(
+        gh.graphql(mutation, json!({"threadId":reply.thread}))
+            .await
+            .map(|_| Value::Null)
+            .map_err(|e| failure("setThreadResolution", e)),
+    )
+}
+
 pub(super) async fn run(
     service: &super::PullRequestService,
     gh: &Github<'_>,
@@ -155,7 +245,15 @@ pub(super) async fn run(
     let (owner, name) = repo.split_once('/').unwrap();
     let mut vars = json!({"owner":owner,"name":name,"number":number});
     let fail = |e| failure(op, e);
-    let base = if op == "update" {
+    if matches!(
+        op,
+        "respondToThread" | "replyToThread" | "setThreadResolution"
+    ) {
+        return respond(gh, vars, op, input).await;
+    }
+    // GitHub allows repository readers to comment. The node id still scopes the
+    // mutation to this repository and pull request, and GitHub authorizes the write.
+    let base = if matches!(op, "update" | "comment") {
         Value::Null
     } else {
         gh.graphql(include_str!("ViewerPermissions.graphql"), vars.clone())
@@ -163,15 +261,7 @@ pub(super) async fn run(
             .map_err(fail)?
     };
     let pr = &base["repository"]["pullRequest"];
-    let node_id = if matches!(
-        op,
-        "update"
-            | "comment"
-            | "setReaction"
-            | "replyToThread"
-            | "setThreadResolution"
-            | "updateComment"
-    ) {
+    let node_id = if matches!(op, "update" | "comment" | "setReaction" | "updateComment") {
         node_id(service, gh, repo, number, &vars, op).await?
     } else {
         String::new()
@@ -250,7 +340,7 @@ pub(super) async fn run(
             return Ok(Value::Null)
         }
         _=>{
-            let key=match op{"replyToThread"|"setThreadResolution"=>"threadId","updateComment"=>"commentId",_=>"subjectId"};
+            let key=match op{"updateComment"=>"commentId",_=>"subjectId"};
             let subject=match input.get(key){Some(value)=>trimmed(value).ok_or_else(||error(op,"Invalid subject."))?,None if op=="setReaction"=>id,_=>return Err(error(op,"Invalid subject."))};
             if subject!=id||op!="setReaction"{
                 vars["subjectId"]=json!(subject);
@@ -261,7 +351,6 @@ pub(super) async fn run(
                     ("setReaction",Some("PullRequestReview"))=>node["reviewPullRequest"]["id"]==id,
                     ("setReaction"|"updateComment",Some("IssueComment"))=>node["pullRequest"]["id"]==id&&(op=="setReaction"||input["kind"]=="issue-comment"),
                     ("setReaction"|"updateComment",Some("PullRequestReviewComment"))=>node["reviewCommentPullRequest"]["id"]==id&&(op=="setReaction"||input["kind"]=="review-comment"),
-                    ("replyToThread"|"setThreadResolution",Some("PullRequestReviewThread"))=>node["threadPullRequest"]["id"]==id,
                     _=>false
                 };
                 if !valid{return Err(error(op,"The named subject did not belong to the named pull request."))}
@@ -274,11 +363,6 @@ pub(super) async fn run(
                     gh.graphql(&q,json!({"id":subject,"content":content})).await.map_err(fail)?;return Ok(Value::Null)
                 }
                 "updateComment"=>(if input["kind"]=="issue-comment"{"mutation($id:ID!,$body:String!){updateIssueComment(input:{id:$id,body:$body}){clientMutationId}}"}else{"mutation($id:ID!,$body:String!){updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$id,body:$body}){clientMutationId}}"},json!({"id":subject,"body":input["body"]})),
-                "replyToThread"=>("mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){clientMutationId}}",json!({"id":subject,"body":input["body"]})),
-                "setThreadResolution"=>{
-                    if !own&&!can_write{return Err(error(op,"You need write access on this repository, or to have opened this change request, to resolve a review conversation."))}
-                    (match input["resolved"].as_bool(){Some(true)=>"mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){clientMutationId}}",Some(false)=>"mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){clientMutationId}}",None=>return Err(error(op,"Invalid thread resolution."))},json!({"id":subject}))
-                }
                 _=>unreachable!()
             }
         }
@@ -353,4 +437,38 @@ fn reviewers(repo: &Value, query: Option<&str>) -> Value {
         })
         .collect::<Vec<_>>();
     json!({"candidates":candidates,"truncated":repo["assignableUsers"]["pageInfo"]["hasNextPage"]==true})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_replies_cannot_accidentally_resolve_a_thread() {
+        let input = json!({"threadId": "T1", "body": "Done", "resolved":true});
+        let reply = ThreadResponse::parse("replyToThread", &input).unwrap();
+        assert_eq!(reply.body, Some("Done"));
+        assert_eq!(reply.resolved, None);
+        let resolve = ThreadResponse::parse("setThreadResolution", &input).unwrap();
+        assert_eq!(resolve.body, None);
+        assert_eq!(resolve.resolved, Some(true));
+        let failed = error("setThreadResolution", "Denied.");
+        assert_eq!(resolve.finish(Err(failed.clone())), Err(failed.clone()));
+        let both = ThreadResponse::parse("respondToThread", &input).unwrap();
+        assert_eq!(
+            both.finish(Err(failed.clone())),
+            Ok(json!({"resolutionError":failed}))
+        );
+    }
+
+    #[test]
+    fn validate_both_thread_changes_before_the_first_write() {
+        for input in [
+            json!({"threadId":"T1","body":" ", "resolved":true}),
+            json!({"threadId":"T1","body":"Done", "resolved":"false"}),
+            json!({"threadId":" ","body":"Done", "resolved":false}),
+        ] {
+            assert!(ThreadResponse::parse("respondToThread", &input).is_err());
+        }
+    }
 }

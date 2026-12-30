@@ -97,8 +97,9 @@ fn reactions(groups: &Value, viewer: Option<&str>) -> Vec<Value> {
             "EYES" => "eyes",
             _ => continue,
         };
-        let mut actors = g["reactors"]["nodes"]
+        let mut actors = g["named"]["nodes"]
             .as_array()
+            .or_else(|| g["reactors"]["nodes"].as_array())
             .into_iter()
             .flatten()
             .filter_map(|a| trimmed(&a["login"]))

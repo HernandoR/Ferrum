@@ -1120,49 +1120,44 @@ pub(super) async fn run(
             }
             Ok(Value::Null)
         }
-        "replyToThread" => {
-            if body_of("body").trim().is_empty() {
-                return Err(refusal("replyToThread", "A reply cannot be empty."));
-            }
-            repo.can_write()
-                .await
-                .map_err(|e| e.to_error("replyToThread", "getViewerPermissions"))?;
-            let failed = |e: ApiError| e.to_error("replyToThread", "replyToThread");
-            let (path, _) = repo.path().map_err(failed)?;
-            let parent: Value = body_of("threadId")
-                .trim()
-                .parse::<f64>()
-                .map(|n| json!(n as i64))
-                .unwrap_or(Value::Null);
-            request(
-                "POST",
-                &format!("{path}/pullrequests/{number}/comments"),
-                Some(json!({"content": {"raw": body_of("body")}, "parent": {"id": parent}})),
-            )
-            .await
-            .map_err(failed)?;
-            Ok(Value::Null)
-        }
-        "setThreadResolution" => {
-            repo.can_write()
-                .await
-                .map_err(|e| e.to_error("setThreadResolution", "getViewerPermissions"))?;
-            let failed = |e: ApiError| e.to_error("setThreadResolution", "setThreadResolution");
-            let (path, _) = repo.path().map_err(failed)?;
-            let id = crate::thread_projection::uri_component(body_of("threadId").trim());
-            let method = if input["resolved"] == true {
-                "POST"
+        "respondToThread" | "replyToThread" | "setThreadResolution" => {
+            let reply = super::review::ThreadResponse::parse(op, input)?;
+            // All Bitbucket readers may reply and resolve. The permission endpoint
+            // still verifies the repository once before either write.
+            let first = if reply.body.is_some() {
+                "replyToThread"
             } else {
-                "DELETE"
+                "setThreadResolution"
             };
-            request(
-                method,
-                &format!("{path}/pullrequests/{number}/comments/{id}/resolve"),
-                None,
+            repo.can_write()
+                .await
+                .map_err(|e| e.to_error(first, "getViewerPermissions"))?;
+            let (path, _) = repo.path().map_err(|e| e.to_error(first, first))?;
+            let comments = format!("{path}/pullrequests/{number}/comments");
+            if let Some(body) = reply.body {
+                let parent = reply
+                    .thread
+                    .parse::<u64>()
+                    .map_err(|_| refusal("replyToThread", "Invalid subject."))?;
+                request(
+                    "POST",
+                    &comments,
+                    Some(json!({"content": {"raw": body}, "parent": {"id": parent}})),
+                )
+                .await
+                .map_err(|e| e.to_error("replyToThread", "replyToThread"))?;
+            }
+            let Some(resolved) = reply.resolved else {
+                return Ok(Value::Null);
+            };
+            let id = crate::thread_projection::uri_component(reply.thread);
+            let method = if resolved { "POST" } else { "DELETE" };
+            reply.finish(
+                request(method, &format!("{comments}/{id}/resolve"), None)
+                    .await
+                    .map(|_| Value::Null)
+                    .map_err(|e| e.to_error("setThreadResolution", "setThreadResolution")),
             )
-            .await
-            .map_err(failed)?;
-            Ok(Value::Null)
         }
         "diff" => {
             if input.get("path").is_some() {

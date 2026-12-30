@@ -89,20 +89,40 @@ impl<S: McpHost> Pr<'_, S> {
     }
 
     async fn respond(&self, args: &Value) -> Result<Value, String> {
-        let thread = args.get("reviewThreadId");
-        if let Some(body) = args.get("body") {
-            match thread {
-                Some(id) => {
-                    self.rpc("replyToThread", json!({"threadId":id,"body":body}))
-                        .await?
+        match (
+            args.get("reviewThreadId"),
+            args.get("body"),
+            args.get("resolved"),
+        ) {
+            (Some(id), Some(body), Some(resolved)) => {
+                // Share the permission and subject check. The two mutations still
+                // run in order, so a lost reply can never resolve a conversation.
+                let result = self
+                    .rpc(
+                        "respondToThread",
+                        json!({"threadId":id, "body":body, "resolved":resolved}),
+                    )
+                    .await?;
+                if let Some(error) = result.get("resolutionError") {
+                    let detail = forge_error(error);
+                    return Err(format!("The reply was posted, but setting resolved failed: {detail} Retry without body."));
                 }
-                None => self.rpc("comment", json!({"body":body})).await?,
-            };
-        }
-        if let (Some(id), Some(resolved)) = (thread, args.get("resolved")) {
-            self.rpc("setThreadResolution",json!({"threadId":id,"resolved":resolved})).await.map_err(|e| {
-                if args.get("body").is_some(){format!("The reply was posted, but setting resolved failed: {e} Retry without body.")}else{e}
-            })?;
+            }
+            (Some(id), Some(body), None) => {
+                self.rpc("replyToThread", json!({"threadId":id,"body":body}))
+                    .await?;
+            }
+            (Some(id), None, Some(resolved)) => {
+                self.rpc(
+                    "setThreadResolution",
+                    json!({"threadId":id,"resolved":resolved}),
+                )
+                .await?;
+            }
+            (None, Some(body), None) => {
+                self.rpc("comment", json!({"body":body})).await?;
+            }
+            _ => return Err("Pass body, or reviewThreadId with resolved.".into()),
         }
         let mut result = self.identity.clone();
         result["replied"] = json!(args.get("body").is_some());
@@ -171,9 +191,30 @@ impl<S: McpHost> Pr<'_, S> {
             op["stackNumber"] = stack["number"].clone();
             op["expectedStackHeads"] = json!(pins);
         }
-        self.rpc("runAction", op).await?;
+        op["replyWithSummary"] = json!(true);
+        let summary = self.rpc("runAction", op).await?;
         let mut result = self.identity.clone();
-        result["state"] = self.rpc("summary", json!({"allowStale":false})).await?["state"].clone();
+        if summary["state"] == "merged" {
+            result["state"] = summary["state"].clone();
+        } else {
+            // Once the host accepted the mutation, a failed status read must not
+            // invite the agent to submit another merge.
+            match self.rpc("summary", json!({"allowStale":false})).await {
+                Ok(fresh) => result["state"] = fresh["state"].clone(),
+                Err(error) => {
+                    let (action, retry) = if args["auto"] == true {
+                        ("Auto-merge is on", "enable it")
+                    } else {
+                        ("The host accepted the merge", "merge")
+                    };
+                    result["state"] = Value::Null;
+                    result["note"] = json!(format!("{action}, but reading the PR afterwards failed: {error} Do not {retry} again. pull_request_read shows its state."));
+                }
+            }
+        }
+        if result["state"] == "merged" {
+            result["next"] = json!("A merged or closed PR can settle this thread when your turn ends. If you leave work unfinished or need the user's answer, first call t3_thread_organize with action unsettle to keep it open. A later wake clears that, so call it again if that turn also leaves something open.");
+        }
         Ok(result)
     }
 }

@@ -209,6 +209,49 @@ fn add_workflow(checks: &mut Vec<Value>, run: &Value, status: &str) {
     }
 }
 
+/// The check suites on the head commit can replace both Actions REST reads,
+/// but only when every run is visible. A withheld run is not a green check.
+pub(super) struct HeadRuns {
+    pub awaiting_approval: bool,
+    unfinished: Vec<Value>,
+}
+
+pub(super) fn head_runs(pr: &Value) -> Option<HeadRuns> {
+    let suites = &pr["commits"]["nodes"][0]["commit"]["checkSuites"];
+    let nodes = suites["nodes"].as_array()?;
+    if nodes.len() as u64 != suites["totalCount"].as_u64()? {
+        return None;
+    }
+    let mut awaiting_approval = false;
+    let mut unfinished = Vec::new();
+    for suite in nodes {
+        let run = &suite["workflowRun"];
+        let url = run["url"].as_str()?;
+        awaiting_approval |= suite["conclusion"] == "ACTION_REQUIRED";
+        match suite["status"].as_str()? {
+            "REQUESTED" | "QUEUED" | "PENDING" | "WAITING" | "IN_PROGRESS" => {
+                let id = url
+                    .split_once("/actions/runs/")?
+                    .1
+                    .split('/')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?;
+                if id == 0 || id > 9_007_199_254_740_991 {
+                    return None;
+                }
+                unfinished.push(json!({"id":id, "name":run["workflow"]["name"], "html_url":url}));
+            }
+            "COMPLETED" => {}
+            _ => return None,
+        }
+    }
+    Some(HeadRuns {
+        awaiting_approval,
+        unfinished,
+    })
+}
+
 pub(super) async fn workflow_checks(
     gh: &Github<'_>,
     repo: &str,
@@ -221,8 +264,17 @@ pub(super) async fn workflow_checks(
     let mut checks = detail::check_rows(contexts);
     let mut required = Some(0);
     if pr["state"] == "OPEN" {
-        let approvals = super::actions::approval_runs(gh, repo, number, pr);
+        let known = head_runs(pr);
+        let approvals = async {
+            if known.as_ref().is_some_and(|runs| !runs.awaiting_approval) {
+                return Ok(Vec::new());
+            }
+            super::actions::approval_runs(gh, repo, number, pr).await
+        };
         let unfinished = async {
+            if known.is_some() {
+                return Ok(Value::Null);
+            }
             let Some(sha) = pr["headRefOid"].as_str() else {
                 return Ok(Value::Null);
             };
@@ -237,6 +289,11 @@ pub(super) async fn workflow_checks(
         };
         let (approvals, unfinished) = tokio::join!(approvals, unfinished);
         let unfinished = unfinished?;
+        if let Some(runs) = known {
+            for run in &runs.unfinished {
+                add_workflow(&mut checks, run, "pending");
+            }
+        }
         for run in unfinished["workflow_runs"]
             .as_array()
             .into_iter()
@@ -295,4 +352,37 @@ pub(super) async fn run(
     let result = rerun(gh, &root, &selected).await;
     service.clear(&project.id, repo, number).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_check_suites_do_not_lose_approvals_or_unfinished_runs() {
+        let suites = json!({"totalCount":2, "nodes":[
+            {"status":"COMPLETED","conclusion":"ACTION_REQUIRED","workflowRun":{"url":"https://github.com/o/r/actions/runs/7"}},
+            {"status":"QUEUED","workflowRun":{"url":"https://github.com/o/r/actions/runs/12","workflow":{"name":"CI"}}}
+        ]});
+        let pr = json!({"commits":{"nodes":[{"commit":{"checkSuites":suites}}]}});
+        let jobs = head_runs(&pr).unwrap();
+        assert!(jobs.awaiting_approval);
+        assert_eq!(
+            jobs.unfinished,
+            [json!({"id":12, "name":"CI", "html_url":"https://github.com/o/r/actions/runs/12"})]
+        );
+    }
+
+    #[test]
+    fn missing_or_incomplete_suites_keep_the_actions_fallback() {
+        for suites in [
+            Value::Null,
+            json!({"totalCount":1,"nodes":[]}),
+            json!({"totalCount":1,"nodes":[{"status":"COMPLETED","workflowRun":null}]}),
+            json!({"totalCount":1,"nodes":[{"status":"QUEUED","workflowRun":{"url":"https://github.com/o/r/actions/runs/0"}}]}),
+        ] {
+            let pr = json!({"commits":{"nodes":[{"commit":{"checkSuites":suites}}]}});
+            assert!(head_runs(&pr).is_none());
+        }
+    }
 }

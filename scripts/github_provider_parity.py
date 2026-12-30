@@ -66,11 +66,11 @@ STACK = {"number":6,"id":91,"url":"https://api.github.com/repos/example/parity/s
          "html_url":"https://github.com/example/parity/stacks/6","base":{"ref":"main"},"pull_requests":[
              {"number":3,"head":{"ref":"feature","sha":"a"*40},"draft":False,"title":"First","state":"open"},
              {"number":4,"head":{"ref":"second"},"title":"Second","state":"closed","merged_at":"2026-11-10T00:00:00Z"}]}
-THREAD_COMMENT = {"id":"C42","author":{"__typename":"User","login":"reader","avatarUrl":"https://example.test/avatar"},
+THREAD_COMMENT = {"__typename": "PullRequestReviewComment", "id":"C42","author":{"__typename":"User","login":"reader","avatarUrl":"https://example.test/avatar"},
                   "body":"A visible comment","createdAt":"2026-11-01T10:00:00Z","lastEditedAt":None,
                   "url":"https://example.test/comment","isMinimized":False,"pullRequestReview":{"url":"https://example.test/review"},
                   "reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":True,
-                                     "reactors":{"totalCount":2,"nodes":[{"__typename":"User","login":"tester"},{"__typename":"User","login":"reader"}]}}]}
+                                     "reactors":{"totalCount":2}, "named":{"nodes":[{"__typename":"User","login":"tester"},{"__typename":"User","login":"reader"}]}}]}
 
 ACTION_METHODS = ["closePullRequest","reopenPullRequest","markPullRequestReadyForReview",
                   "convertPullRequestToDraft","mergePullRequest","revertPullRequest","disablePullRequestAutoMerge",
@@ -186,11 +186,21 @@ class Provider(BaseHTTPRequestHandler):
         if hasattr(self.server, "forge_calls"):
             self.server.forge_calls.append(("POST", self.path, data))
         if self.path == f"/repos/{REPO}/pulls" and hasattr(self.server, "forge_calls"):
+            # GitHub rejects a second open PR from the same source branch into the same base.
+            # A different owner or base is a distinct PR, even when the branch name matches.
+            owner, _, head = data["head"].rpartition(":")
+            owner = owner or REPO.split("/")[0]
+            if any(row["state"] == "OPEN" and row["headRefName"] == head
+                   and row["headRepositoryOwner"]["login"].lower() == owner.lower()
+                   and row["baseRefName"] == data["base"] for row in self.server.status_rows):
+                return self.reply(422, {"message": "Validation Failed",
+                    "errors": [{"resource": "PullRequest", "code": "custom",
+                                "message": f"A pull request already exists for {owner}:{head}."}]})
             pr = deepcopy(PR)
             pr.update(title=data["title"], body=data["body"], headRefName=data["head"].split(":")[-1],
                       isDraft=data.get("draft", False), baseRefName=data["base"])
-            pr["headRepositoryOwner"] = {"__typename":"User", "login": "example"}
-            pr["headRepository"] = {**pr["headRepository"], "name": "parity"}
+            pr["headRepositoryOwner"] = {"__typename":"User", "login": owner}
+            pr["headRepository"] = {**pr["headRepository"], "name": "parity", "nameWithOwner": f"{owner}/parity"}
             self.server.status_rows.append(pr)
             self.reply(201, {"number": 3, "html_url": pr["url"]})
         elif self.path == f"/repos/{REPO}/issues/3/labels":
@@ -266,6 +276,12 @@ class Provider(BaseHTTPRequestHandler):
                         result = {key:{"pullRequest":pr,"revertPullRequest":{"id":"revert"}}}
                         self.reply(200,{"data":result})
                         return
+                for operation, result in [
+                        ("addPullRequestReviewThreadReply", {"comment": {"id": "C43"}}),
+                        ("resolveReviewThread", {"thread": {"isResolved": True}})]:
+                    if operation + "(" in query:
+                        assert data["variables"]["threadId"] == "Thread1"
+                        return self.reply(200, {"data": {operation: result}})
                 for operation, key in [("updatePullRequest(", "updatePullRequest"), ("addComment(", "addComment")]:
                     if operation in query:
                         args = data.get("variables", {})
@@ -289,6 +305,11 @@ class Provider(BaseHTTPRequestHandler):
             elif "assignableUsers(" in query and hasattr(self.server, "forge_calls"):
                 result = {"repository": {**self.server.repository, "assignableUsers": {
                     "pageInfo": {"hasNextPage": False}, "nodes": [{**AUTHOR, "login": "reviewer-one"}]}}}
+            elif "query SubjectPermissions(" in query:
+                subject = data["variables"]["subjectId"]
+                result = {"repository": self.server.repository,
+                          "node": {"__typename": "PullRequestReviewThread", "id": subject,
+                                   "threadPullRequest": {"id": "PR_3" if subject == "Thread1" else "Other"}}}
             elif "threadId" in data.get("variables", {}) and "comments(" in query:
                 variables=data["variables"]
                 pr="PR_3" if variables["threadId"]=="Thread1" else "Wrong"

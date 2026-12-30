@@ -1522,9 +1522,11 @@ fn review_decision(pr: &Value) -> Option<&'static str> {
         _ => None,
     };
     if !matches!(decision, Some("approved" | "changes-requested")) {
-        let reviews = pr["latestReviews"]["nodes"]
-            .as_array()
+        // A later comment can replace a verdict in latestReviews, while
+        // latestOpinionatedReviews omits reviewers without push access.
+        let reviews = ["latestReviews", "latestOpinionatedReviews"]
             .into_iter()
+            .filter_map(|field| pr[field]["nodes"].as_array())
             .flatten()
             .filter(|r| r["isMinimized"] != true)
             .filter_map(|r| r["state"].as_str())
@@ -1607,6 +1609,18 @@ mod tests {
 
     fn scope(number: u64) -> ReportedScope {
         ("p1".into(), "github.com".into(), "acme/web".into(), number)
+    }
+
+    #[test]
+    fn latest_comment_does_not_displace_a_verdict_and_hidden_reviews_do_not_count() {
+        let mut pr = json!({"latestReviews": {"nodes": [{"state":"COMMENTED"}]},
+            "latestOpinionatedReviews": {"nodes": [{"state":"CHANGES_REQUESTED"}]}});
+        assert_eq!(review_decision(&pr), Some("changes-requested"));
+        pr["reviewDecision"] = json!("APPROVED");
+        assert_eq!(review_decision(&pr), Some("approved"));
+        pr["reviewDecision"] = Value::Null;
+        pr["latestOpinionatedReviews"]["nodes"][0]["isMinimized"] = json!(true);
+        assert_eq!(review_decision(&pr), None);
     }
 
     #[test]

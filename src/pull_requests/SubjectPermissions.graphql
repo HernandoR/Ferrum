@@ -1,0 +1,53 @@
+query SubjectPermissions($owner: String!, $name: String!, $number: Int!, $subjectId: ID!) {
+  rateLimit {
+    cost
+  }
+  repository(owner: $owner, name: $name) {
+    ...ViewerPermissionsFields
+    pullRequest(number: $number) {
+      id
+    }
+  }
+  node(id: $subjectId) {
+    __typename
+    ...PullRequestSubjectFields
+  }
+}
+
+fragment ViewerPermissionsFields on Repository {
+  autoMergeAllowed
+  viewerPermission
+  pullRequest(number: $number) {
+    headRefOid
+    viewerCanUpdate
+    viewerDidAuthor
+    headRepository {
+      viewerPermission
+    }
+  }
+}
+
+fragment PullRequestSubjectFields on Node {
+  __typename
+  id
+  ... on IssueComment {
+    pullRequest {
+      id
+    }
+  }
+  ... on PullRequestReviewComment {
+    reviewCommentPullRequest: pullRequest {
+      id
+    }
+  }
+  ... on PullRequestReview {
+    reviewPullRequest: pullRequest {
+      id
+    }
+  }
+  ... on PullRequestReviewThread {
+    threadPullRequest: pullRequest {
+      id
+    }
+  }
+}

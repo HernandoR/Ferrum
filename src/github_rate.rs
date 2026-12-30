@@ -53,7 +53,7 @@ enum Take {
     Wait(Duration),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Bucket {
     tokens: f64,
     updated: Instant,
@@ -122,6 +122,14 @@ fn with_bucket<T>(host: &str, f: impl FnOnce(&mut Bucket, Instant) -> T) -> T {
     f(bucket, now)
 }
 
+/// Would the detail read replaced by a permission result be admitted now?
+/// Probe a copy so reusing an observed head never spends a second request.
+pub(crate) fn admits_read(host: &str) -> bool {
+    with_bucket(host, |bucket, now| {
+        bucket.clone().take(now, priority()) == Take::Taken
+    })
+}
+
 /// Takes a token for one request to `host`. False means the request must not be sent.
 pub(crate) async fn acquire(host: &str) -> bool {
     let priority = priority();
@@ -142,6 +150,15 @@ pub(crate) fn limit_hit(host: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checking_read_admission_does_not_spend_quota_or_bypass_a_pause() {
+        let host = "test-read-admission.invalid";
+        assert!(admits_read(host));
+        assert_eq!(with_bucket(host, |bucket, _| bucket.tokens), CAPACITY);
+        limit_hit(host);
+        assert!(!admits_read(host));
+    }
 
     #[test]
     fn a_full_bucket_lets_a_burst_through() {

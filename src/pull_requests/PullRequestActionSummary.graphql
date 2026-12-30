@@ -1,4 +1,13 @@
 fragment PullRequestActionSummary on PullRequest {
+  ...PullRequestActionSummaryBase
+  isInMergeQueue
+  mergeQueueEntry {
+    state
+    position
+  }
+}
+
+fragment PullRequestActionSummaryBase on PullRequest {
   number
   title
   url
@@ -20,10 +29,5 @@ fragment PullRequestActionSummary on PullRequest {
   }
   autoMergeRequest {
     mergeMethod
-  }
-  isInMergeQueue
-  mergeQueueEntry {
-    state
-    position
   }
 }

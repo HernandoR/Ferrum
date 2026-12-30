@@ -1,19 +1,33 @@
-query PullRequestCheckContexts(
-  $owner: String!
-  $name: String!
-  $number: Int!
-  $required: Boolean!
-  $after: String
-) {
+query PullRequestCheckContexts($owner: String!, $name: String!, $number: Int!, $required: Boolean!, $after: String, $workflowRuns: Boolean!) {
+  rateLimit {
+    cost
+  }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      state
       headRefOid
       commits(last: 1) {
         nodes {
           commit {
+            checkSuites(first: 100, filterBy: {appId: 15368}) @include(if: $workflowRuns) {
+              totalCount
+              nodes {
+                status
+                conclusion
+                workflowRun {
+                  id
+                  url
+                  workflow {
+                    name
+                  }
+                }
+              }
+            }
             statusCheckRollup {
+              state
               contexts(first: 100, after: $after) {
                 nodes {
+                  __typename
                   ...CheckContext
                 }
                 pageInfo {
@@ -31,13 +45,26 @@ query PullRequestCheckContexts(
 
 fragment CheckContext on StatusCheckRollupContext {
   __typename
+  ...CheckContextBase
+  ... on StatusContext {
+    isRequired(pullRequestNumber: $number) @include(if: $required)
+  }
+  ... on CheckRun {
+    pendingDeploymentRequest @include(if: $required) {
+      ...DeploymentReviewers
+    }
+    isRequired(pullRequestNumber: $number) @include(if: $required)
+  }
+}
+
+fragment CheckContextBase on StatusCheckRollupContext {
+  __typename
   ... on StatusContext {
     context
     state
     targetUrl
     createdAt
     description
-    isRequired(pullRequestNumber: $number) @include(if: $required)
   }
   ... on CheckRun {
     name
@@ -46,13 +73,21 @@ fragment CheckContext on StatusCheckRollupContext {
     startedAt
     completedAt
     detailsUrl
-    isRequired(pullRequestNumber: $number) @include(if: $required)
     checkSuite {
       workflowRun {
+        event
+        runNumber
         workflow {
+          id
           name
         }
       }
     }
+  }
+}
+
+fragment DeploymentReviewers on DeploymentRequest {
+  reviewers {
+    totalCount
   }
 }

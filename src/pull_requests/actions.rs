@@ -139,11 +139,20 @@ pub(super) async fn run(
         return Err(refused("update-branch"));
     }
     let pinned = if let Some(expected) = input["expectedHeadSha"].as_str() {
-        let (current, contexts) = super::detail::read_core(gh, OP, repo, number).await?;
-        let pr = &current["repository"]["pullRequest"];
-        let head = pr["headRefOid"].as_str();
-        super::rerun::workflow_checks(gh, repo, number, pr, contexts, OP).await?;
-        Some(super::pinned_head(head, expected)?.to_owned())
+        // The permission read already observed the head under this operation's
+        // routed credential. A host that omits it, or a quota pause, still
+        // takes the full read path. Both paths pin the mutation to the full SHA.
+        if let Some(head) = repository["pullRequest"]["headRefOid"]
+            .as_str()
+            .filter(|sha| super::valid_sha(sha) && crate::github_rate::admits_read(gh.host()))
+        {
+            Some(super::pinned_head(Some(head), expected)?.to_owned())
+        } else {
+            let (current, contexts) = super::detail::read_core(gh, OP, repo, number).await?;
+            let pr = &current["repository"]["pullRequest"];
+            super::rerun::workflow_checks(gh, repo, number, pr, contexts, OP).await?;
+            Some(super::pinned_head(pr["headRefOid"].as_str(), expected)?.to_owned())
+        }
     } else {
         None
     };
@@ -169,7 +178,7 @@ pub(super) async fn run(
     let (method, signature, argument, parameters) = match action {
         "merge" | "enable-auto-merge" | "update-branch" => {
             let mut lookup = vars.clone();
-            lookup["branchRules"] = json!(true);
+            lookup["branchRules"] = json!(matches!(action, "merge" | "enable-auto-merge"));
             lookup["headRef"] = json!(format!("refs/pull/{number}/head"));
             let data = gh
                 .graphql(include_str!("PullRequestActionState.graphql"), lookup)

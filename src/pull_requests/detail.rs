@@ -105,7 +105,14 @@ pub(super) fn check_rows(contexts: Vec<Value>) -> Vec<Value> {
         let Some(name) = trim(&c["name"]).or_else(|| trim(&c["context"])) else {
             continue;
         };
-        let status = if c["status"]
+        let status = if c["status"] == "WAITING"
+            && c["pendingDeploymentRequest"]["reviewers"]["totalCount"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        {
+            "action-required"
+        } else if c["status"]
             .as_str()
             .is_some_and(|s| !s.is_empty() && s != "COMPLETED")
         {
@@ -156,6 +163,87 @@ pub(super) fn check_rows(contexts: Vec<Value>) -> Vec<Value> {
     result.sort_by_key(|v| !matches!(v["status"].as_str(), Some("failure" | "cancelled")));
     result
 }
+async fn head_checks(gh: &Github<'_>, mut vars: Value) -> Result<Value, Failure> {
+    vars["after"] = Value::Null;
+    vars["required"] = json!(true);
+    vars["workflowRuns"] = json!(true);
+    match gh
+        .graphql_with_response(include_str!("PullRequestCheckContexts.graphql"), vars)
+        .await
+    {
+        Ok(data) => Ok(data),
+        Err(err) => {
+            // A credential can see commit statuses but lack Checks permissions.
+            // Only accept partial data when every error is scoped to checkSuites.
+            let Some(response) = err.response.filter(|_| err.kind == Failure::Refused) else {
+                return Err(err.kind);
+            };
+            let refused_suites = response["errors"].as_array().is_some_and(|errors| {
+                !errors.is_empty()
+                    && errors.iter().all(|error| {
+                        let path = &error["path"];
+                        error["type"] == "FORBIDDEN"
+                            && path[0] == "repository"
+                            && path[1] == "pullRequest"
+                            && path[2] == "commits"
+                            && path[3] == "nodes"
+                            && path[4].is_u64()
+                            && path[5] == "commit"
+                            && path[6] == "checkSuites"
+                    })
+            });
+            if refused_suites && response["data"].is_object() {
+                Ok(response["data"].clone())
+            } else {
+                Err(err.kind)
+            }
+        }
+    }
+}
+
+/// Reuse a complete one-page check result. For incomplete data, approvals
+/// need the source branch and owner. Never combine different observed heads.
+async fn read_checks(
+    gh: &Github<'_>,
+    owner: &str,
+    name: &str,
+    number: u64,
+) -> Result<Option<Value>, Failure> {
+    let subject = json!({"owner":owner,"name":name,"number":number});
+    let probe = head_checks(gh, subject.clone()).await?;
+    let pr = &probe["repository"]["pullRequest"];
+    let page = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+    if pr["headRefOid"].is_string()
+        && page["pageInfo"]["hasNextPage"] != true
+        && super::rerun::head_runs(pr).is_some_and(|runs| !runs.awaiting_approval)
+    {
+        return Ok(Some(probe));
+    }
+    let vars = json!({"owner":owner,"name":name,"number":number,"headRef":format!("refs/pull/{number}/head"),
+        "requestedReviewers":100,"mergeQueue":true});
+    let (mut overview, merge, checks) = tokio::try_join!(
+        gh.graphql(include_str!("PullRequestOverview.graphql"), vars),
+        gh.graphql(
+            include_str!("PullRequestMergeState.graphql"),
+            subject.clone()
+        ),
+        head_checks(gh, subject),
+    )?;
+    let pr = &mut overview["repository"]["pullRequest"];
+    let state = &merge["repository"]["pullRequest"];
+    let head = &checks["repository"]["pullRequest"];
+    if !pr["headRefOid"].is_string()
+        || pr["headRefOid"] != state["headRefOid"]
+        || pr["headRefOid"] != head["headRefOid"]
+    {
+        return Ok(None);
+    }
+    pr["mergeStateStatus"] = state["mergeStateStatus"].clone();
+    pr["viewerCanUpdateBranch"] = state["viewerCanUpdateBranch"].clone();
+    pr["commits"] = head["commits"].clone();
+    Ok(Some(overview))
+}
+
 /// The provider's change request read, including subsequent pages of check contexts.
 pub(super) async fn read_core(
     gh: &Github<'_>,
@@ -165,10 +253,22 @@ pub(super) async fn read_core(
 ) -> Result<(Value, Vec<Value>), Value> {
     let (owner, name) = named.split_once('/').unwrap();
     let vars = json!({"owner":owner,"name":name,"number":number,"headRef":format!("refs/pull/{number}/head"),"required":true,"requestedReviewers":100,"mergeQueue":true,"branchRules":true,"detailedChecks":true});
-    let data = gh
-        .graphql(include_str!("PullRequestCore.graphql"), vars)
-        .await
-        .map_err(|e| failure(op, e))?;
+    let checked = if gh.host().eq_ignore_ascii_case("github.com")
+        && matches!(op, "checks" | "rerunChecks" | "checkLogs")
+    {
+        read_checks(gh, owner, name, number)
+            .await
+            .map_err(|e| failure(op, e))?
+    } else {
+        None
+    };
+    let data = match checked {
+        Some(data) => data,
+        None => gh
+            .graphql(include_str!("PullRequestCore.graphql"), vars)
+            .await
+            .map_err(|e| failure(op, e))?,
+    };
     let repo = &data["repository"];
     let pr = &repo["pullRequest"];
     if pr.is_null() {
@@ -185,19 +285,19 @@ pub(super) async fn read_core(
         let after = page["pageInfo"]["endCursor"]
             .as_str()
             .ok_or_else(|| failure(op, Failure::Invalid))?;
-        if !seen.insert(after.to_owned()) {
+        if seen.len() >= 9 || !seen.insert(after.to_owned()) {
             return Err(error(op, "GitHub did not return complete check contexts."));
         }
         let next = gh
             .graphql(
                 include_str!("PullRequestCheckContexts.graphql"),
-                json!({"owner":owner,"name":name,"number":number,"required":true,"after":after}),
+                json!({"owner":owner,"name":name,"number":number,"required":true,"after":after,"workflowRuns":false}),
             )
             .await
             .map_err(|e| failure(op, e))?;
         let next_pr = &next["repository"]["pullRequest"];
         if next_pr["headRefOid"] != pr["headRefOid"] {
-            break;
+            return Err(error(op, "Pull request head changed while reading checks."));
         }
         page = next_pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"].clone();
     }

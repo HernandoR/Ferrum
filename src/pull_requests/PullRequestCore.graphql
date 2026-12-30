@@ -31,6 +31,99 @@ fragment RepositoryMergeMethods on Repository {
 }
 
 fragment PullRequestCoreFields on PullRequest {
+  ...PullRequestOverviewFields
+  mergeStateStatus
+  viewerCanUpdateBranch
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup {
+          state
+          contexts(first: 100) @include(if: $detailedChecks) {
+            nodes {
+              __typename
+              ...CheckContext
+            }
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fragment PullRequestMergeRules on RepositoryRuleConnection {
+  nodes {
+    type
+    parameters {
+      __typename
+      ... on PullRequestParameters {
+        allowedMergeMethods
+      }
+    }
+  }
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+}
+
+fragment PullRequestLinearHistory on Ref {
+  refUpdateRule {
+    requiresLinearHistory
+  }
+}
+
+fragment PullRequestOverviewFields on PullRequest {
+  ...PullRequestCoreFieldsBase
+  mergeQueueRemovals: timelineItems(
+    last: 1
+    itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]
+  ) @include(if: $mergeQueue) {
+    nodes {
+      __typename
+      ... on RemovedFromMergeQueueEvent {
+        id
+        createdAt
+        reason
+      }
+    }
+  }
+  isInMergeQueue
+  mergeQueueEntry {
+    state
+    position
+  }
+  reviewRequests(first: $requestedReviewers) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on Bot {
+          login
+        }
+      }
+    }
+  }
+}
+
+fragment CheckContext on StatusCheckRollupContext {
+  __typename
+  ...CheckContextBase
+  ... on StatusContext {
+    isRequired(pullRequestNumber: $number) @include(if: $required)
+  }
+  ... on CheckRun {
+    pendingDeploymentRequest @include(if: $required) {
+      ...DeploymentReviewers
+    }
+    isRequired(pullRequestNumber: $number) @include(if: $required)
+  }
+}
+
+fragment PullRequestCoreFieldsBase on PullRequest {
   number
   title
   url
@@ -38,7 +131,6 @@ fragment PullRequestCoreFields on PullRequest {
   state
   isDraft
   mergeable
-  mergeStateStatus
   reviewDecision
   additions
   deletions
@@ -86,27 +178,8 @@ fragment PullRequestCoreFields on PullRequest {
   autoMergeRequest {
     mergeMethod
   }
-  mergeQueueRemovals: timelineItems(
-    last: 1
-    itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]
-  ) @include(if: $mergeQueue) {
-    nodes {
-      __typename
-      ... on RemovedFromMergeQueueEvent {
-        id
-        createdAt
-        reason
-      }
-    }
-  }
-  isInMergeQueue
-  mergeQueueEntry {
-    state
-    position
-  }
   viewerCanUpdate
   viewerDidAuthor
-  viewerCanUpdateBranch
   reviewRequests(first: $requestedReviewers) {
     nodes {
       requestedReviewer {
@@ -114,9 +187,6 @@ fragment PullRequestCoreFields on PullRequest {
         ... on User {
           login
           name
-        }
-        ... on Bot {
-          login
         }
         ... on Team {
           slug
@@ -134,50 +204,9 @@ fragment PullRequestCoreFields on PullRequest {
       description
     }
   }
-  commits(last: 1) {
-    nodes {
-      commit {
-        statusCheckRollup {
-          state
-          contexts(first: 100) @include(if: $detailedChecks) {
-            nodes {
-              __typename
-              ...CheckContext
-            }
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-          }
-        }
-      }
-    }
-  }
 }
 
-fragment PullRequestMergeRules on RepositoryRuleConnection {
-  nodes {
-    type
-    parameters {
-      __typename
-      ... on PullRequestParameters {
-        allowedMergeMethods
-      }
-    }
-  }
-  pageInfo {
-    hasNextPage
-    endCursor
-  }
-}
-
-fragment PullRequestLinearHistory on Ref {
-  refUpdateRule {
-    requiresLinearHistory
-  }
-}
-
-fragment CheckContext on StatusCheckRollupContext {
+fragment CheckContextBase on StatusCheckRollupContext {
   __typename
   ... on StatusContext {
     context
@@ -185,7 +214,6 @@ fragment CheckContext on StatusCheckRollupContext {
     targetUrl
     createdAt
     description
-    isRequired(pullRequestNumber: $number) @include(if: $required)
   }
   ... on CheckRun {
     name
@@ -194,7 +222,6 @@ fragment CheckContext on StatusCheckRollupContext {
     startedAt
     completedAt
     detailsUrl
-    isRequired(pullRequestNumber: $number) @include(if: $required)
     checkSuite {
       workflowRun {
         event
@@ -205,5 +232,11 @@ fragment CheckContext on StatusCheckRollupContext {
         }
       }
     }
+  }
+}
+
+fragment DeploymentReviewers on DeploymentRequest {
+  reviewers {
+    totalCount
   }
 }
