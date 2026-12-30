@@ -446,35 +446,46 @@ fn gitlab_lookup(repository: &str) -> (Option<String>, String) {
 }
 
 fn gitlab_cli_failure(cwd: &str, repository: &str, output: &Output) -> LookupFailure {
-    // `classifyGlabFailure`: glab prints a missing project as a bare 404.
+    // Match classifyGlabFailure. A connection error can echo digits from
+    // the project name, so a bare "404" is not evidence of a missing project.
+    const MISSING: &str = "GitLab project or resource not found.";
     let stderr = output.stderr.to_lowercase();
-    let (kind, detail) = if stderr.contains("glab auth login") || stderr.contains("invalid_grant") {
-        ("GitLabCliAuthenticationError", "Authentication failed.")
-    } else if stderr.contains("not found") || stderr.contains("404") {
-        ("GitLabCliCommandError", "Merge request not found.")
-    } else {
-        (
-            "GitLabCliCommandError",
-            "Process exited with a non-zero status.",
-        )
-    };
-    let exit = process_exit("GitLabCli.execute", "glab", cwd, output.code, detail);
-    if kind == "GitLabCliAuthenticationError" {
-        let detail = "GitLab CLI is not authenticated. Run `glab auth login` and retry.";
-        return LookupFailure::provider(
-            detail,
-            Some(
-                json!({"name": kind, "message": format!("GitLab CLI failed in execute: {detail}"), "cause": exit}),
-            ),
-        );
-    }
+    let (kind, detail, process_detail) =
+        if stderr.contains("glab auth login") || stderr.contains("invalid_grant") {
+            (
+                "GitLabCliAuthenticationError",
+                "GitLab CLI is not authenticated. Run `glab auth login` and retry.",
+                "Authentication failed.",
+            )
+        } else if stderr.contains("too many times. try again later") {
+            (
+                "GitLabCliRateLimitError",
+                "GitLab API rate limit exceeded.",
+                "API rate limit exceeded.",
+            )
+        } else if stderr.contains("not found") || stderr.contains("http 404") {
+            ("GitLabCliCommandError", MISSING, MISSING)
+        } else {
+            (
+                "GitLabCliCommandError",
+                "GitLab CLI command failed.",
+                "Process exited with a non-zero status.",
+            )
+        };
+    let exit = process_exit(
+        "GitLabCli.execute",
+        "glab",
+        cwd,
+        output.code,
+        process_detail,
+    );
     let failure = LookupFailure::provider(
-        "GitLab CLI command failed.",
+        detail,
         Some(
-            json!({"name": kind, "message": "GitLab CLI failed in execute: GitLab CLI command failed.", "cause": exit}),
+            json!({"name": kind, "message": format!("GitLab CLI failed in execute: {detail}"), "cause": exit}),
         ),
     );
-    if detail == "Merge request not found." {
+    if detail == MISSING {
         failure.user_facing(repository_not_found(repository))
     } else {
         failure
