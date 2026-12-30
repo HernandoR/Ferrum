@@ -158,7 +158,7 @@ def search_views(args, root, url, credential):
         for name, rpc, payload, stream in plan]}))
     result = run_driver(SimpleNamespace(**vars(args), cases=cases), url, credential, {})
     found = {s["name"]: s.get("value") for s in result["steps"] if s["outcome"] == "reply"}
-    assert all(name in found for name, *_ in plan), "search RPC did not decode or finish"
+    assert all(name in found for name, *_ in plan), [(s["name"], s.get("signature")) for s in result["steps"] if s["outcome"] != "reply"]
     assert [hit["threadId"] for hit in found["rank"]["matches"]] == [THREAD, RUST_THREAD]
     assert all(len(found[name]["matches"]) == 1 for name in ["accent", "cjk", "quote"])
     assert found["skipQuote"]["totalMatches"] == 0 and found["comment"]["totalMatches"] == 1

@@ -3,12 +3,23 @@
 import argparse
 from contextlib import ExitStack
 from pathlib import Path
+import re
 import secrets
 import shlex
 from tempfile import TemporaryDirectory
 
 from websockets.sync.client import connect
 from parity_harness import encode, http, managed_server, recv_frame
+
+
+def run_frame(payload, ids, server):
+    """Mask only valid event log ids, requiring one id per server per process."""
+    def replace(match):
+        current = match.group(2)
+        assert ids.setdefault(server, current) == current, "event log id changed mid-run"
+        return match.group(1) + "<event-log>"
+    text = payload.decode() if isinstance(payload, bytes) else payload
+    return re.sub(r'("eventLogId"\s*:\s*")([0-9a-f]{16})(?=")', replace, text)
 
 
 def main():
@@ -86,6 +97,7 @@ def main():
     with TemporaryDirectory() as temporary:
         for phase, requests in enumerate(sessions):
             with ExitStack() as stack:
+                ids = {}
                 sockets = []
                 servers = []
                 for name, executable in [("ts", args.original_command), ("rust", args.rust_command)]:
@@ -101,7 +113,7 @@ def main():
                 for tag, payload in requests:
                     if tag == "HTTP":
                         reads = [http(base,"GET",payload,headers={"Cookie":cookie,"x-t3-orchestration-protocol":"2"}) for base,cookie in servers]
-                        if (reads[0][0],reads[0][2]) != (reads[1][0],reads[1][2]):
+                        if (reads[0][0],run_frame(reads[0][2],ids,0)) != (reads[1][0],run_frame(reads[1][2],ids,1)):
                             raise AssertionError(f"{payload}\n TS {reads[0][2]}\n RS {reads[1][2]}")
                         count += 1
                         continue
@@ -109,7 +121,7 @@ def main():
                     for ws in sockets:
                         ws.send(frame)
                     reference, rust = [recv_frame(ws, timeout=10) for ws in sockets]
-                    if reference != rust:
+                    if run_frame(reference, ids, 0) != run_frame(rust, ids, 1):
                         raise AssertionError(f"Phase {phase+1} {tag} {payload}\n TS {reference}\n RS {rust}")
                     count += 1
     print(f"{count}/{count} orchestration lifecycle comparisons matched across restart")

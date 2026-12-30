@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -35,10 +36,12 @@ def terminal_browser(call, home):
             deadline = time.monotonic() + 10
             while not path.exists() and time.monotonic() < deadline:
                 time.sleep(.05)
-            browser = str(home / "userdata/bin/t3-browser")
+            browser = str(home / "userdata/bin/t3-browser") if sys.platform == "linux" else "unset"
             assert path.read_text() == THREAD + "|" + env.get("BROWSER", browser), path.read_text()
         finally:
             call("terminal.close", key)
+    if sys.platform != "linux":  # The automatic BROWSER helper is Linux only.
+        return
     url = "http://127.0.0.1:1/fixture?a=1&b=2"
     done = subprocess.run([browser, url], capture_output=True, text=True, timeout=45,
                           env=server_env(home, {"T3CODE_THREAD_ID": THREAD}))
@@ -143,7 +146,7 @@ def widget_changes(ws, url, cookie, call_tool):
 def inspect(path, upgraded):
     with closing(sqlite3.connect(path)) as db:
         ledger = db.execute("SELECT migration_id,name FROM effect_sql_migrations ORDER BY 1").fetchall()
-        assert len(ledger) == 164 and ledger[-1] == (164, "ProviderThreadNativeIdIndex")
+        assert len(ledger) == 185 and ledger[-1] == (185, "FewerEventIndexWrites")
         if upgraded:
             assert db.execute("SELECT send_mode,last_run_queued FROM scheduled_tasks WHERE task_id='legacy'").fetchone() == ("queue", 0)
             assert db.execute("SELECT cjk_bigrams FROM orchestration_v2_projection_messages WHERE message_id='legacy'").fetchone() == ("東京 京駅",)
@@ -261,7 +264,7 @@ fi
             rows.append(row)
         listing = rpc(url, cookie, "pullRequests.list", {"projectId": PROJECT, "state": "open"})
         assert listing["viewers"] == {"github.com": "repo"}, listing["viewers"]
-        assert [item["viewer"] for item in listing["entries"]] == ["repo"]
+        assert [item["viewer"] for item in listing["entries"]] == ["repo"], listing
         for item in listing["entries"]:
             item.pop("observedAt")
         rows.append(listing)
@@ -300,7 +303,7 @@ def run(command, home, legacy):
                              env=[dict(name="EXAMPLE", value="synthetic-marker", sensitive=True)]))
                 overrides = {PROJECT: dict(mcpServers={"owned": owned, "global": {"enabled": False}})}
                 updated = call("server.updateSettings", dict(patch=dict(
-                    mcpServers={"global": local}, projectSettingsOverrides=overrides)))
+                    mcpGatewayEnabled=True, mcpServers={"global": local}, projectSettingsOverrides=overrides)))
                 assert "synthetic-marker" not in json.dumps(updated)
                 assert "synthetic-marker" not in (db.parent / "settings.json").read_text()
                 observations["handoff"] = call("threadHandoff.options", dict(threadId=THREAD))
@@ -398,8 +401,17 @@ def run(command, home, legacy):
             assert error["_tag"] == "Failure"
             observations["missing"] = error
             if restart:
-                call("threads.moveWorkspace", dict(threadId="thread:fork", target=dict(type="scratch")))
-                observations["scratch"] = call("threadHandoff.options", dict(threadId="thread:fork"))
+                # v0.1.18 keeps a side chat attached to its parent's project.
+                refused = rpc_exit(url, cookie, "threads.moveWorkspace",
+                                   dict(threadId="thread:fork", target=dict(type="scratch")))
+                assert refused["_tag"] == "Failure" and "Side chats cannot change projects." in str(refused)
+                observations["side chat move"] = refused
+                call(dispatch, dict(type="thread.create", commandId="create-normal", threadId="thread:normal",
+                     projectId=PROJECT, title="Movable", modelSelection=dict(instanceId="codex",model="fixture"),
+                     runtimeMode="full-access", interactionMode="default", branch=None, worktreePath=None,
+                     createdBy="user", creationSource="web"))
+                call("threads.moveWorkspace", dict(threadId="thread:normal", target=dict(type="scratch")))
+                observations["scratch"] = call("threadHandoff.options", dict(threadId="thread:normal"))
                 assert observations["scratch"] == {"options": [], "scratch": True}
         observations["schema"] = inspect(db, legacy is not None)
         if not restart and not legacy:

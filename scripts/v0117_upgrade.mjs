@@ -1,4 +1,4 @@
-// Build the previous release's database, then let the pinned reference upgrade it.
+// Build a migration-135 database, then let the pinned reference upgrade it.
 // Ferrum deliberately opens only the exact supported ledger.
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
@@ -38,4 +38,4 @@ db.exec(`
       'user','web','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','never',0);
 `);
 db.close();
-await migrate(164);
+await migrate(185);

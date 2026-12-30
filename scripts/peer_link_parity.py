@@ -96,7 +96,7 @@ def descriptor(url):
 
 # Descriptor capabilities for features Rust does not have yet (each a known
 # difference in parity_gaps.json): they are compared apart from the rest.
-ADDED_CAPABILITIES = ()
+ADDED_CAPABILITIES = ("cloudMintKeyManifests", "deleteOldToolCalls", "fastWorktreeCheckout", "telemetryTiers")
 
 
 def main():
@@ -141,7 +141,12 @@ def main():
             rust_migration = rust_rest[2].pop("databaseMigration", None)
             same("descriptor on the same home", reference_rest, rust_rest)
             same("descriptor database migration", reference_migration, rust_migration)
-            same("descriptor capabilities added upstream", reference_added, rust_added)
+            for key in ADDED_CAPABILITIES:
+                # A policy gap is a missing flag only. A new value or a stale
+                # exception still fails instead of hiding an unrelated mismatch.
+                assert reference_added[key] is True, (key, reference_added[key])
+                assert rust_added[key] is None or rust_added[key] is True, (key, rust_added[key])
+                same("descriptor capability " + key, reference_added[key], rust_added[key])
             same("link issued by the reference", reference_live, call_mcp(url, reference_link))
             same("unknown credential", reference_forged, call_mcp(url, forged))
             rust_link, rust_grant = link(url, cookie)
