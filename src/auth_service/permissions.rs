@@ -97,9 +97,46 @@ fn settings_scopes(p: &Value) -> Vec<&'static str> {
     }
     scopes
 }
+
+pub(crate) fn is_logout_text(text: &Value) -> bool {
+    text.as_str()
+        .is_some_and(|s| crate::settings::schema::trim(s).eq_ignore_ascii_case("/logout"))
+}
+
+fn sends_provider_sign_out_prompt(method: &str, p: &Value) -> bool {
+    let message = match (method, p["type"].as_str()) {
+        ("orchestration.launchThread", _) => &p["initialMessage"],
+        ("orchestration.dispatchCommand", Some("message.dispatch")) => p,
+        // Omitted attachments are inherited. The stateful check must use
+        // the queued message's attachments before this edit can be accepted.
+        ("orchestration.dispatchCommand", Some("queued-run.edit"))
+            if p.get("attachments").is_some() =>
+        {
+            p
+        }
+        ("orchestration.dispatchCommand", Some("delegated_task.request")) => {
+            return is_logout_text(&p["task"])
+        }
+        _ => return false,
+    };
+    is_logout_text(&message["text"]) && message["attachments"].as_array().is_none_or(Vec::is_empty)
+}
+
 pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Option<&'static str> {
     let scopes = match rpc.tag {
         "projects.mutate" => project_scopes(p),
+        // A pairing returns a credential the requester can use. Require the
+        // permissions it conveys here, in addition to managing access.
+        "peerLinks.pairLink" => match p["access"].as_str() {
+            Some("read-only") => vec![rpc.scope, READ],
+            Some("approval-required" | "auto-accept-edits" | "auto") => {
+                vec![rpc.scope, READ, OPERATE]
+            }
+            // Never give an unrecognized access mode a lower permission bar.
+            _ => vec![rpc.scope, READ, OPERATE, SETTINGS, "source-control:write"],
+        },
+        "guestShare.create" => vec![rpc.scope, READ],
+        "server.checkSecretSource" => vec![rpc.scope, PROVIDERS],
         // Reading a named host secret additionally requires provider management.
         // Typed card fields may themselves be named "provider" or "reference".
         "secrets.storePasted" if p.get("reference").is_some() => vec![OPERATE, PROVIDERS],
@@ -133,6 +170,7 @@ pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Op
         "device.list" if p["retryHostId"].is_string() || p["updateTool"].is_string() => {
             vec![OPERATE]
         }
+        _ if sends_provider_sign_out_prompt(rpc.tag, p) => vec![rpc.scope, PROVIDERS],
         _ => vec![rpc.scope],
     };
     scopes.into_iter().find(|scope| !session.has(scope))
@@ -171,6 +209,132 @@ pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
 mod release_tests {
     use super::*;
     use serde_json::json;
+
+    // Exercise the shared native/worker RPC gate without invoking a provider,
+    // issuing a share or contacting another environment.
+    fn requires_exactly(method: &str, input: &Value, required: &[&str]) {
+        let check = |permissions: &[&str]| {
+            let session: Session = serde_json::from_value(json!({
+                "id":"s","method":"test","permissions":permissions,"expires":100,"owner":false
+            }))
+            .unwrap();
+            crate::dispatch::check(&session, method, input)
+        };
+        assert!(check(required).is_ok(), "{method}");
+        for (index, &missing) in required.iter().enumerate() {
+            let mut granted = required.to_vec();
+            granted.remove(index);
+            let Err(crate::rpc_protocol::Reply::Failure(reason)) = check(&granted) else {
+                panic!("{method} did not reject missing {missing}");
+            };
+            let error = &reason["error"];
+            assert_eq!(error["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(error["requiredPermission"], missing, "{method}");
+            assert_eq!(error["requiredScope"], legacy_scope(missing), "{method}");
+        }
+    }
+
+    #[test]
+    fn pairing_requires_the_permissions_the_link_will_hold() {
+        for access in [
+            "read-only",
+            "approval-required",
+            "auto-accept-edits",
+            "auto",
+            "full-access",
+        ] {
+            let mut required = vec!["access:write", READ];
+            if access != "read-only" {
+                required.push(OPERATE);
+            }
+            if access == "full-access" {
+                required.extend([SETTINGS, "source-control:write"]);
+            }
+            requires_exactly(
+                "peerLinks.pairLink",
+                &json!({"environmentId":"peer","access":access}),
+                &required,
+            );
+        }
+    }
+
+    #[test]
+    fn granting_guest_access_requires_reading_the_shared_thread() {
+        requires_exactly(
+            "guestShare.create",
+            &json!({"threadId":"thread"}),
+            &["access:write", READ],
+        );
+    }
+
+    #[test]
+    fn checking_a_named_secret_requires_provider_management() {
+        requires_exactly(
+            "server.checkSecretSource",
+            &json!({"source":{"provider":"vault","reference":"op://Private/key/password"}}),
+            &[SETTINGS, PROVIDERS],
+        );
+    }
+
+    #[test]
+    fn only_an_unattached_logout_prompt_requires_provider_management() {
+        let mut launch = json!({
+            "commandId":"start","projectId":"project","title":"Thread",
+            "modelSelection":{"instanceId":"codex","model":"model"},
+            "runtimeMode":"auto","interactionMode":"default",
+            "workspaceStrategy":{"type":"local"}
+        });
+        requires_exactly("orchestration.launchThread", &launch, &[OPERATE]);
+        let mut message = json!({
+            "type":"message.dispatch","createdBy":"user","creationSource":"web",
+            "commandId":"send","threadId":"thread","messageId":"message",
+            "dispatchMode":{"type":"queue_after_active"}
+        });
+        let mut edit = json!({
+            "type":"queued-run.edit","commandId":"edit","threadId":"thread","runId":"run"
+        });
+        for (text, attachments, needs_management) in [
+            ("\u{feff} \t/LoGoUt\n", json!([]), true),
+            ("/logout now", json!([]), false),
+            ("/logout", json!([{"id":"file"}]), false),
+        ] {
+            let required = if needs_management {
+                &[OPERATE, PROVIDERS][..]
+            } else {
+                &[OPERATE][..]
+            };
+            launch["initialMessage"] = json!({"text":text,"attachments":attachments});
+            requires_exactly("orchestration.launchThread", &launch, required);
+            for command in [&mut message, &mut edit] {
+                command["text"] = json!(text);
+                command["attachments"] = attachments.clone();
+                requires_exactly("orchestration.dispatchCommand", command, required);
+            }
+        }
+
+        // Without an explicit attachment list the payload alone cannot
+        // establish whether this edit requests sign-out.
+        edit.as_object_mut().unwrap().remove("attachments");
+        edit["text"] = json!("/logout");
+        requires_exactly("orchestration.dispatchCommand", &edit, &[OPERATE]);
+    }
+
+    #[test]
+    fn a_delegated_logout_checks_the_task_as_an_unattached_prompt() {
+        let mut command = json!({
+            "type":"delegated_task.request","createdBy":"user","creationSource":"web",
+            "commandId":"delegate","parentThreadId":"thread","parentRunId":"run",
+            "parentNodeId":"node","modelSelection":{"instanceId":"codex","model":"model"},
+            "runtimeMode":"auto","interactionMode":"default","task":" /LOGOUT "
+        });
+        requires_exactly(
+            "orchestration.dispatchCommand",
+            &command,
+            &[OPERATE, PROVIDERS],
+        );
+        command["task"] = json!("Explain /logout");
+        requires_exactly("orchestration.dispatchCommand", &command, &[OPERATE]);
+    }
 
     #[test]
     fn typing_a_value_and_asking_the_host_to_read_a_vault_have_distinct_permissions() {

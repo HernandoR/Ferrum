@@ -5502,6 +5502,87 @@ mod queue_race_tests {
     }
 
     #[tokio::test]
+    async fn queued_logout_edits_pin_inherited_attachments_and_replay_an_accepted_receipt() {
+        let host = host();
+        let folder = tempfile::tempdir().unwrap();
+        host.commit(Event::ProjectCreated(crate::store::Project {
+            id: "p".into(),
+            name: "Test".into(),
+            path: folder.path().display().to_string(),
+            created_at: 1,
+        }))
+        .await
+        .unwrap();
+        let method = "orchestration.dispatchCommand";
+        let mut principal: crate::auth_service::Session = serde_json::from_value(json!({
+            "id":"s","permissions":["orchestration:operate"],"method":"bearer-access-token",
+            "expires":i64::MAX,"owner":false,
+        }))
+        .unwrap();
+        dispatch(&host, json!({"type":"thread.create","commandId":"create","projectId":"p",
+            "threadId":"t","title":"Test","modelSelection":{"instanceId":"codex","model":"fixture"},
+            "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"web"})).await;
+        for (message, mode) in [
+            ("first", "start_immediately"),
+            ("second", "queue_after_active"),
+        ] {
+            dispatch(
+                &host,
+                json!({"type":"message.dispatch","commandId":message,"threadId":"t",
+                "messageId":message,"text":"Question","attachments":[],
+                "createdBy":"user","creationSource":"web","dispatchMode":{"type":mode}}),
+            )
+            .await;
+        }
+        let run_id = host.store_now().threads["t"]
+            .runs
+            .iter()
+            .find(|r| r.status == "queued")
+            .unwrap()
+            .wire_id();
+        let command = json!({"type":"queued-run.edit","threadId":"t","commandId":"edit","runId":run_id,"text":" /Logout "});
+        let checked =
+            |principal| crate::dispatch::check_with_state(&host, principal, method, &command);
+        let Err(crate::rpc_protocol::Reply::Failure(failure)) = checked(&principal).await else {
+            panic!("editing a message without attachments must require provider management");
+        };
+        assert_eq!(failure["error"]["requiredPermission"], "providers:manage");
+        let files = json!([{"id":"file","name":"note.txt","kind":"file"}]);
+        let set_files = |id: &str, files: Value| {
+            json!({"type":"queued-run.edit","threadId":"t",
+            "commandId":id,"runId":run_id,"text":"Question","attachments":files})
+        };
+        dispatch(&host, set_files("add", files.clone())).await;
+        let guarded = checked(&principal).await.unwrap().unwrap();
+        assert_eq!(guarded["attachments"], files);
+        dispatch(&host, set_files("remove", json!([]))).await;
+        assert!(checked(&principal).await.is_err());
+        dispatch(&host, guarded).await;
+        assert_eq!(
+            host.store_now().threads["t"]
+                .messages
+                .iter()
+                .find(|m| m.id == "second")
+                .unwrap()
+                .wire
+                .as_ref()
+                .unwrap()["attachments"],
+            files
+        );
+        dispatch(&host, set_files("remove-again", json!([]))).await;
+        assert!(checked(&principal).await.unwrap().is_none());
+        principal.permissions.push("providers:manage".into());
+        let mut other = command;
+        other["commandId"] = json!("other");
+        assert!(
+            crate::dispatch::check_with_state(&host, &principal, method, &other)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn automatic_settlement_preserves_a_new_pin_and_manual_reopening() {
         let host = host();
         dispatch(&host, json!({"type":"thread.create","commandId":"create","projectId":"p",

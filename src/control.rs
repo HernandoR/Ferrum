@@ -1289,10 +1289,11 @@ impl ControlPlane {
         if !crate::rpc_known(method) {
             return Call::Done(Reply::defect(format!("Unknown request tag: {method}")));
         }
-        let decoded = match dispatch::check(&connection.principal, method, params) {
-            Ok(decoded) => decoded,
-            Err(reply) => return Call::Done(reply),
-        };
+        let decoded =
+            match dispatch::check_with_state(self, &connection.principal, method, params).await {
+                Ok(decoded) => decoded,
+                Err(reply) => return Call::Done(reply),
+            };
         let params = decoded.as_ref().unwrap_or(params);
         if crate::control_streams::serves(method) {
             return match crate::control_streams::open(&self.host.workspace, method, params).await {

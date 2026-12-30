@@ -103,6 +103,62 @@ pub(crate) fn validate_pasted_secret(params: &Value) -> Result<(), Reply> {
     Ok(())
 }
 
+fn missing_scope(scope: &'static str) -> Reply {
+    let legacy = crate::auth_service::permissions::legacy_scope(scope);
+    Reply::Failure(json!({"_tag":"Fail","error":{
+        "_tag":"EnvironmentAuthorizationError",
+        "message":format!("The authenticated token is missing required scope: {scope}."),
+        "requiredScope":legacy,"requiredPermission":scope,
+    }}))
+}
+
+/// Both socket implementations pass through this check. An omitted attachment
+/// list on a queued edit inherits the existing files. Capture those files with
+/// the decision so a racing edit cannot change plain text into a sign-out.
+pub(crate) async fn check_with_state(
+    state: &crate::control_state::ControlState,
+    principal: &Session,
+    method: &str,
+    params: &Value,
+) -> Result<Option<Value>, Reply> {
+    let decoded = check(principal, method, params)?;
+    if method != "orchestration.dispatchCommand"
+        || params["type"] != "queued-run.edit"
+        || params.get("attachments").is_some()
+        || principal.has("providers:manage")
+        || !crate::auth_service::permissions::is_logout_text(&params["text"])
+    {
+        return Ok(decoded);
+    }
+    let store = state.store.read().await;
+    // Dispatch replays an accepted receipt even after the run left the queue.
+    if store
+        .command_receipts
+        .contains_key(params["commandId"].as_str().unwrap_or_default())
+    {
+        return Ok(decoded);
+    }
+    let attachments = store
+        .threads
+        .get(params["threadId"].as_str().unwrap_or_default())
+        .and_then(|thread| {
+            let run_id = params["runId"].as_str()?;
+            let message_id = thread
+                .runs
+                .iter()
+                .find(|run| run.status == "queued" && run.wire_id() == run_id)?
+                .user_message_id
+                .as_ref()?;
+            let message = thread.messages.iter().find(|m| &m.id == message_id)?;
+            message.wire.as_ref()?["attachments"].as_array()
+        })
+        .filter(|attachments| !attachments.is_empty())
+        .ok_or_else(|| missing_scope("providers:manage"))?;
+    let mut command = decoded.unwrap_or_else(|| params.clone());
+    command["attachments"] = Value::Array(attachments.clone());
+    Ok(Some(command))
+}
+
 /// Checks a request before dispatch. On success returns the decoded
 /// payload for methods whose payload is decoded here, to use in place of `params`.
 pub(crate) fn check(
@@ -257,10 +313,7 @@ pub(crate) fn check(
         if let Some(scope) =
             crate::auth_service::permissions::missing_rpc(principal, contract, params)
         {
-            let legacy = crate::auth_service::permissions::legacy_scope(scope);
-            return Err(Reply::Failure(
-                json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {scope}."),"requiredScope":legacy,"requiredPermission":scope}}),
-            ));
+            return Err(missing_scope(scope));
         }
     } else if let Some(required_scope) = match method {
         "threadHandoff.options" | "subscribeHtmlPreviewTheme" => Some("orchestration:read"),
@@ -271,10 +324,7 @@ pub(crate) fn check(
         _ => None,
     } {
         if !principal.has(required_scope) {
-            let legacy = crate::auth_service::permissions::legacy_scope(required_scope);
-            return Err(Reply::Failure(
-                json!({"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":format!("The authenticated token is missing required scope: {required_scope}."),"requiredScope":legacy,"requiredPermission":required_scope}}),
-            ));
+            return Err(missing_scope(required_scope));
         }
     }
     if method == "orchestration.dispatchCommand"

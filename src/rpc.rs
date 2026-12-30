@@ -328,7 +328,7 @@ async fn run_call(
     window: Arc<Semaphore>,
 ) -> Reply {
     let (principal, references, direct_file_attachments, socket_id) = client;
-    let decoded = match crate::dispatch::check(principal, method, params) {
+    let decoded = match crate::dispatch::check_with_state(state, principal, method, params).await {
         Ok(decoded) => decoded,
         Err(reply) => return reply,
     };
