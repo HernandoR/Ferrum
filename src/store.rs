@@ -397,6 +397,14 @@ pub enum Event {
         thread_id: String,
         message: ConversationMessage,
     },
+    /// Move an existing queued message into a live turn in one commit.
+    /// The pending run is cancelled without stopping the target turn.
+    QueuedMessageSteered {
+        thread_id: String,
+        queued_run: Uuid,
+        message_id: String,
+        steer: serde_json::Value,
+    },
     MessageEdited {
         thread_id: String,
         message_id: String,
@@ -562,6 +570,7 @@ impl Event {
         match self {
             Event::ThreadCreated(thread) => Some(&thread.id),
             Event::MessageAdded { thread_id, .. }
+            | Event::QueuedMessageSteered { thread_id, .. }
             | Event::MessageEdited { thread_id, .. }
             | Event::RunReordered { thread_id, .. }
             | Event::RunProvider { thread_id, .. }
@@ -738,6 +747,7 @@ impl Store {
         if matches!(
             record.event,
             Event::MessageAdded { .. }
+                | Event::QueuedMessageSteered { .. }
                 | Event::MessageEdited { .. }
                 | Event::RunReordered { .. }
                 | Event::RunStarted(_)
@@ -820,6 +830,28 @@ impl Store {
             Event::MessageAdded { thread_id, message } => {
                 if let Some(t) = self.threads.get_mut(thread_id) {
                     t.messages.push(message.clone());
+                }
+            }
+            Event::QueuedMessageSteered {
+                thread_id,
+                queued_run,
+                message_id,
+                steer,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    let run = thread.runs.iter_mut().find(|run| {
+                        run.id == *queued_run
+                            && run.status == "queued"
+                            && run.user_message_id.as_ref() == Some(message_id)
+                    });
+                    let message = thread.messages.iter_mut().find(|m| m.id == *message_id);
+                    if let (Some(run), Some(message)) = (run, message) {
+                        run.status = "cancelled".into();
+                        run.finished_at = Some(at);
+                        run.cancelled_in_queue = true;
+                        run.queue_held = false;
+                        message.steer = Some(Box::new(steer.clone()));
+                    }
                 }
             }
             Event::LinkRequestRecorded { thread_id, card } => {

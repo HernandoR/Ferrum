@@ -15,17 +15,6 @@ pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
-pub(crate) async fn can_steer<H: CommandHost>(
-    state: &Arc<H>,
-    thread_id: &str,
-    command: &Value,
-) -> bool {
-    matches!(
-        steer::plan(state, thread_id, command).await,
-        Ok(steer::SteerPlan::Steer(_))
-    )
-}
-
 /// What command dispatch needs from the server beyond the control state.
 pub(crate) trait CommandHost:
     std::ops::Deref<Target = ControlState> + crate::workspace::MaybeSendSync + Sized
@@ -519,6 +508,8 @@ async fn dispatch_command<H: CommandHost>(
     continuation_of: Option<Uuid>,
 ) -> Result<u64, Value> {
     let kind = command["type"].as_str().unwrap_or_default();
+    let starts_work = kind == "message.dispatch"
+        || (kind == "queued-message.promote-to-steer" && command["unattended"] == true);
     let command_id = command["commandId"].as_str().unwrap_or_default();
     let id = command["threadId"]
         .as_str()
@@ -641,7 +632,7 @@ async fn dispatch_command<H: CommandHost>(
                 return Err(dispatch_error(refusal));
             }
         }
-        if kind == "message.dispatch" && !store.projects.contains_key(&thread.project_id) {
+        if starts_work && !store.projects.contains_key(&thread.project_id) {
             let runtime = json!({
                 "name":"RuntimePolicyResolveError",
                 "message":format!("Failed to resolve runtime policy for provider instance {} in project {}.", thread.row["providerInstanceId"].as_str().unwrap_or("codex"), thread.project_id),
@@ -664,7 +655,6 @@ async fn dispatch_command<H: CommandHost>(
             .get(id)
             .map(Thread::stored_row)
             .unwrap_or(Value::Null);
-        let starts_work = kind == "message.dispatch";
         let sets_mode = matches!(
             kind,
             "thread.create" | "thread.import" | "thread.runtime-mode.set"
@@ -704,7 +694,7 @@ async fn dispatch_command<H: CommandHost>(
     // A message, or a metadata update that continues the thread, starts
     // work on a provider instance; the reference refuses a disabled one.
     let continues = kind == "thread.metadata.update" && !command["continuation"].is_null();
-    if kind == "message.dispatch" || continues {
+    if starts_work || continues {
         if let Some(thread) = store.threads.get(id) {
             let row = thread.stored_row();
             let instance = (!continues)
@@ -748,7 +738,19 @@ async fn dispatch_command<H: CommandHost>(
         continuation_of,
     ))
     .await
-    .map_err(|e| dispatch_error(e.to_string()))?;
+    .map_err(|e| {
+        if let Some(moved) = e.downcast_ref::<handoff::ThreadMovedError>() {
+            let detail = moved.to_string();
+            return error(
+                detail.clone(),
+                json!({
+                    "name":"OrchestratorThreadMovedError", "state":moved.state, "label":moved.label,
+                    "threadId":id, "commandId":command_id, "message":detail, "cause":detail
+                }),
+            );
+        }
+        dispatch_error(e.to_string())
+    })?;
     if kind == "thread.pull-request.link" {
         state
             .clone()
@@ -2001,13 +2003,21 @@ async fn apply_command<H: CommandHost>(
                 }
             }
             if command["dispatchMode"]["type"] == "steer_active" && !asks_output {
-                match steer::plan(&state, thread_id, command).await? {
-                    steer::SteerPlan::Start => {}
-                    steer::SteerPlan::Queue => queue_steer = true,
-                    steer::SteerPlan::Steer(target) => {
+                match steer::plan(&state, thread_id, command).await {
+                    Ok(steer::SteerPlan::Steer(target)) => {
                         return steer::steer(state.clone(), receipt, thread_id, command, target)
                             .await;
                     }
+                    // A scheduled steer is best effort. The observed target
+                    // may have ended or been replaced while awaiting the lock.
+                    // Apply queue_after_active ordering to the current thread.
+                    _ if command["scheduledTaskId"].is_string() => {
+                        start_next_queued(&state, receipt, thread_id).await?;
+                        queue_steer = true;
+                    }
+                    Ok(steer::SteerPlan::Start) => {}
+                    Ok(steer::SteerPlan::Queue) => queue_steer = true,
+                    Err(error) => return Err(error),
                 }
             }
             // A delivery whose tasks all wake the parent steers into its
@@ -3687,6 +3697,20 @@ async fn apply_command<H: CommandHost>(
                     })?;
                 (queued_run, target_run, message)
             };
+            if command["unattended"] == true {
+                // An automatic promotion never interrupts or restarts an
+                // active turn. Any refusal leaves the original queue intact.
+                return steer::promote_scheduled(
+                    state.clone(),
+                    receipt,
+                    thread_id,
+                    &queued_run,
+                    &target_run,
+                    &message,
+                    &command["expectedTask"],
+                )
+                .await;
+            }
             if message.content.trim_start().starts_with("/goal") {
                 return Err(anyhow::anyhow!(
                     "Goal commands must run as a separate turn. Queue it or wait for the active turn to finish."

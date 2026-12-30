@@ -538,6 +538,21 @@ impl crate::orchestration::CommandHost for AppState {
         crate::runtime::Runtime::spawn(
             &*runtime,
             Box::pin(async move {
+                // Preparation can fail before launch. Run the same end hooks
+                // exactly once so the next queued message is not stranded.
+                let host = self.clone();
+                let thread_id = run.thread_id.clone();
+                let continuation = run.restart_continuation_of.is_some();
+                let after_run = async move {
+                    if host.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    crate::provider_continuation::after_run(&*host, &thread_id).await;
+                    crate::orchestration::after_run(host.clone(), &thread_id).await;
+                    if continuation {
+                        host.continue_restarted_runs().await;
+                    }
+                };
                 // A thread whose provider instance runs Codex or Claude runs
                 // that CLI, as the control plane does; any other runs the
                 // configured command.
@@ -607,7 +622,7 @@ impl crate::orchestration::CommandHost for AppState {
                             crate::acp_registry::resolve_turn(&roots, &settings, turn, env).await
                         {
                             crate::turn::fail(&*self, &run, anyhow::anyhow!(detail)).await;
-                            return;
+                            return after_run.await;
                         }
                     }
                     // A Pi turn loads the reference's extension (T3's tools,
@@ -621,7 +636,7 @@ impl crate::orchestration::CommandHost for AppState {
                                 .push((pi::EXTENSION_PATH_ENV.into(), path.display().to_string())),
                             Err(error) => {
                                 crate::turn::fail(&*self, &run, error.into()).await;
-                                return;
+                                return after_run.await;
                             }
                         }
                         let store = self.store.read().await;
@@ -839,7 +854,7 @@ impl crate::orchestration::CommandHost for AppState {
                     }
                     Err(error) => {
                         crate::turn::fail(&*self, &run, error.into()).await;
-                        return;
+                        return after_run.await;
                     }
                     Ok(None) => {
                         spec.command = if self.provider_command.is_empty() {
@@ -849,17 +864,8 @@ impl crate::orchestration::CommandHost for AppState {
                         };
                     }
                 }
-                // A continuation that failed to start may be owed a retry.
-                let continues = run.restart_continuation_of.is_some().then(|| self.clone());
-                let (host, thread_id) = (self.clone(), run.thread_id.clone());
                 crate::turn::launch(self, run, spec, cancel).await;
-                // A continuation that ended retires its wake.
-                crate::provider_continuation::after_run(&*host, &thread_id).await;
-                // A delegated child's end settles its task; an idle parent gets its results.
-                crate::orchestration::after_run(host, &thread_id).await;
-                if let Some(state) = continues {
-                    state.continue_restarted_runs().await;
-                }
+                after_run.await;
             }),
         );
     }

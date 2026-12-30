@@ -715,13 +715,16 @@ impl Thread {
                         .unwrap_or("user"),
                     "creationSource": message.creation_source.as_deref().unwrap_or("web"),
                     "messageId": message.id,
-                    "inputIntent": "steer",
+                    "inputIntent": steer["inputIntent"].as_str().unwrap_or("steer"),
                     "text": message.content,
                     "attachments": message_attachments(message)
                 });
                 // A steered notification, such as a delegated task's delivery,
                 // shows as its card (`notificationTurnItem`).
                 let mut item = item;
+                if let Some(task) = &message.scheduled_task_id {
+                    item["scheduledTaskId"] = json!(task);
+                }
                 if message.role == NOTIFICATION_ROLE {
                     if let (Some(fields), Some(notification)) =
                         (item.as_object_mut(), message.notification.as_ref())

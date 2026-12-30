@@ -3899,7 +3899,16 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
             .map(|v| v["threadId"].clone())
             .unwrap_or(Value::Null)
     };
-    let schedule = scheduled_task_schedule(&params["schedule"], existing.as_ref());
+    let mut schedule = scheduled_task_schedule(&params["schedule"], existing.as_ref());
+    if schedule["type"] == "once" {
+        let Some(run_at) = schedule["runAt"]
+            .as_str()
+            .and_then(crate::scheduled_tasks::normalized_once)
+        else {
+            return scheduled_task_error("Invalid one-time schedule.", Some(&id));
+        };
+        schedule["runAt"] = Value::String(run_at);
+    }
     // A secretRef is a value the user entered for an agent; this save consumes
     // it, so it cannot be used again. A replay of a save that already used it
     // keeps the secret that save stored. A ref, when given, is the only source.
@@ -3936,6 +3945,20 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         );
     }
     let enabled = params["enabled"].as_bool().unwrap_or(false);
+    let next = scheduled_task_next_run(enabled, &schedule, now);
+    if enabled
+        && schedule["type"] == "once"
+        && next.is_null()
+        && !existing.as_ref().is_some_and(|task| {
+            task["enabled"] == true
+                && crate::scheduled_tasks::same_schedule(&task["schedule"], &schedule)
+        })
+    {
+        return scheduled_task_error(
+            "The run time has passed. Pick a time in the future.",
+            Some(&id),
+        );
+    }
     let created_at = existing
         .as_ref()
         .and_then(|v| v["createdAt"].as_str())
@@ -3969,7 +3992,7 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         "modelSelection":scheduled_task_model_selection(&params["modelSelection"]),"runtimeMode":params["runtimeMode"],"interactionMode":params["interactionMode"],
         "createdBy":existing.as_ref().and_then(|v| v["createdBy"].as_str()).unwrap_or(params["createdBy"].as_str().unwrap_or("user")),
         "creationSource":existing.as_ref().and_then(|v| v["creationSource"].as_str()).unwrap_or(params["creationSource"].as_str().unwrap_or("web")),
-        "createdAt":created_at,"updatedAt":crate::auth_service::iso(now),"nextRunAt":scheduled_task_next_run(enabled,&schedule,now),
+        "createdAt":created_at,"updatedAt":crate::auth_service::iso(now),"nextRunAt":next,
         "lastRunAt":existing.as_ref().map(|v| v["lastRunAt"].clone()).unwrap_or(Value::Null),"lastRunStatus":existing.as_ref().and_then(|v| v["lastRunStatus"].as_str()).unwrap_or("never"),
         "lastRunError":existing.as_ref().map(|v| v["lastRunError"].clone()).unwrap_or(Value::Null),"runCount":existing.as_ref().and_then(|v| v["runCount"].as_i64()).unwrap_or(0)
     });
@@ -4000,10 +4023,11 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         task["_webhookSecret"] = secret.clone();
         task["webhook"] = json!({"path":format!("/api/hooks/{}/{}",crate::asset_grant::encode_component(&id),token),"url":null,"hasSecret":!secret.is_null()});
     }
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
-    }
+    let public = match tasks.save_definition(&task, params["requireExisting"] == true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(&id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(&id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -4025,10 +4049,17 @@ async fn scheduled_task_set_enabled(state: &Arc<AppState>, params: &Value) -> Re
     task["enabled"] = enabled.into();
     task["updatedAt"] = crate::auth_service::iso(now).into();
     task["nextRunAt"] = scheduled_task_next_run(enabled, &task["schedule"], now);
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
+    if enabled && task["schedule"]["type"] == "once" && task["nextRunAt"].is_null() {
+        return scheduled_task_error(
+            "The run time has passed. Pick a time in the future.",
+            Some(id),
+        );
     }
+    let public = match tasks.save_definition(&task, true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -4076,10 +4107,11 @@ async fn scheduled_task_rotate_token(state: &Arc<AppState>, params: &Value) -> R
         token
     )
     .into();
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
-    }
+    let public = match tasks.save_definition(&task, true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -4194,6 +4226,49 @@ mod protocol_tests {
 #[cfg(test)]
 mod scheduled_task_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_time_tasks_require_a_future_slot_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let mut input = json!({
+            "id":"once", "title":"Reminder", "prompt":"Test", "enabled":true,
+            "schedule":{"type":"once","runAt":"2000-01-01T12:00+09:00"},
+            "projectId":"p", "workspaceStrategy":{"type":"root"},
+            "modelSelection":{"instanceId":"codex","model":"fixture"},
+            "runtimeMode":"auto", "interactionMode":"default"
+        });
+        let Reply::Failure(error) = scheduled_task_upsert(&state, &input).await else {
+            panic!("an enabled schedule in the past must be rejected");
+        };
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("future"));
+        input["enabled"] = json!(false);
+        assert!(matches!(
+            scheduled_task_upsert(&state, &input).await,
+            Reply::Success(_)
+        ));
+        assert!(matches!(
+            scheduled_task_set_enabled(&state, &json!({"id":"once","enabled":true})).await,
+            Reply::Failure(_)
+        ));
+        input["enabled"] = json!(true);
+        input["schedule"]["runAt"] = json!("2400-01-01T12:00+09:00");
+        input["requireExisting"] = json!(true);
+        let Reply::Success(saved) = scheduled_task_upsert(&state, &input).await else {
+            panic!("can move a disabled occurrence into the future");
+        };
+        assert_eq!(
+            saved["task"]["schedule"]["runAt"],
+            "2400-01-01T03:00:00.000Z"
+        );
+        assert_eq!(
+            saved["task"]["nextRunAt"],
+            saved["task"]["schedule"]["runAt"]
+        );
+    }
 
     #[test]
     fn interval_schedule_normalizes_task_shape_and_next_run() {

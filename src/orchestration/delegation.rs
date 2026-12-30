@@ -1234,11 +1234,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 if !matches!(source.status.as_str(), "completed" | "failed") {
                     return None;
                 }
-                if thread
-                    .runs
-                    .iter()
-                    .any(|r| r.user_message_id.as_deref() == Some(m.id.as_str()))
-                {
+                if thread.runs.iter().any(|r| {
+                    !r.cancelled_in_queue && r.user_message_id.as_deref() == Some(m.id.as_str())
+                }) {
                     return None;
                 }
                 let wire = m.wire.as_deref();
