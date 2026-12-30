@@ -412,30 +412,53 @@ impl<'a> Location<'a> {
     }
 }
 
-/// [`open_with`] for a database whose directory may differ from the state directory.
-pub fn open_in(location: &Location<'_>, older: &OlderDatabase) -> Result<Connection, OpenError> {
-    let path = location.database_dir.join(FILE_NAME);
-    if !path.exists() {
-        if location.state_dir.join(V1_FILE_NAME).exists() {
-            return Err(OpenError::UnimportedV1 {
-                path: location.state_dir.to_path_buf(),
-            });
-        }
-        create(&path)?;
-    }
-    let migrate_from = match check_ledger(&path, &recorded_migrations(&path)?) {
-        Ok(()) => None,
+/// Check the source before the first write, including a relocation to another disk.
+/// Check again at open so a different database cannot inherit this decision.
+pub(crate) fn migration_from(path: &Path, older: &OlderDatabase) -> Result<Option<i64>, OpenError> {
+    match check_ledger(path, &recorded_migrations(path)?) {
+        Ok(()) => Ok(None),
         Err(OpenError::Older {
             recorded,
             migratable: true,
             ..
-        }) if older != &OlderDatabase::Refuse => Some(recorded),
-        Err(error) => return Err(error),
-    };
-    let mut conn = Connection::open(&path).map_err(sqlite_error(&path))?;
-    configure(&conn, false).map_err(sqlite_error(&path))?;
+        }) if older != &OlderDatabase::Refuse => Ok(Some(recorded)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Only create a new database if doing so cannot hide an unimported V1 home.
+/// A separate database directory must check this before moving private state.
+pub(crate) fn check_new_database(state_dir: &Path) -> Result<(), OpenError> {
+    let v1 = state_dir.join(V1_FILE_NAME);
+    match v1.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(OpenError::UnimportedV1 {
+            path: state_dir.to_path_buf(),
+        }),
+        Err(error) => Err(OpenError::Sqlite {
+            path: v1,
+            source: error.to_string(),
+        }),
+    }
+}
+
+/// [`open_with`] for a database whose directory may differ from the state directory.
+pub fn open_in(location: &Location<'_>, older: &OlderDatabase) -> Result<Connection, OpenError> {
+    let path = location.database_dir.join(FILE_NAME);
+    if !path.exists() {
+        check_new_database(location.state_dir)?;
+        create(&path)?;
+    }
+    let migrate_from = migration_from(&path, older)?;
+    let mut conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_error(&path))?;
     if let (Some(from), OlderDatabase::Migrate { backup }) = (migrate_from, older) {
         migrate_older(&mut conn, &path, location.backups, from, backup.as_deref())?;
+    } else {
+        configure(&conn, false).map_err(sqlite_error(&path))?;
     }
     reset_statistics(&conn).map_err(sqlite_error(&path))?;
     Ok(conn)
@@ -452,15 +475,9 @@ fn migrate_older(
 ) -> Result<(), OpenError> {
     let to = reference_head();
     let backup = match caller_backup {
-        Some(backup) if backup.is_file() => migrate::Backup::Caller(backup.to_path_buf()),
         Some(backup) => {
-            return Err(OpenError::BackupFailed {
-                path: path.to_path_buf(),
-                source: format!(
-                    "the backup {} the caller named does not exist",
-                    backup.display()
-                ),
-            })
+            migrate::check_backup(conn, path, backup)?;
+            migrate::Backup::Caller(backup.to_path_buf())
         }
         None => migrate::back_up(conn, path, backups, from, to)
             .map(migrate::Backup::Taken)
@@ -469,6 +486,8 @@ fn migrate_older(
                 source: error.to_string(),
             })?,
     };
+    // journal_mode may write the database header even before migration 1 starts.
+    configure(conn, false).map_err(sqlite_error(path))?;
     tracing::info!(
         from,
         to,

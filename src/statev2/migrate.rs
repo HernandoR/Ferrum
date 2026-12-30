@@ -1109,6 +1109,93 @@ impl Backup {
     }
 }
 
+/// A CLI backup can be a SQLite backup, a compacted copy or a remote
+/// database plus its WAL. Compare their committed contents, not file layouts.
+/// Stream both snapshots so even a large message history stays bounded.
+pub(crate) fn verify_copy(source: &Connection, original: &Path, copy: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(copy.is_file(), "{} is not a database file", copy.display());
+    crate::database_location::require_distinct(original, copy)?;
+    let backup = Connection::open_with_flags(
+        copy,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let source = source.unchecked_transaction()?;
+    let backup = backup.unchecked_transaction()?;
+    let check: String = backup.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    anyhow::ensure!(check == "ok", "SQLite quick_check failed: {check}");
+    // Page numbers and optional query statistics can change when a caller
+    // compacts a copy. Compare table definitions and every stored table,
+    // including the ledger and the backing tables of the search index.
+    anyhow::ensure!(
+        same_rows(
+            &source,
+            &backup,
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+             WHERE name NOT GLOB 'sqlite_stat*' ORDER BY type, name"
+        )?,
+        "the copy has a different database schema"
+    );
+    let mut tables = source.prepare(
+        "SELECT name FROM pragma_table_list
+         WHERE schema='main' AND type IN ('table','shadow')
+           AND name <> 'sqlite_schema' AND name NOT GLOB 'sqlite_stat*'",
+    )?;
+    for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+        let name = name?;
+        // The search index stores message rowids. Other implicit rowids can
+        // be renumbered by a VACUUM INTO copy taken by an older desktop.
+        let columns = if name == "orchestration_v2_projection_messages" {
+            "rowid, *"
+        } else {
+            "*"
+        };
+        let quoted = name.replace('"', "\"\"");
+        // Both sides scan the table B-tree in key order, never a covering
+        // index chosen from one side's query statistics.
+        let query = format!("SELECT {columns} FROM main.\"{quoted}\" NOT INDEXED");
+        anyhow::ensure!(
+            same_rows(&source, &backup, &query)?,
+            "the copy differs in {name}"
+        );
+    }
+    Ok(())
+}
+
+fn same_rows(left: &Connection, right: &Connection, sql: &str) -> rusqlite::Result<bool> {
+    let mut left = left.prepare(sql)?;
+    let mut right = right.prepare(sql)?;
+    let columns = left.column_count();
+    if columns != right.column_count() {
+        return Ok(false);
+    }
+    let mut left = left.query([])?;
+    let mut right = right.query([])?;
+    loop {
+        match (left.next()?, right.next()?) {
+            (Some(a), Some(b)) => {
+                for i in 0..columns {
+                    if a.get_ref(i)? != b.get_ref(i)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            (None, None) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+}
+
+pub(crate) fn check_backup(
+    source: &Connection,
+    path: &Path,
+    backup: &Path,
+) -> Result<(), super::OpenError> {
+    verify_copy(source, path, backup).map_err(|error| super::OpenError::BackupFailed {
+        path: path.to_path_buf(),
+        source: format!("cannot use {}: {error:#}", backup.display()),
+    })
+}
+
 /// Copies the database into `directory` (beside it, unless `--database-dir` moved it
 /// away from the state directory) with SQLite's backup API, page for page, so the message
 /// search index still matches the rowids it is keyed by. Written under a temporary name first.
@@ -1124,7 +1211,9 @@ pub(super) fn back_up(
     to: i64,
 ) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(directory)?;
-    if let Some(existing) = reusable_backup(directory, path, from, to) {
+    if let Some(existing) = reusable_backup(directory, path, from, to)
+        .filter(|copy| verify_copy(conn, path, copy).is_ok())
+    {
         tracing::info!(
             backup = %existing.display(),
             "reusing the copy of the database made before an earlier attempt to migrate it"
@@ -1144,11 +1233,7 @@ pub(super) fn back_up(
         })
         .find(|candidate| !candidate.exists())
         .expect("an unused name");
-    let partial = target.with_extension("sqlite.partial");
-    let _ = std::fs::remove_file(&partial);
-    conn.backup(rusqlite::MAIN_DB, &partial, None)
-        .map_err(std::io::Error::other)?;
-    std::fs::rename(&partial, &target)?;
+    crate::database_location::copy_snapshot(conn, &target).map_err(std::io::Error::other)?;
     Ok(target)
 }
 

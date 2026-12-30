@@ -336,13 +336,13 @@ impl AppState {
         let paths = config::ServerPaths::from_state_dir(dir.clone())
             .with_database_dir(runtime_config.database_dir.clone());
         paths.ensure()?;
-        // Before the database is opened or its ledger checked: move the state directory's
-        // databases into a separate database directory, or restore the live backup's.
+        // Check the source ledger before moving either database or restoring a live copy.
         let live_backup_dir = runtime_config.live_backup.resolve_dir(&paths);
         {
             let (moving, live_backup_dir) = (paths.clone(), live_backup_dir.clone());
+            let older = runtime_config.older_database.clone();
             let prepared = tokio::task::spawn_blocking(move || {
-                crate::database_location::prepare(&moving, live_backup_dir.as_deref())
+                crate::database_location::prepare_with(&moving, live_backup_dir.as_deref(), &older)
             })
             .await??;
             match prepared {

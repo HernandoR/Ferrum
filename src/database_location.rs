@@ -3,8 +3,8 @@
 //!
 //! `statev2.sqlite` and `ferrum-private.sqlite` can live apart from the state directory, for
 //! example on local disk while the home stays on a network file system, where one stalled
-//! write delays later commits. At start-up, before the database is opened or its ledger
-//! checked, [`prepare`] fills a database directory that has no `statev2.sqlite`: it moves the
+//! write delays later commits. At start-up, after checking the source ledger,
+//! [`prepare`] fills a database directory that has no `statev2.sqlite`: it moves the
 //! state directory's databases there, or restores the live backup's, or leaves it for a new
 //! one. While the server runs, [`LiveBackup`] copies the databases to the live backup
 //! directory at an interval and once more at a clean shutdown, so losing the database
@@ -14,6 +14,7 @@
 //! server goes on writing, and is written under a temporary name, synced, then renamed.
 
 use crate::config::ServerPaths;
+use crate::statev2::OlderDatabase;
 use rusqlite::{backup::StepResult, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +30,56 @@ use std::{
 pub const LIVE_MANIFEST: &str = "live.json";
 /// The databases [`prepare`] moves or restores and [`LiveBackup`] copies, in that order.
 const DATABASES: [&str; 2] = [crate::statev2::FILE_NAME, crate::private_store::FILE_NAME];
+
+/// A different spelling (or even a hard link) need not be a separate copy.
+/// Resolve the object behind the path, following directory links and junctions.
+#[cfg(unix)]
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn identity(path: &Path) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the file owns the handle, and a successful call initializes info.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        info.assume_init()
+    };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+}
+
+pub(crate) fn require_distinct(a: &Path, b: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        identity(a)? != identity(b)?,
+        "{} and {} refer to the same location. Choose separate paths.",
+        a.display(),
+        b.display()
+    );
+    Ok(())
+}
+
 /// The longest a clean shutdown waits for the last live backup. A launcher that restarts the
 /// server gives it 10 s after SIGTERM; the periodic copy already holds all but the last
 /// interval, so a slow final copy is skipped rather than waited for.
@@ -129,6 +180,18 @@ fn sync_dir(directory: &Path) {
     }
 }
 
+/// Publish a standalone SQLite backup, including committed WAL frames, using
+/// the same durable temporary-file protocol as a move or live backup.
+pub(crate) fn copy_snapshot(source: &Connection, target: &Path) -> anyhow::Result<()> {
+    let _snapshot = Snapshot::begin(source)?;
+    Copy {
+        source,
+        pace: Pace::UNPACED,
+        stop: None,
+    }
+    .to(target)
+}
+
 fn utc_stamp() -> String {
     time::OffsetDateTime::now_utc()
         .format(time::macros::format_description!(
@@ -193,13 +256,29 @@ pub enum Prepared {
 /// Start-up, before the database is opened: fills a database directory that has no
 /// `statev2.sqlite` (module docs). Run while this process owns the home.
 pub fn prepare(paths: &ServerPaths, live_backup: Option<&Path>) -> anyhow::Result<Prepared> {
+    prepare_with(paths, live_backup, &OlderDatabase::Refuse)
+}
+
+pub(crate) fn prepare_with(
+    paths: &ServerPaths,
+    live_backup: Option<&Path>,
+    older: &OlderDatabase,
+) -> anyhow::Result<Prepared> {
     crate::config::create_private_dir(&paths.database_dir)?;
+    if paths.database_dir_is_separate() && paths.state_dir.try_exists()? {
+        require_distinct(&paths.state_dir, &paths.database_dir)?;
+    }
+    if let Some(live) = live_backup {
+        if live.try_exists()? {
+            require_distinct(&paths.database_dir, live)?;
+        }
+    }
     Preparation {
         paths,
         live_backup,
         stamp: utc_stamp(),
     }
-    .run()
+    .run(older)
 }
 
 struct Preparation<'a> {
@@ -209,25 +288,56 @@ struct Preparation<'a> {
 }
 
 impl Preparation<'_> {
-    fn run(&self) -> anyhow::Result<Prepared> {
+    fn run(&self, older: &OlderDatabase) -> anyhow::Result<Prepared> {
         let started = Instant::now();
         let separate = self.paths.database_dir_is_separate();
         let target = |name: &str| self.paths.database_dir.join(name);
         let old = |name: &str| self.paths.state_dir.join(name);
         let mut outcome = Prepared::Existing;
-        if !target(DATABASES[0]).exists() {
-            outcome = if separate && old(DATABASES[0]).exists() {
+        let shared = DATABASES[0];
+        let destination = target(shared);
+        let original = old(shared);
+        let has_destination = destination.try_exists()?;
+        let has_original = separate && original.try_exists()?;
+        // An interrupted move can leave two copies. Check both before taking
+        // either one out of service, and never mix unrelated private stores.
+        if has_destination {
+            crate::statev2::migration_from(&destination, older)?;
+        }
+        if has_original {
+            Self::check_source(&original, older)?;
+        }
+        if separate {
+            for name in DATABASES {
+                let (from, to) = (old(name), target(name));
+                if from.try_exists()? && to.try_exists()? {
+                    let source =
+                        Connection::open_with_flags(&from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    crate::statev2::migrate::verify_copy(&source, &from, &to).map_err(|error| {
+                        anyhow::anyhow!(
+                            "Cannot resume a move from {} to {}: {error:#}",
+                            from.display(),
+                            to.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        if !has_destination {
+            outcome = if has_original {
                 self.move_in(DATABASES[0])?;
                 Prepared::Moved {
                     took: Duration::ZERO,
                 }
             } else if let Some((from, source)) = self.restorable() {
+                Self::check_source(&from.join(shared), older)?;
                 self.restore_from(&source, &from, DATABASES[0])?;
                 Prepared::Restored {
                     from,
                     took: Duration::ZERO,
                 }
             } else {
+                crate::statev2::check_new_database(&self.paths.state_dir)?;
                 Prepared::New
             };
         }
@@ -265,6 +375,18 @@ impl Preparation<'_> {
         })
     }
 
+    /// Validate any caller-supplied copy against the file that is actually
+    /// about to move, while the original is still in its expected location.
+    fn check_source(path: &Path, older: &OlderDatabase) -> anyhow::Result<()> {
+        if let (Some(_), OlderDatabase::Migrate { backup: Some(copy) }) =
+            (crate::statev2::migration_from(path, older)?, older)
+        {
+            let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            crate::statev2::migrate::check_backup(&source, path, copy)?;
+        }
+        Ok(())
+    }
+
     /// The live backup directory and its `statev2.sqlite`, when that passes
     /// `integrity_check`.
     fn restorable(&self) -> Option<(PathBuf, Connection)> {
@@ -293,13 +415,7 @@ impl Preparation<'_> {
     /// Copies `source`, already checked, in as `name`.
     fn restore_from(&self, source: &Connection, from: &Path, name: &str) -> anyhow::Result<()> {
         self.set_aside_stale_journals(name)?;
-        let _snapshot = Snapshot::begin(source)?;
-        Copy {
-            source,
-            pace: Pace::UNPACED,
-            stop: None,
-        }
-        .to(&self.paths.database_dir.join(name))?;
+        copy_snapshot(source, &self.paths.database_dir.join(name))?;
         tracing::info!(
             from = %from.join(name).display(),
             to = %self.paths.database_dir.join(name).display(),
@@ -319,15 +435,7 @@ impl Preparation<'_> {
         // Fold the WAL in first: the copy reads less, and the file renamed later is whole.
         source.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         self.set_aside_stale_journals(name)?;
-        {
-            let _snapshot = Snapshot::begin(&source)?;
-            Copy {
-                source: &source,
-                pace: Pace::UNPACED,
-                stop: None,
-            }
-            .to(&to)?;
-        }
+        copy_snapshot(&source, &to)?;
         source.close().map_err(|(_, error)| error)?;
         tracing::info!(
             from = %from.display(),
@@ -524,6 +632,7 @@ impl LiveBackup {
     fn copy_changed(&self, pace: Pace) -> anyhow::Result<Option<Manifest>> {
         let mut sources = self.sources.lock().unwrap();
         crate::config::create_private_dir(&self.dir)?;
+        require_distinct(&self.database_dir, &self.dir)?;
         let mut manifest = None::<Manifest>;
         for (name, slot) in DATABASES.iter().zip(sources.iter_mut()) {
             let path = self.database_dir.join(name);

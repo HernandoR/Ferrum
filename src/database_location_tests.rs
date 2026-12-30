@@ -4,6 +4,7 @@ use crate::{
     config::{LiveBackupConfig, RuntimeConfig},
     AppState, Event,
 };
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
@@ -144,11 +145,14 @@ async fn every_database_file_is_in_the_database_dir() {
     for name in DATABASES {
         assert!(home.database_dir.join(name).is_file(), "{name}");
     }
-    let mode = std::fs::metadata(&home.database_dir)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o700);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&home.database_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     drop(state);
 
     // The next start reads the thread back from there.
@@ -174,6 +178,122 @@ async fn a_separate_database_dir_takes_the_state_dirs_databases() {
         assert_eq!(moved.len(), 1, "{moved:?}");
     }
     assert!(home.state_files("statev2.sqlite-").is_empty());
+}
+
+#[test]
+fn an_unsupported_database_is_never_moved_or_restored() {
+    for location in ["source", "destination", "live"] {
+        let home = home();
+        let paths = ServerPaths::from_state_dir(&home.state_dir)
+            .with_database_dir(Some(home.database_dir.clone()));
+        let dir = match location {
+            "source" => &home.state_dir,
+            "destination" => &home.database_dir,
+            _ => &home.live,
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        let database = dir.join(crate::statev2::FILE_NAME);
+        let conn = crate::statev2::open(dir).unwrap();
+        conn.execute_batch(
+            "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (999, 'Future')",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&database).unwrap();
+        // An existing private store would previously have been moved even
+        // when the rejected shared database was already at the destination.
+        let private = home.state_dir.join(crate::private_store::FILE_NAME);
+        drop(Connection::open(&private).unwrap());
+        let error = prepare_with(
+            &paths,
+            Some(&home.live),
+            &OlderDatabase::Migrate { backup: None },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("999"), "{location}: {error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert!(private.is_file());
+        assert!(!paths.private_database().exists());
+        assert_eq!(paths.statev2_database().exists(), location == "destination");
+        assert!(home.state_files("statev2.sqlite.moved-").is_empty());
+    }
+}
+
+#[test]
+fn a_v1_only_home_keeps_its_private_store_in_place() {
+    let home = home();
+    let paths = ServerPaths::from_state_dir(&home.state_dir)
+        .with_database_dir(Some(home.database_dir.clone()));
+    let v1 = home.state_dir.join("state.sqlite");
+    std::fs::write(&v1, b"legacy database").unwrap();
+    let private = home.state_dir.join(crate::private_store::FILE_NAME);
+    Connection::open(&private)
+        .unwrap()
+        .execute_batch("CREATE TABLE saved (value TEXT); INSERT INTO saved VALUES ('keep');")
+        .unwrap();
+    let before = std::fs::read(&private).unwrap();
+    for older in [
+        OlderDatabase::Refuse,
+        OlderDatabase::Migrate { backup: None },
+    ] {
+        let error = prepare_with(&paths, Some(&home.live), &older).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::statev2::OpenError>(),
+            Some(crate::statev2::OpenError::UnimportedV1 { .. })
+        ));
+        assert_eq!(std::fs::read(&v1).unwrap(), b"legacy database");
+        assert_eq!(std::fs::read(&private).unwrap(), before);
+        assert!(!paths.private_database().exists());
+        assert!(!paths.statev2_database().exists());
+        assert!(home.state_files("ferrum-private.sqlite.moved-").is_empty());
+    }
+}
+
+#[test]
+fn aliases_cannot_retire_or_overwrite_the_database() {
+    let home = home();
+    drop(crate::statev2::open(&home.state_dir).unwrap());
+    let alias = home.state_dir.join("..").join("userdata");
+    let paths = ServerPaths::from_state_dir(&home.state_dir);
+    let before = std::fs::read(paths.statev2_database()).unwrap();
+    let aliased = paths.clone().with_database_dir(Some(alias.clone()));
+    assert!(prepare(&aliased, None).is_err());
+    assert!(prepare(&paths, Some(&alias)).is_err());
+    let live = LiveBackup::new(home.state_dir.clone(), alias, Duration::from_secs(900));
+    assert!(live.run_once().is_err());
+    #[cfg(unix)]
+    {
+        let link = home.state_dir.with_file_name("alias");
+        std::os::unix::fs::symlink(&home.state_dir, &link).unwrap();
+        assert!(prepare(&paths.clone().with_database_dir(Some(link)), None).is_err());
+    }
+    assert_eq!(std::fs::read(paths.statev2_database()).unwrap(), before);
+    assert!(home.state_files("statev2.sqlite.moved-").is_empty());
+}
+
+#[test]
+fn an_interrupted_move_only_retires_matching_source_files() {
+    let home = home();
+    let paths = ServerPaths::from_state_dir(&home.state_dir)
+        .with_database_dir(Some(home.database_dir.clone()));
+    std::fs::create_dir_all(&home.database_dir).unwrap();
+    let source = writable_database(&home.state_dir);
+    copy_snapshot(&source, &paths.statev2_database()).unwrap();
+    drop(source);
+    let old = home.state_dir.join(crate::statev2::FILE_NAME);
+    let target = paths.statev2_database();
+    let conn = Connection::open(&target).unwrap();
+    conn.execute_batch("UPDATE tally SET total=123").unwrap();
+    drop(conn);
+    assert!(prepare(&paths, None).is_err());
+    assert!(old.is_file());
+    let conn = Connection::open(&target).unwrap();
+    conn.execute_batch("UPDATE tally SET total=0").unwrap();
+    drop(conn);
+    assert_eq!(prepare(&paths, None).unwrap(), Prepared::Existing);
+    assert!(!old.exists());
+    assert!(target.is_file());
+    assert_eq!(home.state_files("statev2.sqlite.moved-").len(), 1);
 }
 
 #[tokio::test]
