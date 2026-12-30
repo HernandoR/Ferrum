@@ -1,3 +1,4 @@
+mod gpu;
 pub(crate) mod openrouter_signin;
 pub(crate) mod synthesis;
 
@@ -232,6 +233,7 @@ fn wave(pcm: &[u8], pcm16: bool) -> Result<Vec<u8>, SpeechError> {
 pub struct VoiceService {
     settings: Arc<crate::settings::Settings>,
     http: Client,
+    gpu: gpu::Devices,
     models: Mutex<Option<(Instant, Value)>>,
     installed: std::sync::Mutex<HashSet<String>>,
     model_loaded: AtomicBool,
@@ -248,6 +250,7 @@ impl VoiceService {
                 .timeout(Duration::from_secs(120))
                 .build()
                 .expect("TLS client"),
+            gpu: gpu::Devices::default(),
             models: Mutex::new(None),
             installed: std::sync::Mutex::new(HashSet::new()),
             model_loaded: AtomicBool::new(false),
@@ -280,7 +283,7 @@ impl VoiceService {
     fn internal_settings(&self) -> Result<Value, SpeechError> {
         self.settings.internal().map_err(|_| SpeechError::Internal)
     }
-    pub(crate) fn local_status(&self) -> Result<Value, SpeechError> {
+    pub(crate) async fn local_status(&self) -> Result<Value, SpeechError> {
         let settings = self.internal_settings()?;
         let selected = settings["speechModelId"]
             .as_str()
@@ -293,27 +296,9 @@ impl VoiceService {
             .flatten()
             .find(|row| row["id"].as_str() == Some(selected))
             .unwrap_or(&Value::Null);
-        let gpu_devices = crate::login_shell::command("nvidia-smi")
-            .args(["--query-gpu=name,pci.bus_id", "--format=csv,noheader"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        let (name, bus) = line.split_once(',')?;
-                        let bus = bus.trim().trim_start_matches("00000000:");
-                        let bus = if bus.starts_with("0000:") {
-                            bus.to_owned()
-                        } else {
-                            format!("0000:{bus}")
-                        };
-                        Some(json!({"id":json!(["vulkan", bus]).to_string(),"name":name.trim()}))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let gpu_devices = self.gpu.list().await;
+        let acceleration = &settings["speechAcceleration"];
+        let cpu = acceleration == "cpu" || (acceleration == "auto" && gpu_devices.is_empty());
         let installed = self
             .installed
             .lock()
@@ -326,7 +311,7 @@ impl VoiceService {
             "supportsModelLinking": true, "supportsStreamPcm16": true, "supportsConcurrentPreparation": true,
             "supportsTranslation": model["supportsTranslation"],
             "languages": model["languages"], "supportsLanguageDetection": model["supportsLanguageDetection"],
-            "acceleration": settings["speechAcceleration"], "benchmarkTier": if settings["speechAcceleration"] == "cpu" {"cpu"} else {"accelerated"},
+            "acceleration": acceleration, "benchmarkTier": if cpu {"cpu"} else {"accelerated"},
             "modelUnloadTimeout": settings["speechModelUnloadTimeout"], "gpuDevices": gpu_devices
         });
         if INCLUDE_V0115_VOICE_FIELDS {
