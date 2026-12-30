@@ -219,8 +219,10 @@ The Not3 desktop shell upgrades compatible homes in place on startup. A home at
   `statev2-before-migration-<from>-to-<to>-<UTC time>.sqlite`, with SQLite's backup API: page
   for page, so the message search index still matches the rowids it is keyed by. A caller that
   has copied the database already names its copy with `--database-backup <path>`
-  (`T3CODE_DATABASE_BACKUP`); Rust checks that it exists and takes none of its own. If the copy
-  fails, nothing is migrated.
+  (`T3CODE_DATABASE_BACKUP`). Ferrum checks that the file is distinct, passes a SQLite
+  quick check and contains the same schema and committed data, including the message
+  rowids and search index. It reads the two snapshots in bounded memory. A bad supplied
+  copy stops the upgrade. An invalid automatic copy is skipped on retry.
 - **The reference's migrations, ported.** `src/statev2/migrate.rs` holds each migration after
   119: the same statements, in the same order, recorded under the same id and name. Examples include the following operations.
   - 130 (`CleanMessageSearchIndex`) replaces the five message search triggers with the ones the
@@ -616,8 +618,10 @@ private store queues its updates after application as before.
   journal stay in the state directory, and so do the pre-migration backups (2.1.1), in
   `<state dir>/backups/` once the database dir differs. Every path to a database comes from
   `ServerPaths::statev2_database` and `ServerPaths::private_database`.
-- **Start-up**, under the ownership lock, before the ledger is checked or
-  `--migrate-database` runs, when the database dir has no `statev2.sqlite`:
+- **Start-up** runs under the ownership lock. Ferrum rejects aliases for separate
+  database paths and checks the ledger before it moves or restores a database. An
+  interrupted move with both files still present can resume only when the copies
+  agree. With no `statev2.sqlite` in the database directory, it proceeds in this order.
   1. **Move.** When the database dir differs and the state directory holds
      `statev2.sqlite`, it is copied there, then `ferrum-private.sqlite`. Once both copies are
      in place, the state directory's files are renamed `*.moved-<UTC stamp>`, after their WAL
@@ -626,7 +630,8 @@ private store queues its updates after application as before.
   2. **Restore.** Otherwise, when the live backup dir's `statev2.sqlite` passes
      `PRAGMA integrity_check`, it and its `ferrum-private.sqlite` are copied in. A copy that
      fails the check is refused, logged and left as it is.
-  3. **New.** Otherwise the server creates a new database, as before.
+  3. **New.** The server creates a new database unless an unimported V1 database
+     remains. In that case it stops before moving the private database.
 
   Without `--database-dir`, a missing `statev2.sqlite` is restored the same way when a live
   backup dir is named. A `-wal` or `-shm` with no database beside it is renamed
