@@ -98,6 +98,14 @@ struct ListingStart {
     devices: Vec<Value>,
 }
 
+struct BoundLauncher {
+    path: PathBuf,
+    host_id: String,
+    device_id: String,
+    // The pool ends a shared lease, even if one thread retires its claim.
+    host_session: bool,
+}
+
 pub struct DeviceService {
     listings: Mutex<HubListings>,
     settings: Arc<Settings>,
@@ -107,7 +115,7 @@ pub struct DeviceService {
     /// This machine's agent-device daemon, once started (`RunningHost.agentDevice`).
     agent: Mutex<Option<AgentEndpoint>>,
     /// Launchers bound since startup, by agent-device session.
-    launchers: tokio::sync::Mutex<HashMap<String, PathBuf>>,
+    launchers: tokio::sync::Mutex<HashMap<String, BoundLauncher>>,
     /// The SSH device hosts from settings (`deviceHosts`) that are not this
     /// machine, in settings order, with each one's latest summary.
     ssh_hosts: Mutex<Vec<(SshConfig, Value)>>,
@@ -123,9 +131,6 @@ pub struct DeviceService {
     eas_ledger_lock: tokio::sync::Mutex<()>,
     /// The Simlock hosts from settings (`simlockDeviceHosts`).
     simlock_hosts: Mutex<Vec<SimlockState>>,
-    /// Launchers on a session a host leases to every thread (a Simlock
-    /// lease's); the host ends it, not a retiring thread.
-    host_session_launchers: Mutex<HashSet<String>>,
     /// Serializes host reconciles (the reference's lifecycle lock).
     reconcile_lock: tokio::sync::Mutex<()>,
 }
@@ -159,7 +164,6 @@ impl DeviceService {
             eas_hosts: Default::default(),
             eas_ledger_lock: Default::default(),
             simlock_hosts: Default::default(),
-            host_session_launchers: Default::default(),
             reconcile_lock: Default::default(),
         })
     }
@@ -540,18 +544,23 @@ async fn hub_environment(sdk: Option<&Path>) -> (Vec<(OsString, OsString)>, Opti
         .ok()
         .filter(|s| !s.is_empty());
     if let Some(root) = sdk {
-        let mut camera_overrides = Vec::new();
+        // The headless emulator otherwise selects software rendering on
+        // Macs and PCs. Keep the user's flags last so they can override it.
+        let mut overrides = Vec::new();
+        if cfg!(any(target_os = "macos", windows)) {
+            overrides.push("-gpu host".to_owned());
+        }
         for facing in ["front", "back"] {
             let flag = format!("-help-camera-{facing}");
             let (stdout, stderr, code) =
                 run_host_command("emulator", &[&flag], Some(root), Duration::from_secs(5)).await;
             let help = format!("{stdout}\n{stderr}");
             if code == 0 && has_word(&help, "emulated") && !has_word(&help, "imagefile") {
-                camera_overrides.push(format!("-camera-{facing} emulated"));
+                overrides.push(format!("-camera-{facing} emulated"));
             }
         }
-        if !camera_overrides.is_empty() {
-            let mut combined = camera_overrides.join(" ");
+        if !overrides.is_empty() {
+            let mut combined = overrides.join(" ");
             if let Some(existing) = extra_args.as_deref() {
                 combined.push(' ');
                 combined.push_str(existing);
@@ -1642,7 +1651,10 @@ impl DeviceService {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|s| s["threadId"] == thread_id)
+                    .filter(|s| {
+                        s["threadId"] == thread_id
+                            && host_id.as_deref().is_none_or(|host| s["hostId"] == host)
+                    })
                     .map(|s| json!({"hostId": s["hostId"], "deviceId": s["deviceId"]}))
                     .collect();
                 Ok(json!({
@@ -2011,54 +2023,22 @@ impl DeviceService {
                     }
                 }
             }
-            for s in ending.iter().filter(|s| s["hostId"] != LOCAL_HOST_ID) {
-                let session_host = s["hostId"].as_str().unwrap_or_default();
-                // Each Expo session runs its own daemon, so one that has ended holds no agent sessions.
-                let eas_endpoint = self
-                    .with_eas(session_host, |host| {
-                        host.sessions
-                            .get(s["deviceId"].as_str().unwrap_or_default())
-                            .map(|session| AgentEndpoint {
-                                base_url: session.agent_url.clone(),
-                                token: session.agent_token.clone(),
-                                entry: PathBuf::new(),
-                                state_dir: None,
-                            })
-                    })
-                    .flatten();
-                let endpoint = match eas_endpoint {
-                    Some(endpoint) => Some(endpoint),
-                    None => self.ssh_agent_endpoint(session_host).await,
-                };
-                if let Some(endpoint) = endpoint {
+            // Open publishes under the same lock. An old close must not release a reopened claim.
+            for s in &ending {
+                let session_host = s["hostId"].as_str().unwrap_or(LOCAL_HOST_ID);
+                let device_id = s["deviceId"].as_str().unwrap_or_default();
+                if session_host == LOCAL_HOST_ID && runtime.is_none() {
+                    continue;
+                }
+                if let Some(endpoint) = self.release_endpoint(session_host, device_id).await {
                     let session = agent_device::session_name(
                         s["threadId"].as_str().unwrap_or(""),
                         session_host,
-                        s["deviceId"].as_str().unwrap_or(""),
+                        device_id,
                     );
-                    if agent_device::release_session(&endpoint, &session)
+                    agent_device::release_session(&endpoint, &session)
                         .await
-                        .is_err()
-                    {
-                        return Err(op_err("close", "request_failed"));
-                    }
-                }
-            }
-            // Open publishes under the same lock; an old close must not release a reopened claim.
-            let agent = self.agent.lock().unwrap().clone();
-            if let (Some(endpoint), true) = (agent, runtime.is_some()) {
-                for s in ending.iter().filter(|s| s["hostId"] == LOCAL_HOST_ID) {
-                    let session = agent_device::session_name(
-                        s["threadId"].as_str().unwrap_or(""),
-                        s["hostId"].as_str().unwrap_or(""),
-                        s["deviceId"].as_str().unwrap_or(""),
-                    );
-                    if agent_device::release_session(&endpoint, &session)
-                        .await
-                        .is_err()
-                    {
-                        return Err(op_err("close", "request_failed"));
-                    }
+                        .map_err(|_| op_err("close", "request_failed"))?;
                 }
             }
             if !do_shutdown {
@@ -2430,6 +2410,17 @@ fn failed_detail<'a>(state: &'a Value, host_id: &str) -> Option<&'a str> {
     }
 }
 
+fn listed_tool_target(state: &Value, input: &Value) -> bool {
+    let (Some(host), Some(device)) = (input["hostId"].as_str(), input["deviceId"].as_str()) else {
+        return false;
+    };
+    state["devices"].as_array().is_some_and(|devices| {
+        devices
+            .iter()
+            .any(|listed| listed["hostId"] == host && listed["id"] == device)
+    })
+}
+
 /// `pickDevice`: the device `device_open` opens.
 fn pick_device(
     state: &Value,
@@ -2624,6 +2615,44 @@ impl DeviceService {
             .collect()
     }
 
+    // Read the live daemon on release. A reconnect can replace its token
+    // and forwarded port after the launcher was bound.
+    async fn release_endpoint(&self, host: &str, device: &str) -> Option<AgentEndpoint> {
+        if host == LOCAL_HOST_ID {
+            return self.agent.lock().unwrap().clone();
+        }
+        if let Some(endpoint) = self.with_eas(host, |host| {
+            host.sessions.get(device).map(|session| AgentEndpoint {
+                base_url: session.agent_url.clone(),
+                token: session.agent_token.clone(),
+                entry: PathBuf::new(),
+                state_dir: None,
+            })
+        }) {
+            return endpoint;
+        }
+        self.ssh_agent_endpoint(host).await
+    }
+
+    async fn release_launcher(&self, session: &str, bound: &BoundLauncher) {
+        if bound.host_session {
+            return;
+        }
+        if let Some(endpoint) = self
+            .release_endpoint(&bound.host_id, &bound.device_id)
+            .await
+        {
+            if agent_device::release_session(&endpoint, session)
+                .await
+                .is_err()
+            {
+                tracing::warn!(launcher = %bound.path.display(), "Could not end the agent-device session");
+            }
+        } else {
+            agent_device::release_launcher(&bound.path).await;
+        }
+    }
+
     /// `pruneLaunchers`: ends the agent-device sessions of retired device
     /// sessions, then removes their launchers.
     pub(super) async fn prune_launchers(&self, dir: &Path) {
@@ -2634,17 +2663,16 @@ impl DeviceService {
             .filter(|session| !live.contains(*session))
             .cloned()
             .collect();
-        let mut ending = Vec::new();
-        for session in retired {
-            if let Some(launcher) = launchers.remove(&session) {
-                // A session the host leases ends with the host's own release, not here.
-                if !self.host_session_launchers.lock().unwrap().remove(&session) {
-                    ending.push(launcher);
-                }
-            }
-        }
-        futures_util::future::join_all(ending.iter().map(|l| agent_device::release_launcher(l)))
-            .await;
+        let ending: Vec<_> = retired
+            .into_iter()
+            .filter_map(|session| launchers.remove(&session).map(|bound| (session, bound)))
+            .collect();
+        futures_util::future::join_all(
+            ending
+                .iter()
+                .map(|(session, bound)| self.release_launcher(session, bound)),
+        )
+        .await;
         agent_device::prune_launchers(dir, &live).await;
     }
 
@@ -2666,11 +2694,8 @@ impl DeviceService {
                 session["hostId"].as_str().unwrap_or(""),
                 session["deviceId"].as_str().unwrap_or(""),
             );
-            if self.host_session_launchers.lock().unwrap().contains(&name) {
-                continue;
-            }
-            if let Some(launcher) = launchers.get(&name).cloned() {
-                agent_device::release_launcher(&launcher).await;
+            if let Some(bound) = launchers.get(&name).filter(|bound| !bound.host_session) {
+                self.release_launcher(&name, bound).await;
                 released.push(name);
             }
         }
@@ -2835,8 +2860,16 @@ impl DeviceService {
     /// `device_open` (the reference's handler, `agentTarget` and `agentLauncher`).
     pub(super) async fn tool_open(self: &Arc<Self>, input: &Value, dir: &Path) -> Reply {
         let thread_id = input["threadId"].as_str().unwrap_or("").to_owned();
-        let state = self.apply("list", &json!({}), dir).await?;
-        self.prune_launchers(dir).await;
+        // An exact target needs no full inventory. The open operation
+        // checks the target host again before it boots or binds anything.
+        let known = self.current();
+        let state = if listed_tool_target(&known, input) {
+            known
+        } else {
+            let state = self.apply("list", &json!({}), dir).await?;
+            self.prune_launchers(dir).await;
+            state
+        };
         if state["hostStatus"] == "disabled" {
             return Err(tool_unavailable(
                 "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
@@ -2924,10 +2957,6 @@ impl DeviceService {
                 )
                 .await
                 .map_err(|_| op_err("configure agent", "settings_failed"))?;
-                self.host_session_launchers
-                    .lock()
-                    .unwrap()
-                    .insert(own_session.clone());
                 (
                     vec![
                         "--config".to_owned(),
@@ -3016,7 +3045,15 @@ impl DeviceService {
                     .map_err(|_| {
                         local_unavailable("Could not prepare the agent-device launcher.")
                     })?;
-            launchers.insert(own_session.clone(), launcher.clone());
+            launchers.insert(
+                own_session.clone(),
+                BoundLauncher {
+                    path: launcher.clone(),
+                    host_id: session_host.clone(),
+                    device_id: session_device.clone(),
+                    host_session: simlock_lease.is_some(),
+                },
+            );
             launcher.to_string_lossy().into_owned()
         };
         Ok(json!({
@@ -5776,8 +5813,7 @@ impl DeviceService {
             }
             added
         };
-        // Expo hosts, then Simlock hosts (alpha), follow the SSH hosts; an id two lists share
-        // stays the first one's.
+        // Host IDs belong to the first list that configured them, in SSH, Expo and Simlock order.
         let mut ssh_ids: HashSet<String> = self
             .ssh_hosts
             .lock()
@@ -6450,6 +6486,76 @@ mod tests {
         let documents = Arc::new(crate::persistence::MemoryStore::new());
         let settings = Settings::open_plane(dir, documents, None).unwrap();
         Arc::new(DeviceService::new(Arc::new(settings), dir).unwrap())
+    }
+
+    #[test]
+    fn only_an_exact_open_target_avoids_a_full_host_listing() {
+        let state = json!({"devices":[{"hostId":"remote","id":"pixel"}]});
+        assert!(listed_tool_target(
+            &state,
+            &json!({"hostId":"remote","deviceId":"pixel"})
+        ));
+        for input in [
+            json!({"deviceId":"pixel"}),
+            json!({"hostId":"remote"}),
+            json!({"hostId":"other","deviceId":"pixel"}),
+            json!({"hostId":"remote","deviceId":"missing"}),
+        ] {
+            assert!(!listed_tool_target(&state, &input));
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_launchers_use_the_running_daemon_and_preserve_shared_leases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let service = test_service(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *service.agent.lock().unwrap() = Some(AgentEndpoint {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test-token".into(),
+            entry: PathBuf::new(),
+            state_dir: None,
+        });
+        for (session, host_session) in [("own", false), ("shared", true)] {
+            service.launchers.lock().await.insert(
+                session.into(),
+                BoundLauncher {
+                    path: dir.path().join(session),
+                    host_id: LOCAL_HOST_ID.to_owned(),
+                    device_id: "pixel".into(),
+                    host_session,
+                },
+            );
+        }
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 2048];
+                let bytes = stream.read(&mut chunk).await.unwrap();
+                assert!(bytes > 0);
+                req.extend_from_slice(&chunk[..bytes]);
+                let Some(split) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_slice::<Value>(&req[split + 4..]) {
+                    let header = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+                    assert!(header.starts_with("post /rpc "));
+                    assert!(header.contains("authorization: bearer test-token"));
+                    assert_eq!(body["params"]["command"], "close");
+                    assert_eq!(body["params"]["session"], "own");
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"result\":{\"ok\":true}}").await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, service.prune_launchers(dir.path()));
+        })
+        .await
+        .unwrap();
+        assert!(service.launchers.lock().await.is_empty());
     }
 
     #[tokio::test]

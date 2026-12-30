@@ -631,7 +631,11 @@ pub(super) fn quick_start_on(
     let ios = device["platform"] == "ios";
     let platform_note = match host {
         QuickStartHost::Simlock { install_directory } => [
-            Some("This device is leased from a Simlock pool (alpha in T3 Code). The lease returns it to the pool, wiped, when it ends, so call device_close with shutdown: true when you are done. It starts with no apps installed.".to_owned()),
+            Some(if device["physical"] == true {
+                "This is a real device leased from a Simlock pool. It is not wiped when the lease ends: Simlock removes apps that were not on it when it was enrolled (on an iPhone, not App Store or TestFlight apps) and leaves all other data, including keychain items, so call device_close with shutdown: true when you are done."
+            } else {
+                "This device is leased from a Simlock pool. The lease returns it to the pool, wiped, when it ends, so call device_close with shutdown: true when you are done. It starts with no apps installed."
+            }.to_owned()),
             install_directory.map(|directory| format!("agent-device accepts install for this lease only when run from {directory}.")),
         ]
         .into_iter()
@@ -705,6 +709,25 @@ mod tests {
             assert!(ensure_directory(root, &root.join(path)).await.is_err());
         }
         assert!(!root.join("out").exists());
+    }
+
+    #[test]
+    fn simlock_quick_start_warns_when_a_real_device_keeps_data() {
+        let help = |physical| {
+            quick_start_on(
+                &json!({"physical":physical, "platform":"ios"}),
+                &[],
+                "cli",
+                QuickStartHost::Simlock {
+                    install_directory: Some("/workspace"),
+                },
+            )
+        };
+        assert!(help(true).contains("including keychain items"));
+        assert!(!help(true).contains("pool, wiped"));
+        assert!(help(false).contains("pool, wiped"));
+        assert!(help(false).contains("only when run from /workspace"));
+        assert!(!help(false).contains("alpha in T3 Code"));
     }
 
     #[test]
