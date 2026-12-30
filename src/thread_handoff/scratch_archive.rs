@@ -23,12 +23,6 @@ fn unreadable(_: impl std::fmt::Display) -> ThreadHandoffError {
 }
 
 fn valid_name(name: &str) -> bool {
-    if matches!(name, "" | "." | "..")
-        || name.eq_ignore_ascii_case(".git")
-        || name.contains(['\\', ':', '\0'])
-    {
-        return false;
-    }
     #[cfg(windows)]
     {
         let device = name
@@ -46,7 +40,9 @@ fn valid_name(name: &str) -> bool {
             return false;
         }
     }
-    true
+    !matches!(name, "" | "." | "..")
+        && !name.eq_ignore_ascii_case(".git")
+        && !name.contains(['\\', ':', '\0'])
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
