@@ -125,6 +125,9 @@ SCENARIOS = [
      "refresh": "status_claude_signed_in.json"},
     {"name": "codex signed in", "instance": "codex",
      "fakes": {"codex": {"version": "ok", "app": "ok", "fixture": "status_codex_signed_in.json"}}},
+    {"name": "codex unrestricted sandbox", "instance": "codex",
+     "fakes": {"codex": {"version": "ok", "app": "ok", "fixture": "status_codex_signed_in.json",
+                         "replies": {"configRequirements/read": {"requirements": None}}}}},
     {"name": "codex signed out", "instance": "codex",
      "fakes": {"codex": {"version": "ok", "app": "ok", "fixture": "status_codex_signed_out.json"}}},
     {"name": "codex signed out with a home", "instance": "codex",
@@ -800,13 +803,16 @@ SCENARIOS += [
     {"name": "interval check skipped for a client watching another instance", "instance": "fx",
      "settings": FX_ON_INTERVAL, "fakes": {"fx": FX_INTERVAL_FAKE},
      "interval": {"report": activity([{"type": "provider-status", "instanceId": "codex"}, {"type": "diagnostics"}])}},
+    {"name": "interval check skipped for signed out codex", "instance": "codex",
+     "settings": every(3000), "fakes": {"codex": {"version": "ok", "app": "ok", "fixture": "status_codex_signed_out.json"}},
+     "interval": {"report": activity([{"type": "provider-status", "instanceId": "codex"}])}},
     {"name": "interval check paused for a low-power client", "instance": "fx", "settings": FX_ON_INTERVAL,
      "fakes": {"fx": FX_INTERVAL_FAKE}, "interval": {"report": activity(lowPowerMode="true")}},
     {"name": "interval check runs for a low-power client when allowed", "instance": "fx",
      "settings": {**enabled("fx"), **every(3000, pauseWhenClientLowPower=False)},
      "fakes": {"fx": FX_INTERVAL_FAKE}, "interval": {"report": activity(lowPowerMode="true")}},
-    # A report outlives its socket until it expires, as the reference's leases do.
-    {"name": "interval check continues after the client disconnects", "instance": "fx",
+    # The socket finalizer releases its activity leases before their TTL.
+    {"name": "interval check stops after the client disconnects", "instance": "fx",
      "settings": FX_ON_INTERVAL, "fakes": {"fx": FX_INTERVAL_FAKE},
      "interval": {"report": activity(), "disconnect": True}},
     # The same client reporting again from another socket replaces its earlier report.

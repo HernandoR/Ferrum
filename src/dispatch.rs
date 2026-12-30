@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 const PROJECTS_MUTATE_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "project.create", ... } | { readonly "type": "project.update", ... } | { readonly "type": "project.delete", ... }"#;
 const DEVICE_ACTION_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "setAppearance", ... } | { readonly "type": "setTextSize", ... } | { readonly "type": "setToggle", ... } | { readonly "type": "setLiquidGlass", ... } | { readonly "type": "setColorFilter", ... } | { readonly "type": "setOrientation", ... } | { readonly "type": "setLocation", ... } | { readonly "type": "clearLocation", ... } | { readonly "type": "setPermission", ... } | { readonly "type": "openUrl", ... } | { readonly "type": "launchApp", ... } | { readonly "type": "terminateApp", ... } | { readonly "type": "shake", ... } | { readonly "type": "sendPush", ... }"#;
-const ORCHESTRATION_DISPATCH_COMMAND_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "thread.stop", ... } | { readonly "type": "thread.create", ... } | { readonly "type": "thread.archive", ... } | { readonly "type": "thread.guest-share.close", ... } | { readonly "type": "thread.guest-message.dismiss", ... } | { readonly "type": "thread.unarchive", ... } | { readonly "type": "thread.delete", ... } | { readonly "type": "thread.settle", ... } | { readonly "type": "thread.auto-settle", ... } | { readonly "type": "thread.unsettle", readonly "reason": "user", ... } | { readonly "type": "thread.snooze", ... } | { readonly "type": "thread.unsnooze", readonly "reason": "user", ... } | { readonly "type": "thread.auto-settle.set", ... } | { readonly "type": "thread.pin", ... } | { readonly "type": "thread.unpin", ... } | { readonly "type": "thread.tag.set", ... } | { readonly "type": "thread.tool-overrides.set", ... } | { readonly "type": "thread.pin.reorder", ... } | { readonly "type": "thread.active.reorder", ... } | { readonly "type": "thread.visit", ... } | { readonly "type": "thread.mark-unread", ... } | { readonly "type": "thread.metadata.update", ... } | { readonly "type": "thread.pull-request.link", ... } | { readonly "type": "thread.pull-request.unlink", ... } | { readonly "type": "thread.pull-request-link.sync", ... } | { readonly "type": "thread.issue.link", ... } | { readonly "type": "thread.issue.unlink", ... } | { readonly "type": "thread.pull-request.watch", ... } | { readonly "type": "thread.pull-request.sync", ... } | { readonly "type": "thread.title.regeneration.complete", ... } | { readonly "type": "thread.runtime-mode.set", ... } | { readonly "type": "thread.interaction-mode.set", ... } | { readonly "type": "thread.model-selection.set", ... } | { readonly "type": "provider-session.detach", ... } | { readonly "type": "message.dispatch", ... } | { readonly "type": "prepared-run.release", ... } | { readonly "type": "notification.delivery.accept", ... } | { readonly "type": "prepared-run.progress", ... } | { readonly "type": "prepared-run.fail", ... } | { readonly "type": "prepared-run.retry", ... } | { readonly "type": "subagent.stop", ... } | { readonly "type": "run.interrupt", ... } | { readonly "type": "queued-message.promote-to-steer", ... } | { readonly "type": "queue.resume", ... } | { readonly "type": "queued-run.start", ... } | { readonly "type": "queued-run.reorder", ... } | { readonly "type": "queued-run.cancel", ... } | { readonly "type": "queued-run.edit", ... } | { readonly "type": "runtime-request.respond", ... } | { readonly "type": "thread.user-input.dismiss", ... } | { readonly "type": "checkpoint.rollback", ... } | { readonly "type": "thread.fork", ... } | { readonly "type": "thread.merge_back", ... } | { readonly "type": "delegated_task.request", ... } | { readonly "type": "delegated_task.wake-policy", ... } | { readonly "type": "delegated_task.completion-delivery.acknowledge", ... } | { readonly "type": "delegated_task.completion-delivery.dispose", ... } | { readonly "type": "thread.created.record", ... } | { readonly "type": "provider.switch", ... }"#;
+const ORCHESTRATION_DISPATCH_COMMAND_SCHEMA_DEFECT: &str = r#"Expected { readonly "type": "thread.stop", ... } | { readonly "type": "thread.create", ... } | { readonly "type": "thread.archive", ... } | { readonly "type": "thread.guest-share.close", ... } | { readonly "type": "thread.guest-message.dismiss", ... } | { readonly "type": "thread.unarchive", ... } | { readonly "type": "thread.delete", ... } | { readonly "type": "thread.settle", ... } | { readonly "type": "thread.auto-settle", ... } | { readonly "type": "thread.unsettle", readonly "reason": "user", ... } | { readonly "type": "thread.snooze", ... } | { readonly "type": "thread.unsnooze", readonly "reason": "user", ... } | { readonly "type": "thread.auto-settle.set", ... } | { readonly "type": "thread.pin", ... } | { readonly "type": "thread.unpin", ... } | { readonly "type": "thread.tag.set", ... } | { readonly "type": "thread.group.set", ... } | { readonly "type": "thread.tool-overrides.set", ... } | { readonly "type": "thread.pin.reorder", ... } | { readonly "type": "thread.active.reorder", ... } | { readonly "type": "thread.visit", ... } | { readonly "type": "thread.mark-unread", ... } | { readonly "type": "thread.metadata.update", ... } | { readonly "type": "thread.pull-request.link", ... } | { readonly "type": "thread.pull-request.unlink", ... } | { readonly "type": "thread.pull-request-link.sync", ... } | { readonly "type": "thread.issue.link", ... } | { readonly "type": "thread.issue.unlink", ... } | { readonly "type": "thread.pull-request.watch", ... } | { readonly "type": "thread.pull-request.sync", ... } | { readonly "type": "thread.title.regeneration.complete", ... } | { readonly "type": "thread.runtime-mode.set", ... } | { readonly "type": "thread.interaction-mode.set", ... } | { readonly "type": "thread.model-selection.set", ... } | { readonly "type": "provider-session.detach", ... } | { readonly "type": "message.dispatch", ... } | { readonly "type": "prepared-run.release", ... } | { readonly "type": "notification.delivery.accept", ... } | { readonly "type": "prepared-run.progress", ... } | { readonly "type": "prepared-run.fail", ... } | { readonly "type": "prepared-run.retry", ... } | { readonly "type": "subagent.stop", ... } | { readonly "type": "run.interrupt", ... } | { readonly "type": "queued-message.promote-to-steer", ... } | { readonly "type": "queue.resume", ... } | { readonly "type": "queued-run.start", ... } | { readonly "type": "queued-run.reorder", ... } | { readonly "type": "queued-run.cancel", ... } | { readonly "type": "queued-run.edit", ... } | { readonly "type": "runtime-request.respond", ... } | { readonly "type": "thread.user-input.dismiss", ... } | { readonly "type": "checkpoint.rollback", ... } | { readonly "type": "thread.fork", ... } | { readonly "type": "thread.merge_back", ... } | { readonly "type": "delegated_task.request", ... } | { readonly "type": "delegated_task.wake-policy", ... } | { readonly "type": "delegated_task.completion-delivery.acknowledge", ... } | { readonly "type": "delegated_task.completion-delivery.dispose", ... } | { readonly "type": "thread.created.record", ... } | { readonly "type": "provider.switch", ... }"#;
 
 const EXTRA_RPC_CONTRACTS: &[crate::contracts::RpcContract] = &[
     crate::contracts::RpcContract {
@@ -79,6 +79,26 @@ fn trimmed_non_blank_defect(value: &Value, field: &str, max_len: Option<usize>) 
         }
     }
     None
+}
+
+pub(crate) fn validate_pasted_secret(params: &Value) -> Result<(), Reply> {
+    if let Some(defect) = trimmed_non_blank_defect(&params["threadId"], "threadId", None) {
+        return Err(Reply::defect(defect));
+    }
+    match (params.get("value"), params.get("reference")) {
+        (Some(value), None) => {
+            if let Some(defect) = trimmed_non_blank_defect(value, "value", Some(4096)) {
+                return Err(Reply::defect(defect));
+            }
+        }
+        (None, Some(reference)) if crate::settings::secrets::reference(reference) => {}
+        _ => {
+            return Err(Reply::defect(
+                "Expected a value or secret provider reference.".into(),
+            ))
+        }
+    }
+    Ok(())
 }
 
 /// Checks a request before dispatch. On success returns the decoded
@@ -184,6 +204,54 @@ pub(crate) fn check(
         {
             return Err(Reply::defect(format!("Missing key\n  at [{key:?}]")));
         }
+        if method == "issues.summaries"
+            && !params["keys"].as_array().is_some_and(|keys| {
+                (1..=64).contains(&keys.len())
+                    && keys
+                        .iter()
+                        .all(|key| trimmed_non_blank_defect(key, "keys", Some(128)).is_none())
+            })
+        {
+            return Err(Reply::defect("Expected 1 to 64 issue keys".into()));
+        }
+        if method == "homeWidgets.applyEdits" {
+            for field in ["items", "counters"] {
+                let Some(edits) = params[field].as_array() else {
+                    return Err(Reply::defect(format!(
+                        "Expected an array\n  at [{field:?}]"
+                    )));
+                };
+                for (i, edit) in edits.iter().enumerate() {
+                    if !edit["element"].is_i64()
+                        || if field == "items" {
+                            !edit["item"].is_i64()
+                                || !edit["text"].is_string()
+                                || !edit["done"].is_boolean()
+                        } else {
+                            !edit["label"].is_string() || !edit["value"].is_i64()
+                        }
+                    {
+                        return Err(Reply::defect(format!(
+                            "Invalid widget edit\n  at [{field:?}][{i}]"
+                        )));
+                    }
+                }
+            }
+        }
+        let strings: &[(&str, Option<usize>)] = match method {
+            "sourceControl.publishHost" => &[("cwd", None), ("provider", None)],
+            "secrets.storePasted" => {
+                validate_pasted_secret(params)?;
+                &[]
+            }
+            "homeWidgets.delete" | "homeWidgets.applyEdits" => &[("id", None)],
+            _ => &[],
+        };
+        for &(field, limit) in strings {
+            if let Some(defect) = trimmed_non_blank_defect(&params[field], field, limit) {
+                return Err(Reply::defect(defect));
+            }
+        }
         if let Some(scope) =
             crate::auth_service::permissions::missing_rpc(principal, contract, params)
         {
@@ -215,6 +283,31 @@ pub(crate) fn check(
             return Err(Reply::defect(defect));
         }
     }
+    if method == "orchestration.dispatchCommand" && params["type"] == "thread.group.set" {
+        if let Err(defect) =
+            crate::orchestration::validate_thread_group_nullable_at(&params["group"], Some("group"))
+        {
+            return Err(Reply::defect(defect));
+        }
+        if let Some(expected) = params.get("expectedGroup") {
+            if let Err(defect) = crate::orchestration::validate_thread_group_nullable_at(
+                expected,
+                Some("expectedGroup"),
+            ) {
+                return Err(Reply::defect(defect));
+            }
+        }
+    }
+    if ((method == "orchestration.dispatchCommand" && params["type"] == "thread.create")
+        || method == "orchestration.launchThread")
+        && params.get("group").is_some()
+    {
+        if let Err(defect) =
+            crate::orchestration::validate_thread_group_at(&params["group"], Some("group"))
+        {
+            return Err(Reply::defect(defect));
+        }
+    }
     if matches!(
         method,
         "provider.mcpSignIn.start" | "provider.mcpSignIn.complete"
@@ -235,6 +328,20 @@ pub(crate) fn check(
     ) {
         if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
             return Err(Reply::defect(defect));
+        }
+    }
+    if method.starts_with("mcpGateway.") && method != "mcpGateway.serverIcons" {
+        if let Some(id) = params.get("projectId") {
+            if let Some(defect) = trimmed_non_blank_defect(id, "projectId", None) {
+                return Err(Reply::defect(defect));
+            }
+        }
+        if method == "mcpGateway.signOut" && !params["removingFrom"].is_null() {
+            if let Some(defect) =
+                trimmed_non_blank_defect(&params["removingFrom"], "removingFrom", None)
+            {
+                return Err(Reply::defect(defect));
+            }
         }
     }
     if matches!(

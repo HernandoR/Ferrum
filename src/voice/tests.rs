@@ -2338,3 +2338,37 @@ async fn round2_regression_speech_hints_validation_precedence_and_100_term_cap()
 
     mock_server.abort();
 }
+
+#[test]
+fn pcm16_flagged_recording_decodes_to_wav_and_rejects_odd_byte_length() {
+    let opts = serde_json::to_vec(&serde_json::json!({
+        "speechLanguage": "en",
+        "speechTranslateToEnglish": false,
+        "speechCustomWords": [],
+        "speechRemoveFillerWords": false,
+        "speechCorrectionWord": null,
+    }))
+    .unwrap();
+    let samples: [i16; 4] = [-32768, -1234, 0, 32767];
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&((opts.len() as u32) | super::PCM16_FLAG).to_le_bytes());
+    payload.extend_from_slice(&opts);
+    for s in samples {
+        payload.extend_from_slice(&s.to_le_bytes());
+    }
+    let (_, pcm, pcm16) = super::parse_recording(&payload).unwrap();
+    assert!(pcm16);
+    let wav = super::wave(pcm, pcm16).unwrap();
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(&wav[44..], pcm);
+
+    let mut odd = Vec::new();
+    odd.extend_from_slice(&((opts.len() as u32) | super::PCM16_FLAG).to_le_bytes());
+    odd.extend_from_slice(&opts);
+    odd.extend_from_slice(&[1, 2, 3]);
+    assert!(matches!(
+        super::parse_recording(&odd),
+        Err(super::SpeechError::Invalid("invalid_audio"))
+    ));
+}

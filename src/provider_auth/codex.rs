@@ -53,7 +53,7 @@ impl Authenticator for CodexAuth {
                 this.sign_in_with_chatgpt(&mut session, notifications, &context, &method_id)
                     .await
             };
-            session.stop().await;
+            session.terminate().await;
             result
         })
     }
@@ -64,7 +64,7 @@ impl Authenticator for CodexAuth {
             let run = async {
                 let (mut session, _notifications) = this.open("logout").await?;
                 let result = session.request("account/logout", Value::Null).await;
-                session.stop().await;
+                session.terminate().await;
                 result
                     .map(drop)
                     .map_err(|_| SetupError::new("logout", "Codex could not sign out. Try again."))

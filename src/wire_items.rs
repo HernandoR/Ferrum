@@ -261,7 +261,7 @@ fn html_render_reference(value: &Value) -> Option<Value> {
 
 /// The reference's compactDynamicToolOutput: what a client needs from a
 /// tool's output without the output itself (failure, created ids, counts).
-fn compact_output(value: &Value) -> Option<Value> {
+pub(crate) fn compact_output(value: &Value) -> Option<Value> {
     let mut budget = Budget {
         bytes: MAX_PARSED_BYTES,
         nodes: MAX_ENVELOPE_NODES,
@@ -292,6 +292,13 @@ fn compact_output(value: &Value) -> Option<Value> {
             {
                 out.insert("sentMessage".into(), json!(message));
             }
+        }
+        let widget = match data.get("widget") {
+            Some(widget) if widget.is_object() => widget.get("id"),
+            _ => data.get("homeWidgetId"),
+        };
+        if let Some(id) = widget.and_then(bounded_id) {
+            out.insert("homeWidgetId".into(), json!(id));
         }
         if let Some(render) = data.get("htmlRender").and_then(html_render_reference) {
             out.insert("htmlRender".into(), render);
@@ -454,6 +461,19 @@ pub(crate) fn detail_item(item: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_cards_stay_inline_and_keep_their_id() {
+        let output = json!({"structuredContent":{"widget":{"id":"widget:1"}}});
+        assert_eq!(compact_output(&output).unwrap()["homeWidgetId"], "widget:1");
+        for name in ["mcp__t3__t3_widget_set", "execute"] {
+            let item = json!({"type":"dynamic_tool","toolName":name,"output":output});
+            assert!(crate::deferred_work::inline_work_output(
+                &item,
+                &item.to_string()
+            ));
+        }
+    }
 
     #[test]
     fn an_html_render_reference_survives_compaction_as_a_client_reads_it() {

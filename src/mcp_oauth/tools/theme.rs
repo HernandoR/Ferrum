@@ -19,6 +19,7 @@ pub(super) async fn read<S: McpHost>(host: &Arc<S>, a: &Value) -> Outcome {
     let (published, theme, dir) = host.theme_read(theme_id).await.map_err(theme_failure)?;
     let mut out = json!({
         "current": host.settings()["defaultTheme"].as_str().unwrap_or(""),
+        "sidebarRowLayout":host.settings().get("defaultSidebarRowLayout").filter(|v|v.as_object().is_some_and(|m|!m.is_empty())).unwrap_or(&themes::CONSTANTS["sidebarRowLayout"]),
         "builtIn": themes::built_in(),
         "published": published.iter().map(|t| json!({
             "id": t["id"],
@@ -64,14 +65,23 @@ pub(super) async fn set<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -
     projects::environment_writer(&**host, caller, Some(projects::NOT_LINKED_WHAT)).await?;
     let theme_id = arg_str(a, "themeId")?.map(str::to_owned);
     let appearance = arg_str(a, "appearance")?.map(str::to_owned);
-    if theme_id.is_none() && (theme.is_some() || appearance.is_none()) {
+    let layout = a.get("sidebarRowLayout").filter(|v| !v.is_null());
+    if theme_id.is_none() && (theme.is_some() || (appearance.is_none() && layout.is_none())) {
         return Err(failure(
             "invalid_request",
-            "Give `themeId`, `appearance`, or both. `theme` needs a `themeId`.",
+            "Give `themeId`, `appearance`, `sidebarRowLayout`, or several. `theme` needs a `themeId`.",
         ));
     }
+    if let Some(layout) = layout {
+        validate_layout(layout).map_err(|reason| {
+            failure(
+                "invalid_request",
+                format!("`sidebarRowLayout` was not set: {reason}"),
+            )
+        })?;
+    }
     let published = theme.is_some();
-    host.theme_apply(theme_id.clone(), theme, appearance.clone())
+    host.theme_apply(theme_id.clone(), theme, appearance.clone(), layout.cloned())
         .await
         .map_err(theme_failure)?;
     let mut out = json!({});
@@ -83,4 +93,94 @@ pub(super) async fn set<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) -
     }
     out["published"] = json!(published);
     Ok(out)
+}
+
+fn validate_layout(layout: &Value) -> Result<(), String> {
+    const ITEMS: [&str; 12] = [
+        "title",
+        "projectIcon",
+        "projectName",
+        "environment",
+        "branch",
+        "terminals",
+        "pullRequest",
+        "issues",
+        "agents",
+        "subagents",
+        "time",
+        "spacer",
+    ];
+    let lines = layout.as_object().ok_or("Expected object")?;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut placed = std::collections::HashSet::new();
+    let mut spacers = 0;
+    for (line, values) in lines {
+        let items = values.as_array().ok_or("Expected array")?;
+        if line == "keep" {
+            if !(items.is_empty()
+                || (items.len() == 2
+                    && items.contains(&json!("middle"))
+                    && items.contains(&json!("bottom"))))
+            {
+                return Err("`keep` must be [] or [\"middle\", \"bottom\"].".into());
+            }
+            continue;
+        }
+        if !matches!(line.as_str(), "top" | "middle" | "bottom" | "hidden") {
+            return Err(format!(
+                "{line:?} is not a line. Use top, middle, bottom, hidden, keep."
+            ));
+        }
+        for item in items {
+            let item = item.as_str().ok_or("Expected string")?;
+            let mut parts = item.split(':');
+            let id = parts.next().unwrap_or_default();
+            let form = parts.next();
+            if !ITEMS.contains(&id) || parts.next().is_some() {
+                return Err(format!(
+                    "{item:?} is not an item. Use {}.",
+                    ITEMS.join(", ")
+                ));
+            }
+            if let Some(form) = form {
+                let Some(forms) = themes::CONSTANTS["forms"][id].as_array() else {
+                    return Err(format!("{id:?} has no forms."));
+                };
+                if !forms.iter().any(|f| f == form) {
+                    let allowed = forms
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!("{id:?} takes the forms {allowed}, not {form:?}."));
+                }
+            }
+            if id == "spacer" {
+                if line == "hidden" {
+                    return Err("A spacer cannot be hidden. Leave it out.".into());
+                }
+                spacers += 1;
+                if spacers > 6 {
+                    return Err("Use at most 6 spacers.".into());
+                }
+            } else if id == "title" && line == "hidden" {
+                return Err("The title cannot be hidden.".into());
+            } else if !placed.insert(id) {
+                return Err(format!("{id:?} appears more than once."));
+            }
+        }
+    }
+    let missing = ITEMS
+        .into_iter()
+        .filter(|id| *id != "spacer" && !placed.contains(id))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Place every item. Missing: {}. Put ones to hide in \"hidden\".",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
 }

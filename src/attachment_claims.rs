@@ -142,17 +142,6 @@ pub(crate) struct Claimed {
     pub paths: Vec<PathBuf>,
 }
 
-/// `run`'s message as the thread's projection shows it.
-pub(crate) fn run_message(store: &crate::store::Store, run: &crate::Run) -> Option<Value> {
-    let message_id = run.user_message_id.as_deref()?;
-    let thread = store.threads.get(&run.thread_id)?;
-    thread.projection()["messages"]
-        .as_array()?
-        .iter()
-        .find(|message| message["id"] == message_id)
-        .cloned()
-}
-
 /// Attach the saved file `path` to each attachment (`resolveAttachmentPath`).
 pub(crate) fn with_paths(dir: &Path, attachments: Vec<Value>) -> Vec<Value> {
     attachments
@@ -174,7 +163,8 @@ pub(crate) fn turn_attachments(
     store: &crate::store::Store,
     run: &crate::Run,
 ) -> Vec<Value> {
-    let attachments = run_message(store, run)
+    let attachments = store
+        .run_message(run)
         .and_then(|message| message["attachments"].as_array().cloned())
         .unwrap_or_default();
     with_paths(dir, attachments)
@@ -251,11 +241,22 @@ fn claim_one(
     let size = std::fs::metadata(&current)
         .map_err(|_| cannot("attachment not found"))?
         .len();
-    if Some(size) != attachment["sizeBytes"].as_u64() {
+    let expected_size = if attachment["type"] == "file" {
+        attachment["fullSizeBytes"]
+            .as_u64()
+            .or_else(|| attachment["sizeBytes"].as_u64())
+    } else {
+        attachment["sizeBytes"].as_u64()
+    };
+    if Some(size) != expected_size {
         return Err(cannot("stored size does not match"));
     }
     let mut normalized = attachment.clone();
     normalized["id"] = json!(final_id);
+    if attachment["type"] == "file" && size > 50 * 1024 * 1024 {
+        normalized["sizeBytes"] = json!(50 * 1024 * 1024);
+        normalized["fullSizeBytes"] = json!(size);
+    }
     let svg = attachment["mimeType"]
         .as_str()
         .unwrap_or_default()

@@ -216,7 +216,9 @@ def observe(server, root, provider):
             received["cached subscription"] = snapshot["remote"]
         git(repo, "switch", "-qc", "renamed")
         git(repo, "branch", "--set-upstream-to=origin/pull-three")
-        status("renamed tracking branch status", expected_pr)
+        status("a differently named upstream is the base", None)
+        git(repo, "switch", "-qc", "t3code/pr-3/pull-three", "--track", "origin/pull-three")
+        status("PR worktree tracks its head", expected_pr)
         git(repo, "switch", "-qc", "unpublished")
         status("unpublished branch status", None)
         git(repo, "update-ref", "refs/remotes/origin/main", "main")

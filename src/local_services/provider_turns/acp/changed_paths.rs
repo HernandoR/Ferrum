@@ -10,6 +10,10 @@ pub(super) struct ChangedPaths {
 }
 
 impl ChangedPaths {
+    pub(super) fn only_target(&self, name: &str) -> bool {
+        !self.unknown && self.paths.len() == 1 && self.paths.iter().any(|p| p.trim() == name)
+    }
+
     fn add(&mut self, value: &Value) {
         let Some(text) = value.as_str() else {
             self.unknown = true;

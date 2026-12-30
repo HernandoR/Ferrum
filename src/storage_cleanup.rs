@@ -8,6 +8,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
+fn reclaimable_bytes(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() == 1 {
+        meta.blocks() * 512
+    } else {
+        0
+    }
+}
+#[cfg(not(unix))]
+fn reclaimable_bytes(meta: &std::fs::Metadata) -> u64 {
+    meta.len()
+}
+
 #[derive(Default)]
 pub(crate) struct Reports {
     inner: Mutex<State>,

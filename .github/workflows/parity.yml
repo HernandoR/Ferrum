@@ -75,7 +75,7 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 54edf6af83e72fefa86c2977afdd762b9075101c
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
@@ -171,7 +171,7 @@ jobs:
       - name: Fetch the pinned public reference
         run: |
           git init --quiet reference
-          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git d6af543d8fe027daae8034d1edc6daa10ba3768b
+          git -C reference fetch --depth=1 --no-recurse-submodules https://github.com/pingdotgg/t3code.git 54edf6af83e72fefa86c2977afdd762b9075101c
           git -C reference checkout --quiet --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:

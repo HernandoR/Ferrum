@@ -1056,7 +1056,17 @@ impl PeerLinks {
             }
         };
         if let Some(previous) = previous.filter(|p| p.secret_name != secret_name) {
+            // Only retire the old session after its replacement is durable.
+            let old = self.read_secret(&previous.secret_name).ok().flatten();
             let _ = self.remove_secret(&previous.secret_name);
+            if let Some(bytes) = old {
+                self.revoke_at_peer(
+                    &linked.environment_id,
+                    &previous.urls_json,
+                    &String::from_utf8_lossy(&bytes),
+                )
+                .await;
+            }
         }
         Ok(linked)
     }

@@ -455,6 +455,7 @@ mod native {
             "error": {
                 "_tag": "OrchestrationDispatchCommandError",
                 "message": message,
+                "cause": {"name":"ThreadWorkspaceError","message":message},
             }
         }))
     }
@@ -566,8 +567,11 @@ mod native {
                     environment_id,
                     "t3_project_list",
                     json!({ "limit": 100, "cursor": c }),
-                    &limit,
-                    Some(&sender),
+                    &crate::mcp_oauth::PeerHeaders {
+                        limit: limit.to_owned(),
+                        sender: Some(sender.to_owned()),
+                        question_cursor: None,
+                    },
                 )
                 .await
                 .map_err(|(_, message)| ThreadHandoffError::new("failed", message))?;
@@ -1056,8 +1060,11 @@ mod native {
                         "sizeBytes": packed.bundle_bytes,
                     }
                 }),
-                limit,
-                Some(sender),
+                &crate::mcp_oauth::PeerHeaders {
+                    limit: limit.to_owned(),
+                    sender: Some(sender.to_owned()),
+                    question_cursor: None,
+                },
             )
             .await
             .map_err(|(_, msg)| ThreadHandoffError::new("failed", msg))?;
@@ -1272,8 +1279,11 @@ mod native {
                     environment_id,
                     "t3_thread_import",
                     import_args.clone(),
-                    &limit,
-                    Some(&sender),
+                    &crate::mcp_oauth::PeerHeaders {
+                        limit: limit.to_owned(),
+                        sender: Some(sender.to_owned()),
+                        question_cursor: None,
+                    },
                 )
                 .await
             {
@@ -1291,8 +1301,11 @@ mod native {
                             environment_id,
                             "t3_thread_import",
                             import_args,
-                            &limit,
-                            Some(&sender),
+                            &crate::mcp_oauth::PeerHeaders {
+                                limit: limit.to_owned(),
+                                sender: Some(sender.to_owned()),
+                                question_cursor: None,
+                            },
                         )
                         .await
                         .map_err(|_| ThreadHandoffError::new("failed", message))
@@ -1562,7 +1575,7 @@ mod native {
             Ok(id) => id,
             Err(defect) => return Reply::defect(defect),
         };
-        let (thread_title, thread_row, local_project_root) = {
+        let (thread_title, thread_row, project_id, local_project_root) = {
             let store = state.store.read().await;
             let Some(thread) = store
                 .threads
@@ -1575,12 +1588,35 @@ mod native {
                 .projects
                 .get(&thread.project_id)
                 .map(|p| p.path.clone());
-            (thread.title.clone(), thread.stored_row(), root)
+            (
+                thread.title.clone(),
+                thread.stored_row(),
+                thread.project_id.clone(),
+                root,
+            )
         };
         let listed = match state.peer_links.list().await {
             Ok(links) => links,
             Err(err) => return fail_handoff(ThreadHandoffError::new("failed", err.message)),
         };
+        let worktree = thread_row["worktreePath"].as_str();
+        let not_git = if let Some(cwd) = worktree.or(local_project_root.as_deref()) {
+            let path = PathBuf::from(cwd);
+            !tokio::task::spawn_blocking(move || git_ok(&path, &["rev-parse", "--verify", "HEAD"]))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let scratch = not_git
+            && worktree.is_some()
+            && crate::scratch::is_project(
+                &*state.workspace,
+                &state.paths.base_dir.join("scratch"),
+                &state.control,
+                &project_id,
+            )
+            .await;
         let mut results = Vec::with_capacity(listed.len());
         for (link, status) in listed {
             let env_id = link.environment_id;
@@ -1599,6 +1635,13 @@ mod native {
                     "label": label,
                     "projectId": Value::Null,
                     "reason": reason,
+                }));
+                continue;
+            }
+            if not_git {
+                let reason = (!scratch).then_some("This thread's folder is not a Git repository with a commit, so it cannot move.");
+                results.push(json!({
+                    "environmentId": env_id, "label": label, "projectId": null, "reason": reason,
                 }));
                 continue;
             }
@@ -1637,7 +1680,7 @@ mod native {
                 }
             }
         }
-        Reply::Success(json!({ "options": results }))
+        Reply::Success(json!({ "options": results, "scratch": scratch }))
     }
 
     /// `threadHandoff.start`: starts moving `threadId` to `environmentId` (or
@@ -3018,7 +3061,7 @@ mod tests {
         let Reply::Success(val) = ok else {
             panic!("expected success");
         };
-        assert_eq!(val, json!({ "options": [] }));
+        assert_eq!(val, json!({ "options": [], "scratch": false }));
     }
 
     #[tokio::test]

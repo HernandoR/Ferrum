@@ -180,6 +180,11 @@
       "when": "!terminalFocus"
     },
     {
+      "key": "escape",
+      "command": "thread.stop",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || (composerFocus && composerEmpty))"
+    },
+    {
       "key": "mod+shift+enter",
       "command": "thread.steerQueuedMessage",
       "when": "!terminalFocus"
@@ -260,6 +265,16 @@
       "when": "!terminalFocus"
     },
     {
+      "key": "ctrl+shift+,",
+      "command": "composer.decreaseEffort",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || composerFocus)"
+    },
+    {
+      "key": "ctrl+shift+.",
+      "command": "composer.increaseEffort",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || composerFocus)"
+    },
+    {
       "key": "mod+shift+a",
       "command": "composer.mode",
       "when": "!terminalFocus"
@@ -315,6 +330,16 @@
       "key": "cmd+shift+]",
       "command": "terminal.next",
       "when": "terminalFocus && isMac"
+    },
+    {
+      "key": "ctrl+tab",
+      "command": "thread.next",
+      "when": "isDesktop"
+    },
+    {
+      "key": "ctrl+shift+tab",
+      "command": "thread.previous",
+      "when": "isDesktop"
     },
     {
       "key": "mod+shift+c",
@@ -454,12 +479,22 @@
     {
       "key": "mod+shift+3",
       "command": "usage.period.month",
-      "when": "usagePageOpen"
+      "when": "usagePageOpen && !isMac"
     },
     {
       "key": "mod+shift+4",
       "command": "usage.period.quarter",
-      "when": "usagePageOpen"
+      "when": "usagePageOpen && !isMac"
+    },
+    {
+      "key": "mod+alt+3",
+      "command": "usage.period.month",
+      "when": "usagePageOpen && isMac"
+    },
+    {
+      "key": "mod+alt+4",
+      "command": "usage.period.quarter",
+      "when": "usagePageOpen && isMac"
     }
   ],
   "commands": [
@@ -516,6 +551,7 @@
     "chat.newLocal",
     "chat.newWithoutProject",
     "chat.find",
+    "chat.citeSelection",
     "editor.openFavorite",
     "usage.cost",
     "usage.tokens",
@@ -541,9 +577,15 @@
     "thread.editQueuedMessage",
     "thread.previous",
     "thread.next",
+    "thread.previousTurn",
+    "thread.nextTurn",
+    "thread.recent.next",
+    "thread.recent.previous",
     "thread.copyReference",
+    "thread.toggleRead",
     "thread.settle",
     "thread.pin",
+    "thread.popout",
     "thread.regenerateTitle",
     "thread.undo",
     "thread.jump.1",
@@ -709,15 +751,122 @@
       "reportsContextWindow": true,
       "models": [
         {
+          "slug": "claude-opus-5-6",
+          "name": "Claude Opus 5.6",
+          "aliases": [
+            "opus",
+            "opus-5.6",
+            "claude-opus-5.6"
+          ],
+          "isCustom": false,
+          "isDefault": true,
+          "capabilities": {
+            "optionDescriptors": [
+              {
+                "id": "effort",
+                "label": "Reasoning",
+                "type": "select",
+                "options": [
+                  {
+                    "id": "low",
+                    "label": "Low"
+                  },
+                  {
+                    "id": "medium",
+                    "label": "Medium",
+                    "isDefault": true
+                  },
+                  {
+                    "id": "high",
+                    "label": "High"
+                  },
+                  {
+                    "id": "xhigh",
+                    "label": "Extra High"
+                  },
+                  {
+                    "id": "max",
+                    "label": "Max"
+                  },
+                  {
+                    "id": "ultrathink",
+                    "label": "Ultrathink"
+                  }
+                ],
+                "promptInjectedValues": [
+                  "ultrathink"
+                ]
+              },
+              {
+                "id": "ultracode",
+                "label": "Ultracode",
+                "type": "boolean"
+              }
+            ]
+          }
+        },
+        {
+          "slug": "claude-sonnet-5-6",
+          "name": "Claude Sonnet 5.6",
+          "aliases": [
+            "sonnet",
+            "sonnet-5.6",
+            "claude-sonnet-5.6"
+          ],
+          "isCustom": false,
+          "capabilities": {
+            "optionDescriptors": [
+              {
+                "id": "effort",
+                "label": "Reasoning",
+                "type": "select",
+                "options": [
+                  {
+                    "id": "low",
+                    "label": "Low"
+                  },
+                  {
+                    "id": "medium",
+                    "label": "Medium",
+                    "isDefault": true
+                  },
+                  {
+                    "id": "high",
+                    "label": "High"
+                  },
+                  {
+                    "id": "xhigh",
+                    "label": "Extra High"
+                  },
+                  {
+                    "id": "max",
+                    "label": "Max"
+                  },
+                  {
+                    "id": "ultrathink",
+                    "label": "Ultrathink"
+                  }
+                ],
+                "promptInjectedValues": [
+                  "ultrathink"
+                ]
+              },
+              {
+                "id": "ultracode",
+                "label": "Ultracode",
+                "type": "boolean"
+              }
+            ]
+          }
+        },
+        {
           "slug": "claude-opus-5-5",
           "name": "Claude Opus 5.5",
           "aliases": [
-            "opus",
             "opus-5.5",
             "claude-opus-5.5"
           ],
           "isCustom": false,
-          "isDefault": true,
           "capabilities": {
             "optionDescriptors": [
               {
@@ -772,7 +921,6 @@
           "slug": "claude-sonnet-5-5",
           "name": "Claude Sonnet 5.5",
           "aliases": [
-            "sonnet",
             "sonnet-5.5",
             "claude-sonnet-5.5"
           ],
@@ -1566,6 +1714,7 @@
         "approval-required",
         "full-access"
       ],
+      "supportsTextGeneration": false,
       "models": [
         {
           "slug": "default",

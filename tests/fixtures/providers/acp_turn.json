@@ -97,7 +97,7 @@
       "kind": "execute",
       "status": "pending",
       "rawInput": {
-       "command": "echo hi"
+       "command": "echo hi", "description": "Print a greeting"
       }
      }
     }
@@ -117,6 +117,7 @@
     }
    }
   },
+  {"sleep": 0.5},
   {
    "send": {
     "jsonrpc": "2.0",
@@ -141,6 +142,24 @@
        "stdout": "hi\n",
        "exitCode": 0
       }
+     }
+    }
+   }
+  },
+  {
+   "send": {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+     "sessionId": "acp-session-1",
+     "update": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call-2",
+      "title": "Write notes.txt",
+      "kind": "edit",
+      "status": "completed",
+      "rawInput": {"path": "notes.txt"},
+      "content": [{"type": "diff", "path": "notes.txt", "oldText": null, "newText": "hi"}]
      }
     }
    }

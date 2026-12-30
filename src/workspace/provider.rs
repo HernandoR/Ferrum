@@ -103,6 +103,16 @@ pub struct ProviderTurn {
     /// Opt in to a next-message suggestion for this user turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_suggestions: bool,
+    /// True when this run is a server-restart continuation (`restartContinuationOfRunId`).
+    /// Codex passes `codexLoadPermissions` on `thread/resume` only for continuations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_continuation: bool,
+    /// Whether the selected Codex model advertises native audio input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_audio_input: bool,
+    /// Who initiated the Codex prompt. Absent for continuations and older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_trigger: Option<String>,
     /// The native thread (Codex) or session (Claude) to continue, from the
     /// last [`ProviderEvent::ProviderThread`] of the thread's previous turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +375,10 @@ pub struct McpServer {
     /// agentd or control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_tools: bool,
+    /// Whether the credential carries the `"preview"` capability, so Claude
+    /// is told about the preview browser tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_tools: bool,
 }
 
 /// One user-configured MCP server a provider session is given next to T3's
@@ -898,6 +912,12 @@ impl ProviderItem {
     }
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.fields.insert(key.into(), value.into());
+        self
+    }
+    pub fn command_description(mut self, description: Option<&str>) -> Self {
+        if let Some(text) = description.filter(|s| !s.trim().is_empty()) {
+            self.fields.insert("description".into(), text.into());
+        }
         self
     }
     pub fn titled(mut self, title: impl Into<String>) -> Self {

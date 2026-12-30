@@ -115,9 +115,11 @@ pub async fn session(
     references: bool,
     frame_parts: bool,
     ack_window: usize,
+    direct_file_attachments: Option<Value>,
 ) {
     let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
+    let socket_id = uuid::Uuid::new_v4();
     state.auth.socket_presence(&principal.id, true);
     let invalidated = state.auth.invalidated(&principal);
     tokio::pin!(invalidated);
@@ -197,9 +199,10 @@ pub async fn session(
                         let state = state.clone();
                         let principal=principal.clone();
                         let chunks=chunks.clone();
+                        let direct_file_attachments = direct_file_attachments.clone();
                         calls.push(async move {
                             let reply = tokio::select! {
-                                reply = run_call(&state,(&principal,references),&method,&request["payload"], &id, chunks, window) => reply,
+                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref(),socket_id),&method,&request["payload"], &id, chunks, window) => reply,
                                 _ = rx => Reply::Failure(json!({"_tag":"Interrupt"})),
                             };
                             (key, id, reply)
@@ -217,6 +220,7 @@ pub async fn session(
             break;
         }
     }
+    state.background.remove_rpc_client(&socket_id.to_string());
     state.auth.socket_presence(&principal.id, false);
 }
 
@@ -311,14 +315,19 @@ fn on_demand_providers(providers: &Value, folder: Option<(&str, &str)>, params: 
 
 async fn run_call(
     state: &Arc<AppState>,
-    client: (&crate::auth_service::Session, bool),
+    client: (
+        &crate::auth_service::Session,
+        bool,
+        Option<&Value>,
+        uuid::Uuid,
+    ),
     method: &str,
     params: &Value,
     id: &Value,
     chunks: mpsc::Sender<(Value, Value)>,
     window: Arc<Semaphore>,
 ) -> Reply {
-    let (principal, references) = client;
+    let (principal, references, direct_file_attachments, socket_id) = client;
     let decoded = match crate::dispatch::check(principal, method, params) {
         Ok(decoded) => decoded,
         Err(reply) => return reply,
@@ -327,7 +336,7 @@ async fn run_call(
     if method == "server.reportClientActivity" {
         state
             .background
-            .report_client_activity(&principal.id, params);
+            .report_client_activity(&socket_id.to_string(), params);
         return Reply::Success(Value::Null);
     }
     if method == "server.checkSecretSource" {
@@ -711,7 +720,17 @@ async fn run_call(
     }
     if method == "server.getConfig" {
         return match crate::config_rpc::snapshot(state, references, &Value::Null).await {
-            Ok(v) => Reply::Success(v),
+            Ok(mut v) => {
+                if let Some(cap) = direct_file_attachments {
+                    if v["environment"]["capabilities"]
+                        .get("fileAttachments")
+                        .is_some()
+                    {
+                        v["environment"]["capabilities"]["fileAttachments"] = cap.clone();
+                    }
+                }
+                Reply::Success(v)
+            }
             Err(e) => Reply::Failure(json!({"_tag":"Fail","error":e})),
         };
     }
@@ -731,6 +750,14 @@ async fn run_call(
             Ok(sub) => sub,
             Err(e) => return Reply::Failure(json!({"_tag":"Fail","error":e})),
         };
+        if let Some(cap) = direct_file_attachments {
+            if sub.config["environment"]["capabilities"]
+                .get("fileAttachments")
+                .is_some()
+            {
+                sub.config["environment"]["capabilities"]["fileAttachments"] = cap.clone();
+            }
+        }
         send(json!([{"version":1,"type":"snapshot","config":sub.config}])).await;
         loop {
             match sub.next(state, references, params).await {
@@ -1023,13 +1050,62 @@ async fn add_task_folder_repository(state: &AppState, params: &Value) -> Reply {
 /// other path, which Git removes as a single worktree.
 async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
     let path = params["path"].as_str()?;
-    let folder = crate::task_folders::find_containing(&state.local.data_dir, path)?;
-    let target = crate::local_services::vcs::lexical_path(std::path::Path::new(path));
-    if target != std::path::Path::new(&folder.root)
-        && target != std::path::Path::new(&folder.project_path)
-    {
-        return None;
+    use std::path::Path;
+    let target =
+        crate::local_services::vcs::lexical_path(&Path::new(params["cwd"].as_str()?).join(path));
+    let folder = crate::task_folders::find_containing(&state.local.data_dir, target.to_str()?)
+        .filter(|folder| {
+            target == Path::new(&folder.root) || target == Path::new(&folder.project_path)
+        });
+    // A forced removal still has to protect nested projects and archived threads.
+    let root = folder
+        .as_ref()
+        .map_or(target.as_path(), |f| Path::new(&f.root));
+    let mut removed = vec![root.to_owned()];
+    if let Some(folder) = &folder {
+        removed.extend(
+            folder
+                .repositories
+                .iter()
+                .map(|repo| repo.worktree_path.clone().into()),
+        );
     }
+    let removed: Vec<_> = removed
+        .into_iter()
+        .flat_map(|p| std::fs::canonicalize(&p).into_iter().chain([p]))
+        .collect();
+    let inside = |path: &str| {
+        let path = crate::local_services::vcs::lexical_path(Path::new(path));
+        std::fs::canonicalize(&path)
+            .into_iter()
+            .chain([path])
+            .any(|p| removed.iter().any(|root| p.starts_with(root)))
+    };
+    let refused = |detail: String| {
+        Some(Reply::Failure(json!({"_tag":"Fail","error":{
+          "_tag":"GitCommandError","operation":"TaskFolders.remove","command":"git worktree remove","cwd":params["cwd"],"detail":detail
+        }})))
+    };
+    {
+        let store = state.store.read().await;
+        for project in store.project_rows.values() {
+            if project["deletedAt"].is_null()
+                && project["workspaceRoot"].as_str().is_some_and(inside)
+            {
+                return refused(format!(
+                    "The worktree is still used by the project \"{}\".",
+                    project["title"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        if store.threads.values().any(|thread| {
+            thread.row["deletedAt"].is_null()
+                && thread.row["worktreePath"].as_str().is_some_and(inside)
+        }) {
+            return refused("The worktree is still used by a thread.".to_owned());
+        }
+    }
+    let folder = folder?;
     let removal = crate::task_folders::remove(
         &folder,
         params["force"] == true,
@@ -1221,7 +1297,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if method == "sourceControl.lookupRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();
         let repository = params["repository"].as_str().unwrap_or_default();
-        return match crate::source_control_clone::lookup_repository(provider, repository).await {
+        return match crate::source_control_clone::lookup_repository(
+            &state.settings,
+            provider,
+            repository,
+        )
+        .await
+        {
             Ok(found) => Reply::Success(found),
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
@@ -1234,6 +1316,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "sourceControl.cloneRepository" {
         return match crate::source_control_clone::clone_json(
+            &state.settings,
             params,
             Some(crate::source_control_clone::CLONE_TIMEOUT),
         )
@@ -1245,6 +1328,15 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 Reply::Failure(json!({"_tag":"Fail","error":error}))
             }
         };
+    }
+    if method == "sourceControl.publishHost" {
+        let host = if params["provider"] == "gitlab" {
+            crate::source_control_lookup::publish_host(params["cwd"].as_str().unwrap_or_default())
+                .await
+        } else {
+            None
+        };
+        return Reply::Success(json!({"host":host}));
     }
     if method == "sourceControl.publishRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();
@@ -1381,6 +1473,15 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "server.reportClientActivity" {
         return Reply::Success(Value::Null);
+    }
+    if method == "server.reportClientError" {
+        return Reply::Success(json!(false));
+    }
+    if method == "server.setTelemetryTier" {
+        return match crate::environment::set_telemetry_tier(params) {
+            Ok(status) => Reply::Success(status),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
     }
     if method == "server.prepareTriage" {
         // The TypeScript server makes the timestamp safe for use as a directory
@@ -2228,8 +2329,14 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             let found = std::env::split_paths(&path)
                 .any(|dir| crate::npm_release::is_executable(&dir.join(executable)));
             let mut detail = json!({"_tag":"None"});
+            let args: &[&str] = match executable {
+                "gt" => &["version"],
+                // Like the reference, use the local YAML report. --version also checks for updates.
+                "az" => &["version", "--output", "yaml"],
+                _ => &["--version"],
+            };
             let version = found.then(|| crate::login_shell::command(executable)
-                .arg(if executable == "gt" {"version"} else {"--version"}).current_dir(&cwd).output()).and_then(|result| match result {
+                .args(args).current_dir(&cwd).output()).and_then(|result| match result {
                 Ok(output) if output.status.success() => {
                     Some([output.stdout, output.stderr].iter().find_map(|bytes| {
                         std::str::from_utf8(bytes).ok()?.lines().map(str::trim)
@@ -2295,11 +2402,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }
             row
         };
+        const TANSTACK_INSTALL:&str="Install the TanStack Source CLI with `curl -fsSL https://source.tanstack.com/install | sh`, then run `src auth login --web --hostname source.tanstack.com`, save a token in Settings, or set SRC_TOKEN on the server.";
         let providers = vec![
             provider("github", "GitHub", Some("gh"), "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).", "Run `gh auth login` to authenticate GitHub CLI with an active account.", None),
             provider("cursor-origin", "Cursor Origin", Some("origin"), "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", None),
             provider("gitlab", "GitLab", Some("glab"), "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", None),
             provider("gitcafe", "GitCafe", Some("cafe"), "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", None),
+            provider("tanstack-source", "TanStack Source", Some("src"), TANSTACK_INSTALL, TANSTACK_INSTALL, None),
             provider("forgejo", "Forgejo / Gitea", Some("gt"), "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", None),
             provider("bitbucket", "Bitbucket", None, "Add a Bitbucket token in Settings → Source control & issues.", "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.", Some("bitbucket.org")),
             provider("azure-devops", "Azure DevOps", Some("az"), "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", None),
@@ -2333,6 +2442,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             environment_id: state.environment_id.clone(),
             label: descriptor["label"].as_str().unwrap_or("T3 Code").to_owned(),
         };
+        if let Some(denial) = state.settings.policy.linked_environments_denial() {
+            let e = crate::peer_links::PeerLinkError::new("disabled", denial);
+            return Reply::Failure(json!({"_tag":"Fail","error":e.to_json()}));
+        }
         let enabled = crate::mcp_oauth::McpHost::linked_environments_enabled(&**state);
         return match state.peer_links.link(enabled, &own, &input).await {
             Ok(link) => Reply::Success(link.to_json()),
@@ -2351,7 +2464,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
     }
-    if method == "secrets.answerRequest" {
+    if matches!(method, "secrets.answerRequest" | "secrets.storePasted") {
         if params["answer"]["type"] == "save"
             && params["answer"]["secret"]
                 .as_str()
@@ -2380,6 +2493,37 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 crate::settings::secrets::provider_label(&settings, &reference).to_owned()
             })
         };
+        if method == "secrets.storePasted" {
+            if let Err(reply) = crate::dispatch::validate_pasted_secret(params) {
+                return reply;
+            }
+            let fail = |failure, provider: Option<&str>| {
+                let error = crate::secret_requests::error_json(failure, provider, None);
+                Reply::Failure(json!({"_tag":"Fail","error":error}))
+            };
+            let value = match params.get("reference") {
+                Some(reference) => match read_reference(reference.clone()).await {
+                    Ok(secret) => secret,
+                    Err(provider) => {
+                        return fail(
+                            crate::secret_requests::Failure::ReferenceUnreadable,
+                            Some(&provider),
+                        )
+                    }
+                },
+                None => crate::settings::schema::trim(params["value"].as_str().unwrap_or_default())
+                    .to_owned(),
+            };
+            // A draft can precede creation of the thread. A new opaque key
+            // isolates each paste, even in two simultaneous composer windows.
+            let thread_id =
+                crate::settings::schema::trim(params["threadId"].as_str().unwrap_or_default());
+            let key = crate::platform::uuid_v4().to_string();
+            return match store.save_pasted(thread_id, "composer", &key, &value) {
+                Ok(file) => Reply::Success(json!({"file": file})),
+                Err(failure) => fail(failure, None),
+            };
+        }
         let dispatch =
             |command: Value| crate::dispatch_orchestration_command(state.clone(), command);
         return match crate::secret_requests::answer(
@@ -2496,6 +2640,9 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         };
     }
     if method == "pullRequests.invalidate" {
+        if params["filesViewedOnly"] != true {
+            crate::pull_request_links::refresh_after_report(state, &params["reference"]);
+        }
         if params.get("reference").is_none() && params["filesViewedOnly"] != true {
             crate::pull_requests::bitbucket::forget_viewers();
         }
@@ -2642,6 +2789,12 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         // become the thread's own attachments before it is dispatched, and
         // the copies go again if the dispatch is refused.
         let mut command = params.clone();
+        if command["type"] == "runtime-request.respond" {
+            if let Some(obj) = command.as_object_mut() {
+                obj.entry("createdBy").or_insert_with(|| json!("user"));
+                obj.entry("creationSource").or_insert_with(|| json!("web"));
+            }
+        }
         let mut claimed = Vec::new();
         let claim_failure = |command: &Value, detail: String| {
             Reply::Failure(json!({"_tag":"Fail","error":{
@@ -2896,7 +3049,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"OrchestrationGetTurnDiffError",
                         "message":"Failed to load turn diff",
-                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found.")}
+                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found."),"cause":{"name":"OrchestratorProjectionError","message":format!("Failed to load orchestration projection for thread {thread_id}."),"cause":{"name":"ProjectionStoreThreadNotFoundError","message":format!("No orchestration projection exists for thread {thread_id}.")}}}
                     }}));
                 };
                 let ready = thread
@@ -2981,7 +3134,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"OrchestrationGetFullThreadDiffError",
                         "message":"Failed to load full thread diff",
-                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found.")}
+                        "cause":{"name":"CheckpointThreadNotFoundError","message":format!("Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '{thread_id}' not found."),"cause":{"name":"OrchestratorProjectionError","message":format!("Failed to load orchestration projection for thread {thread_id}."),"cause":{"name":"ProjectionStoreThreadNotFoundError","message":format!("No orchestration projection exists for thread {thread_id}.")}}}
                     }}));
                 };
                 let ready = thread
@@ -3157,13 +3310,32 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }}));
         }
         "orchestration.forceStopThread" => {
-            let thread_id = params["threadId"].as_str().unwrap_or_default();
-            if !store.threads.contains_key(thread_id) {
-                return Reply::Failure(json!({"_tag":"Fail","error":{
-                    "_tag":"OrchestrationV2ForceStopThreadError","threadId":thread_id
-                }}));
+            let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
+            let expected_run_id = params["runId"].as_str().map(str::to_owned);
+            drop(store);
+            match crate::orchestration::force_stop_thread(
+                state,
+                &thread_id,
+                expected_run_id.as_deref(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(crate::orchestration::ForceStopError::Superseded) => {
+                    return Reply::Failure(json!({"_tag":"Fail","error":{
+                        "_tag":"OrchestrationV2ForceStopThreadError",
+                        "threadId":thread_id,
+                        "reason":"superseded"
+                    }}));
+                }
+                Err(crate::orchestration::ForceStopError::NotFound)
+                | Err(crate::orchestration::ForceStopError::Failed(_)) => {
+                    return Reply::Failure(json!({"_tag":"Fail","error":{
+                        "_tag":"OrchestrationV2ForceStopThreadError",
+                        "threadId":thread_id
+                    }}));
+                }
             }
-            json!({"outcome":"released","sharedWithThreadIds":[]})
         }
         "orchestration.subscribeCommandOutput" => {
             let thread_id = params["threadId"].as_str().unwrap_or_default();
@@ -3533,7 +3705,16 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
             .map(|v| v["threadId"].clone())
             .unwrap_or(Value::Null)
     };
-    let schedule = scheduled_task_schedule(&params["schedule"], existing.as_ref());
+    let mut schedule = scheduled_task_schedule(&params["schedule"], existing.as_ref());
+    if schedule["type"] == "once" {
+        let Some(run_at) = schedule["runAt"]
+            .as_str()
+            .and_then(crate::scheduled_tasks::normalized_once)
+        else {
+            return scheduled_task_error("Invalid one-time schedule.", Some(&id));
+        };
+        schedule["runAt"] = Value::String(run_at);
+    }
     // A secretRef is a value the user entered for an agent; this save consumes
     // it, so it cannot be used again. A replay of a save that already used it
     // keeps the secret that save stored. A ref, when given, is the only source.
@@ -3570,21 +3751,98 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         );
     }
     let enabled = params["enabled"].as_bool().unwrap_or(false);
+    let next = scheduled_task_next_run(enabled, &schedule, now);
+    if enabled
+        && schedule["type"] == "once"
+        && next.is_null()
+        && !existing.as_ref().is_some_and(|task| {
+            task["enabled"] == true
+                && crate::scheduled_tasks::same_schedule(&task["schedule"], &schedule)
+        })
+    {
+        return scheduled_task_error(
+            "The run time has passed. Pick a time in the future.",
+            Some(&id),
+        );
+    }
     let created_at = existing
         .as_ref()
         .and_then(|v| v["createdAt"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::auth_service::iso(now));
+    let send_mode = match params.get("sendMode") {
+        Some(value) if value == "queue" || value == "auto" => value.clone(),
+        Some(_) => return scheduled_task_error("Invalid sendMode.", Some(&id)),
+        None => existing
+            .as_ref()
+            .map(|task| task["sendMode"].clone())
+            .unwrap_or(json!("queue")),
+    };
+    let gate_script = match params.get("gateScript") {
+        None => existing
+            .as_ref()
+            .and_then(|v| v["gateScript"].as_str().map(str::to_owned)),
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return scheduled_task_error("Invalid gateScript.", Some(&id));
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return scheduled_task_error("Invalid gateScript.", Some(&id)),
+    };
     let mut task = json!({
         "id":id,"title":params["title"],"prompt":params["prompt"],"enabled":enabled,"schedule":schedule,
         "projectId":params["projectId"],"threadId":thread_id,"threadMode":thread_mode,"workspaceStrategy":params["workspaceStrategy"],
         "modelSelection":scheduled_task_model_selection(&params["modelSelection"]),"runtimeMode":params["runtimeMode"],"interactionMode":params["interactionMode"],
         "createdBy":existing.as_ref().and_then(|v| v["createdBy"].as_str()).unwrap_or(params["createdBy"].as_str().unwrap_or("user")),
         "creationSource":existing.as_ref().and_then(|v| v["creationSource"].as_str()).unwrap_or(params["creationSource"].as_str().unwrap_or("web")),
-        "createdAt":created_at,"updatedAt":crate::auth_service::iso(now),"nextRunAt":scheduled_task_next_run(enabled,&schedule,now),
+        "createdAt":created_at,"updatedAt":crate::auth_service::iso(now),"nextRunAt":next,
         "lastRunAt":existing.as_ref().map(|v| v["lastRunAt"].clone()).unwrap_or(Value::Null),"lastRunStatus":existing.as_ref().and_then(|v| v["lastRunStatus"].as_str()).unwrap_or("never"),
         "lastRunError":existing.as_ref().map(|v| v["lastRunError"].clone()).unwrap_or(Value::Null),"runCount":existing.as_ref().and_then(|v| v["runCount"].as_i64()).unwrap_or(0)
     });
+    if existing.is_none() {
+        if let Some(reference) = params.get("createdFrom") {
+            let Some(thread_id) = reference["threadId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return scheduled_task_error("Invalid scheduling thread.", Some(&id));
+            };
+            let mut source = json!({"threadId": thread_id});
+            if let Some(environment) = reference.get("environmentId") {
+                let Some(environment) = environment.as_str().filter(|id| !id.trim().is_empty())
+                else {
+                    return scheduled_task_error("Invalid scheduling environment.", Some(&id));
+                };
+                source["environmentId"] = json!(environment);
+            }
+            if let Some(title) = reference.get("title") {
+                if !title.is_string() {
+                    return scheduled_task_error("Invalid scheduling thread title.", Some(&id));
+                }
+                source["title"] = title.clone();
+            }
+            task["createdFrom"] = source;
+        }
+    }
+    task["sendMode"] = send_mode;
+    if existing
+        .as_ref()
+        .is_some_and(|task| task["lastRunInProgress"] == true)
+    {
+        task["lastRunInProgress"] = json!(true);
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|task| task["lastRunQueued"] == true)
+    {
+        task["lastRunQueued"] = json!(true);
+    }
+    if let Some(script) = gate_script {
+        task["gateScript"] = json!(script);
+    }
     if schedule["type"] == "webhook" {
         let token = existing
             .as_ref()
@@ -3596,10 +3854,11 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         task["_webhookSecret"] = secret.clone();
         task["webhook"] = json!({"path":format!("/api/hooks/{}/{}",crate::asset_grant::encode_component(&id),token),"url":null,"hasSecret":!secret.is_null()});
     }
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
-    }
+    let public = match tasks.save_definition(&task, params["requireExisting"] == true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(&id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(&id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -3621,10 +3880,17 @@ async fn scheduled_task_set_enabled(state: &Arc<AppState>, params: &Value) -> Re
     task["enabled"] = enabled.into();
     task["updatedAt"] = crate::auth_service::iso(now).into();
     task["nextRunAt"] = scheduled_task_next_run(enabled, &task["schedule"], now);
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
+    if enabled && task["schedule"]["type"] == "once" && task["nextRunAt"].is_null() {
+        return scheduled_task_error(
+            "The run time has passed. Pick a time in the future.",
+            Some(id),
+        );
     }
+    let public = match tasks.save_definition(&task, true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -3672,10 +3938,11 @@ async fn scheduled_task_rotate_token(state: &Arc<AppState>, params: &Value) -> R
         token
     )
     .into();
-    let public = scheduled_public_task(&task);
-    if tasks.save(&task).is_err() {
-        return scheduled_task_error("Could not save schedule task.", task["id"].as_str());
-    }
+    let public = match tasks.save_definition(&task, true) {
+        Ok(Some(saved)) => scheduled_public_task(&saved),
+        Ok(None) => return scheduled_task_error("Schedule task not found.", Some(id)),
+        Err(_) => return scheduled_task_error("Could not save schedule task.", Some(id)),
+    };
     drop(tasks);
     let _ = state.scheduled_task_events.send(());
     Reply::Success(json!({"task":public}))
@@ -3759,8 +4026,150 @@ mod protocol_tests {
 }
 
 #[cfg(test)]
+mod composer_secret_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_owner_only_file_leaves_the_secret_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let input = json!({"threadId":"draft", "value":"  test-only-value  "});
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            let Reply::Success(result) = dispatch(&state, "secrets.storePasted", &input).await
+            else {
+                panic!("paste must return a file");
+            };
+            assert!(!result.to_string().contains("test-only-value"));
+            let file = PathBuf::from(result["file"].as_str().unwrap());
+            assert!(file.starts_with(state.paths.secrets.join("files")));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "test-only-value");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            files.push(file);
+        }
+        assert_ne!(files[0], files[1]);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unreadable_references_never_reach_chat_or_echo_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let reference = json!({"provider":"missing","reference":"op://Private/item/key"});
+        for input in [
+            json!({"threadId":"draft","value":" "}),
+            json!({"threadId":"draft","value":"x".repeat(4097)}),
+            json!({"threadId":"draft","reference":{"provider":"","reference":"bad"}}),
+            json!({"threadId":"draft","value":"test-only-value","reference":reference}),
+            json!({"value":"test-only-value"}),
+        ] {
+            assert!(crate::dispatch::validate_pasted_secret(&input).is_err());
+        }
+        let input = json!({"threadId":"draft", "reference":reference});
+        let Reply::Failure(failure) = dispatch(&state, "secrets.storePasted", &input).await else {
+            panic!("an unconfigured provider must fail");
+        };
+        assert_eq!(failure["error"]["reason"], "reference_unreadable");
+        assert!(!failure.to_string().contains("op://"));
+        assert!(!state.paths.secrets.join("files").exists());
+    }
+}
+
+#[cfg(test)]
 mod scheduled_task_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scheduling_thread_survives_rebinding_and_edits_without_retroactive_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let mut input = json!({
+            "id":"reminder", "title":"Reminder", "prompt":"Test", "enabled":true,
+            "schedule":{"type":"interval","everyMs":60_000},
+            "projectId":"p", "workspaceStrategy":{"type":"root"}, "createdBy":"agent",
+            "modelSelection":{"instanceId":"codex","model":"fixture"},
+            "runtimeMode":"auto", "interactionMode":"default",
+            "createdFrom":{"threadId":" "}
+        });
+        assert!(matches!(
+            scheduled_task_upsert(&state, &input).await,
+            Reply::Failure(_)
+        ));
+        let origin = json!({"threadId":"source","environmentId":"other","title":"Planner"});
+        input["createdFrom"] = origin.clone();
+        let Reply::Success(saved) = scheduled_task_upsert(&state, &input).await else {
+            panic!("save source thread");
+        };
+        assert_eq!(saved["task"]["createdFrom"], origin);
+        input["threadId"] = json!("destination");
+        input["threadMode"] = json!("continue");
+        input["createdFrom"] = json!({"threadId":"editor"});
+        let Reply::Success(edited) = scheduled_task_upsert(&state, &input).await else {
+            panic!("edit task");
+        };
+        assert_eq!(edited["task"]["createdFrom"], origin);
+        assert_eq!(edited["task"]["threadId"], "destination");
+        input["id"] = json!("legacy");
+        input.as_object_mut().unwrap().remove("createdFrom");
+        assert!(matches!(
+            scheduled_task_upsert(&state, &input).await,
+            Reply::Success(_)
+        ));
+        input["createdFrom"] = json!({"threadId":"editor"});
+        let Reply::Success(legacy) = scheduled_task_upsert(&state, &input).await else {
+            panic!("edit legacy task");
+        };
+        assert!(legacy["task"].get("createdFrom").is_none());
+    }
+
+    #[tokio::test]
+    async fn one_time_tasks_require_a_future_slot_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        let mut input = json!({
+            "id":"once", "title":"Reminder", "prompt":"Test", "enabled":true,
+            "schedule":{"type":"once","runAt":"2000-01-01T12:00+09:00"},
+            "projectId":"p", "workspaceStrategy":{"type":"root"},
+            "modelSelection":{"instanceId":"codex","model":"fixture"},
+            "runtimeMode":"auto", "interactionMode":"default"
+        });
+        let Reply::Failure(error) = scheduled_task_upsert(&state, &input).await else {
+            panic!("an enabled schedule in the past must be rejected");
+        };
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("future"));
+        input["enabled"] = json!(false);
+        assert!(matches!(
+            scheduled_task_upsert(&state, &input).await,
+            Reply::Success(_)
+        ));
+        assert!(matches!(
+            scheduled_task_set_enabled(&state, &json!({"id":"once","enabled":true})).await,
+            Reply::Failure(_)
+        ));
+        input["enabled"] = json!(true);
+        input["schedule"]["runAt"] = json!("2400-01-01T12:00+09:00");
+        input["requireExisting"] = json!(true);
+        let Reply::Success(saved) = scheduled_task_upsert(&state, &input).await else {
+            panic!("can move a disabled occurrence into the future");
+        };
+        assert_eq!(
+            saved["task"]["schedule"]["runAt"],
+            "2400-01-01T03:00:00.000Z"
+        );
+        assert_eq!(
+            saved["task"]["nextRunAt"],
+            saved["task"]["schedule"]["runAt"]
+        );
+    }
 
     #[test]
     fn interval_schedule_normalizes_task_shape_and_next_run() {
@@ -4225,7 +4634,9 @@ mod stack_tests {
                 let run = &store.threads["thread:t"].runs[0];
                 (
                     run.id.to_string(),
-                    crate::orchestration::delegation::root_node_id(&run.wire_id()),
+                    store.threads["thread:t"]
+                        .saved_or_new_attempt_ids(&run.wire_id(), 1)
+                        .1,
                 )
             };
             command(json!({

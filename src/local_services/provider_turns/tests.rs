@@ -681,17 +681,25 @@ async fn claude_turn_streams_text_tool_calls_and_usage() {
     assert!(args.contains(&format!("--session-id={first}")), "{args}");
 }
 
+fn saved_claude_session(spec: &mut TurnSpec, home: &Path, session: &str) {
+    let project = home.join("projects/-workspace");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join(format!("{session}.jsonl")),
+        r#"{"type":"user","message":{}}"#,
+    )
+    .unwrap();
+    spec.env
+        .push(("CLAUDE_CONFIG_DIR".into(), home.display().to_string()));
+}
+
 #[tokio::test]
 async fn claude_turn_resumes_the_native_session() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("in.jsonl");
-    let (events, exit) = run(fake_spec(
-        CLAUDE_AGENT,
-        "claude_resume.json",
-        &log,
-        Some("sess-saved"),
-    ))
-    .await;
+    let mut spec = fake_spec(CLAUDE_AGENT, "claude_resume.json", &log, Some("sess-saved"));
+    saved_claude_session(&mut spec, dir.path(), "sess-saved");
+    let (events, exit) = run(spec).await;
     assert!(exit.success, "{exit:?}");
     assert_eq!(native_thread(&events), ("sess-saved".into(), true));
     let args = std::fs::read_to_string(dir.path().join("in.jsonl.args")).unwrap();
@@ -719,6 +727,7 @@ async fn claude_turn_fails_when_the_session_is_gone_and_the_next_one_recovers() 
         &log,
         Some(&session),
     );
+    saved_claude_session(&mut spec, dir.path(), &session);
     spec.provider.as_mut().unwrap().recovery_prompt = Some("Recovered\n\nHello".into());
     let (events, exit) = run(spec).await;
     // As the reference's ClaudeConversationNotFoundError, the turn fails.
@@ -737,6 +746,7 @@ async fn claude_turn_fails_when_the_session_is_gone_and_the_next_one_recovers() 
         &log,
         Some(&session),
     );
+    saved_claude_session(&mut spec, dir.path(), &session);
     spec.provider.as_mut().unwrap().recovery_prompt = Some("Recovered\n\nHello".into());
     let (events, exit) = run(spec).await;
     assert!(exit.success, "{exit:?}");
@@ -2858,6 +2868,7 @@ async fn codex_mcp_sign_in_loads_an_unloaded_thread_with_its_own_launch() {
                 mcp: Some(McpServer {
                     url: "http://127.0.0.1:9999/mcp".into(),
                     authorization: "Bearer thread-credential".into(),
+                    browser_tools: false,
                     device_tools: false,
                 }),
                 ..ProviderTurn::default()
@@ -3326,6 +3337,7 @@ fn routed_provider_mcp() -> (McpServer, Vec<ProviderMcpServer>) {
         McpServer {
             url: "http://127.0.0.1:9/mcp".into(),
             authorization: "Bearer t3-session".into(),
+            browser_tools: false,
             device_tools: false,
         },
         vec![

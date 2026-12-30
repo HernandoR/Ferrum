@@ -318,6 +318,8 @@ struct NativeRef {
 /// A provider thread the thread left: what resuming it takes.
 #[derive(Serialize, Deserialize)]
 struct OtherThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_id: Option<String>,
     driver: String,
     first_run: Uuid,
     created_at: u64,
@@ -334,6 +336,7 @@ struct OtherThread {
 impl OtherThread {
     fn of(record: &ThreadRecord) -> Self {
         Self {
+            stored_id: record.stored_id.clone(),
             driver: record.driver.clone(),
             first_run: record.first_run,
             created_at: record.created_at,
@@ -347,6 +350,7 @@ impl OtherThread {
 
     fn record(self) -> ThreadRecord {
         ThreadRecord {
+            stored_id: self.stored_id,
             driver: self.driver,
             first_run: self.first_run,
             created_at: self.created_at,

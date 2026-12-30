@@ -8,6 +8,10 @@
     {
       "path": ["enableJujutsu"],
       "like": "newWorktreesStartFromOrigin"
+    },
+    {
+      "path": ["mcpGatewayEnabled"],
+      "like": "enableDeviceSupport"
     }
   ]
 }

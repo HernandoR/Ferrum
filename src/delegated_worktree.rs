@@ -89,8 +89,43 @@ async fn git(cwd: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// An omitted base belongs to this checkout, even when a peer requested it.
+pub(crate) async fn default_base(root: &str) -> String {
+    let remotes = git(root, &["remote"]).await.unwrap_or_default();
+    let remote = remotes
+        .lines()
+        .find(|name| *name == "origin")
+        .or_else(|| remotes.lines().next());
+    if let Some(remote) = remote {
+        if let Some(name) = git(
+            root,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                &format!("refs/remotes/{remote}/HEAD"),
+            ],
+        )
+        .await
+        {
+            return name;
+        }
+    }
+    git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .unwrap_or_else(|| "HEAD".into())
+}
+
 /// `resolveWorktreeBaseRemote`: the remote the base branch tracks, else `origin`.
 async fn base_remote(cwd: &str, base_ref: &str) -> Option<String> {
+    if let Some((remote, _)) = base_ref.split_once('/') {
+        if git(cwd, &["remote"])
+            .await
+            .is_some_and(|names| names.lines().any(|name| name == remote))
+        {
+            return Some(remote.to_owned());
+        }
+    }
     let tracked = git(
         cwd,
         &["config", "--get", &format!("branch.{base_ref}.remote")],
@@ -105,7 +140,14 @@ async fn base_remote(cwd: &str, base_ref: &str) -> Option<String> {
 
 /// `fetchWorktreeBaseCommit`: the base's commit as `remote` has it now.
 async fn fetch_base(cwd: &str, remote: &str, base_ref: &str) -> Option<String> {
-    git(cwd, &["fetch", "--quiet", "--no-tags", remote, base_ref]).await?;
+    let branch = base_ref
+        .strip_prefix(&format!("{remote}/"))
+        .unwrap_or(base_ref);
+    git(
+        cwd,
+        &["fetch", "--quiet", "--no-tags", "--", remote, branch],
+    )
+    .await?;
     git(
         cwd,
         &["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"],
@@ -574,7 +616,13 @@ async fn run(
                 tracker.stage_status(thread_id, "fetch", "running", None);
                 if let Some(commit) = fetch_base(root, remote, &preparation.base_ref).await {
                     start_ref = commit;
-                    base_ref_name = format!("{remote}/{}", preparation.base_ref);
+                    base_ref_name = format!(
+                        "{remote}/{}",
+                        preparation
+                            .base_ref
+                            .strip_prefix(&format!("{remote}/"))
+                            .unwrap_or(&preparation.base_ref)
+                    );
                 }
                 tracker.stage_status(thread_id, "fetch", "done", None);
             }
@@ -794,4 +842,55 @@ async fn run(
     *created = None;
     tracker.stage_status(thread_id, "agent", "done", None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omitted_base_prefers_remote_head_then_current_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        git(cwd, &["init", "-q", "-b", "local"]).await.unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-qm",
+                "seed",
+                "--allow-empty",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(default_base(cwd).await, "local");
+        git(cwd, &["remote", "add", "upstream", cwd]).await.unwrap();
+        git(cwd, &["branch", "trunk"]).await.unwrap();
+        git(cwd, &["update-ref", "refs/remotes/upstream/trunk", "HEAD"])
+            .await
+            .unwrap();
+        git(
+            cwd,
+            &[
+                "symbolic-ref",
+                "refs/remotes/upstream/HEAD",
+                "refs/remotes/upstream/trunk",
+            ],
+        )
+        .await
+        .unwrap();
+        let base = default_base(cwd).await;
+        assert_eq!(base, "upstream/trunk");
+        let remote = base_remote(cwd, &base).await.unwrap();
+        assert_eq!(remote, "upstream");
+        assert_eq!(
+            fetch_base(cwd, &remote, &base).await.unwrap(),
+            git(cwd, &["rev-parse", "HEAD"]).await.unwrap()
+        );
+    }
 }

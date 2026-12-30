@@ -147,7 +147,7 @@ impl<S: McpHost> Pr<'_, S> {
             let stack = self.rpc("stack", json!({"bypassCache":true})).await?;
             let layers = rows(&stack["layers"]);
             let number = &self.identity["number"];
-            let end=layers.iter().position(|l|l["number"]==*number).ok_or_else(||format!("PR #{number} is not in a stack this host can merge. Merge it without stack."))?;
+            let end=layers.iter().position(|l|l["number"]==*number).ok_or_else(||format!("PR #{number} has no open PR below it to stack with, or this host has no native stacks. Merge it without stack."))?;
             let mut pins = Vec::new();
             for l in layers[..=end].iter().filter(|l| l["state"] != "merged") {
                 let actual = l["headSha"].as_str();
@@ -332,6 +332,21 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         .await;
         draft.map_err(|e|tagged("PullRequestForgeError", format!("Git manager failed in createPullRequest: Opened the pull request, but could not make it a draft: {e}")))?;
     }
+    let mut stack = Value::Null;
+    let mut note = None;
+    if args["stack"] != false && result["host"] == "github.com" {
+        let mut reference = fields(&result, &["host", "repository", "number"]);
+        reference["projectId"] = row["projectId"].clone();
+        let pr = Pr {
+            host,
+            identity: result.clone(),
+            reference,
+        };
+        match pr.rpc("linkStack", json!({})).await {
+            Ok(value) => stack = value,
+            Err(e) => note = Some(format!("It is open, but not in a native stack: {e}")),
+        }
+    }
     if !visible(row).iter().any(|l| same(l, &result)) {
         let mut command = result.clone();
         command["source"] = json!("created");
@@ -352,6 +367,12 @@ async fn create<S: McpHost>(host: &Arc<S>, row: &Value, project: &Value, args: &
         result["headBranch"] = branch.clone();
     }
     result["created"] = created["created"].clone();
+    if !stack.is_null() {
+        result["stack"] = stack;
+    }
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
     if row["lineage"]["relationshipToParent"] == "subagent" {
         result["next"] = json!(REPORT)
     }

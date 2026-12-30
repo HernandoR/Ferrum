@@ -209,6 +209,7 @@
      "role": "assistant",
      "provider": "openai",
      "model": "gpt-5.6",
+     "usage": {"input": 100, "cacheRead": 20, "cacheWrite": 8, "output": 12},
      "stopReason": "toolUse"
     }
    }
@@ -219,7 +220,7 @@
     "toolCallId": "call_1",
     "toolName": "bash",
     "args": {
-     "command": "echo hi"
+     "command": "echo hi", "description": "Print a greeting"
     }
    }
   },
@@ -355,10 +356,12 @@
      "role": "assistant",
      "provider": "openai",
      "model": "gpt-5.6",
+     "usage": {"input": 110, "cacheRead": 45, "output": 16},
      "stopReason": "stop"
     }
    }
   },
+  {"sleep": 0.5},
   {
    "send": {
     "type": "turn_end"

@@ -62,7 +62,18 @@ fn upload_size(params: &Value, limit: u64) -> Result<u64, String> {
     Ok(size as u64)
 }
 
+pub(crate) const MAX_FILE_BYTES: u64 = 50 << 20;
+pub(crate) const MAX_DIRECT_FILE_BYTES: u64 = 2 << 30;
+
 pub(crate) fn upload_url(state: &AppState, params: &Value) -> Reply {
+    upload_url_with_limit(state, params, MAX_DIRECT_FILE_BYTES)
+}
+
+pub(crate) fn upload_url_agent(state: &AppState, params: &Value) -> Reply {
+    upload_url_with_limit(state, params, MAX_FILE_BYTES)
+}
+
+fn upload_url_with_limit(state: &AppState, params: &Value, max_file_bytes: u64) -> Reply {
     let file = params["type"] == "file";
     let ty = if file { "file" } else { "image" };
     if !file && params.get("type").is_some_and(|t| t != "image") {
@@ -99,7 +110,7 @@ pub(crate) fn upload_url(state: &AppState, params: &Value) -> Reply {
                 },
             }
         };
-    let size = match upload_size(params, if file { 50 << 20 } else { 10 << 20 }) {
+    let size = match upload_size(params, if file { max_file_bytes } else { 10 << 20 }) {
         Ok(size) => size,
         Err(e) => return defect("sizeBytes", e),
     };

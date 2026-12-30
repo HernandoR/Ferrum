@@ -130,6 +130,8 @@ pub(super) trait Host: Send + Sync + 'static {
     fn updates(&self) -> &Updates;
     /// Tell config subscribers the provider rows changed.
     fn changed(&self);
+    /// The same driver-wide gate held for reading during a live turn.
+    fn installation_gate(&self, driver: &str) -> Arc<tokio::sync::RwLock<()>>;
     /// The instance's maintenance capabilities as its CLI is installed now;
     /// `None` for an unknown instance or one of another driver.
     fn capabilities(
@@ -393,8 +395,24 @@ impl<H: Host> Run<H> {
             }
         }
 
+        self.running(&started_at, "Waiting for active turns to finish");
+        let gate = self.host.installation_gate(&self.provider);
+        let exclusive = gate.write().await;
+        let current = self
+            .host
+            .capabilities(&self.instance_id, &self.provider)
+            .await;
+        if current.as_ref().and_then(|caps| caps.update.as_ref()) != Some(update) {
+            return self
+                .finish(failed(
+                    "Provider installation changed. Refresh and try again.",
+                    None,
+                ))
+                .await;
+        }
         self.running(&started_at, &format!("Running {}", describe(&command)));
         let result = run_command(&command, |line| self.running(&started_at, &line)).await;
+        drop(exclusive);
         let finished_at = super::now_iso();
         let result = match result {
             Ok(result) => result,
@@ -805,6 +823,10 @@ impl Host for AppHost {
         &self.0.provider_status.updates
     }
 
+    fn installation_gate(&self, driver: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.0.local.installation_gate(driver)
+    }
+
     fn changed(&self) {
         let _ = self.0.provider_status.changes.send(());
     }
@@ -835,6 +857,13 @@ impl Host for AppHost {
             .filter(|i| i.driver == driver && (i.enabled || i.id == instance_id))
             .collect();
         for instance in &instances {
+            if driver == "opencode" && instance.id == instance_id {
+                self.0
+                    .provider_status
+                    .opencode()
+                    .retire_idle(instance_id)
+                    .await;
+            }
             if let Some(caps) = self.0.provider_status.resolve_maintenance(instance).await {
                 maintenance::invalidate_latest(&caps);
             }
@@ -863,6 +892,7 @@ mod tests {
     /// after an update is what its update script wrote to `version`.
     struct FakeHost {
         updates: Updates,
+        gate: Arc<tokio::sync::RwLock<()>>,
         caps: HashMap<String, Capabilities>,
         version: PathBuf,
         checked_at: Mutex<u32>,
@@ -895,6 +925,10 @@ mod tests {
     impl Host for FakeHost {
         fn updates(&self) -> &Updates {
             &self.updates
+        }
+
+        fn installation_gate(&self, _: &str) -> Arc<tokio::sync::RwLock<()>> {
+            self.gate.clone()
         }
 
         fn changed(&self) {}
@@ -969,6 +1003,7 @@ mod tests {
         fn host(&self, caps: Vec<(&str, Capabilities)>) -> Arc<FakeHost> {
             Arc::new(FakeHost {
                 updates: Updates::default(),
+                gate: Arc::default(),
                 caps: caps
                     .into_iter()
                     .map(|(id, caps)| (id.to_owned(), caps))
@@ -988,6 +1023,28 @@ mod tests {
             .find(|row| row["instanceId"] == instance_id)
             .unwrap()["updateState"]
             .clone()
+    }
+
+    #[tokio::test]
+    async fn update_waits_until_the_active_turn_releases_the_cli() {
+        let fixture = Fixture::new();
+        let script = fixture.script("update", r#"echo 2.0.0 > "$VERSION_FILE""#);
+        let host = fixture.host(vec![("pi", fixture.caps(&script, "turn"))]);
+        let turn = host.gate.read().await;
+        let updater = host.clone();
+        let update =
+            tokio::spawn(async move { run(updater, &json!({"provider": "pi"})).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the updater queued for exclusive access");
+        assert!(!update.is_finished());
+        drop(turn);
+        let reply = update.await.unwrap();
+        assert_eq!(state_of(&reply, "pi")["status"], "succeeded");
     }
 
     #[tokio::test]

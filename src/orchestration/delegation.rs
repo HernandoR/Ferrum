@@ -29,9 +29,17 @@ fn task_message_id(command_id: &str) -> String {
 fn task_turn_item_id(command_id: &str) -> String {
     join_id("turn-item", &["delegated-task", command_id])
 }
-/// A run's root node (`derive.rootNode`).
-pub(crate) fn root_node_id(run_id: &str) -> String {
-    join_id("node", &["run", run_id, "root"])
+/// A restored run may already be on a later attempt even when its in-memory
+/// restart counter is zero. Prefer the active root exposed to the caller.
+fn root_node_id(thread: &Thread, run: &Run, projected: &Value) -> String {
+    projected["rootNodeId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            thread
+                .saved_or_new_attempt_ids(&run.wire_id(), run.steering_restarts + 1)
+                .1
+        })
 }
 
 /// `contextSourcePointForRun`: where in `projection`'s thread `run` left off.
@@ -223,9 +231,15 @@ pub(super) async fn request<H: CommandHost>(
         .runs
         .iter()
         .find(|run| run.wire_id() == parent_run_id && run.status == "running")
-        .cloned()
         .ok_or_else(|| anyhow::anyhow!(format!("Parent run {parent_run_id} is not active.")))?;
-    if parent_node_id != root_node_id(parent_run_id) {
+    let projection = parent.full_projection();
+    let projected_run = projection["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|run| run["id"] == parent_run_id)
+        .unwrap_or(&Value::Null);
+    if parent_node_id != root_node_id(&parent, parent_run, projected_run) {
         anyhow::bail!("Parent node {parent_node_id} is not part of active run {parent_run_id}.");
     }
     let settings = state.effective_settings().unwrap_or_default();
@@ -240,7 +254,6 @@ pub(super) async fn request<H: CommandHost>(
     let prompt = command["task"].as_str().unwrap_or_default();
     let ordinal = parent_row["subagents"].as_array().map_or(0, Vec::len) + 1;
     let title = subagent_thread_title(&parent.title, command["title"].as_str(), prompt, ordinal);
-    let projection = parent.full_projection();
     let provider_turn = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -248,13 +261,7 @@ pub(super) async fn request<H: CommandHost>(
         .rfind(|turn| turn["runId"] == parent_run_id)
         .map(|turn| turn["id"].clone())
         .unwrap_or(Value::Null);
-    let provider_thread = projection["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|run| run["id"] == parent_run_id)
-        .map(|run| run["providerThreadId"].clone())
-        .unwrap_or(Value::Null);
+    let provider_thread = projected_run["providerThreadId"].clone();
     // Where the card sits among its run's items, as a link card does.
     let after_items = parent
         .runs
@@ -455,7 +462,6 @@ pub(super) async fn request<H: CommandHost>(
         "updatedAt": at,
         "consumedAt": at,
     });
-    let _ = parent_run;
     state
         .commit(Event::ThreadPatched {
             thread_id: child_id,
@@ -637,11 +643,44 @@ fn result_for_run(child: &Value, run: &Value) -> (String, Value) {
             None => report,
         }
     };
+    let executed_model = (!run["activeAttemptId"].is_null())
+        .then(|| {
+            records(child, "providerTurns")
+                .into_iter()
+                .filter(|t| t["runAttemptId"] == run["activeAttemptId"])
+                .max_by_key(|t| t["ordinal"].as_u64().unwrap_or(0))
+        })
+        .flatten()
+        .and_then(|t| t["model"].as_str().map(str::to_owned));
+    let requested_model = run["modelSelection"]["model"].as_str().unwrap_or_default();
+    let text = with_executed_model_note(text, requested_model, executed_model.as_deref());
     let turn_item = failure
         .map(|f| f["id"].clone())
         .or_else(|| item.map(|i| i["id"].clone()))
         .unwrap_or(Value::Null);
     (text, turn_item)
+}
+
+/// Some agents (e.g. Antigravity) report the model ID with its thinking level appended.
+pub(crate) fn with_executed_model_note(
+    result: String,
+    requested_model: &str,
+    executed_model: Option<&str>,
+) -> String {
+    const THINKING_LEVEL_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+    let Some(executed) = executed_model else {
+        return result;
+    };
+    let matches_requested = executed == requested_model
+        || executed
+            .strip_prefix(requested_model)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| THINKING_LEVEL_SUFFIXES.contains(&suffix));
+    if matches_requested {
+        result
+    } else {
+        format!("Requested model {requested_model}; the provider reported running {executed}.\n\n{result}")
+    }
 }
 
 /// `delegatedCompletionWakeDetail`: each finished task and its result,
@@ -778,16 +817,17 @@ fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]
 }
 
 /// `delegatedCompletionText`: the delivery message's own text.
-fn completion_text(task_ids: &[Value]) -> String {
-    let list = task_ids
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if task_ids.len() == 1 {
-        format!("Delegated task {list} reached a terminal state. Use task_status with taskId {list} to read the result.")
+pub(crate) fn completion_text(task_ids: &[Value]) -> String {
+    if let [id] = task_ids {
+        format!(
+            "Delegated task finished. Read the result with task_status {}",
+            json!({"taskId": id})
+        )
     } else {
-        format!("Delegated tasks {list} reached terminal states. Use task_status with each taskId to read the results.")
+        format!(
+            "Delegated tasks finished. Call task_status once per taskId in {}",
+            json!(task_ids)
+        )
     }
 }
 
@@ -1162,6 +1202,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
         message_id: String,
         text: String,
         attachments: Value,
+        context: Option<Value>,
         created_by: String,
         creation_source: String,
         scheduled_task_id: Option<String>,
@@ -1194,11 +1235,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 if !matches!(source.status.as_str(), "completed" | "failed") {
                     return None;
                 }
-                if thread
-                    .runs
-                    .iter()
-                    .any(|r| r.user_message_id.as_deref() == Some(m.id.as_str()))
-                {
+                if thread.runs.iter().any(|r| {
+                    !r.cancelled_in_queue && r.user_message_id.as_deref() == Some(m.id.as_str())
+                }) {
                     return None;
                 }
                 let wire = m.wire.as_deref();
@@ -1231,6 +1270,7 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                     message_id: m.id.clone(),
                     text: m.content.clone(),
                     attachments,
+                    context: wire.and_then(|w| w.get("context")).cloned(),
                     created_by,
                     creation_source,
                     scheduled_task_id: m.scheduled_task_id.clone(),
@@ -1253,6 +1293,9 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
             "createdBy": steer.created_by,
             "creationSource": steer.creation_source,
         });
+        if let Some(context) = steer.context {
+            command["context"] = context;
+        }
         if let Some(task_id) = steer.scheduled_task_id {
             command["scheduledTaskId"] = json!(task_id);
         }
@@ -1270,6 +1313,48 @@ async fn requeue_unread_steers<H: CommandHost>(state: Arc<H>, thread_id: &str) {
                 "could not requeue an unread steer"
             );
         }
+    }
+    // `reopenUnreadDelegatedSteers`: a steered delegated completion that the
+    // provider accepted but never echoed as read before the turn ended is
+    // marked interrupted so it is not left pending.
+    let unread_notifications: Vec<(Uuid, String)> = {
+        let store = state.store.read().await;
+        let Some(thread) = store.threads.get(thread_id) else {
+            return;
+        };
+        thread
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::thread_projection::NOTIFICATION_ROLE)
+            .filter_map(|m| {
+                let steer = m.steer.as_ref()?;
+                if steer["status"] != "pending" || steer["untaken"] == true {
+                    return None;
+                }
+                let run_wire = steer["runId"].as_str()?;
+                let source = thread.runs.iter().find(|r| r.wire_id() == run_wire)?;
+                if !matches!(source.status.as_str(), "completed" | "failed") {
+                    return None;
+                }
+                Some((source.id, m.id.clone()))
+            })
+            .collect()
+    };
+    for (run_id, message_id) in unread_notifications {
+        let _ = state
+            .commit(crate::Event::RunProvider {
+                visible_text: None,
+                run_id,
+                thread_id: thread_id.to_owned(),
+                event: crate::workspace::ProviderEvent::SteerUpdated {
+                    message_id,
+                    status: "interrupted".into(),
+                    untaken: false,
+                    unread_notice_after: None,
+                },
+                position: None,
+            })
+            .await;
     }
 }
 
@@ -3195,9 +3280,45 @@ mod tests {
             task_thread_id(command),
             "thread:delegated-task:command%3Amcp%3Ans%3Adelegate-task%3Akey"
         );
+    }
+
+    #[test]
+    fn delegation_derives_a_compact_root_for_a_new_run() {
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": "run:thread:t:ordinal:1", "status": "running"}]
+            }),
+            None,
+        );
         assert_eq!(
-            root_node_id("run:thread:t:ordinal:1"),
-            "node:run:run%3Athread%3At%3Aordinal%3A1:root"
+            root_node_id(&thread, &thread.runs[0], &Value::Null),
+            "node:run:FwuGoqhaLDv9g-jZsf9LMf"
+        );
+    }
+
+    #[test]
+    fn delegation_keeps_the_saved_legacy_root() {
+        let run = "run:thread:t:ordinal:1";
+        let root = "node:run:run%3Athread%3At%3Aordinal%3A1:root";
+        let attempt = "run-attempt:run:run%3Athread%3At%3Aordinal%3A1:attempt:1";
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": run, "status": "running", "activeAttemptId": attempt}],
+                "attempts": [{"id": attempt, "runId": run, "attemptOrdinal": 1, "rootNodeId": root}]
+            }),
+            None,
+        );
+        let projection = thread.full_projection();
+        let active = &thread.runs[0];
+        assert_eq!(root_node_id(&thread, active, &projection["runs"][0]), root);
+
+        // On restoration the projected run can point past the first attempt.
+        let second = "node:run:run%3Athread%3At%3Aordinal%3A1:attempt:2:root";
+        assert_eq!(
+            root_node_id(&thread, active, &json!({"rootNodeId": second})),
+            second
         );
     }
 
@@ -3261,8 +3382,12 @@ mod tests {
             "Delegated task t2 reached a terminal state. Use task_status with taskId t2 to read the result."
         );
         assert_eq!(
+            completion_text(&[json!("t2")]),
+            r#"Delegated task finished. Read the result with task_status {"taskId":"t2"}"#
+        );
+        assert_eq!(
             completion_text(&[json!("a"), json!("b")]),
-            "Delegated tasks a, b reached terminal states. Use task_status with each taskId to read the results."
+            r#"Delegated tasks finished. Call task_status once per taskId in ["a","b"]"#
         );
     }
 

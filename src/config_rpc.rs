@@ -124,7 +124,7 @@ pub(crate) async fn snapshot(
     let environment = crate::environment_http::descriptor(axum::extract::State(state.clone()))
         .await
         .0;
-    let mut config = json!({"environment":environment,"auth":state.auth.descriptor(),"cwd":env::current_dir().unwrap_or_else(|_|state.paths.base_dir.clone()),"hostname":hostname,
+    let mut config = json!({"environment":environment,"auth":state.auth.descriptor(),"cwd":env::current_dir().unwrap_or_else(|_|state.paths.base_dir.clone()),"hostname":hostname,"homeDirectory":crate::config::dirs_home(),
         "keybindingsConfigPath":state.paths.keybindings,"keybindings":keybindings,"issues":issues,"providers":providers::list(state,&settings,options),"availableEditors":editors,"remoteOpenTargets":targets,"directEndpoints":direct,
         "observability":observability(state,&settings),"settings":settings});
     if let Some(policy) = state.settings.policy.summary() {
@@ -150,10 +150,13 @@ pub(crate) async fn snapshot(
         "threadFindServerSkills",
         "secretProviderSettings",
         "secretReferences",
+        "pastedSecretFiles",
+        "pastedSecretReferences",
         "secretRequestReferences",
     ] {
         config[key] = true.into();
     }
+    config["telemetry"] = crate::environment::telemetry_status();
     config["featureFlags"] = crate::feature_flags::server_feature_flags();
     if !state
         .config_discovery

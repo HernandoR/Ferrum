@@ -823,6 +823,9 @@ mod tests {
         assert!(objects
             .iter()
             .any(|(_, name, _)| name == "orchestration_v2_message_search_data"));
+        assert!(objects
+            .iter()
+            .any(|(_, name, _)| name == "orchestration_v2_message_cjk_search_data"));
         let last: i64 = conn
             .query_row(
                 "SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections'",
@@ -855,11 +858,11 @@ mod tests {
     fn refuses_other_migration_heads_without_writing() {
         for (statement, expected) in [
             (
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 133",
+                "DELETE FROM effect_sql_migrations WHERE migration_id = 185",
                 "older",
             ),
             (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (134, 'Future')",
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (186, 'Future')",
                 "newer",
             ),
             (

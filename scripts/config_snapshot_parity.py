@@ -58,7 +58,7 @@ def snapshot_pair(frames, stream):
     select(label, raw, ("hostname", "keybindings", "issues", "availableEditors", "directEndpoints",
         "settings", "shellResumeCompletionMarker","shellThreadFamilies","threadLinkMetadata","shellOlderSettled",
         "threadResumeCompletionMarker","threadSnapshotPagination","threadFind","threadFindProgressive",
-        "secretProviderSettings","secretReferences","secretRequestReferences"))
+        "secretProviderSettings","secretReferences","secretRequestReferences","pastedSecretFiles","featureFlags"))
     a,b = [parts(x) for x in raw]
     if not stream:
         select(label, raw, ["remoteOpenTargets"])

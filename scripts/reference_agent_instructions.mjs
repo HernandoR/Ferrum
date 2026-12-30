@@ -22,13 +22,13 @@ const [runtimeInfoPrefix, runtimeInfoSuffix] = runtimeInfo.split(`${MARK} harnes
 
 // Claude Code's own text is module-private in its adapter: read it from the source.
 const claudeAdapter = readFileSync(
-  resolve(root, "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts"),
+  resolve(root, "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts"),
   "utf8",
 );
 const constant = (name) => {
   const match = claudeAdapter.match(new RegExp(`const ${name} = \`([\\s\\S]*?)\`;`));
   if (match === null || match[1].includes("${")) {
-    throw new Error(`${name} is not a plain template literal in ClaudeAdapterV2.ts`);
+    throw new Error(`${name} is not a plain template literal in ClaudeAdapter.ts`);
   }
   return match[1].replaceAll("\\`", "`");
 };
@@ -48,7 +48,7 @@ const literal = (name) => {
 };
 
 const instructions = {
-  orchestrationSections: [...orchestration.t3CodeOrchestrationSections()],
+  orchestrationSections: [...orchestration.t3CodeOrchestrationSections(true, { themeRouting: true })],
   orchestration: orchestration.T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   browserTools: orchestration.T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   deviceTools: orchestration.T3_CODE_DEVICE_TOOL_INSTRUCTIONS,

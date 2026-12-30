@@ -467,6 +467,11 @@ pub(crate) async fn submit(
             insert(state, &report, run_id.as_deref(), error_code.as_deref())?
         };
         report["sent"] = json!(sent);
+        report["note"] = json!(if sent {
+            "Queued metadata for delivery, including kind and subject. The report text (expected, actual, workaround), threadId, id and createdAt stayed local. No conversation was sent."
+        } else {
+            "Saved locally. Nothing was sent."
+        });
         return Ok(report);
     }
     let thread_id = caller.thread_id.clone().unwrap_or_default();

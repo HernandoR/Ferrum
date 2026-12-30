@@ -160,7 +160,10 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         &self.config.environment_id
     }
     fn linked_environments_enabled(&self) -> bool {
-        self.settings()["linkedEnvironmentsEnabled"] == true
+        self.settings.policy.allows_linked_environments()
+    }
+    fn linked_environments_denial(&self) -> Option<String> {
+        self.settings.policy.linked_environments_denial()
     }
     fn control_state(&self) -> &ControlState {
         &self.state
@@ -187,6 +190,19 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
             plane: self.clone(),
         });
         Box::pin(crate::dispatch_orchestration_command(host, command))
+    }
+    fn force_stop_thread(
+        self: &Arc<Self>,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> crate::mcp_oauth::HostFuture<Result<Value, crate::orchestration::ForceStopError>> {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let host = Arc::new(PlaneCommands {
+            plane: self.clone(),
+        });
+        Box::pin(async move {
+            crate::orchestration::force_stop_thread(&host, &thread_id, run_id.as_deref()).await
+        })
     }
     fn cancel_delegated_task(
         self: &Arc<Self>,
@@ -336,8 +352,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         environment_id: String,
         tool: String,
         arguments: Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<crate::mcp_oauth::HostFuture<Result<Value, (&'static str, String)>>> {
         let plane = self.clone();
         Some(Box::pin(async move {
@@ -348,8 +363,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))
@@ -900,14 +914,20 @@ impl ControlPlane {
             )?
         };
         let mut spec = crate::workspace::TurnSpec {
-            prompt,
+            prompt: crate::composer_context::for_run(self, run, prompt).await,
             cwd,
             turn_id: run.id.to_string(),
             env_remove: self.managed_env_remove(),
             ..Default::default()
         };
         match provider {
-            Some((provider, env)) => {
+            Some((mut provider, env)) => {
+                provider.restart_continuation = run.restart_continuation_of.is_some();
+                if provider.driver == crate::workspace::provider::CODEX {
+                    let store = self.store.read().await;
+                    provider.turn_trigger =
+                        store.codex_turn_trigger(run, store.run_message(run).as_ref());
+                }
                 spec.provider = Some(provider);
                 spec.env = env;
             }
@@ -1295,8 +1315,15 @@ impl ControlPlane {
             let host = Arc::new(PlaneCommands {
                 plane: self.clone(),
             });
+            let mut command = params.clone();
+            if command["type"] == "runtime-request.respond" {
+                if let Some(obj) = command.as_object_mut() {
+                    obj.entry("createdBy").or_insert_with(|| json!("user"));
+                    obj.entry("creationSource").or_insert_with(|| json!("web"));
+                }
+            }
             return Call::Done(
-                match crate::dispatch_orchestration_command(host, params.clone()).await {
+                match crate::dispatch_orchestration_command(host, command).await {
                     Ok(sequence) => Reply::Success(json!({ "sequence": sequence })),
                     Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
                 },
@@ -1479,6 +1506,30 @@ impl ControlPlane {
     /// The methods this host answers itself.
     fn host_call(&self, method: &str, params: &Value, references: bool) -> Option<Call> {
         Some(match method {
+            // Only a native MCP host can create widgets. The embedded host
+            // has an empty collection, so edits match no elements.
+            "homeWidgets.subscribe" => Call::Stream(vec![json!([{"widgets":[]}])]),
+            "homeWidgets.applyEdits" => Call::result(Ok(json!({"applied":0}))),
+            "homeWidgets.delete" => {
+                let id = params["id"].as_str().unwrap_or_default().trim();
+                Call::result(Err(json!({"_tag":"HomeWidgetError","widgetId":id,
+                    "message":format!("No Home Screen widget has id {id}.")})))
+            }
+            // Never persist pasted plaintext in a control-plane document or
+            // return a path on the host that the workspace cannot access.
+            "secrets.storePasted" => Call::result(Err(crate::secret_requests::error_json(
+                crate::secret_requests::Failure::StoreFailed,
+                None,
+                None,
+            ))),
+            // No forge credentials or issue trackers are registered on this host.
+            "sourceControl.publishHost" => Call::result(Ok(json!({"host":null}))),
+            "issues.summaries" => Call::result(Err(
+                json!({"_tag":"IssueUnavailableError","reason":"tracker-unsupported"}),
+            )),
+            "pullRequests.artifacts" => Call::result(Err(
+                json!({"_tag":"PullRequestUnavailableError","reason":"provider-unsupported"}),
+            )),
             "server.probe" => Call::Done(Reply::Success(
                 json!({"serverTime": auth_service::iso(auth_service::now())}),
             )),
@@ -1522,6 +1573,10 @@ impl ControlPlane {
                     &store, sequence, params,
                 )))
             }
+            "server.setTelemetryTier" => {
+                Call::result(crate::environment::set_telemetry_tier(params))
+            }
+            "server.reportClientError" => Call::result(Ok(json!(false))),
             "server.reportClientActivity" => Call::Done(Reply::Success(Value::Null)),
             "preview.reportProfiles" => Call::Done(Reply::Success(Value::Null)),
             "provider.mcpSignIn.start" | "provider.mcpSignIn.complete" => {
@@ -1829,6 +1884,7 @@ impl ControlPlane {
             "environment": self.descriptor(),
             "auth": self.auth.descriptor(),
             "cwd": WORKSPACE_ROOT,
+            "homeDirectory": "/home/t3",
             "hostname": self.config.label,
             "keybindingsConfigPath": keybindings_path,
             "keybindings": keybindings,
@@ -1856,6 +1912,7 @@ impl ControlPlane {
         ] {
             config[key] = true.into();
         }
+        config["telemetry"] = crate::environment::telemetry_status();
         config["featureFlags"] = crate::feature_flags::server_feature_flags();
         if let Some(policy) = self.settings.policy.summary() {
             config["managedPolicy"] = policy.clone();
@@ -2658,6 +2715,7 @@ mod tests {
     /// An event log that outlives the plane, as durable storage does.
     #[derive(Clone, Default)]
     struct SharedLog(Arc<std::sync::Mutex<Vec<ServerEvent>>>);
+
     impl EventLog for SharedLog {
         fn load(&mut self) -> anyhow::Result<Vec<ServerEvent>> {
             Ok(self.0.lock().unwrap().clone())
@@ -2971,7 +3029,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         documents
             .write(
                 &dir.join("settings.json"),
-                br#"{"linkedEnvironmentsEnabled":true}"#,
+                br#"{}"#,
                 crate::persistence::WriteMode::Replace,
             )
             .unwrap();
@@ -3058,7 +3116,19 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
 
     #[test]
     fn a_peer_link_is_refused_while_linked_environments_are_off() {
-        let plane = plane();
+        let mut cfg = config();
+        cfg.managed_policy = Some(json!({
+            "schemaVersion": 1,
+            "organization": "Example",
+            "limits": { "linkedEnvironments": false }
+        }));
+        let plane = ControlPlane::open(
+            cfg,
+            Arc::new(MemoryStore::new()),
+            Box::new(MemoryLog::default()),
+            host(&Arc::default()),
+        )
+        .unwrap();
         let (status, _, refused) = http(
             &plane,
             "POST",
@@ -3610,6 +3680,104 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
                 &"/ws?orchestrationProtocol=2".parse().unwrap()
             )
             .is_err());
+    }
+
+    #[test]
+    fn composer_context_survives_a_queued_edit_and_only_expands_for_the_provider() {
+        let runtime = Arc::new(ManualRuntime::default());
+        let plane = ControlPlane::open(
+            config(),
+            Arc::new(MemoryStore::new()),
+            Box::new(MemoryLog::default()),
+            host(&runtime),
+        )
+        .unwrap();
+        let agentd = agentd_with_project_folder();
+        now(plane.workspace_connected(agentd.link(plane.workspace()))).unwrap();
+        let mut connection = owner(&plane);
+        seed(&plane, &mut connection);
+        let mut dispatch = |command: Value| {
+            let sent = send(
+                &plane,
+                &mut connection,
+                json!({
+                    "_tag":"Request", "id":command["commandId"], "tag":"orchestration.dispatchCommand",
+                    "payload":command, "headers":[]
+                }),
+            );
+            assert_eq!(sent[0]["exit"]["_tag"], "Success", "{sent:?}");
+            runtime.run();
+        };
+        let text = "Explain [app.rs:3](t3-context://v1/review-comment/excerpt)";
+        let context = |line: &str| {
+            json!({"version":1,"records":[{
+                "version":1, "kind":"review-comment", "contextId":"excerpt", "label":"app.rs:3",
+                "sectionId":"file:app.rs", "sectionTitle":"File excerpt", "filePath":"app.rs",
+                "rangeLabel":"L3", "startIndex":2, "endIndex":2, "text":"", "diff":line, "fenceLanguage":"rs"
+            }]})
+        };
+        for (message_id, mode) in [
+            ("first", "start_immediately"),
+            ("second", "queue_after_active"),
+        ] {
+            dispatch(json!({
+                "type":"message.dispatch", "commandId":message_id, "threadId":"t1", "messageId":message_id,
+                "text":text, "attachments":[], "createdBy":"user", "creationSource":"web",
+                "dispatchMode":{"type":mode}, "context":context("fn original() {}")
+            }));
+        }
+        let first = agentd.turns();
+        assert_eq!(first.len(), 1);
+        let (&stream, start) = first.iter().next().unwrap();
+        assert!(
+            start.prompt.contains("rs:\n  fn original() {}"),
+            "{}",
+            start.prompt
+        );
+        let run_id = thread_runs(&plane)[1].wire_id();
+        dispatch(
+            json!({"type":"queued-run.edit", "commandId":"edit", "threadId":"t1",
+            "runId":run_id, "text":text, "context":context("fn edited() {}")}),
+        );
+        dispatch(
+            json!({"type":"queued-run.edit", "commandId":"keep", "threadId":"t1",
+            "runId":run_id, "text":text, "attachments":[]}),
+        );
+        agentd.emit(
+            stream,
+            WireTurnEvent::Exited {
+                success: true,
+                cancelled: false,
+                status: "exit status: 0".into(),
+            },
+        );
+        runtime.run();
+        // The control plane leaves the queue for the client to resume.
+        if thread_runs(&plane)[1].status == "queued" {
+            dispatch(
+                json!({"type":"queued-run.start", "commandId":"start", "threadId":"t1",
+                "runId":run_id}),
+            );
+        }
+        // A queued turn item joins the visible timeline only when it starts.
+        let projection = plane.store_now().threads["t1"].projection();
+        for (key, id) in [("messages", "id"), ("turnItems", "messageId")] {
+            let entry = projection[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry[id] == "second")
+                .unwrap();
+            assert_eq!(entry["text"], text);
+            assert_eq!(entry["context"], context("fn edited() {}"));
+        }
+        let turns = agentd.turns();
+        assert_eq!(turns.len(), 2);
+        let next = &turns.last_key_value().unwrap().1.prompt;
+        assert!(
+            next.contains("rs:\n  fn edited() {}") && !next.contains("original"),
+            "{next}"
+        );
     }
 
     #[test]
@@ -4566,7 +4734,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let run = &ended["runs"][0];
         let run_id = run["id"].as_str().unwrap();
         assert_eq!(run["status"], "failed");
-        assert_eq!(run["rootNodeId"], format!("node:run:{}:root", uri(run_id)));
+        assert_eq!(
+            run["rootNodeId"],
+            crate::provider_projection::attempt_ids(run_id, 1).1
+        );
         assert_eq!(
             ended["thread"]["activeProviderThreadId"],
             run["providerThreadId"]
@@ -4591,6 +4762,8 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
                 (1_000_002, "assistant_message", "failed"),
                 (1_000_003, "command_execution", "completed"),
                 (1_000_004, "error", "failed"),
+                // Every settled turn, failed included, captures a rollback checkpoint.
+                (1_000_005, "checkpoint", "completed"),
             ]
         );
         let error = &ended["turnItems"][3];
@@ -4608,7 +4781,7 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             "thr_1"
         );
         assert_eq!(ended["providerThreads"][0]["status"], "idle");
-        assert_eq!(ended["visibleTurnItems"].as_array().unwrap().len(), 4);
+        assert_eq!(ended["visibleTurnItems"].as_array().unwrap().len(), 5);
         assert!(agentd.turns_acked());
     }
 
@@ -4713,7 +4886,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let ended = &reply[0]["exit"]["value"];
         let run = &ended["runs"][0];
         let thread_id = run["providerThreadId"].as_str().unwrap();
-        assert!(thread_id.starts_with("provider-thread:provider:codex:native-thread:pending"));
+        assert_eq!(
+            thread_id,
+            crate::provider_projection::pending_thread_id("codex", run["id"].as_str().unwrap())
+        );
         let thread = &ended["providerThreads"][0];
         assert_eq!(thread["id"], thread_id);
         assert_eq!(thread["status"], "not_loaded");
@@ -5055,6 +5231,13 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
             live_reply[0]["exit"]["cause"][0]["error"]["detail"],
             crate::mcp_gateway::UNSUPPORTED_AGENT_SIGN_IN_DETAIL
         );
+    }
+
+    #[test]
+    fn workspace_config_names_the_home_containing_its_state() {
+        let config = plane().config_snapshot(&Value::Null, false).unwrap();
+        assert_eq!(config["homeDirectory"], "/home/t3");
+        assert!(STATE_DIR.starts_with(config["homeDirectory"].as_str().unwrap()));
     }
 
     fn uri(value: &str) -> String {

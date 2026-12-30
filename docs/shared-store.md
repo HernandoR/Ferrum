@@ -204,9 +204,9 @@ A run can be continued only if it has all of these:
 
 #### 2.1.1 Migrating an older home (Not3 fork addition)
 
-Not3 Code shipped Ferrum pinned at migration 119 (T3 Code v0.1.13) and accepting 120 and 121, so
-its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference refuses them
-(the table above). The fork can migrate them in place instead, keeping their history:
+Ferrum now opens statev2 at migration 185, the ledger in T3 Code v0.1.18.
+The Not3 desktop shell upgrades compatible homes in place on startup. A home at
+133 from v0.1.15 can upgrade directly, without installing intervening releases.
 
 - **Only when asked.** `--migrate-database` (or `T3CODE_MIGRATE_DATABASE=1`) turns it on. Without
   it Rust behaves as above, so the reference, the parity checks and any other embedder see no
@@ -222,8 +222,7 @@ its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference re
   (`T3CODE_DATABASE_BACKUP`); Rust checks that it exists and takes none of its own. If the copy
   fails, nothing is migrated.
 - **The reference's migrations, ported.** `src/statev2/migrate.rs` holds each migration after
-  119: the same statements, in the same order, recorded under the same id and name. Two carry
-  data logic:
+  119: the same statements, in the same order, recorded under the same id and name. Examples include the following operations.
   - 130 (`CleanMessageSearchIndex`) replaces the five message search triggers with the ones the
     pinned schema holds, then empties the search index and refills it with the include
     trigger's statement over every thread (`rebuildMessageSearch`).
@@ -232,14 +231,17 @@ its users' homes are at 119, 120 or 121. A Ferrum pinned at a later reference re
     that mentions an image, and rewrites the ones it changed as `JSON.stringify` writes them
     (`src/wire_json.rs`). A payload `serde_json` cannot read as `JSON.parse` does (a lone
     surrogate escape, or nesting deeper than 128) keeps its bytes, with a warning.
+  - Later migrations rebuild search triggers and refresh readable message text and
+    CJK bigrams in bounded pages. SQL in `src/statev2/migrations/` retains whitespace
+    inside SQL literals, including carriage returns that affect text matching.
 - **One transaction per migration**, `BEGIN IMMEDIATE`, as the reference's `runMigrations`. A
   failure rolls back that migration only, and the error names it, the level the database is at,
   and the backup. The next start continues from there. A transaction that finds another head than
   the one before it stops the run.
 - **Proof.** `tests/fixtures/statev2_migration` holds a home at 119 as T3 Code v0.1.13 creates it
   (`schema_119.sql`) with rows each migration reads or changes (`seed.sql`), and `expected.json`:
-  what the pinned reference's own migrator leaves when it migrates that home from 119, 120 and 121
-  (`scripts/update_statev2_migration_fixture.py`, checked in CI with `--check`). The tests migrate
+  what the pinned reference's own migrator leaves when it migrates that home from 119, 120, 121,
+  133, 135, 164, 180 and 184 (`scripts/update_statev2_migration_fixture.py`, checked in CI with `--check`). The tests migrate
   the same home from each start and compare every schema object, in order, and every row,
   including the search index's tables. A unit test fails when the pinned reference records a
   migration the port lacks: port it, or such homes are refused again.

@@ -69,7 +69,7 @@ impl Category {
                         .map_err(|e| fs_error(e, "remove", &path))?
                     {
                         removed.files += 1;
-                        removed.bytes += meta.len();
+                        removed.bytes += super::reclaimable_bytes(&meta);
                     }
                 }
             }

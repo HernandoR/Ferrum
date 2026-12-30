@@ -12,6 +12,7 @@
 //! Both read the endpoint and its `Authorization` header from
 //! `T3_ACP_MCP_ENDPOINT` and `T3_ACP_MCP_AUTHORIZATION`. Messages are relayed
 //! verbatim.
+use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -51,7 +52,11 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         session: Mutex::default(),
     };
     if command == "acp-mcp-bridge" {
-        runtime.block_on(bridge(Arc::new(endpoint)));
+        runtime.block_on(bridge(
+            Arc::new(endpoint),
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        ));
         return 0;
     }
     runtime.block_on(call(endpoint, args))
@@ -152,6 +157,59 @@ impl Endpoint {
         Ok(out)
     }
 
+    /// Only a command relay has a session owned by the bridge. The main
+    /// /mcp endpoint's credential is shared with other calls of the thread.
+    fn command_route(&self) -> bool {
+        url::Url::parse(&self.url).is_ok_and(|url| {
+            url.path()
+                .strip_prefix(crate::mcp_gateway::relay::PATH_PREFIX)
+                .is_some_and(|name| name.starts_with('~'))
+        })
+    }
+
+    // Command callbacks have a separate GET stream. Subscribe before posting
+    // the first tool call, so that a server request can be answered over stdin.
+    async fn events(
+        &self,
+        out: Arc<Mutex<impl tokio::io::AsyncWrite + Unpin + Send + 'static>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (session, version) = self.session.lock().await.clone();
+        let mut request = self
+            .client
+            .get(&self.url)
+            .header("accept", "text/event-stream")
+            .header("authorization", &self.authorization)
+            .header("mcp-session-id", session?);
+        if let Some(version) = version {
+            request = request.header("mcp-protocol-version", version);
+        }
+        let response = request.send().await.ok()?.error_for_status().ok()?;
+        Some(tokio::spawn(async move {
+            // Our command routes emit a single data line per JSON event.
+            let mut input = tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            );
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let limit = crate::mcp_gateway::relay::MAX_REQUEST_BYTES + 8;
+                match (&mut input)
+                    .take(limit as u64)
+                    .read_until(b'\n', &mut line)
+                    .await
+                {
+                    Ok(n) if n > 0 && n < limit => {}
+                    _ => break,
+                }
+                if let Some(data) = line.strip_prefix(b"data:") {
+                    if let Ok(event) = serde_json::from_slice::<Value>(data) {
+                        write_line(&out, &event).await;
+                    }
+                }
+            }
+        }))
+    }
+
     /// End the MCP session, if one opened.
     async fn terminate(&self) {
         let (session, version) = self.session.lock().await.clone();
@@ -172,7 +230,7 @@ impl Endpoint {
 }
 
 /// Write one message as a line to standard output.
-async fn write_line(out: &Mutex<tokio::io::Stdout>, message: &Value) {
+async fn write_line(out: &Mutex<impl tokio::io::AsyncWrite + Unpin>, message: &Value) {
     let mut line = message.to_string();
     line.push('\n');
     let mut out = out.lock().await;
@@ -183,9 +241,15 @@ async fn write_line(out: &Mutex<tokio::io::Stdout>, message: &Value) {
 /// Relay each line of standard input to the endpoint and what it answers to
 /// standard output, until input ends and every relayed message was answered.
 /// The session's handshake goes first; the calls after it run concurrently.
-async fn bridge(endpoint: Arc<Endpoint>) {
-    let out = Arc::new(Mutex::new(tokio::io::stdout()));
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+async fn bridge(
+    endpoint: Arc<Endpoint>,
+    input: impl tokio::io::AsyncRead + Unpin,
+    output: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+) {
+    let out = Arc::new(Mutex::new(output));
+    let mut lines = tokio::io::BufReader::new(input).lines();
+    let command = endpoint.command_route();
+    let mut listener = None;
     let mut running = tokio::task::JoinSet::new();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
@@ -213,17 +277,43 @@ async fn bridge(endpoint: Arc<Endpoint>) {
             // The session's establishment is relayed in order, before
             // anything after it.
             forward(&endpoint, &out, line, &envelope).await;
+            if command && listener.is_none() {
+                listener = endpoint.events(out.clone()).await;
+            }
             continue;
         }
         let (endpoint, out) = (endpoint.clone(), out.clone());
         running.spawn(async move { forward(&endpoint, &out, line, &envelope).await });
     }
+    if command {
+        if let Some(task) = listener {
+            task.abort();
+        }
+        endpoint.terminate().await;
+    }
     while running.join_next().await.is_some() {}
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn test_bridge(
+    url: String,
+    authorization: String,
+    stream: tokio::io::DuplexStream,
+) {
+    let endpoint = Arc::new(Endpoint {
+        url,
+        authorization,
+        tool_exposure: None,
+        client: reqwest::Client::new(),
+        session: Mutex::default(),
+    });
+    let (read, write) = tokio::io::split(stream);
+    bridge(endpoint, read, write).await;
 }
 
 async fn forward(
     endpoint: &Endpoint,
-    out: &Mutex<tokio::io::Stdout>,
+    out: &Mutex<impl tokio::io::AsyncWrite + Unpin>,
     line: String,
     envelope: &Value,
 ) {

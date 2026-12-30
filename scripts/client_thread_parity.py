@@ -202,6 +202,21 @@ PI_TITLE_SPEC = {"commands": [
 _ATTACHMENT_PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c63f8cfc0f01f0005000201a5f5cc2a0000000049454e44ae426082")
+# A short PCM recording and an invalid file claiming the same type.
+_WAV = bytes.fromhex("524946462600000057415645666d74201000000001000100803e0000007d0000"
+                     "0200100064617461020000000000")
+_AUDIO = [
+    {"type": "file", "name": "sample.wav", "mimeType": "audio/wav", "content": _WAV},
+    {"type": "file", "name": "song.mp3", "mimeType": "audio/mpeg",
+     "content": b"ID3\x04" + bytes(6) + bytes.fromhex("fffb9000") + bytes(413)},
+    {"type": "file", "name": "recording.m4a", "mimeType": "audio/mp4",
+     "content": bytes.fromhex("00000008667479700000001c6d6f6f760000001468646c72") + bytes(8) + b"soun"},
+    {"type": "file", "name": "clip.webm", "mimeType": "audio/webm",
+     "content": bytes.fromhex("1a45dfa3847765626d18538067ff1654ae6b85ae83838102")},
+    {"type": "file", "name": "speech.ogg", "mimeType": "audio/ogg",
+     "content": b"OggS\0\x02" + bytes(20) + b"\x01\x08OpusHeadOggS" + bytes(23)},
+    {"type": "file", "name": "broken.wav", "mimeType": "audio/wav", "content": _WAV[:-2]},
+]
 _UPLOADS = [
     {"type": "image", "name": "pixel.png", "mimeType": "image/png", "content": _ATTACHMENT_PNG},
     {"type": "file", "name": "notes.md", "mimeType": "text/markdown", "content": "# Notes\nFixture file.\n"},
@@ -212,6 +227,14 @@ _ACP_LOCAL = {"driver": "acpRegistry", "displayName": "Fixture ACP",
               "config": {"source": "local", "commandPath": "fixture-acp", "commandArgs": ["--acp"]}}
 PROVIDER_SCENARIOS = [
     {"name": "codex turn", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json"},
+    {"name": "codex scheduled trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
+     "dispatch": {"scheduledTaskId": "scheduled-task:fixture"}},
+    {"name": "codex client claiming agent", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
+     "dispatch": {"createdBy": "agent", "creationSource": "mcp"}},
+    {"name": "codex native audio", "instance": "codex", "model": "fixture", "scenario": "codex_audio.json",
+     "statusBeforeTurn": True, "uploads": _AUDIO},
+    {"name": "codex audio unsupported", "instance": "codex", "model": "text-only", "scenario": "codex_audio.json",
+     "statusBeforeTurn": True, "uploads": _AUDIO[:1]},
     # The message carries uploads: claimed for the thread, shown on it, and sent to the CLI.
     {"name": "codex attachments", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "uploads": _UPLOADS},
@@ -241,6 +264,12 @@ PROVIDER_SCENARIOS = [
     # task's result here.
     {"name": "claude delegate remote", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_delegate_remote.json", "awaitStatus": True, "peer": {"finish_after": 1}},
+    {"name": "claude delegate remote worktree", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_delegate_remote.json", "awaitStatus": True, "remoteWorktree": True,
+     "peer": {"finish_after": 1}},
+    {"name": "claude delegate remote question", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_delegate_remote.json", "awaitStatus": True,
+     "peer": {"finish_after": 2, "question": True}},
     # A follow-up to a finished task in a linked environment (t3_thread_send there): it becomes a task
     # of its own, recorded with the run the send started there and followed through the link.
     {"name": "claude delegate remote followup", "instance": "claudeAgent", "model": "claude-opus-5-5",
@@ -346,6 +375,10 @@ PROVIDER_SCENARIOS = [
     {"name": "claude delegate restart", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_delegate_restart.json", "awaitStatus": True, "settleRuns": 2,
      "restart": {"after": "settled"}},
+    # Codex keeps a rejected recording in the native thread. The next request must
+    # start a fresh thread and recover its context before sending the follow-up.
+    {"name": "codex rejected audio recovery", "instance": "codex", "model": "fixture",
+     "scenario": "codex_rejected_audio.json", "followUp": "Try again without the audio", "comparePrompt": True},
     {"name": "codex failed turn", "instance": "codex", "model": "fixture", "scenario": "codex_failed.json"},
     # Codex retries a dropped stream (`error` with willRetry): a provider retry item shows,
     # then recovers when output resumes, or becomes the failure the turn ends with.
@@ -853,17 +886,17 @@ PROVIDER_SCENARIOS = [
      "scenario": "claude_approval.json", "runtimeMode": "auto-accept-edits", "respond": {"decision": "cancel"}},
     # Server restarts: the reference's ProviderRuntimeRecoveryService and restart continuation.
     {"name": "claude restart mid-turn", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running"}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation"}},
     {"name": "claude restart idle", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart_idle.json", "restart": {"after": "settled"}},
     {"name": "claude restart continuation off", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart.json",
      "restart": {"after": "running", "settings": {"continueThreadsAfterServerUpdate": False}}},
     {"name": "claude restart instance disabled", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "settings": {
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "settings": {
          "providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": False}}}}},
     {"name": "claude restart cli missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "removeCli": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "removeCli": True}},
     # The restarted server resumes the idle thread's session for a follow-up, and Claude Code no
     # longer has it: the reference starts a fresh session.
     {"name": "claude restart resume missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
@@ -881,15 +914,18 @@ PROVIDER_SCENARIOS = [
      "restart": {"after": "settled", "followUp": "Now append a line"}},
     # The thread's saved session holds no conversation: the reference recovers its context in a
     # fresh session, with a summary of the thread (full_thread_summary).
+    {"name": "claude restart transcript missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_restart_resume_missing.json",
+     "restart": {"after": "settled", "followUp": "Now append a line"}, "comparePrompt": True},
     {"name": "claude restart transcript empty", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart_resume_missing.json", "restart": {"after": "settled", "transcript": "empty",
                                                                      "followUp": "Now append a line"}},
     # A continuation that fails to start (no CLI) is tried again a minute later.
     {"name": "claude restart cli restored", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "removeCli": True, "restoreCli": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "removeCli": True, "restoreCli": True}},
     # What a client watching the thread sees when the server stops mid-turn.
     {"name": "claude restart live", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "live": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "live": True}},
     {"name": "codex restart live", "instance": "codex", "model": "fixture",
      "scenario": "codex_restart.json", "restart": {"after": "running", "live": True}},
     {"name": "codex restart mid-turn", "instance": "codex", "model": "fixture",
@@ -1241,6 +1277,8 @@ STABLE_FIELDS = {
     "messages": ["role", "text", "attachments", "streaming", "createdBy", "creationSource"],
     "turnItems:user_message": ["text", "textOmitted", "inputIntent", "attachments", "createdBy",
                                "creationSource", "status", "title"],
+    "visibleTurnItems.item:command_execution": ["description"],
+    "visibleTurnItems.item:file_change": ["operation"],
     "visibleTurnItems:user_message": ["position", "visibility"],
     "visibleTurnItems:error": ["position", "visibility"],
     "turnItems:error": ["status"],
@@ -1522,7 +1560,7 @@ def rendered_turn(projection):
     }
 
 
-def live_summary(live):
+def live_summary(live, *, startup=False):
     """What streamed in after the dispatch: item kinds and event types in order, repeats collapsed."""
     out = []
     for item in (live or {}).get("items", []):
@@ -1531,9 +1569,54 @@ def live_summary(live):
         label = item["kind"] if item["kind"] != "event" else f"event {item['event'].get('type')}"
         if item["kind"] == "event" and item["event"].get("type") == "turn-item.updated":
             label += f" {item['event'].get('payload', {}).get('type')}"
+        if startup and label == "event provider-session.updated":
+            label += f" {item['event']['payload'].get('startupPhase')}"
         if not out or out[-1] != label:
             out.append(label)
     return out
+
+
+def missing_claude_startup(live, reference):
+    """Check the full startup trace before live_summary collapses adjacent updates.
+
+    ClaudeAdapter restores launch in openQueryRuntime's finalizer. Its session write
+    can reach subscribers just after the reference's failure batch, even though
+    updatedAt precedes completedAt. Require that causal order and the exact batch.
+    Ferrum publishes synchronously and must restore launch before the failure.
+    """
+    items = [item for item in live["items"] if item.get("dispatched")]
+    events = [item.get("event", {}) for item in items]
+    sessions = [i for i, event in enumerate(events) if event.get("type") == "provider-session.updated"]
+    phases = [events[i]["payload"].get("startupPhase") for i in sessions]
+    if phases != ["launch", "launch", "mcp", "launch"]:
+        raise ValueError(f"unexpected startup phases {phases}")
+    start = sessions[2] + 1
+    restore = sessions[3]
+    failure = start + 1 if restore == start else start
+    batch = events[failure:failure + 5]
+    if [event.get("type") for event in batch] != [
+        "run-attempt.updated", "turn-item.updated", "run.updated", "node.updated", "provider-thread.updated"
+    ] or batch[0]["payload"].get("status") != "failed":
+        raise ValueError("expected the failed turn batch after MCP registration")
+    updated = events[restore]["payload"].get("updatedAt")
+    completed = batch[0]["payload"].get("completedAt")
+    if not updated or not completed or updated > completed:
+        raise ValueError("launch was not restored before the failure")
+    if restore != start:
+        if not reference or restore != failure + len(batch):
+            raise ValueError("unexpected launch delivery order")
+        items.insert(start, items.pop(restore))
+    return live_summary({"items": items}, startup=True)
+
+
+def steer_cancellation_race(reference, rust):
+    """Only the adjacent swap observed after an interrupt on 60731df4."""
+    prefix = ["event turn-item.updated run_interrupt_request", "event provider-turn.updated"]
+    pair = ["event turn-item.updated user_message", "event provider-session.updated"]
+    for i in range(2, len(reference) - 1):
+        if reference[i - 2:i + 2] == prefix + pair:
+            return rust == reference[:i] + pair[::-1] + reference[i + 2:]
+    return False
 
 
 def live_content(live):
@@ -1565,7 +1648,7 @@ def live_content(live):
 
 
 # Codex request params that carry the thread's runtime mode.
-CODEX_POLICY_KEYS = ("approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy")
+CODEX_POLICY_KEYS = ("approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy", "turnTrigger")
 # Claude Code flags that carry it.
 CLAUDE_POLICY_FLAGS = ("--permission-mode", "--permission-prompt-tool", "--allow-dangerously-skip-permissions")
 
@@ -2056,14 +2139,26 @@ def follow_up_turn(args, url, cookie, text, model=None):
     models = model if isinstance(model, list) else [model] * len(texts)
     for index, (one, selection) in enumerate(zip(texts, models)):
         suffix = "" if index == 0 else f"-{index + 1}"
+        message_id = f"message:follow-up{suffix}"
         runs = len(thread_projection(url, cookie).get("runs", []))
         rpc(url, cookie, "orchestration.dispatchCommand", {
             "type": "message.dispatch", "commandId": f"follow-up-message{suffix}", "threadId": THREAD,
-            "messageId": f"message:follow-up{suffix}", "text": one, "attachments": [],
+            "messageId": message_id, "text": one, "attachments": [],
             **({"modelSelection": selection} if selection else {}),
             "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
-        wait_for(url, cookie, lambda p: len(p.get("runs", [])) > runs
-                 and not any(r.get("status") in ACTIVE_RUN for r in p.get("runs", [])), 40)
+
+        # A switch can queue this message. Before another switch, also wait
+        # for the checkpoint so both adapters receive the same settled history.
+        def finished(projection):
+            rows = projection.get("runs", [])
+            return (len(rows) > runs and not any(r.get("status") in ACTIVE_RUN for r in rows)
+                    and any(r.get("userMessageId") == message_id
+                            and r.get("status") in {"completed", "failed", "interrupted", "cancelled"}
+                            and (index + 1 == len(texts) or r.get("checkpointId"))
+                            for r in rows))
+
+        if not finished(wait_for(url, cookie, finished, 40)):
+            raise RuntimeError(f"follow-up {message_id} did not settle")
     after = run_client(args, url, cookie, {"threadId": THREAD, "inspect": True})
     return {step: value for step, value in after["steps"].items() if "live" not in step}
 
@@ -2497,7 +2592,7 @@ def queued_child_followup(original, rust):
     return first == second
 
 
-def compare_turn(original, rust):
+def compare_turn(original, rust, scenario=None):
     """Problems with Rust's provider turn as the reference client sees it, by check name."""
     problems = {}
     status = [original.get("status"), rust.get("status")]
@@ -2585,9 +2680,20 @@ def compare_turn(original, rust):
             outcomes = [None if side.get(reply) is None else sorted(side[reply]) for side in live]
             if outcomes[0] != outcomes[1]:
                 problems[reply] = [f"original {live[0].get(reply)}", f"rust     {live[1].get(reply)}"]
-        summaries = [live_summary(side) for side in live]
+        if scenario == "claude missing":
+            try:
+                summaries = [missing_claude_startup(live[0], reference=True),
+                             missing_claude_startup(live[1], reference=False)]
+            except ValueError as error:
+                problems["startup"] = [str(error)]
+                summaries = [live_summary(side, startup=True) for side in live]
+        else:
+            summaries = [live_summary(side) for side in live]
         if summaries[0] != summaries[1]:
-            problems["live"] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
+            check = "live"
+            if scenario == "claude steer then stop" and steer_cancellation_race(*summaries):
+                check = "live steer cancellation order"
+            problems[check] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
         # Each record's own transitions, whatever order the servers' batches put them in.
         contents = [live_content(side) for side in live]
         if contents[0] != contents[1]:
@@ -2781,6 +2887,14 @@ def scenario_env(temporary, name, root, scenario, drivers):
            # "titleAfterTurn": the title CLI answers once the driver saw the turn settle.
            **({"FAKE_TITLE_GATE": str(log) + ".turn-settled"} if scenario.get("titleAfterTurn") else {}),
            "FAKE_PROVIDER_SCENARIO": str(FIXTURES / (scenario["scenario"] or "codex_turn.json"))}
+    if scenario.get("remoteWorktree"):
+        fixture = json.loads(Path(env["FAKE_PROVIDER_SCENARIO"]).read_text())
+        for step in fixture["variants"][0]["steps"]:
+            if step.get("mcp", {}).get("tool") == "delegate_task":
+                step["mcp"]["arguments"]["isolation"] = "worktree"
+        path = temporary / f"{name}-remote-worktree.json"
+        path.write_text(json.dumps(fixture))
+        env["FAKE_PROVIDER_SCENARIO"] = str(path)
     return env, fake_bin, log
 
 
@@ -2882,7 +2996,7 @@ def provider_turns(args, credentials):
                     outcomes[name]["allLaunches"] = launch_log.read_text().splitlines() if launch_log.exists() else []
                 outcomes[name]["cli"] = cli_approvals(log)
                 outcomes[name]["launch"] = cli_launch(log, temporary)
-                if scenario.get("uploads"):
+                if scenario.get("uploads") or scenario.get("comparePrompt"):
                     outcomes[name]["inputs"] = turn_inputs(log, temporary)
                 outcomes[name]["steers"] = turn_inputs(log, temporary, steers=True)
                 outcomes[name]["mcp"] = agent_mcp(log, temporary)
@@ -2890,7 +3004,7 @@ def provider_turns(args, credentials):
             for name, outcome in outcomes.items():
                 slug = scenario["name"].replace(" ", "-")
                 (args.dump / f"turn-{slug}-{name}.json").write_text(json.dumps(outcome, indent=2, sort_keys=True))
-        problems = compare_turn(outcomes["original"], outcomes["rust"])
+        problems = compare_turn(outcomes["original"], outcomes["rust"], scenario["name"])
         if "agent mcp" in problems:
             print_mcp_diagnostics(outcomes, fake_hosts, stderr_paths)
         expected = set(xfail.get(scenario["name"], {}))

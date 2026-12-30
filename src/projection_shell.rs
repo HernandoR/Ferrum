@@ -241,6 +241,37 @@ fn latest_unheld<'a>(runs: &[&'a Value]) -> Option<&'a Value> {
     latest
 }
 
+fn is_quiet(run: &Value, projection: &Value) -> bool {
+    let messages = array(projection, "messages");
+    run["status"] == "completed"
+        && run.get("output").is_none()
+        && messages
+            .iter()
+            .any(|m| m["id"] == run["userMessageId"] && m["scheduledTaskId"].is_string())
+        && !messages.iter().any(|m| {
+            m["runId"] == run["id"]
+                && m["id"] != run["userMessageId"]
+                && (m["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    || !array(m, "attachments").is_empty())
+        })
+        && !array(projection, "turnItems").iter().any(|item| {
+            if item["runId"] != run["id"]
+                || item["type"] != "dynamic_tool"
+                || item["status"] != "completed"
+            {
+                return false;
+            }
+            let name = item["toolName"].as_str().unwrap_or_default();
+            crate::wire_items::compact_output(&item["output"]).is_some_and(|out| {
+                out["isError"] != true
+                    && (((name.ends_with("send_to_user") || name == "execute")
+                        && out["sentMessage"].is_string())
+                        || ((name.ends_with("html_render") || name == "execute")
+                            && out["htmlRender"].is_object()))
+            })
+        })
+}
+
 fn is_background_wake(run: &Value, projection: &Value) -> bool {
     let messages = array(projection, "messages");
     let Some(message) = messages.iter().find(|m| m["id"] == run["userMessageId"]) else {
@@ -480,6 +511,17 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     }
     let run_field =
         |run: Option<&Value>, key: &str| run.map_or(Value::Null, |run| run[key].clone());
+    row.insert(
+        "latestRunQuiet".into(),
+        json!(latest.is_some_and(|r| is_quiet(r, projection))),
+    );
+    // Handoff also checks held, queued and silent runs.
+    if array(projection, "runs")
+        .iter()
+        .any(|r| is_activity(r) || r["status"] == "queued")
+    {
+        row.insert("handoffBlocked".into(), json!(true));
+    }
     row.insert("latestRunId".into(), run_field(latest, "id"));
     row.insert(
         "latestRunRequestedAt".into(),
@@ -588,6 +630,9 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     {
         row.insert("tags".into(), thread["tags"].clone());
     }
+    if let Some(group) = thread.get("group").filter(|v| v.is_object()) {
+        row.insert("group".into(), group.clone());
+    }
     if let Some(overrides) = thread.get("toolOverrides").filter(|v| v.is_object()) {
         row.insert("toolOverrides".into(), overrides.clone());
     }
@@ -606,11 +651,6 @@ pub(crate) fn shell(projection: &Value, fields: &[&str]) -> Value {
     for key in fields {
         if let Some(value) = row.remove(*key) {
             ordered.insert((*key).to_owned(), value);
-        }
-        if *key == "tags" {
-            if let Some(value) = row.remove("toolOverrides") {
-                ordered.insert("toolOverrides".to_owned(), value);
-            }
         }
     }
     ordered.extend(row);

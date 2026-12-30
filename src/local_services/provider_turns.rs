@@ -15,6 +15,7 @@ mod claude_forks;
 mod claude_sessions;
 mod claude_subagents;
 mod codex;
+mod codex_audio;
 mod codex_server;
 mod codex_subagents;
 mod muse;
@@ -27,10 +28,23 @@ mod sign_in;
 
 pub(crate) use codex_server::Registry as CodexServers;
 
+/// Only the local workspace has a relay. A remote agentd must keep its
+/// command servers on the machine where the provider runs.
+#[derive(Clone, Default)]
+pub(crate) struct ProviderGateway {
+    sign_in: std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>,
+    commands: Option<crate::mcp_gateway::relay::Registry>,
+}
+
 /// The provider processes a workspace keeps across turns: each Codex
 /// instance's shared app-server, and each thread's Claude CLI.
 #[derive(Default)]
 pub(crate) struct ProviderProcesses {
+    // Sibling instances can share an executable. Only a local turn of the
+    // same driver has to wait while its installer owns the write side.
+    gates: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::RwLock<()>>>,
+    >,
     codex: std::sync::Arc<CodexServers>,
     claude: std::sync::Arc<claude_sessions::Sessions>,
     acp: std::sync::Arc<acp::Sessions>,
@@ -39,14 +53,27 @@ pub(crate) struct ProviderProcesses {
     opencode: std::sync::Arc<opencode::Sessions>,
     /// Where the provider processes' protocol frames are recorded.
     events: ProviderEventLog,
-    /// The gateway's sign-in-required state, shared by the server that owns
-    /// the relay and this workspace's provider turns.
-    gateway_sign_in: std::sync::RwLock<std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>>,
+    gateway: std::sync::OnceLock<ProviderGateway>,
 }
 
 impl ProviderProcesses {
     pub(crate) fn provider_pids(&self) -> crate::host_resources::ProviderPids {
-        self.events.provider_pids()
+        let mut pids = self.events.provider_pids();
+        if let Some(commands) = self.gateway.get().and_then(|g| g.commands.as_ref()) {
+            pids.extend(commands.command_pids());
+        }
+        pids
+    }
+    pub(crate) fn installation_gate(
+        &self,
+        driver: &str,
+    ) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(driver.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Processes whose protocol frames go to `events`' per-thread logs.
@@ -63,27 +90,15 @@ impl ProviderProcesses {
         self.opencode.share_servers(owners);
     }
 
-    /// Share the relay registry's gateway sign-in state with this workspace's
-    /// provider turns.
-    pub(crate) fn share_gateway_sign_in(
+    pub(crate) fn share_gateway(
         &self,
-        gateway_sign_in: std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>,
+        registry: crate::mcp_gateway::relay::Registry,
+        managed: bool,
     ) {
-        *self
-            .gateway_sign_in
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = gateway_sign_in;
-    }
-
-    /// The gateway sign-in state provider turns ask about failed routed
-    /// servers.
-    pub(crate) fn gateway_sign_in(
-        &self,
-    ) -> std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn> {
-        self.gateway_sign_in
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        let _ = self.gateway.set(ProviderGateway {
+            sign_in: registry.gateway_sign_in(),
+            commands: (!managed).then_some(registry),
+        });
     }
 
     pub(crate) fn invalidate_codex_login(&self, instance: &str) {
@@ -117,7 +132,11 @@ impl ProviderProcesses {
 
     /// The continuation for `wake` ended without starting.
     pub(crate) fn retire_wake(&self, wake: &crate::workspace::provider::ProviderWake) {
-        self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        if crate::workspace::provider::is_acp(&wake.driver) {
+            self.acp.retire_wake(&wake.app_thread_id, wake.token);
+        } else {
+            self.claude.retire_wake(&wake.native_thread_id, wake.token);
+        }
     }
 
     /// Stop them all (the server is shutting down), once their turns ended
@@ -129,6 +148,9 @@ impl ProviderProcesses {
         self.pi.shutdown().await;
         self.muse.shutdown().await;
         self.opencode.shutdown().await;
+        if let Some(commands) = self.gateway.get().and_then(|g| g.commands.as_ref()) {
+            commands.stop_commands();
+        }
         self.events.flush().await;
     }
 }
@@ -153,7 +175,7 @@ pub(crate) fn start(
     cancel: oneshot::Receiver<()>,
     processes: std::sync::Arc<ProviderProcesses>,
 ) -> anyhow::Result<mpsc::UnboundedReceiver<TurnEvent>> {
-    let provider = spec
+    let mut provider = spec
         .provider
         .clone()
         .ok_or_else(|| anyhow::anyhow!("the turn names no provider"))?;
@@ -174,69 +196,103 @@ pub(crate) fn start(
         return Ok(receiver);
     }
     let responses = requests::register(&spec.turn_id);
-    if provider.driver == CODEX {
-        // A subagent that ends after its parent's turn wakes the parent.
-        processes.codex.share_wakes(processes.claude.wake_sender());
-        // What it does meanwhile is recorded as it arrives.
-        processes
-            .codex
-            .share_idle_events(processes.claude.idle_sender());
-        tokio::spawn(codex::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.codex.clone(),
-            processes.gateway_sign_in(),
-        ));
-    } else if provider.driver == crate::workspace::provider::PI {
-        tokio::spawn(pi::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.pi.clone(),
-        ));
-    } else if provider.driver == crate::workspace::provider::MUSE {
-        tokio::spawn(muse::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.muse.clone(),
-        ));
-    } else if provider.driver == crate::workspace::provider::OPENCODE {
-        tokio::spawn(opencode::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.opencode.clone(),
-        ));
-    } else if crate::workspace::provider::is_acp(&provider.driver) {
-        tokio::spawn(acp::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.acp.clone(),
-        ));
-    } else {
-        tokio::spawn(claude::run(
-            spec,
-            provider,
-            cancel,
-            responses,
-            sink,
-            processes.claude.clone(),
-            processes.gateway_sign_in(),
-        ));
-    }
+    let gateway = processes.gateway.get().cloned().unwrap_or_default();
+    let gate = processes.installation_gate(&provider.driver);
+    tokio::spawn(async move {
+        let mut cancel = cancel;
+        let _turn = tokio::select! {
+            lease = gate.read() => lease,
+            _ = &mut cancel => return sink.finish(TurnEnd::interrupted(true)),
+        };
+        if provider.driver == CODEX {
+            // A subagent that ends after its parent's turn wakes the parent.
+            processes.codex.share_wakes(processes.claude.wake_sender());
+            // What it does meanwhile is recorded as it arrives.
+            processes
+                .codex
+                .share_idle_events(processes.claude.idle_sender());
+            Box::pin(codex::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.codex.clone(),
+                gateway,
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::PI {
+            Box::pin(pi::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.pi.clone(),
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::MUSE {
+            Box::pin(muse::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.muse.clone(),
+            ))
+            .await;
+        } else if provider.driver == crate::workspace::provider::OPENCODE {
+            // A configured server may run on another host, with its own
+            // environment and filesystem. Leave that server's commands alone.
+            if let Some(commands) = gateway.commands {
+                if provider
+                    .opencode
+                    .as_ref()
+                    .is_none_or(|config| config.server_url.trim().is_empty())
+                {
+                    commands.relay_commands(&spec, &mut provider, |_| true);
+                } else {
+                    commands.clear_commands(&provider);
+                }
+            }
+            Box::pin(opencode::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.opencode.clone(),
+            ))
+            .await;
+        } else if crate::workspace::provider::is_acp(&provider.driver) {
+            // ACP's existing stdio bridge reaches these routes on agents
+            // without native HTTP MCP support.
+            if let Some(commands) = gateway.commands {
+                commands.relay_commands(&spec, &mut provider, |_| true);
+            }
+            Box::pin(acp::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.acp.clone(),
+                processes.claude.wake_sender(),
+            ))
+            .await;
+        } else {
+            Box::pin(claude::run(
+                spec,
+                provider,
+                cancel,
+                responses,
+                sink,
+                processes.claude.clone(),
+                gateway.sign_in,
+            ))
+            .await;
+        }
+    });
     Ok(receiver)
 }
 
@@ -296,15 +352,15 @@ pub(crate) async fn rollback(
             )
             .await
         }
-        // Claude: nothing is sent; the held CLI (which still has the dropped turns) closes, and
-        // the next turn resumes at the target turn's last message (the head).
         crate::workspace::provider::PI => match rewind.boundary.clone() {
             Some(entry) => pi::rollback(spec.clone(), provider, entry, processes.pi.clone()).await,
             None => Ok(crate::workspace::ProviderRewound::default()),
         },
+        // Claude: nothing is sent; the held CLI (which still has the dropped turns) closes, and
+        // the next turn resumes at the target turn's last message (the head).
         crate::workspace::provider::CLAUDE_AGENT => {
             if let Some(session) = provider.resume.as_deref().filter(|id| !id.is_empty()) {
-                processes.claude.close(session);
+                processes.claude.rewind(session);
             }
             Ok(crate::workspace::ProviderRewound {
                 native_thread: None,
@@ -772,6 +828,12 @@ impl Cli {
     /// The lines read while no turn ran, in order.
     pub(crate) fn buffered_lines(&self) -> impl Iterator<Item = &str> {
         self.buffered.iter().map(String::as_str)
+    }
+
+    /// Drop all buffered ACP lines when a wake is retired (after any buffered
+    /// requests have already been refused).
+    pub(crate) fn drop_buffered_acp_updates(&mut self) {
+        self.buffered.clear();
     }
 
     /// Drop the buffered wake a continuation would have shown: through its

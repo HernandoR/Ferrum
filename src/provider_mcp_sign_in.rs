@@ -727,6 +727,7 @@ mod tests {
             // The thread now runs on claudeAgent; the old Codex provider thread
             // is still the live session a sign-in can name.
             thread.provider.thread = Some(crate::provider_state::ThreadRecord {
+                stored_id: None,
                 driver: CLAUDE_AGENT.into(),
                 first_run,
                 created_at: 1,

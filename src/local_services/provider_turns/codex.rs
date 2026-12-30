@@ -4,9 +4,7 @@ use super::requests;
 use super::{
     cancelled, codex_crashed, next_response, program, sleep_until, Cli, Launch, Sink, TurnEnd,
 };
-use crate::mcp_gateway::relay::{
-    codex_mcp_startup_needs_sign_in, codex_mcp_startup_notice, GatewaySignIn,
-};
+use crate::mcp_gateway::relay::{codex_mcp_startup_needs_sign_in, codex_mcp_startup_notice};
 use crate::workspace::provider::{
     mcp_variable_record, PlanStep, ProviderFailure, ProviderItem, ProviderTurn, RuntimeResponse,
     ThreadDisposition, TokenUsage, TurnStatus, CODEX, PROVIDER_RETRY_ITEM,
@@ -22,8 +20,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// The server version the reference reports to Codex.
-const SERVER_VERSION: &str = "0.1.15";
+use crate::environment::SERVER_VERSION;
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -58,7 +55,7 @@ pub(super) async fn run(
     responses: mpsc::UnboundedReceiver<RuntimeResponse>,
     sink: Sink,
     servers: std::sync::Arc<super::codex_server::Registry>,
-    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
+    gateway: super::ProviderGateway,
 ) {
     let cli = match super::codex_server::acquire(&servers, &spec, &provider, &sink.log) {
         Ok(cli) => cli,
@@ -92,12 +89,13 @@ pub(super) async fn run(
         usage_baseline: None,
         rate_limits: None,
         turn_usage: TurnUsage::default(),
+        reported_model: None,
         thread_id: None,
         app_thread_id: provider.app_thread_id.clone(),
         turn_key: provider
             .turn_ordinal
             .map_or_else(|| "turn".to_owned(), |ordinal| ordinal.to_string()),
-        gateway_sign_in,
+        gateway,
         history_injected: false,
         turn_id: None,
         terminal: None,
@@ -253,13 +251,16 @@ struct Session {
     usage_baseline: Option<Breakdown>,
     /// What this turn used so far.
     turn_usage: TurnUsage,
+    /// Model reported by Codex on `thread/resume`, `thread/settings/updated`,
+    /// or `model/rerouted` (`reportedTurnModel`).
+    reported_model: Option<String>,
     thread_id: Option<String>,
     /// The app thread this turn belongs to, for its MCP sign-in notices.
     app_thread_id: String,
     /// This turn's key in the thread, naming its sign-in notice items.
     turn_key: String,
     /// The gateway's sign-in-required state, for failed routed servers.
-    gateway_sign_in: std::sync::Arc<GatewaySignIn>,
+    gateway: super::ProviderGateway,
     /// The turn's context handoff went to the thread with
     /// `thread/inject_items` (reported on its provider turn).
     history_injected: bool,
@@ -407,10 +408,14 @@ impl TurnUsage {
     }
 
     /// The reference's completeCodexTurnTokenUsage.
-    fn complete(&self, completed: bool) -> Value {
+    fn complete(&self, completed: bool, model: Option<&str>) -> Value {
         if !self.observed {
-            return json!({"usageStatus": "unavailable", "usageScope": "main_agent",
+            let mut usage = json!({"usageStatus": "unavailable", "usageScope": "main_agent",
                 "hasSubagents": self.has_subagents});
+            if let Some(model) = model {
+                usage["models"] = json!([model]);
+            }
+            return usage;
         }
         let mut usage = json!({
             "usageStatus": if completed { "complete" } else { "partial" },
@@ -423,6 +428,9 @@ impl TurnUsage {
         });
         if let Some(creation) = self.cache_creation {
             usage["cacheCreationTokens"] = json!(self.input.min(creation));
+        }
+        if let Some(model) = model {
+            usage["models"] = json!([model]);
         }
         usage
     }
@@ -521,7 +529,9 @@ impl Session {
         if self.turn_id.is_some() && !crashed {
             let completed = end.status == TurnStatus::Completed;
             self.sink.send(ProviderEvent::TurnUsage {
-                usage: self.turn_usage.complete(completed),
+                usage: self
+                    .turn_usage
+                    .complete(completed, self.reported_model.as_deref()),
             });
         }
         end
@@ -556,6 +566,43 @@ impl Session {
             *initialized = true;
         }
         drop(initialized);
+        if let Some(registry) = self
+            .gateway
+            .commands
+            .clone()
+            .filter(|r| r.has_commands(provider))
+        {
+            // A command and a URL merged by Codex under the same name break
+            // startup. Managed installations may allowlist commands by name
+            // and arguments, so keep direct stdio unless both probes succeed.
+            let config = tokio::time::timeout(Duration::from_secs(5), async {
+                let policy = self.request("configRequirements/read", Value::Null).await?;
+                if policy.get("requirements") != Some(&Value::Null) {
+                    return Ok(None);
+                }
+                let result = self
+                    .request(
+                        "config/read",
+                        json!({
+                            "cwd": spec.cwd, "includeLayers": false,
+                        }),
+                    )
+                    .await?;
+                Ok(result.get("config").filter(|c| c.is_object()).cloned())
+            })
+            .await;
+            match config {
+                Ok(Ok(Some(config))) => {
+                    let mut routed = provider.clone();
+                    registry.relay_commands(spec, &mut routed, |name| {
+                        config["mcp_servers"].get(name).is_none()
+                    });
+                    return self.open_thread(spec, &routed).await;
+                }
+                Ok(Err(error @ (Failed::Cancelled | Failed::Closed))) => return Err(error),
+                _ => registry.clear_commands(provider),
+            }
+        }
         self.open_thread(spec, provider).await
     }
 
@@ -610,11 +657,33 @@ impl Session {
         } else if let Some(resume) = provider.resume.as_deref().filter(|id| !id.is_empty()) {
             let mut params = thread_params.clone();
             params["threadId"] = json!(resume);
-            // The reference resumes without replaying the thread's turns.
+            // The reference resumes without replaying the thread's turns, carrying
+            // `codexLoadPermissions` only on restart continuations so an active goal
+            // cannot exceed the run's permissions before the turn starts.
             params["excludeTurns"] = json!(true);
+            if provider.restart_continuation {
+                let (approval_policy, reviewer, sandbox_policy) =
+                    runtime_mode_policy(&self.runtime_mode);
+                params["approvalsReviewer"] = json!(reviewer);
+                params["approvalPolicy"] = approval_policy;
+                params["sandbox"] = json!(if sandbox_policy["type"] == "dangerFullAccess" {
+                    "danger-full-access"
+                } else {
+                    "read-only"
+                });
+            }
             match self.request("thread/resume", params).await {
                 Ok(reply) => {
                     resumed = true;
+                    if reply["thread"]["id"].as_str() == Some(resume) {
+                        if let Some(reported) = reply["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        {
+                            self.reported_model = Some(reported.to_owned());
+                        }
+                    }
                     thread = Some(reply);
                 }
                 // A thread Codex no longer has starts over, as the reference does.
@@ -700,11 +769,17 @@ impl Session {
             if !text.is_empty() {
                 input.push(json!({"type": "text", "text": text}));
             }
-            for attachment in provider
-                .attachments
-                .iter()
-                .filter(|a| attachment_prompt::is_native_image(a))
-            {
+            let mut audio_bytes = 0u64;
+            for attachment in &provider.attachments {
+                if !attachment_prompt::is_native_image(attachment) {
+                    if provider.supports_audio_input {
+                        if let Some(size) = super::codex_audio::audio_size(attachment) {
+                            audio_bytes = audio_bytes.saturating_add(size);
+                            input.push(json!({"type":"localAudio", "path":attachment["path"]}));
+                        }
+                    }
+                    continue;
+                }
                 match attachment_prompt::image_base64(attachment) {
                     Ok(data) => input.push(json!({
                         "type": "image",
@@ -717,6 +792,9 @@ impl Session {
                         ))
                     }
                 }
+            }
+            if audio_bytes > super::codex_audio::BUDGET {
+                input.retain(|item| item["type"] != "localAudio");
             }
         }
         let mut turn_params = json!({
@@ -750,6 +828,9 @@ impl Session {
                 provider.reasoning_effort.as_deref(),
                 mcp.device_tools,
             );
+        }
+        if let Some(trigger) = &provider.turn_trigger {
+            turn_params["turnTrigger"] = json!(trigger);
         }
         let started = self.request("turn/start", turn_params).await?;
         if let Some(id) = started["turn"]["id"].as_str() {
@@ -1057,7 +1138,7 @@ impl Session {
                 native_turn_ref: None,
                 conversation_head: None,
                 status: TurnStatus::Running,
-                model: None,
+                model: self.reported_model.clone(),
                 session: None,
                 history_injected: self.history_injected,
             });
@@ -1351,6 +1432,35 @@ impl Session {
             }
         }
         match method {
+            "thread/settings/updated" => {
+                if let Some(reported) = params["threadSettings"]["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    self.reported_model = Some(reported.to_owned());
+                }
+            }
+            "model/rerouted" => {
+                if let Some(reported) = params["toModel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    self.reported_model = Some(reported.to_owned());
+                    if let Some(id) = self.turn_id.clone() {
+                        self.sink.send(ProviderEvent::ProviderTurn {
+                            native_turn_id: Some(id),
+                            native_turn_ref: None,
+                            conversation_head: None,
+                            status: TurnStatus::Running,
+                            model: self.reported_model.clone(),
+                            session: None,
+                            history_injected: self.history_injected,
+                        });
+                    }
+                }
+            }
             "turn/started" => {
                 if let Some(id) = params["turn"]["id"].as_str() {
                     self.turn_started(id);
@@ -1540,7 +1650,7 @@ impl Session {
         }
         let error = params["error"].as_str();
         let sign_in = codex_mcp_startup_needs_sign_in(params)
-            || self.gateway_sign_in.required(&self.app_thread_id, name);
+            || self.gateway.sign_in.required(&self.app_thread_id, name);
         let preview = codex_mcp_startup_notice(
             &format!("mcp-startup-failed:{}:{name}", self.turn_key),
             name,
@@ -2133,6 +2243,9 @@ pub(super) fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         "mcp_optional_startup_grace_ms": 10_000,
         "features.concurrent_reasoning_summaries": true,
     });
+    if let Some(effort) = &provider.reasoning_effort {
+        config["model_reasoning_effort"] = json!(effort);
+    }
     if !provider.app_thread_id.is_empty() {
         config["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!(provider.app_thread_id);
     }
@@ -2506,6 +2619,7 @@ mod tests {
             mcp: Some(crate::workspace::provider::McpServer {
                 url: "https://t3.example/mcp".into(),
                 authorization: "Bearer t3-session".into(),
+                browser_tools: false,
                 device_tools: false,
             }),
             mcp_servers: vec![

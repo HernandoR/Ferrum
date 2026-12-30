@@ -20,7 +20,7 @@ const CAPABILITIES_TIMEOUT_MS: u64 = 25_000;
 const READ_TIMEOUT: Duration = Duration::from_millis(4_000);
 /// `CAPABILITIES_PROBE_TTL`: a probe that read usage is reused this long.
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5 * 60);
-const SDK_VERSION: &str = "0.3.321";
+pub(crate) const SDK_VERSION: &str = "0.3.321";
 const MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// Variables a Claude Code session that started this server exports, which
@@ -1390,7 +1390,7 @@ pub(super) async fn check(
     if caps.account["apiProvider"] == "bedrock" {
         auth["type"] = json!("bedrock");
         auth["label"] = json!("Amazon Bedrock");
-    } else if let Some(origin) = endpoint {
+    } else if let Some(origin) = &endpoint {
         auth["type"] = json!("customEndpoint");
         auth["label"] = json!("Custom API endpoint");
         if let Some(origin) = origin {
@@ -1421,7 +1421,7 @@ pub(super) async fn check(
             usage["resetCredits"] = credits;
         }
     }
-    if incomplete {
+    if incomplete && endpoint.is_some() {
         base.extra.push(("modelsIncomplete", json!(true)));
     }
     Draft {

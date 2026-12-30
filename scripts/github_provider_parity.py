@@ -50,7 +50,7 @@ PR.update({"body":"PR body","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","
            "closedAt":None,"headRefName":"feature","baseRefName":"main","headRefOid":"a"*40,
            "isCrossRepository":False,"maintainerCanModify":False,"headRepositoryOwner":{"__typename":"User","login":"tester"},
            "headRepository":{"viewerPermission":"WRITE","nameWithOwner":REPO,"id":"R1"},"headRef":{"id":"HD_3"},
-           "autoMergeRequest":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
+           "autoMergeRequest":None,"isInMergeQueue":False,"mergeQueueEntry":None,"mergeQueueRemovals":{"nodes":[]},"viewerCanUpdateBranch":True,"isMergeQueueEnabled":False,
            "baseRef":{"compare":{"behindBy":0}},"reviewRequests":{"nodes":[]},"labels":{"nodes":[LABEL]},
            "latestReviews":{"nodes":[]},"stack":None,"stackEntry":None,"commits":{"nodes":[{"commit":{
                "statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[{"__typename":"CheckRun","name":"build",
@@ -98,6 +98,12 @@ class Provider(BaseHTTPRequestHandler):
         if hasattr(self.server, "requests"):
             self.server.requests.append(f"GET {self.path}")
         path = urlsplit(self.path).path
+        if path == f"/repos/{REPO}/pulls/3/artifacts":
+            return self.reply(200, [
+                {"number": 1, "name": "report", "type": "embedded_html", "body": "<b>ok</b>",
+                 "updated_at": "v2", "updated_by_actor": {"login": "fixture"}, "commit_oid": None},
+                {"number": 2, "name": "results", "type": "generic", "body": "passed",
+                 "updated_at": "v1", "updated_by_actor": None, "commit_oid": "abc1234"}])
         if hasattr(self.server, "forge_calls"):
             self.server.forge_calls.append(("GET", self.path, None))
             if path == f"/repos/{REPO}":
@@ -316,6 +322,10 @@ class Provider(BaseHTTPRequestHandler):
             elif "pullRequest(number:" in query:
                 alias = re.search(r"(\w+)\s*:\s*repository\(", query)
                 result = {(alias.group(1) if alias else "repository"): self.server.repository}
+            elif "query PullRequestBaseMergeRules(" in query:
+                result = {"repository": {**self.server.repository, "ref": {
+                    "refUpdateRule": None, "rules": {"nodes": [], "pageInfo": {
+                        "hasNextPage": False, "endCursor": None}}}}}
             elif "defaultBranchRef" in query and "qualifiedName" in query:
                 result = {"node":{"__typename":"Repository","defaultBranchRef":{"name":"main"},
                                   "ref":{"target":{"__typename":"Commit","oid":self.server.ref_oid}} if self.server.ref_oid else None}}
@@ -416,6 +426,9 @@ def main():
             rpc("issues.setState", {**issue, "key": "13", "state": "Unknown"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Completed"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Unknown"}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "v2"}}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "old"}}),
             rpc("pullRequests.preview", ref),
             rpc("pullRequests.stack", ref),
             rpc("pullRequests.stack", {**ref,"number":99}),

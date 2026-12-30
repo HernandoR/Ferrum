@@ -605,7 +605,12 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
     let mut branch_name = branch(cwd).await;
     let primary = primary(cwd).await;
     let repo = primary.as_ref().and_then(|(_, s)| s.as_deref());
-    let cli = Github::new(&tools.gh, cwd);
+    let cli = Github::new(&tools.gh, cwd)
+        .routed(
+            crate::provider_rpc::host_settings(),
+            repo.unwrap_or_default(),
+        )
+        .await;
     let term = if repo.is_some() {
         "PR"
     } else {
@@ -745,10 +750,12 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
             };
             if wants_feature {
                 let name = feature(cwd, &suggestion).await?;
+                g.phase = Some("commit");
+                g.emit(vec![json!({"kind":"phase_started","phase":"commit","label":"Committing...","createdBranch":name})]).await;
                 branch_step = json!({"status":"created","name":name});
                 branch_name = Some(name);
             }
-            commit_step = commit(g, paths, &subject, &body, announced).await?;
+            commit_step = commit(g, paths, &subject, &body, announced || wants_feature).await?;
         } else if wants_feature {
             return Err(manager(
                 cwd,

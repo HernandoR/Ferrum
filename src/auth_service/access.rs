@@ -65,7 +65,7 @@ fn scopes(scopes: &[String]) -> Vec<&String> {
         .collect()
 }
 fn link(g: &Grant) -> Value {
-    let mut v = json!({"id":g.id,"scopes":scopes(&g.scopes),"permissions":g.scopes,"subject":if g.binding.is_some(){"cloud-connect"}else{"one-time-token"}});
+    let mut v = json!({"id":g.id,"scopes":scopes(&g.scopes),"permissions":g.scopes,"subject":if g.binding.is_some() && !g.session_key_bound {"cloud-connect"}else{"one-time-token"}});
     if let Some(label) = &g.label {
         v["label"] = json!(label);
     }

@@ -228,15 +228,24 @@ impl Cache {
                 .map(|s| repository_key_from_remote(&s)),
             None => None,
         };
+        let worktree = branch
+            .strip_prefix("t3code/pr-")
+            .or_else(|| branch.strip_prefix("t3code-pr-"))
+            .and_then(|s| s.split_once(['/', '-']))
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
         let tracks_fork_head = source
             .as_ref()
             .is_some_and(|s| !s.eq_ignore_ascii_case(&target))
-            && (remote.as_deref() != Some("origin")
-                || branch.starts_with("t3code/pr-")
-                || branch.starts_with("t3code-pr-"));
+            && (remote.as_deref() != Some("origin") || worktree);
+        // An ordinary branch cut from another branch publishes under its own
+        // name. Only PR worktrees and aliases can borrow an upstream head.
+        let alias = worktree
+            || (branch.ends_with(&format!("/{head}"))
+                && upstream.is_some_and(|u| u.ends_with(&format!("/{branch}"))));
         if head != branch
             && !tracks_fork_head
-            && (default.map_or(matches!(head.as_str(), "main" | "master"), |s| s == head)
+            && (!alias
+                || default.map_or(matches!(head.as_str(), "main" | "master"), |s| s == head)
                 || read_branch_base(cwd, branch).await.as_deref() == Some(head.as_str()))
         {
             let r = published
@@ -355,7 +364,9 @@ impl Key {
     async fn github_rows(&self, open: bool) -> Result<Vec<Value>, ()> {
         let (hostname, repo) = self.target.split_once('/').ok_or(())?;
         let (owner, name) = repo.split_once('/').ok_or(())?;
-        let gh = Github::at_host(Path::new("gh"), &self.cwd, hostname);
+        let gh = Github::at_host(Path::new("gh"), &self.cwd, hostname)
+            .routed(crate::provider_rpc::host_settings(), repo)
+            .await;
         let owner_head = self
             .source
             .as_deref()

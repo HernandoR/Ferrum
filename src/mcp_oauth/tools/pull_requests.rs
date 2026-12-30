@@ -381,28 +381,7 @@ async fn sync_link<S: McpHost>(host: &Arc<S>, thread: &Value, target: &Value) {
     else {
         return;
     };
-    let mut snapshot = fields(
-        &summary,
-        &[
-            "state",
-            "title",
-            "headBranch",
-            "baseBranch",
-            "isDraft",
-            "updatedAt",
-            "closedAt",
-            "mergedAt",
-            "author",
-            "additions",
-            "deletions",
-            "changedFiles",
-            "reviewDecision",
-            "checksState",
-            "mergeability",
-            "rebaseRequired",
-        ],
-    );
-    snapshot["syncedAt"] = json!(crate::auth_service::iso(crate::auth_service::now()));
+    let snapshot = crate::thread_projection::pull_request_snapshot(&summary);
     let mut command = fields(target, &["host", "repository", "number"]);
     command["snapshot"] = snapshot;
     command["stack"] = summary.get("stack").cloned().unwrap_or(Value::Null);

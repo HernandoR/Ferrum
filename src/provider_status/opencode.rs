@@ -1326,6 +1326,25 @@ impl Owners {
         }
     }
 
+    /// Retire only idle processes. A live session still owns its server.
+    pub(super) async fn retire_idle(&self, instance: &str) {
+        self.probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(instance);
+        let mut servers = self.servers.lock().await;
+        for key in [format!("{instance}\0v1"), format!("{instance}\0v2")] {
+            if servers.get(&key).is_some_and(|s| s.borrowers == 0) {
+                if let Some(mut server) = servers.remove(&key) {
+                    if let Some(idle) = server.idle.take() {
+                        idle.abort();
+                    }
+                    let _ = server.child.start_kill();
+                }
+            }
+        }
+    }
+
     /// Stop every managed server now.
     #[cfg(test)]
     pub(crate) async fn stop_all(&self) {
@@ -1602,9 +1621,9 @@ async fn v2_usage(
     let mut windows = Vec::new();
     if let Some(go) = go {
         for (key, kind, label, duration) in [
-            ("rolling", "session", "Session", Some(300)),
-            ("weekly", "weekly", "Weekly", Some(10080)),
-            ("monthly", "monthly", "Monthly", None),
+            ("rolling", "session", "session", Some(300)),
+            ("weekly", "weekly", "weekly", Some(10080)),
+            ("monthly", "monthly", "monthly", None),
         ] {
             let meter = &go[key];
             let used = if meter["limited"] == true {
@@ -1612,7 +1631,7 @@ async fn v2_usage(
             } else {
                 super::clamp_percent(meter["percent"].as_f64().ok_or("decode")?)
             };
-            let mut window = json!({"id": format!("go_{key}"), "kind": kind, "label": format!("Go · {label}"),
+            let mut window = json!({"id": format!("go_{key}"), "kind": kind, "label": format!("Go {label}"),
                 "usedPercent": super::js_number(used),
                 "resetsAt": crate::auth_service::iso(meter["resetsAt"].as_f64().ok_or("decode")? as i64)});
             if let Some(duration) = duration {
@@ -1746,15 +1765,9 @@ fn go_limits(key: &str, response: &Response, checked_at: &str) -> Option<Value> 
     let body: Value = serde_json::from_str(&response.body).ok()?;
     let mut windows = Vec::new();
     for (key_name, id, kind, label, duration) in [
-        (
-            "rolling",
-            "go_rolling",
-            "session",
-            "Go · Session",
-            Some(300),
-        ),
-        ("weekly", "go_weekly", "weekly", "Go · Weekly", Some(10080)),
-        ("monthly", "go_monthly", "monthly", "Go · Monthly", None),
+        ("rolling", "go_rolling", "session", "Go session", Some(300)),
+        ("weekly", "go_weekly", "weekly", "Go weekly", Some(10080)),
+        ("monthly", "go_monthly", "monthly", "Go monthly", None),
     ] {
         let window = &body["usage"][key_name];
         let percent = window["percent"].as_f64().filter(|p| p.is_finite())?;
@@ -1814,6 +1827,18 @@ fn is_native_command_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/").to_lowercase();
     normalized.ends_with("/.opencode/bin/opencode")
         || normalized.ends_with("/.opencode/bin/opencode.exe")
+}
+
+pub(super) async fn local_maintenance(
+    config: &Value,
+    env: &ProcessEnv,
+) -> Option<maintenance::Capabilities> {
+    let settings = Settings::of(config);
+    if settings.external() && !is_local_server_url(&settings.server_url) {
+        return None;
+    }
+    let probe = probe_binary(&settings.binary, &probe_env(env)).await.ok()?;
+    Some(maintenance_for(Some(probe.generation), &settings.binary, env).await)
 }
 
 /// `openCodeUpdateFor(generation)`.

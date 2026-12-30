@@ -180,6 +180,13 @@ def fake_bitbucket(seen):
                         row["links"]["html"]["href"] = f"https://bitbucket.org/{WRITE}/pull-requests/7"
                         self.server.forge_rows.append(row)
                         return self.reply(201, row)
+            if path.startswith(f"/2.0/repositories/{WRITE}/pipelines/"):
+                if method == "POST":
+                    return self.reply(201, {"uuid": "new"})
+                sha = "a" if path.endswith("/42") else "b"
+                return self.reply(200, {"uuid": "fixture", "state": {"name": "COMPLETED"},
+                    "target": {"type": "pipeline_ref_target", "ref_type": "branch", "ref_name": "work",
+                               "commit": {"hash": sha * 40}}})
             if path == "/2.0/user":
                 return self.reply(200, {"username": "fixture-viewer", "nickname": "fixture-viewer", "display_name": "Fixture Viewer"})
             if path == "/2.0/user/workspaces/example-org/permissions/repositories":
@@ -214,6 +221,13 @@ def fake_bitbucket(seen):
             if method == "GET" and rest == "/conflicts":
                 return self.reply(200, {"values": [] if number == 7 else [{"path": "x"}]})
             if method == "GET" and rest == "/statuses":
+                if number == 8:
+                    return self.reply(200, {"values": [
+                        {"key": name, "name": name, "state": "FAILED", "commit": {"hash": "a"*40},
+                         "url": f"https://bitbucket.org/{repo}/pipelines/results/{run}"}
+                        for name, repo, run in [("one", WRITE, 42), ("two", WRITE, 42),
+                                                ("wrong commit", WRITE, 43), ("other repo", READ, 42)]
+                    ], "next": None})
                 return self.reply(200, {"values": STATUSES, "next": None})
             if method == "GET" and rest == "/comments":
                 page = int(query.get("page", ["1"])[0])

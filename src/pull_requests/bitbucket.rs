@@ -17,7 +17,7 @@ const MAX_LIST_PAGES: usize = 10;
 const FILTERED_LIST_READS: usize = 5;
 
 pub(super) const UNAUTHENTICATED: &str =
-    "Bitbucket rejected the configured credentials. Check them in Settings → Source control & issues.";
+    "Bitbucket rejected the configured credentials. Check Settings → Source control & issues (an access token there takes precedence over an API token); API tokens require \"Create API token with scopes\" for Bitbucket, not classic Atlassian API tokens.";
 
 /// The viewer, or why it could not be read (`bitbucketProviderFailure`): `unauthenticated` for
 /// HTTP 401, otherwise an operation failure with the API's detail.
@@ -103,7 +103,15 @@ const VIEWER_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// `resolveViewers` for a Bitbucket host: the viewer kept from the last ten minutes, or a fresh one.
 pub(super) async fn viewer_for(host: &str) -> Viewer {
-    if let Some((at, name)) = VIEWERS.lock().unwrap().get(host) {
+    use std::hash::BuildHasher;
+    static SCOPE: std::sync::LazyLock<std::collections::hash_map::RandomState> =
+        std::sync::LazyLock::new(Default::default);
+    let credential = match crate::bitbucket_credential::current().await {
+        Ok(c) => c,
+        Err(_) => return Viewer::Unauthenticated,
+    };
+    let key = format!("{host}:{}", SCOPE.hash_one((base_url(), credential)));
+    if let Some((at, name)) = VIEWERS.lock().unwrap().get(&key) {
         if at.elapsed() <= VIEWER_CACHE_TTL {
             return Viewer::Known(name.clone());
         }
@@ -113,7 +121,7 @@ pub(super) async fn viewer_for(host: &str) -> Viewer {
         VIEWERS
             .lock()
             .unwrap()
-            .insert(host.to_owned(), (std::time::Instant::now(), name.clone()));
+            .insert(key, (std::time::Instant::now(), name.clone()));
     }
     viewer
 }
@@ -466,7 +474,7 @@ async fn read_slice(target: &Target<'_>, cursor: Option<&Cursor>) -> Batch {
         .map(|item| {
             let requested = item.author.as_ref().and_then(|a| a["login"].as_str()).map(str::to_lowercase).as_deref() != Some(viewer.as_str())
                 && item.review_request_logins.iter().any(|l| l.to_lowercase() == viewer);
-            json!({"provider": "bitbucket", "host": target.host, "projectId": target.project_id,
+            json!({"viewer":target.viewer,"provider": "bitbucket", "host": target.host, "projectId": target.project_id,
                 "projectTitle": target.project_title, "repository": target.repository, "number": item.number,
                 "title": item.title, "url": item.url, "author": item.author, "headBranch": item.head_branch,
                 "baseBranch": item.base_branch, "state": item.state, "isDraft": item.is_draft,

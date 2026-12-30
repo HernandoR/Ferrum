@@ -30,7 +30,7 @@ from tempfile import TemporaryDirectory
 import client_thread_parity as turns
 from parity_harness import managed_server, run_concurrently
 from thread_launch_shutdown_parity import (CASES, LIVE, effects_pending, item_statuses, launched_thread, outcome,
-                                           stored_item_statuses, stored_run_statuses, turn_accepted)
+                                           save_conversation, stored_item_statuses, stored_run_statuses, turn_accepted)
 
 ORDERS = {"reference -> reference": ("reference", "reference"), "rust -> reference": ("rust", "reference")}
 
@@ -65,6 +65,8 @@ def one(credentials, case, first, second):
             if not recorded(view):
                 raise RuntimeError(f"{case}: {first} never recorded the launched run as started "
                                    f"({stored_run_statuses(root, launched)})")
+            if case == "running":
+                save_conversation(root, view)
         # Killed: the database still holds the run live, as nothing settled it.
         left = stored_run_statuses(root, launched)
         if not any(status in LIVE for status in left):

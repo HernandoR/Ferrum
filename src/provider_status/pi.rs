@@ -714,6 +714,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 struct Discovery {
+    default_capabilities: Value,
     models: Vec<Value>,
     slash_commands: Vec<Value>,
     skills: Vec<Value>,
@@ -756,6 +757,15 @@ async fn discover(
     let active = record_field(&inventory.state, "model");
     let active_provider = record_string(active, "provider");
     let active_id = record_string(active, "id");
+    let default_capabilities = active_provider
+        .as_ref()
+        .zip(active_id.as_ref())
+        .and_then(|(provider, id)| {
+            let slug = format!("{provider}/{id}");
+            discovered.iter().find(|model| model["slug"] == slug)
+        })
+        .map(|model| model["capabilities"].clone())
+        .unwrap_or_else(empty_capabilities);
     let unavailable_active_model = match (active_provider, active_id) {
         (Some(provider), Some(id))
             if !discovered
@@ -780,6 +790,7 @@ async fn discover(
             .collect(),
     };
     Ok(Discovery {
+        default_capabilities,
         authenticated: !discovered.is_empty(),
         models,
         slash_commands,
@@ -956,7 +967,13 @@ pub(super) async fn check(
         auth: json!({"status": if discovery.authenticated { "authenticated" } else { "unauthenticated" }, "type": "pi"}),
         checked_at: checked_at.clone(),
         message,
-        models: models(config, discovery.models),
+        models: {
+            let mut rows = models(config, discovery.models);
+            if let Some(default) = rows.iter_mut().find(|row| row["slug"] == "default") {
+                default["capabilities"] = discovery.default_capabilities;
+            }
+            rows
+        },
         slash_commands: discovery.slash_commands,
         skills: discovery.skills,
         extra: if discovery.text_generation_unavailable {

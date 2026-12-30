@@ -184,9 +184,9 @@ fn the_ported_migrations_are_the_reference_ledger_after_the_oldest_migratable() 
 }
 
 #[test]
-fn a_home_at_119_120_or_121_migrates_to_what_the_reference_leaves() {
+fn released_homes_migrate_to_what_the_reference_leaves() {
     let expected: Value = serde_json::from_str(&fixture("expected.json")).unwrap();
-    for start in [119, 120, 121] {
+    for start in [119, 120, 121, 133, 135, 164, 180, 184] {
         let home = home_at(start);
         let conn = open_with(home.path(), &migrate_on_open()).unwrap();
         let ours = dump(&conn);
@@ -274,7 +274,7 @@ fn a_backup_is_taken_first_and_holds_the_database_as_it_was() {
     assert_eq!(taken.len(), 1);
     let name = taken[0].file_name().unwrap().to_string_lossy().into_owned();
     assert!(
-        name.starts_with("statev2-before-migration-120-to-133-") && name.ends_with(".sqlite"),
+        name.starts_with("statev2-before-migration-120-to-185-") && name.ends_with(".sqlite"),
         "{name}"
     );
     assert_eq!(dump(&Connection::open(&taken[0]).unwrap()), before);
@@ -411,8 +411,8 @@ fn a_migration_that_fails_at_every_start_leaves_one_copy() {
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
-    assert!(names[0].starts_with("statev2-before-migration-121-to-133-"));
-    assert!(names[1].starts_with("statev2-before-migration-128-to-133-"));
+    assert!(names[0].starts_with("statev2-before-migration-121-to-185-"));
+    assert!(names[1].starts_with("statev2-before-migration-128-to-185-"));
 }
 
 #[test]

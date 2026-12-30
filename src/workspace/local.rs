@@ -63,18 +63,22 @@ impl LocalWorkspace {
 }
 
 impl LocalWorkspace {
+    pub(crate) fn installation_gate(
+        &self,
+        driver: &str,
+    ) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.providers.installation_gate(driver)
+    }
+
     /// Run OpenCode turns on the managed servers the status checks keep.
     pub(crate) fn share_opencode_servers(&self, owners: crate::provider_status::opencode::Owners) {
         self.providers.share_opencode_servers(owners);
     }
 
-    /// Share the relay registry's gateway sign-in state with this workspace's
-    /// provider turns.
-    pub(crate) fn share_gateway_sign_in(
-        &self,
-        gateway_sign_in: std::sync::Arc<crate::mcp_gateway::relay::GatewaySignIn>,
-    ) {
-        self.providers.share_gateway_sign_in(gateway_sign_in);
+    /// Managed workspaces leave command policy enforcement to the agent.
+    pub(crate) fn share_gateway(&self, registry: crate::mcp_gateway::relay::Registry) {
+        self.providers
+            .share_gateway(registry, self.settings.policy.summary().is_some());
     }
 
     /// A workspace that keeps its state (settings, terminal logs, device

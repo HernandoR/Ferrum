@@ -1,0 +1,42 @@
+query PullRequestBaseMergeRules($owner: String!, $name: String!, $ref: String!, $after: String) {
+  rateLimit {
+    cost
+  }
+  repository(owner: $owner, name: $name) {
+    ...RepositoryMergeMethods
+    ref(qualifiedName: $ref) {
+      ...PullRequestLinearHistory
+      rules(first: 100, after: $after) {
+        ...PullRequestMergeRules
+      }
+    }
+  }
+}
+
+fragment RepositoryMergeMethods on Repository {
+  mergeCommitAllowed
+  squashMergeAllowed
+  rebaseMergeAllowed
+}
+
+fragment PullRequestLinearHistory on Ref {
+  refUpdateRule {
+    requiresLinearHistory
+  }
+}
+
+fragment PullRequestMergeRules on RepositoryRuleConnection {
+  nodes {
+    type
+    parameters {
+      __typename
+      ... on PullRequestParameters {
+        allowedMergeMethods
+      }
+    }
+  }
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+}

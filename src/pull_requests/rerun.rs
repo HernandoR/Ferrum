@@ -28,9 +28,7 @@ fn job_id(url: &str) -> Option<&str> {
 
 fn per_job_detail(err: RequestError) -> Result<String, Value> {
     match (err.kind, err.http_status) {
-        (Failure::NotFound, _) => Ok(
-            "GitHub could not find the requested resource, or the credential cannot see it.".into(),
-        ),
+        (Failure::NotFound, _) => Ok("GitHub could not find the requested resource.".into()),
         (Failure::Refused, Some(code)) => {
             let body = err.response.unwrap_or_default();
             let mut messages = Vec::new();

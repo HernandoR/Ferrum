@@ -209,9 +209,12 @@ impl Subscription {
                 // The subscriber has seen the projection this commit started
                 // from: send what it changed as domain events.
                 let events = event.thread_events.as_ref().expect("checked above");
-                self.cursor = json!({"projection": events.after, "sequence": event.id});
+                self.cursor["projection"] = json!(events.after);
+                self.cursor["sequence"] = json!(event.id);
                 match events.items.as_deref() {
-                    Some(items) if !items.is_empty() => vec![Value::Array(items.to_vec())],
+                    Some(items) if !items.is_empty() => vec![Value::Array(
+                        crate::thread_wire::encode(items, &mut self.cursor, &self.params),
+                    )],
                     _ => Vec::new(),
                 }
             }
@@ -347,10 +350,13 @@ async fn thread_snapshot(control: &ControlState, params: &Value) -> Option<(Valu
     });
     // What the subscriber has seen: the thread's revision, which every commit
     // that changes its projection moves on (`thread_events::token`).
-    let cursor = json!({
+    let mut cursor = json!({
         "projection": crate::thread_events::token(thread.revision),
         "sequence": sequence,
     });
+    if params["acceptTextDeltas"] == true {
+        cursor["text"] = crate::thread_wire::seed(&snapshot);
+    }
     Some((snapshot, cursor))
 }
 
@@ -380,6 +386,12 @@ pub(crate) async fn scheduled_tasks_snapshot(control: &ControlState) -> Result<V
     Ok(json!({"tasks":tasks,"timeZone":scheduled_task_time_zone()}))
 }
 
+#[cfg(feature = "native")]
+pub(crate) fn scheduled_task_time_zone() -> String {
+    crate::scheduled_tasks::server_time_zone().name().to_owned()
+}
+
+#[cfg(not(feature = "native"))]
 pub(crate) fn scheduled_task_time_zone() -> String {
     std::env::var("TZ")
         .ok()

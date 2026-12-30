@@ -35,7 +35,9 @@ from parity_harness import free_port, managed_server, session_cookie  # noqa: E4
 def wrangler_dev(command, port, credential, log, variables=()):
     # --var keeps the per-run credential out of wrangler.toml; it only reaches
     # the local development server.
+    # Keep Durable Objects inside this run so repeated seeds start from an empty home.
     argv = shlex.split(command) + ["dev", "--port", str(port), "--ip", "127.0.0.1",
+                                   "--persist-to", str(Path(log.name).parent / "wrangler-state"),
                                    "--var", f"T3_BOOTSTRAP_CREDENTIAL:{credential}"]
     for variable in variables:
         argv += ["--var", variable]

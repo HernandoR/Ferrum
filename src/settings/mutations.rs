@@ -42,6 +42,8 @@ const PROJECT_FIELDS: &[&str] = &[
     "continueThreadsAfterServerUpdate",
     "responseStreamingMode",
     "speechProjectCustomWords",
+    "mcpServers",
+    "disabledSkills",
     "providerInstances",
 ];
 fn fields(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
@@ -452,6 +454,30 @@ pub(crate) fn apply(current: &Value, payload: &Value) -> Result<Value, String> {
     }
     Ok(next)
 }
+pub(crate) fn set_membership(list: &mut Value, name: &Value, present: bool) {
+    let mut entries = array(list);
+    if present {
+        if !entries.contains(name) {
+            entries.push(name.clone());
+        }
+    } else {
+        entries.retain(|entry| entry != name);
+    }
+    *list = entries.into();
+}
+
+/// Older clients and policy-locked forms omit the startup preference. Editing
+/// the transport must leave the stored per-project choice intact in both APIs.
+pub(super) fn project_mcp_server(previous: Option<&Value>, server: &Value) -> Value {
+    let mut saved = server.clone();
+    if server.get("transport").is_some() && server.get("eager").is_none() {
+        if let Some(eager) = previous.and_then(|entry| entry["eager"].as_bool()) {
+            saved["eager"] = json!(eager);
+        }
+    }
+    saved
+}
+
 fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
     if !patch.is_object() {
         return Err("Expected a settings patch".into());
@@ -460,7 +486,13 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
     for (k, v) in fields(patch) {
         if matches!(
             k.as_str(),
-            "migrateModelPreferences"
+            "rememberCodexMcpToolApproval"
+                | "revokeCodexMcpToolApprovals"
+                | "setAgentMcpServerOff"
+                | "setMcpServerEager"
+                | "removeProjectMcpServer"
+                | "setProjectMcpServer"
+                | "migrateModelPreferences"
                 | "setModelFavorites"
                 | "setModelsHidden"
                 | "setProviderModelOrder"
@@ -470,6 +502,27 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
         }
         next[k] = merge(&current[k], v);
     }
+    let mut approvals = array(&current["codexMcpToolApprovals"]);
+    if let Some(grant) = patch.get("rememberCodexMcpToolApproval") {
+        if !approvals.contains(grant) {
+            approvals.push(grant.clone());
+        }
+    }
+    let revoked = array(&patch["revokeCodexMcpToolApprovals"]);
+    approvals.retain(|grant| !revoked.contains(grant));
+    next["codexMcpToolApprovals"] = approvals.into();
+    for (operation, key, flag) in [
+        ("setAgentMcpServerOff", "disabledAgentMcpServers", "off"),
+        ("setMcpServerEager", "eagerMcpServers", "eager"),
+    ] {
+        if let Some(toggle) = patch.get(operation) {
+            set_membership(&mut next[key], &toggle["name"], toggle[flag] == true);
+        }
+    }
+    // A layout is one choice, including the empty stock layout.
+    if let Some(layout) = patch.get("defaultSidebarRowLayout") {
+        next["defaultSidebarRowLayout"] = layout.clone();
+    }
     preferences(current, patch, &mut next);
     for key in ENTRIES {
         if let Some(entries) = patch.get(key) {
@@ -477,6 +530,12 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
             for (id, v) in fields(entries) {
                 if v.is_null() {
                     map.shift_remove(id);
+                } else if key == "textGenerators"
+                    && v.as_object().is_some_and(|o| o.contains_key("update"))
+                {
+                    if map.contains_key(id) {
+                        map.insert(id.clone(), v["update"].clone());
+                    }
                 } else {
                     map.insert(id.clone(), v.clone());
                 }
@@ -555,6 +614,39 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
         || LEGACY_PROJECT.iter().any(|(k, _)| patch.get(k).is_some())
     {
         next["projectSettingsOverrides"] = projects_patch(current, patch);
+    }
+    if let Some(entries) = patch["mcpServers"].as_object() {
+        let mut servers = object(&current["mcpServers"]);
+        for (name, config) in entries {
+            if config.is_null() {
+                servers.shift_remove(name);
+            } else {
+                servers.insert(name.clone(), config.clone());
+            }
+        }
+        next["mcpServers"] = servers.into();
+    }
+    let remove = &patch["removeProjectMcpServer"];
+    if let (Some(project), Some(name)) = (remove["projectId"].as_str(), remove["name"].as_str()) {
+        if let Some(servers) = next
+            .get_mut("projectSettingsOverrides")
+            .and_then(|projects| projects.get_mut(project))
+            .and_then(|entry| entry.get_mut("mcpServers"))
+            .and_then(Value::as_object_mut)
+        {
+            servers.shift_remove(name);
+        }
+    }
+    // Apply only the named server while holding the settings write lock.
+    // Other clients may have edited sibling overrides since the dialog opened.
+    let set = &patch["setProjectMcpServer"];
+    if let (Some(project), Some(name), Some(server)) = (
+        set["projectId"].as_str(),
+        set["name"].as_str(),
+        set.get("server"),
+    ) {
+        let servers = &mut next["projectSettingsOverrides"][project]["mcpServers"];
+        servers[name] = project_mcp_server(servers.get(name), server);
     }
     let (bg, resolved) = background(current, patch);
     next["backgroundActivityProfile"] = json!(base(&bg));
@@ -887,5 +979,23 @@ mod tests {
             json!({"futureStored":true,"providerInstances":{"codex":{"enabled":false}},"defaultRuntimeMode":"auto"})
         );
         assert_eq!(next["projectAutoPullOverrides"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    #[test]
+    fn remember_is_idempotent_and_revoke_wins_in_the_same_patch() {
+        let approval =
+            json!({"projectId":"p","instanceId":"codex","server":"t3-code","tool":"t3_theme_read"});
+        let mut settings = crate::settings::schema::defaults();
+        let patch = json!({"rememberCodexMcpToolApproval":approval});
+        for _ in 0..2 {
+            settings = apply_patch(&settings, &patch).unwrap();
+        }
+        assert_eq!(settings["codexMcpToolApprovals"], json!([approval]));
+        let revoked=apply_patch(&settings,&json!({"rememberCodexMcpToolApproval":approval,"revokeCodexMcpToolApprovals":[approval]})).unwrap();
+        assert_eq!(revoked["codexMcpToolApprovals"], json!([]));
     }
 }

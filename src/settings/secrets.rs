@@ -242,7 +242,7 @@ pub(super) fn contains_credentials(settings: &Value) -> bool {
 }
 
 pub(crate) fn redact(settings: &Value, secret_references: bool) -> Value {
-    let mut next = settings.clone();
+    let (mut next, _) = crate::mcp_gateway::plan_mcp_server_secrets(settings, settings);
     map(&mut next, |s| {
         if reference(s.value) {
             return s.keep();
@@ -321,6 +321,7 @@ pub(crate) fn materialize(
 
 enum Change {
     Set(String, Vec<u8>),
+    Copy(String, String),
     Remove(String, &'static str),
 }
 pub(super) struct Prepared {
@@ -360,8 +361,20 @@ impl Prepared {
     ) -> io::Result<()> {
         let mut previous = Vec::<(&str, Option<Vec<u8>>)>::new();
         let result = (|| {
+            // Read every source before a rename or swap can overwrite it.
+            let mut copies = HashMap::new();
+            for change in &self.changes {
+                if let Change::Copy(_, from) = change {
+                    copies.insert(
+                        from,
+                        read(store, dir, from)?
+                            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?,
+                    );
+                }
+            }
             for change in &self.changes {
                 let (name, bytes, operation) = match change {
+                    Change::Copy(name, from) => (name, Some(&copies[from][..]), "write-secret"),
                     Change::Set(name, v) => (name, Some(&v[..]), "write-secret"),
                     Change::Remove(name, op) => (name, None, *op),
                 };
@@ -646,8 +659,19 @@ pub(super) fn prepare(current: &Value, mut next: Value) -> Prepared {
         }
     }
     changes.retain(|change| !matches!(change,Change::Remove(name,_) if kept.contains(name)));
+    use crate::mcp_gateway::McpSecretChange;
+    let (disk, mcp_changes) = crate::mcp_gateway::plan_mcp_server_secrets(current, &next);
+    changes.extend(mcp_changes.into_iter().map(|change| match change {
+        McpSecretChange::Write { secret_name, value } => {
+            Change::Set(secret_name, value.into_bytes())
+        }
+        McpSecretChange::Copy { secret_name, from } => Change::Copy(secret_name, from),
+        McpSecretChange::Remove { secret_name } => {
+            Change::Remove(secret_name, "remove-stale-secret")
+        }
+    }));
     Prepared {
-        disk: next,
+        disk,
         changes,
         environment,
     }
@@ -790,6 +814,45 @@ mod tests {
     use crate::persistence::FsStore;
     use std::fs;
     use tempfile::tempdir;
+    #[test]
+    fn project_mcp_rename_rolls_back_and_removes_private_values() {
+        use crate::mcp_gateway::{mcp_server_secret_name, McpSecretOwner};
+        let dir = tempdir().unwrap();
+        let key =
+            |name| mcp_server_secret_name(&McpSecretOwner::Project("p".into()), name, "env", "VAR");
+        let get = |name| read(&FsStore, dir.path(), &key(name)).unwrap();
+        let initial = json!({"projectSettingsOverrides":{"p":{"mcpServers":{"one":{
+            "transport":{"type":"stdio","command":"echo","env":[
+                {"name":"VAR","value":"synthetic-marker","sensitive":true}
+            ]}
+        }}}}});
+        let saved = prepare(&json!({}), initial);
+        assert!(!saved.disk.to_string().contains("synthetic-marker"));
+        saved.persist(&FsStore, dir.path(), |_| Ok(())).unwrap();
+        let original = get("one");
+        assert_eq!(original.as_deref(), Some(b"synthetic-marker".as_slice()));
+        let mut entry = saved.disk["projectSettingsOverrides"]["p"]["mcpServers"]["one"].clone();
+        entry["transport"]["env"][0]["storedAs"] = json!({"server":"one","variable":"VAR"});
+        let renamed = prepare(
+            &saved.disk,
+            json!({"projectSettingsOverrides":{"p":{"mcpServers":{"two":entry}}}}),
+        );
+        assert!(renamed
+            .persist(&FsStore, dir.path(), |_| Err(io::Error::other(
+                "failed save"
+            )))
+            .is_err());
+        assert_eq!(get("one"), original);
+        assert!(get("two").is_none());
+        renamed.persist(&FsStore, dir.path(), |_| Ok(())).unwrap();
+        assert!(get("one").is_none());
+        assert_eq!(get("two"), original);
+        prepare(&renamed.disk, json!({}))
+            .persist(&FsStore, dir.path(), |_| Ok(()))
+            .unwrap();
+        assert!(get("two").is_none());
+    }
+
     #[test]
     fn migration_and_failure_restore_the_exact_preceding_files() {
         let dir = tempdir().unwrap();

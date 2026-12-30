@@ -327,7 +327,8 @@ def automation(name, server, page_url, directory, fixture, log, scenario):
     missing = f"Preview tab {foreign} was not found for evaluate. Omit tabId to use the current tab, or call preview_open."
     held = "A human controls this browser tab. Wait until they release control."
     cases = [
-        ("preview_evaluate", {"expression": " 1"}, "Invalid parameters for tool 'preview_evaluate': Expected a string with no leading or trailing whitespace\n  at [\"expression\"]"),
+        ("preview_evaluate", {"expression": "   "}, "Invalid parameters for tool 'preview_evaluate': Expected a non-blank string\n  at [\"expression\"]"),
+        ("preview_evaluate", {"tabId": tab, "expression": " 1"}, {"value": 1, "toolIcon": icon}),
         ("preview_evaluate", {"tabId": foreign, "expression": "1"}, missing),
         ("preview_evaluate", {"tabId": human, "expression": "1"}, held),
         ("preview_set_appearance", {"tabId": human, "colorScheme": "dark"}, held),

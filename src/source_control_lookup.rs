@@ -139,8 +139,74 @@ async fn run(
     })
 }
 
+// A global glab login can belong to a different remote. Only advertise a
+// publish target when every remote and the single active host agree.
+pub(crate) async fn publish_host(cwd: &str) -> Option<String> {
+    let git = run(cwd, "git", &["remote", "-v"], None, &[]).await.ok()?;
+    if git.code != 0 {
+        return None;
+    }
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+    };
+    if git.stdout.trim().is_empty() {
+        let config = run(cwd, "glab", &["config", "get", "host"], None, &[])
+            .await
+            .ok()?;
+        if config.code != 0 {
+            return None;
+        }
+        let host = config.stdout.trim();
+        return if host.is_empty() {
+            Some("gitlab.com".into())
+        } else {
+            valid(host).then(|| host.to_owned())
+        };
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    for line in git.stdout.lines() {
+        hosts.insert(
+            crate::repository_identity::parse_git_remote_host(line.split_whitespace().nth(1)?)?.0,
+        );
+    }
+    if hosts.len() != 1 {
+        return None;
+    }
+    let host = hosts.pop_first()?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(
+            cwd,
+            "glab",
+            &["auth", "status"],
+            None,
+            &[
+                ("GITLAB_TOKEN", ""),
+                ("GITLAB_ACCESS_TOKEN", ""),
+                ("OAUTH_TOKEN", ""),
+            ],
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if status.stdout.len() > 8000 || status.stderr.len() > 8000 {
+        return None;
+    }
+    let lines = status
+        .stdout
+        .lines()
+        .chain(status.stderr.lines())
+        .filter(|line| valid(line))
+        .collect::<Vec<_>>();
+    (lines.len() == 1 && lines[0].eq_ignore_ascii_case(&host)).then_some(host)
+}
+
 /// The clone URLs `provider` reports for `repository`, looked up from `cwd`.
 pub(crate) async fn lookup(
+    settings: Option<&crate::settings::Settings>,
     provider: &str,
     repository: &str,
     cwd: &str,
@@ -151,7 +217,7 @@ pub(crate) async fn lookup(
             "_tag": "SourceControlRepositoryError", "provider": "unknown", "operation": "lookupRepository",
             "detail": "Choose a source control provider before continuing.",
         }))),
-        "github" => github(repository, cwd).await,
+        "github" => github(settings, repository, cwd).await,
         "gitlab" => gitlab(repository, cwd).await,
         "bitbucket" => bitbucket(repository).await,
         "azure-devops" => azure(repository, cwd).await,
@@ -212,6 +278,24 @@ fn github_selector(selector: &str, default_host: &str) -> Option<(String, String
     .then(|| (host, parts[1].to_owned(), parts[2].to_owned()))
 }
 
+fn github_not_found_message(host: &str) -> String {
+    let base = "GitHub could not find the requested resource, or the credential cannot see it.";
+    let uses_env_token = if host.eq_ignore_ascii_case("github.com") {
+        std::env::var("GH_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("GITHUB_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+    } else {
+        std::env::var("GH_ENTERPRISE_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("GITHUB_ENTERPRISE_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+    };
+    if uses_env_token {
+        format!(
+            "{base} T3 Code used the server's environment token for {host}, which outranks the account picked in Settings → Source control & issues. If another account can see it, change or unset that token. Until then T3 Code's own features stay broken for this repository, even if gh in a shell works, so the user needs to know."
+        )
+    } else {
+        base.to_owned()
+    }
+}
+
 fn github_failure(
     failure: crate::provider_rpc::Failure,
     host: &str,
@@ -231,13 +315,17 @@ fn github_failure(
         Failure::RateLimit => LookupFailure::provider("GitHub API rate limit exceeded. Requests resume when the limit resets.", None),
         Failure::NotFound => LookupFailure::provider(
             not_found,
-            named("GitHubApiNotFoundError", "GitHub could not find the requested resource, or the credential cannot see it.".into()),
+            named("GitHubApiNotFoundError", github_not_found_message(host)),
         ),
         Failure::Refused | Failure::Invalid => LookupFailure::provider("GitHub request failed.", None),
     }
 }
 
-async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
+async fn github(
+    settings: Option<&crate::settings::Settings>,
+    repository: &str,
+    cwd: &str,
+) -> Result<Value, LookupFailure> {
     let default_host = std::env::var("GH_HOST")
         .map(|h| h.to_lowercase())
         .unwrap_or_else(|_| "github.com".into());
@@ -246,7 +334,9 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
     let (host, owner, name) = match github_selector(repository, &default_host) {
         Some(found) => found,
         None if !bare.is_empty() && !bare.contains('/') && !bare.contains(char::is_whitespace) => {
-            let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &default_host);
+            let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &default_host)
+                .routed(settings, "")
+                .await;
             gh.pin_credential()
                 .await
                 .map_err(|f| github_failure(f, &default_host, REPOSITORY_NOT_FOUND))?;
@@ -281,7 +371,9 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
             .user_facing(detail.into()));
         }
     };
-    let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &host);
+    let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &host)
+        .routed(settings, &format!("{owner}/{name}"))
+        .await;
     gh.pin_credential()
         .await
         .map_err(|f| github_failure(f, &host, REPOSITORY_NOT_FOUND))?;
@@ -300,7 +392,7 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
                     detail.clone(),
                     Some(json!({"name": "GitHubRepositoryLookupError", "message": "",
                         "cause": {"name": "GitHubApiNotFoundError",
-                            "message": "GitHub could not find the requested resource, or the credential cannot see it."}})),
+                            "message": github_not_found_message(&host)}})),
                 )
                 .user_facing(detail)
             }

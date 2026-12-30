@@ -225,6 +225,7 @@ CROSS_SCENARIOS = [
     # A thread made on one server whose turn the other runs, steers (Codex `turn/steer`) and
     # stops.
     {"name": "codex steer then stop on the other server", "scenario": {
+        "awaitStatus": True,  # Let the startup probe finish before switching servers.
         "instance": "codex", "model": "fixture", "scenario": "codex_steer.json",
         "restart": {"after": "created", "liveTurn": True},
         "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"},

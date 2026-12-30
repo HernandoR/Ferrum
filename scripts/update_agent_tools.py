@@ -44,10 +44,12 @@ LISTED_TO = {
     "hiddenFromOutsideClients": "threads only",
     "hiddenFromSubagents": "not subagents",
     "hiddenWhileLinksOff": "links beta on",
+    "hiddenWhileThreadGroupsOff": "thread groups beta on",
     "linkedCallersOnly": "linked callers only",
     "hiddenWithoutBackgroundWait": "threads that can wait",
     "hiddenFromThreads": "outside clients only",
     "hiddenWithoutForge": "a forge connected",
+    "hiddenWhileHomeWidgetsOff": "home_widgets flag on",
     "hiddenWhileFeedbackOff": "feedback on",
 }
 
@@ -104,42 +106,22 @@ def checklist(listing: dict, checks: dict, rust: list[str]) -> str:
     return "\n".join(lines)
 
 
+def raw_template(checkout: pathlib.Path, name: str) -> str:
+    """Release assets have one options object, filled at runtime on both servers."""
+    body = (checkout / "apps/server/src" / name).read_text()
+    if body.count("__options__") != 1:
+        raise SystemExit(f"{name} changed its options placeholder")
+    return body
+
+
 def recording_encoder(checkout: pathlib.Path) -> str:
-    """`recordingEncoderScript`'s template, its two substitutions left for Rust to fill."""
-    source = (checkout / "apps/server/src/preview/ServerBrowserPage.ts").read_text()
-    head = "export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => `"
-    start = source.index(head) + len(head)
-    end = source.index("})()`;", start) + len("})()")
-    body = source[start:end]
-    holes = set(re.findall(r"\$\{[^}]*\}", body))
-    if "\\" in body or "`" in body or holes != {"${frameRate}", "${PROVIDER_SEND_TURN_MAX_FILE_BYTES}"}:
-        raise SystemExit("recordingEncoderScript is no longer a plain template; update update_agent_tools.py")
-    return body + "\n"
+    return raw_template(checkout, "preview/recordingEncoder.raw.js")
 
 
 def agent_device_launcher(checkout: pathlib.Path) -> tuple[str, str]:
-    """`launcherSource`'s template, with its five substitutions as `{{NAME}}` placeholders, and
-    `VALUE_FLAGS`, one per line. Neither is exported, so both are read from the source."""
+    """Return the launcher and the flags that consume a value, one per line."""
     source = (checkout / "apps/server/src/device/AgentDeviceShim.ts").read_text()
-    head = "`import { spawn }"
-    start = source.index(head) + 1
-    end = source.index("`;\n\n/** Writes a launcher", start)
-    body = source[start:end]
-    holes = {
-        "${JSON.stringify(entryPath)}": "{{ENTRY}}",
-        "${JSON.stringify(boundArgs)}": "{{BOUND}}",
-        "${JSON.stringify(VALUE_FLAGS)}": "{{VALUED}}",
-        "${JSON.stringify(STALE_RUNTIME)}": "{{STALE}}",
-        "${JSON.stringify(node)}": "{{NODE}}",
-    }
-    for hole, placeholder in holes.items():
-        if hole not in body:
-            raise SystemExit("launcherSource changed its substitutions; update update_agent_tools.py")
-        body = body.replace(hole, placeholder)
-    if "${" in body:
-        raise SystemExit("launcherSource has a new substitution; update update_agent_tools.py")
-    # The template literal's escapes, as the string it evaluates to.
-    body = re.sub(r"\\(.)", lambda match: match.group(1), body, flags=re.S)
+    body = raw_template(checkout, "device/agentDeviceLauncher.raw.mjs")
     flags = re.search(r"const VALUE_FLAGS: ReadonlyArray<string> = \[(.*?)\];", source, re.S).group(1)
     return body, "\n".join(re.findall(r'"([^"]+)"', flags))
 

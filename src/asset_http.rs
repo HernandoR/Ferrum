@@ -14,7 +14,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use grants::{attachment_path, workspace_image};
-pub(crate) use grants::{delete_pending, file_extension, upload_url};
+pub(crate) use grants::{delete_pending, file_extension, upload_url, upload_url_agent};
 use image::image_dimensions;
 use response::valid_mime;
 use serde_json::Value;
@@ -62,6 +62,7 @@ pub(crate) fn create_url(state: &AppState, params: &Value) -> Reply {
 async fn upload(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -89,6 +90,17 @@ async fn upload(
             "Content-Length must match the upload size.",
         );
     }
+    if expected > grants::MAX_FILE_BYTES {
+        let peer_ip = extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        if !crate::server::is_direct_route_request(peer_ip, &headers) {
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "This connection accepts files up to 50 MB.",
+            );
+        }
+    }
     let extension = if claims["type"] == "file" {
         file_extension(claims["name"].as_str().unwrap_or(""))
     } else {
@@ -112,9 +124,89 @@ async fn upload(
         })
 }
 
+const LARGE_UPLOAD_FREE_SPACE_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+static LARGE_UPLOAD_CLAIMED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+struct LargeUploadLease {
+    directory: PathBuf,
+    claim_bytes: u64,
+}
+
+impl Drop for LargeUploadLease {
+    fn drop(&mut self) {
+        let mut map = LARGE_UPLOAD_CLAIMED.lock().unwrap();
+        if let Some(entry) = map.get_mut(&self.directory) {
+            *entry = entry.saturating_sub(self.claim_bytes);
+            if *entry == 0 {
+                map.remove(&self.directory);
+            }
+        }
+    }
+}
+
+fn free_disk_bytes(directory: &FsPath) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(directory.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        let unit = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        Some((stat.f_bavail as u64).saturating_mul(unit as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        None
+    }
+}
+
+fn reserve_large_upload_space(directory: &FsPath, size_bytes: u64) -> Option<LargeUploadLease> {
+    let claim_bytes = size_bytes.saturating_mul(2);
+    let key = directory.to_path_buf();
+    let mut map = LARGE_UPLOAD_CLAIMED.lock().unwrap();
+    let claimed = *map.get(&key).unwrap_or(&0);
+    if let Some(free) = free_disk_bytes(directory) {
+        let needed = LARGE_UPLOAD_FREE_SPACE_RESERVE_BYTES
+            .saturating_add(claimed)
+            .saturating_add(claim_bytes);
+        if free < needed {
+            return None;
+        }
+    }
+    *map.entry(key.clone()).or_insert(0) += claim_bytes;
+    Some(LargeUploadLease {
+        directory: key,
+        claim_bytes,
+    })
+}
+
 async fn store_upload(path: &FsPath, body: Body, expected: u64) -> io::Result<Response> {
     let directory = path.parent().expect("attachment path has a parent");
     tokio::fs::create_dir_all(directory).await?;
+    let _lease = if expected > grants::MAX_FILE_BYTES {
+        match reserve_large_upload_space(directory, expected) {
+            Some(lease) => Some(lease),
+            None => {
+                return Ok(text(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "Not enough disk space for this file.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let (file, part) = tempfile::Builder::new()
         .suffix(".part")
         .tempfile_in(directory)?

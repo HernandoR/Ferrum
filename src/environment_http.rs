@@ -10,6 +10,40 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, fs, io::Write, sync::Arc};
 use uuid::Uuid;
 
+pub(crate) async fn preview_open(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let thread = body["threadId"].as_str().unwrap_or_default().trim();
+    let url = body["url"].as_str().unwrap_or_default().trim();
+    if thread.is_empty()
+        || url.encode_utf16().count() > 2048
+        || !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if state.runtime_config.mode == "desktop" {
+        let doc = fs::read(state.paths.state_dir.join("client-settings.json"))
+            .ok()
+            .and_then(|data| crate::settings::parse(std::str::from_utf8(&data).ok()?).ok())
+            .unwrap_or_default();
+        if doc.get("settings").unwrap_or(&doc)["browserLinkTarget"] != "app" {
+            return Json(json!({"target":"system"})).into_response();
+        }
+    }
+    let input = json!({"threadId":thread,"url":url,"runtime":"server","reveal":true});
+    match state.workspace.preview("open", &input).await {
+        Some(Ok(_)) => Json(json!({"target":"app"})).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"_tag":"EnvironmentInternalError","reason":"preview_open_failed"})),
+        )
+            .into_response(),
+    }
+}
 pub(crate) fn identity(dir: &std::path::Path) -> anyhow::Result<String> {
     let p = dir.join("environment-id");
     if !p.exists() {
@@ -168,6 +202,7 @@ pub(super) async fn thread_snapshot(
             &json!({"acceptBoundedSnapshot": true,
                 "acceptCompactTurnItems": flag("compactTurnItems"),
                 "acceptDedupedBodies": flag("dedupeBodies"),
+                "acceptHistoryGap": flag("historyGap"),
                 "acceptDeferredWork": flag("deferWork"),
                 "acceptCompactIds": flag("compactIds")}),
         );

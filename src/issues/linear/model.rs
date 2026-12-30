@@ -84,7 +84,12 @@ pub(super) fn summary(issue: &Value, p: &Project, scope: &str, count: usize) -> 
             "Linear returned an unexpected body.",
         ));
     }
-    let labels = nodes(&issue["labels"])
+    let label_source = if issue["allLabels"].is_object() {
+        &issue["allLabels"]
+    } else {
+        &issue["labels"]
+    };
+    let labels = nodes(label_source)
         .map(|l| json!({"name":l["name"],"color":l["color"]}))
         .collect::<Vec<_>>();
     let assignees = if issue["assignee"].is_null() {

@@ -1,4 +1,7 @@
 query ReviewerCandidates($owner: String!, $name: String!, $number: Int!, $query: String) {
+  rateLimit {
+    cost
+  }
   repository(owner: $owner, name: $name) {
     assignableUsers(first: 100, query: $query) {
       pageInfo {
@@ -24,7 +27,6 @@ query ReviewerCandidates($owner: String!, $name: String!, $number: Int!, $query:
               name
               avatarUrl
             }
-            # Aliased apart from a person's: their nullability differs.
             ... on Team {
               slug
               combinedSlug

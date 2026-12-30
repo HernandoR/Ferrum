@@ -580,6 +580,7 @@ pub(crate) fn thread_window(
     // Where the window starts, and how many rows the newest user turn has from there on.
     let mut start: Option<(i64, String)> = None;
     let mut newest_turn_rows = None;
+    let mut prompt_key = None;
     let mut latest_ordinal: Option<i64> = None;
     if window != crate::thread_history::Window::Read {
         let sql = format!(
@@ -604,6 +605,8 @@ pub(crate) fn thread_window(
                 Ok(Value::Object(input))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        prompt_key =
+            crate::thread_history::last_prompt(&inputs.iter().collect::<Vec<_>>()).map(row_key);
         let (boundary, latest) = crate::thread_history::window_anchors(&inputs, window);
         start = boundary.map(row_key);
         latest_ordinal = latest.map(|latest| row_key(latest).0);
@@ -798,9 +801,32 @@ pub(crate) fn thread_window(
         ORDER BY COALESCE(node.started_at, ''), node.node_id ASC",
         params![thread_id, id_list(named)],
     )?;
-    projection["turnItems"] = Value::Array(items);
     projection["nodes"] = Value::Array(nodes);
+    let mut prompt = None;
+    if let Some((ordinal, id)) = prompt_key.filter(|(ordinal, _)| {
+        items
+            .first()
+            .is_some_and(|first| row_key(first).0 > *ordinal)
+    }) {
+        let sql = format!("SELECT EXISTS(SELECT 1 {TIMELINE} AND item.ordinal < ?2)");
+        let earlier: bool = conn
+            .prepare_cached(&sql)?
+            .query_row(params![thread_id, ordinal], |row| row.get(0))?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE turn_item_id=?1 AND length(CAST(payload_json AS BLOB))<=?2",
+                params![id, crate::thread_history::PROMPT_LIMIT as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(text) = text {
+            prompt = Some((decode(&text)?, earlier));
+        }
+    }
+    projection["turnItems"] = Value::Array(items);
     Ok(Some(crate::stored_projection::WindowRecords {
+        prompt,
         projection,
         cards,
         message_ordinals,

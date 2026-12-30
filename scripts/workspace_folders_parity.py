@@ -5,7 +5,7 @@ The fixture is a project folder that holds repositories, alongside the cases eac
 or treats in its own way:
 - `a` and `b`: repositories directly inside it.
 - `services/api`: a repository one level down, inside a plain folder.
-- `.hidden` and `node_modules/dep`: repositories the scan skips.
+- A hidden repository is included, hidden wrappers and Mix dependencies are skipped.
 - `linked`: a linked worktree of `a` (its `.git` is a file).
 - `vendor/sub`: a repository the project's `.gitmodules` lists as a submodule.
 - `alias`: a link to `a`.
@@ -49,7 +49,7 @@ def repository(path):
 
 def fixture(home):
     project = home / "projects" / "workspace"
-    for name in ("a", "b", "services/api", ".hidden", "node_modules/dep", "vendor/sub", "ignored"):
+    for name in ("a", "b", "services/api", ".hidden", ".cache/nested", "deps/package", "node_modules/dep", "vendor/sub", "ignored"):
         repository(project / name)
     git("-C", str(project / "a"), "worktree", "add", "-q", str(project / "linked"), "-b", "linked")
     (project / ".gitmodules").write_text('[submodule "sub"]\n\tpath = vendor/sub\n\turl = ./vendor/sub\n')
@@ -58,6 +58,8 @@ def fixture(home):
     (project / "notes").mkdir()
     (project / "notes" / "todo.md").write_text("todo\n")
     repository(home / "projects" / "outside")
+    (project / "mix.exs").touch()
+    (project / "a.code-workspace").write_text("{")
     (project / "team.code-workspace").write_text(
         '{\n  // the team\'s folders\n  "folders": [\n    {"path": "../outside"},\n    {"path": "a"},\n'
         '    {"path": "notes", "name": "  Notes  "},\n    {"path": "gone"},\n  ],\n}\n')

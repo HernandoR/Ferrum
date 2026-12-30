@@ -24,7 +24,7 @@ use std::{
 use tokio::{process::Child, sync::broadcast};
 
 const HUB: (&str, &str, &str) = ("expo-device-hub", "0.26.1", "dist/server/cli.mjs");
-const AGENT: (&str, &str, &str) = ("agent-device", "0.21.41", "bin/agent-device.mjs");
+const AGENT: (&str, &str, &str) = ("agent-device", "0.22.0", "bin/agent-device.mjs");
 const HUB_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_TIMEOUT: Duration = Duration::from_secs(40);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -431,8 +431,8 @@ fn ordered(state: &Value) -> Value {
         "easHosts",
         "simlockHosts",
     ] {
-        if let Some(v) = state.get(k) {
-            ordered[k] = v.clone();
+        if state.get(k).is_some() || state["hostStatus"] != "disabled" {
+            ordered[k] = state[k].clone();
         }
     }
     ordered
@@ -768,11 +768,11 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
             host_err("installing device support", None)
         }
     })?;
+    agent_device::ensure_directory(dir, &agent_device::state_dir(dir))
+        .await
+        .map_err(|_| host_err("preparing the device state directory", None))?;
     reap_stale_hub(dir).await;
     let state_file = hub_state_path(dir);
-    if let Some(parent) = state_file.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| host_err("reserving a port for the device hub", None))?;
     let port = listener.local_addr().unwrap().port();
@@ -1663,13 +1663,22 @@ impl DeviceService {
             }
             let settings = self.settings.update(&json!({"patch":patch}), true)
                 .map_err(|cause| json!({"_tag":"DeviceOperationError","operation":"configure","reason":"settings_failed","cause":cause}))?;
+            let was_enabled = enabled;
             enabled = settings["enableDeviceSupport"] == true;
-            state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
-            state["hostStatusDetail"] = Value::Null;
-            state["hostStatuses"] = json!({});
+            let changed = was_enabled != enabled
+                || state["agentAccessEnabled"] != settings["enableAgentDeviceAccess"]
+                || state["onboardingCompleted"] != settings["deviceOnboardingCompleted"];
+            if was_enabled != enabled {
+                state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
+                state["hostStatusDetail"] = Value::Null;
+                state["hostStatuses"] = json!({});
+            }
             state["agentAccessEnabled"] = settings["enableAgentDeviceAccess"].clone();
             state["onboardingCompleted"] = settings["deviceOnboardingCompleted"].clone();
-            if !enabled || input["agentAccessEnabled"] == false {
+            if (was_enabled && !enabled)
+                || (preferences["enableAgentDeviceAccess"] == true
+                    && input["agentAccessEnabled"] == false)
+            {
                 self.stop_agent_locked(dir).await;
             }
             if enabled && input["agentAccessEnabled"] == false {
@@ -1684,7 +1693,7 @@ impl DeviceService {
                     self.ssh_stop_agent(config, dir).await;
                 }
             }
-            if !enabled {
+            if was_enabled && !enabled {
                 let hosts: Vec<SshConfig> = self
                     .ssh_hosts
                     .lock()
@@ -1719,10 +1728,10 @@ impl DeviceService {
                 state["sessions"] = json!([]);
                 state["devices"] = json!([]);
                 state["bootingDevices"] = json!([]);
-            } else if state.get("bootingDevices").is_none() {
-                state["bootingDevices"] = Value::Null;
             }
-            self.publish(&mut state);
+            if changed {
+                self.publish(&mut state);
+            }
             if enabled
                 && settings["enableAgentDeviceAccess"] == true
                 && input["agentAccessEnabled"] == true
@@ -1738,6 +1747,13 @@ impl DeviceService {
                         drop(runtime);
                         if enabled {
                             self.list_simlock_host(id, dir).await;
+                        }
+                        return Ok(self.current());
+                    }
+                    if self.eas_config(id).is_some() {
+                        drop(runtime);
+                        if enabled {
+                            self.list_eas_host(id, dir).await;
                         }
                         return Ok(self.current());
                     }
@@ -2243,13 +2259,16 @@ impl DeviceService {
                 }));
             }
             let active_id = active_device["id"].as_str().unwrap_or(id);
-            let session = json!({
+            let mut session = json!({
                 "threadId": thread,
                 "hostId": host_id,
                 "deviceId": active_id,
-                "platform": active_device["platform"],
-                "openedAt": timestamp(),
             });
+            if active_id != id {
+                session["openedAs"] = json!(id);
+            }
+            session["platform"] = active_device["platform"].clone();
+            session["openedAt"] = json!(timestamp());
             let sessions = state["sessions"].as_array_mut().unwrap();
             sessions.retain(|s| {
                 s["threadId"] != thread || s["hostId"] != host_id || s["deviceId"] != active_id
@@ -2807,6 +2826,7 @@ impl DeviceService {
             Some((lease, url)) => {
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: url.clone(),
@@ -2837,6 +2857,7 @@ impl DeviceService {
                 let session = eas_session.as_ref().unwrap();
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: session.agent_url.clone(),
@@ -2861,7 +2882,7 @@ impl DeviceService {
             }
             None => {
                 let config = agent_device::config_path(dir, &session_host);
-                agent_device::write_config(&config, &endpoint)
+                agent_device::write_config(dir, &config, &endpoint)
                     .await
                     .map_err(|_| op_err("configure agent", "settings_failed"))?;
                 let mut target_args = agent_device::target_args(
@@ -3389,6 +3410,7 @@ impl DeviceService {
                     // onReady: agents reach the host's daemon through this tunnel.
                     if let Some(endpoint) = &endpoint {
                         agent_device::write_config(
+                            dir,
                             &agent_device::config_path(dir, &config.id),
                             endpoint,
                         )
@@ -4657,13 +4679,16 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
         let sessions = state["sessions"].as_array_mut().unwrap();
         sessions.retain(|s| {
@@ -5124,6 +5149,7 @@ impl DeviceService {
             let config_path = lease_dir.join("agent-device.json");
             let token = self.simlock_token(&config).await?;
             agent_device::write_config(
+                dir,
                 &config_path,
                 &AgentEndpoint {
                     base_url: config.agent_device_url(),
@@ -5337,7 +5363,7 @@ impl DeviceService {
 
     /// The renewals due, as each lease's keep-alive does: renewed every two
     /// minutes until Simlock ends it (404) or it reaches its maximum age.
-    async fn renew_simlock_leases(&self) {
+    async fn renew_simlock_leases(&self, dir: &Path) {
         let now = Instant::now();
         let due: Vec<(SimlockConfig, Lease)> = self
             .simlock_hosts
@@ -5356,6 +5382,7 @@ impl DeviceService {
             if Instant::now() >= lease.deadline {
                 tracing::info!(lease = %lease.lease_id, "Releasing Simlock lease at its maximum age");
                 self.simlock_release_with(&config, lease).await;
+                self.list_simlock_host(&config.id, dir).await;
                 continue;
             }
             let route = format!(
@@ -5367,6 +5394,7 @@ impl DeviceService {
                     // Simlock ended it (lease_lost, an agent's close, or its TTL): stop listing it.
                     self.with_simlock(&config.id, |host| host.leases.shift_remove(&lease.lease_id));
                     let _ = tokio::fs::remove_dir_all(&lease.dir).await;
+                    self.list_simlock_host(&config.id, dir).await;
                     continue;
                 }
                 Err(error) => {
@@ -5485,13 +5513,16 @@ impl DeviceService {
             }));
         }
         let active_id = device["id"].as_str().unwrap_or_default().to_owned();
-        let session = json!({
+        let mut session = json!({
             "threadId": thread,
             "hostId": host_id,
             "deviceId": active_id,
-            "platform": device["platform"],
-            "openedAt": timestamp(),
         });
+        if active_id != id {
+            session["openedAs"] = json!(id);
+        }
+        session["platform"] = device["platform"].clone();
+        session["openedAt"] = json!(timestamp());
         let mut state = self.current();
         let sessions = state["sessions"].as_array_mut().unwrap();
         sessions.retain(|s| {
@@ -5770,7 +5801,7 @@ impl DeviceService {
 
     /// One second of SSH host supervision.
     async fn supervise_ssh_hosts(&self, dir: &Path, supervision: &mut Supervision) {
-        self.renew_simlock_leases().await;
+        self.renew_simlock_leases(dir).await;
         supervision.ticks += 1;
         let probe = supervision.ticks.is_multiple_of(10);
         let mut lost = Vec::new();
@@ -6026,6 +6057,19 @@ impl DeviceService {
     /// the headers that authorize it. `None` for a host whose hub takes every
     /// request; `Some(None)` for a request it does not route (answered 404).
     /// A Simlock lease's stream and input go to the gateway's routes for it.
+    /// Refresh a host that ends devices itself (Expo cloud or Simlock) after
+    /// the hub proxy gets a missing upstream route (`DeviceHubProxy` `retryHost`).
+    pub async fn refresh_missing_upstream(&self, host: Option<&str>, dir: &Path) {
+        let Some(host_id) = host else {
+            return;
+        };
+        if self.simlock_config(host_id).is_some() {
+            self.list_simlock_host(host_id, dir).await;
+        } else if self.eas_config(host_id).is_some() {
+            self.list_eas_host(host_id, dir).await;
+        }
+    }
+
     pub fn hub_upstream(
         &self,
         host: Option<&str>,

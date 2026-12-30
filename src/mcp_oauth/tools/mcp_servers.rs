@@ -54,7 +54,11 @@ fn trimmed_optional_id<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>
 }
 
 /// MCP servers as `t3_mcp_servers_read` shows them: a secret only as `{ stored }`.
-fn mcp_servers_view(servers: &Value) -> Value {
+fn mcp_servers_view(tools: &Value, project: Option<&str>) -> Value {
+    let servers = match project {
+        Some(id) => &tools["projectSettingsOverrides"][id]["mcpServers"],
+        None => &tools["mcpServers"],
+    };
     let values = |variables: &Value| -> Value {
         let mut out = Map::new();
         for var in variables.as_array().into_iter().flatten() {
@@ -74,7 +78,7 @@ fn mcp_servers_view(servers: &Value) -> Value {
     let mut out = Map::new();
     for (name, entry) in servers.as_object().into_iter().flatten() {
         let enabled = entry["enabled"].as_bool().unwrap_or(true);
-        let row = match entry.get("transport").filter(|v| v.is_object()) {
+        let mut row = match entry.get("transport").filter(|v| v.is_object()) {
             None => json!({ "enabled": enabled }),
             Some(transport) if transport["type"] == "stdio" => json!({
                 "enabled": enabled,
@@ -104,6 +108,11 @@ fn mcp_servers_view(servers: &Value) -> Value {
                 Value::Object(obj)
             }
         };
+        if entry["transport"]["type"] == "stdio"
+            && crate::mcp_gateway::mcp_server_starts_eagerly(tools, project, name)
+        {
+            row["eager"] = json!(true);
+        }
         out.insert(name.clone(), row);
     }
     json!({ "servers": out })
@@ -191,7 +200,7 @@ fn parse_server_input<S: McpHost>(
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "enabled" | "command" | "args" | "env" | "url" | "headers" | "oauth"
+            "enabled" | "command" | "args" | "eager" | "env" | "url" | "headers" | "oauth"
         ) {
             return Err(invalid_arguments());
         }
@@ -229,8 +238,13 @@ fn parse_server_input<S: McpHost>(
     if command.is_some() && obj.contains_key("headers") {
         return Err(invalid("`headers` go with `url`."));
     }
-    if url.is_some() && (obj.contains_key("args") || obj.contains_key("env")) {
-        return Err(invalid("`args` and `env` go with `command`."));
+    if obj.get("eager").is_some_and(|v| !v.is_boolean()) {
+        return Err(invalid_arguments());
+    }
+    if url.is_some()
+        && (obj.contains_key("args") || obj.contains_key("env") || obj.contains_key("eager"))
+    {
+        return Err(invalid("`args`, `env` and `eager` go with `command`."));
     }
     if command.is_some() && obj.contains_key("oauth") {
         return Err(invalid("`oauth` goes with `url`."));
@@ -407,10 +421,14 @@ fn parse_server_input<S: McpHost>(
         t
     };
 
-    Ok(json!({
+    let mut config = json!({
         "enabled": enabled,
         "transport": transport,
-    }))
+    });
+    if let Some(eager) = obj.get("eager") {
+        config["eager"] = eager.clone();
+    }
+    Ok(config)
 }
 
 fn parse_project_server_entry<S: McpHost>(
@@ -427,6 +445,7 @@ fn parse_project_server_entry<S: McpHost>(
         return parse_server_input(host, server, existing, caller_project_id);
     }
     if obj.contains_key("args")
+        || obj.contains_key("eager")
         || obj.contains_key("env")
         || obj.contains_key("headers")
         || obj.contains_key("oauth")
@@ -457,16 +476,10 @@ pub(super) async fn read<S: McpHost>(host: &Arc<S>, args: &Value) -> Outcome {
     check_allowed_args("t3_mcp_servers_read", args, &["environmentId", "projectId"])?;
     let project_id = trimmed_optional_id(args, "projectId")?;
     let current = host.mcp_tools_settings().map_err(|_| unavailable())?;
-    let Some(project_id) = project_id else {
-        return Ok(mcp_servers_view(&current["mcpServers"]));
-    };
-    require_project(&**host, project_id).await?;
-    let project_servers = current["projectSettingsOverrides"]
-        .get(project_id)
-        .and_then(|e| e.get("mcpServers"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    Ok(mcp_servers_view(&project_servers))
+    if let Some(project_id) = project_id {
+        require_project(&**host, project_id).await?;
+    }
+    Ok(mcp_servers_view(&current, project_id))
 }
 
 /// `t3_mcp_server_update`: add, replace or remove (`server: null`) an MCP server.
@@ -502,6 +515,11 @@ pub(super) async fn update<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Va
     host.check_mcp_server_writable(project_id.as_deref(), &name)
         .map_err(|(code, msg)| failure(code, msg))?;
     let current = host.mcp_tools_settings().map_err(|_| unavailable())?;
+    if server.get("eager").is_some() && current["eagerMcpServersLocked"] == true {
+        return Err(invalid(
+            "A policy sets which servers start with every session.",
+        ));
+    }
     let caller_project_id = caller.thread.as_ref().map(|t| t.project_id.as_str());
     let thread_id = caller.thread.as_ref().map(|t| t.id.clone());
 
@@ -527,12 +545,7 @@ pub(super) async fn update<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Va
             .save_mcp_server(thread_id, Some(pid.clone()), name, entry)
             .await
             .map_err(|(code, msg)| failure(code, msg))?;
-        let project_servers = saved["projectSettingsOverrides"]
-            .get(&pid)
-            .and_then(|e| e.get("mcpServers"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        return Ok(mcp_servers_view(&project_servers));
+        return Ok(mcp_servers_view(&saved, Some(&pid)));
     }
 
     let config = if server.is_null() {
@@ -549,7 +562,7 @@ pub(super) async fn update<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Va
         .save_mcp_server(thread_id, None, name, config)
         .await
         .map_err(|(code, msg)| failure(code, msg))?;
-    Ok(mcp_servers_view(&saved["mcpServers"]))
+    Ok(mcp_servers_view(&saved, None))
 }
 
 #[cfg(all(test, feature = "native"))]
@@ -571,6 +584,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -589,6 +603,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -678,8 +693,45 @@ mod tests {
                 model_options: json!([]),
             }),
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
+    }
+
+    #[tokio::test]
+    async fn eager_command_preference_round_trips_and_projects_can_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        state.disable_provider_status_checks();
+        let caller = thread_caller_with_live_run(&state, "proj-1", "thread-1").await;
+        let args = json!({"name":"watcher","server":{"command":"watch","eager":true}});
+        let saved = call(&state, &caller, "t3_mcp_server_update", &args)
+            .await
+            .unwrap_or_else(|_| panic!("update failed"));
+        assert_eq!(saved["servers"]["watcher"]["eager"], true);
+        let project =
+            json!({"projectId":"proj-1","name":"watcher","server":{"command":"own","eager":false}});
+        let own = call(&state, &caller, "t3_mcp_server_update", &project)
+            .await
+            .unwrap_or_else(|_| panic!("project update failed"));
+        assert_eq!(own["servers"]["watcher"]["command"], "own");
+        assert!(own["servers"]["watcher"].get("eager").is_none());
+        let current = call(&state, &caller, "t3_mcp_servers_read", &json!({}))
+            .await
+            .unwrap_or_else(|_| panic!("read failed"));
+        assert_eq!(current, saved);
+        let raw = state.settings.mcp_tools_settings().unwrap();
+        assert_eq!(raw["eagerMcpServers"], json!(["watcher"]));
+        assert!(raw["mcpServers"]["watcher"].get("eager").is_none());
+        assert_eq!(
+            raw["projectSettingsOverrides"]["proj-1"]["mcpServers"]["watcher"]["eager"],
+            false
+        );
+        let invalid =
+            json!({"name":"watcher","server":{"url":"https://example.test/mcp","eager":true}});
+        assert!(call(&state, &caller, "t3_mcp_server_update", &invalid)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -998,6 +1050,12 @@ mod tests {
         }
         fn linked_environments_enabled(&self) -> bool {
             self.inner.linked_environments_enabled()
+        }
+        fn linked_environments_denial(&self) -> Option<String> {
+            self.inner.linked_environments_denial()
+        }
+        fn thread_groups_enabled(&self) -> bool {
+            self.inner.thread_groups_enabled()
         }
         fn control_state(&self) -> &crate::control_state::ControlState {
             self.inner.control_state()

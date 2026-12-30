@@ -180,6 +180,22 @@ pub(crate) fn is_skill_disabled(disabled_skills: &[String], name: &str) -> bool 
         .any(|entry| entry.to_lowercase() == lowered)
 }
 
+/// Keep an eager opt-out for servers which watch files or deliver events
+/// without a tool call. A project can set its own server's choice.
+pub(crate) fn mcp_server_starts_eagerly(tools: &Value, project: Option<&str>, name: &str) -> bool {
+    if let Some(project) = project.filter(|_| tools["eagerMcpServersLocked"] != true) {
+        let own = &tools["projectSettingsOverrides"][project]["mcpServers"][name];
+        if own["transport"].is_object() {
+            if let Some(eager) = own["eager"].as_bool() {
+                return eager;
+            }
+        }
+    }
+    tools["eagerMcpServers"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|n| n == name))
+}
+
 /// The environment's servers with a project's entries applied by name.
 pub(crate) fn merge_project_mcp_servers(
     environment: &Value,
@@ -2579,13 +2595,6 @@ mod native {
                 .retain(|_, owner| owner.grant_key != grant_key);
         }
 
-        fn clear_server_attempts(&mut self, server: &str) {
-            self.pending.retain(|_, attempt| attempt.server != server);
-            self.gateway_owners
-                .retain(|_, owner| owner.server != server);
-            self.agent_owners.retain(|_, owner| owner.server != server);
-        }
-
         /// Expires only stale attempts on reads and completion. Capacity
         /// eviction belongs to insertion, so looking an attempt up never drops
         /// a valid owner when the map is full.
@@ -4054,60 +4063,6 @@ mod native {
             Ok(())
         }
 
-        /// Signs out every grant this server name reaches through environment
-        /// or project overrides, and any attempt started for it.
-        pub(crate) async fn sign_out_server(
-            &self,
-            state: &AppState,
-            server_name: &str,
-        ) -> Result<(), OAuthError> {
-            let tools = state.settings.mcp_tools_settings().ok();
-            let mut urls = Vec::new();
-            if let Some(tools) = &tools {
-                let mut collect = |entry: Option<&Value>| {
-                    let Some(transport) = entry
-                        .and_then(|entry| entry.get("transport"))
-                        .filter(|transport| transport["type"] == "http")
-                    else {
-                        return;
-                    };
-                    let expanded = self.expand_transport(transport);
-                    if let Some(url) = expanded["url"].as_str().filter(|url| !url.is_empty()) {
-                        urls.push(url.to_owned());
-                    }
-                };
-                collect(tools["mcpServers"].get(server_name));
-                for project in tools["projectSettingsOverrides"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, project)| project)
-                {
-                    collect(project.get("mcpServers").and_then(|m| m.get(server_name)));
-                }
-            }
-            let pending_urls: Vec<String> = self
-                .sign_in
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .values()
-                .filter(|attempt| attempt.server == server_name)
-                .map(|attempt| attempt.url.clone())
-                .collect();
-            urls.extend(pending_urls);
-            urls.sort();
-            urls.dedup();
-            for url in urls {
-                self.sign_out_grant_key(server_name, &oauth_secret_key(server_name, &url))
-                    .await?;
-            }
-            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-            sign_in.clear_server_attempts(server_name);
-            sign_in.expire_attempts(now_ms());
-            Ok(())
-        }
-
         // ── Server Icons (matching McpServerIcons.ts) ───────────────
 
         async fn fetch_image(
@@ -4325,7 +4280,11 @@ mod native {
                 .unwrap_or_else(|| transport.clone())
         }
 
-        fn environment_servers(&self, state: &AppState) -> Result<EnvironmentServers, Value> {
+        fn configured_servers(
+            &self,
+            state: &AppState,
+            project: Option<&str>,
+        ) -> Result<EnvironmentServers, Value> {
             let tools = state.settings.mcp_tools_settings().map_err(|e| {
                 json!({
                     "_tag": "ServerSettingsError",
@@ -4335,10 +4294,12 @@ mod native {
                 })
             })?;
             let enabled = tools["mcpGatewayEnabled"].as_bool().unwrap_or(false);
-            let mut servers: Vec<EnvironmentServerEntry> = tools["mcpServers"]
+            let scope = project.map_or(&tools, |id| &tools["projectSettingsOverrides"][id]);
+            let mut servers: Vec<EnvironmentServerEntry> = scope["mcpServers"]
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(_, config)| config["transport"].is_object())
                 .map(|(name, config)| {
                     let switched_on = config["enabled"].as_bool().unwrap_or(true);
                     let saved_transport = config["transport"].clone();
@@ -4351,7 +4312,13 @@ mod native {
             Ok((enabled, servers))
         }
 
-        fn project_uses(&self, current_tools: &Value, name: &str, transport: &Value) -> bool {
+        fn other_config_uses(
+            &self,
+            current_tools: &Value,
+            name: &str,
+            transport: &Value,
+            excluded_project: Option<&str>,
+        ) -> bool {
             if transport["type"] != "http" {
                 return false;
             }
@@ -4363,7 +4330,9 @@ mod native {
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(id, _)| Some(id.as_str()) != excluded_project)
                 .map(|(_, v)| v)
+                .chain(excluded_project.map(|_| current_tools))
             {
                 let Some(own) = overrides
                     .get("mcpServers")
@@ -4546,7 +4515,7 @@ mod native {
             // beforeServerSaved: clear any leftover grant at a newly taken address.
             if let Some(after_t) = after.filter(|t| t["type"] == "http") {
                 let unchanged = before.is_some_and(|b| self.same_address(b, after_t));
-                if !unchanged && !self.project_uses(&current, name, after_t) {
+                if !unchanged && !self.other_config_uses(&current, name, after_t, None) {
                     let expanded = self.expand_transport(after_t);
                     if self.holds_token(name, &expanded) {
                         self.oauth_sign_out(name, &expanded).await.map_err(|e| {
@@ -4581,7 +4550,7 @@ mod native {
             if let Some(before_t) = before.filter(|t| t["type"] == "http") {
                 let changed = after.is_none_or(|a| !self.same_address(before_t, a));
                 if changed {
-                    if !self.project_uses(&current, name, before_t) {
+                    if !self.other_config_uses(&current, name, before_t, None) {
                         let expanded = self.expand_transport(before_t);
                         self.oauth_sign_out(name, &expanded).await.map_err(|e| {
                             (
@@ -4600,8 +4569,11 @@ mod native {
             Ok(saved)
         }
 
-        pub(crate) async fn rpc_gateway_servers(&self, state: &AppState) -> Reply {
-            let (enabled, servers) = match self.environment_servers(state) {
+        pub(crate) async fn rpc_gateway_servers(&self, state: &AppState, params: &Value) -> Reply {
+            let project = params["projectId"]
+                .as_str()
+                .map(crate::settings::schema::trim);
+            let (enabled, servers) = match self.configured_servers(state, project) {
                 Ok(v) => v,
                 Err(error) => return Reply::Failure(json!({ "_tag": "Fail", "error": error })),
             };
@@ -4652,11 +4624,15 @@ mod native {
                 .buffered(4)
                 .collect()
                 .await;
-            Reply::Success(json!({ "enabled": enabled, "servers": listed }))
+            let mut result = json!({ "enabled": enabled, "servers": listed });
+            if let Some(id) = project {
+                result["projectId"] = json!(id);
+            }
+            Reply::Success(result)
         }
 
         pub(crate) async fn rpc_gateway_server_icons(&self, state: &AppState) -> Reply {
-            let (_, servers) = match self.environment_servers(state) {
+            let (_, servers) = match self.configured_servers(state, None) {
                 Ok(v) => v,
                 Err(error) => return Reply::Failure(json!({ "_tag": "Fail", "error": error })),
             };
@@ -4676,16 +4652,28 @@ mod native {
             Reply::Success(json!({ "icons": icons }))
         }
 
-        fn gateway_server(&self, state: &AppState, name: &str) -> Result<Value, Reply> {
+        fn gateway_server(
+            &self,
+            state: &AppState,
+            name: &str,
+            project: Option<&str>,
+        ) -> Result<Value, Reply> {
             let (enabled, servers) = self
-                .environment_servers(state)
+                .configured_servers(state, project.map(crate::settings::schema::trim))
                 .map_err(|_| sign_in_fail(name, "Couldn't read this environment's settings."))?;
             let Some((_, transport, switched_on, _)) =
                 servers.into_iter().find(|(n, _, _, _)| n == name)
             else {
                 return Err(sign_in_fail(
                     name,
-                    format!("{name} isn't one of this environment's servers."),
+                    format!(
+                        "{name} isn't one of this {}'s servers.",
+                        if project.is_some() {
+                            "project"
+                        } else {
+                            "environment"
+                        }
+                    ),
                 ));
             };
             match unavailable_reason(enabled, switched_on, &transport) {
@@ -4709,7 +4697,7 @@ mod native {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
             self.clear_attempt(&settings_attempt_key(server));
-            let transport = match self.gateway_server(state, server) {
+            let transport = match self.gateway_server(state, server, params["projectId"].as_str()) {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
@@ -4731,7 +4719,7 @@ mod native {
             let callback_url =
                 crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
             let attempt_key = settings_attempt_key(server);
-            let transport = match self.gateway_server(state, server) {
+            let transport = match self.gateway_server(state, server, params["projectId"].as_str()) {
                 Ok(t) => t,
                 Err(reply) => {
                     self.clear_attempt(&attempt_key);
@@ -4751,7 +4739,8 @@ mod native {
                 }
             };
             // Policy or configuration may have changed during the exchange.
-            let still_valid = match self.gateway_server(state, server) {
+            let still_valid = match self.gateway_server(state, server, params["projectId"].as_str())
+            {
                 Ok(current) => same_gateway_transport(&current, &claimed.transport),
                 Err(_) => false,
             };
@@ -4774,33 +4763,25 @@ mod native {
         pub(crate) async fn rpc_gateway_sign_out(&self, state: &AppState, params: &Value) -> Reply {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
-            let (_, servers) = match self.environment_servers(state) {
-                Ok(v) => v,
-                Err(_) => {
-                    return sign_in_fail(server, "Couldn't read this environment's settings.")
-                }
+            let Ok(tools) = state.settings.mcp_tools_settings() else {
+                return sign_in_fail(server, "Couldn't read this environment's settings.");
             };
-            let has_env = servers.iter().any(|(n, _, _, _)| n == server);
-            let has_project = state
-                .settings
-                .mcp_tools_settings()
-                .ok()
-                .and_then(|tools| tools["projectSettingsOverrides"].as_object().cloned())
-                .is_some_and(|projects| {
-                    projects.values().any(|project| {
-                        project
-                            .get("mcpServers")
-                            .and_then(|servers| servers.get(server))
-                            .is_some()
-                    })
-                });
-            if !has_env && !has_project {
-                return sign_in_fail(
-                    server,
-                    format!("{server} isn't one of this environment's servers."),
-                );
+            // Explicit null removes the environment entry even from a project view.
+            let removing = params.get("removingFrom");
+            let project = removing
+                .unwrap_or(&params["projectId"])
+                .as_str()
+                .map(crate::settings::schema::trim);
+            let scope = project.map_or(&tools, |id| &tools["projectSettingsOverrides"][id]);
+            let saved = &scope["mcpServers"][server]["transport"];
+            if !saved.is_object() {
+                return sign_in_fail(server, format!("{server} isn't configured here."));
             }
-            match self.sign_out_server(state, server).await {
+            if removing.is_some() && self.other_config_uses(&tools, server, saved, project) {
+                return Reply::Success(Value::Null);
+            }
+            let transport = self.expand_transport(saved);
+            match self.oauth_sign_out(server, &transport).await {
                 Ok(()) => {
                     self.server_changed(server);
                     state.relay.server_changed(server);
@@ -5862,7 +5843,9 @@ mod native {
         params: &Value,
     ) -> Option<Reply> {
         match method {
-            "mcpGateway.servers" => Some(state.mcp_gateway.rpc_gateway_servers(state).await),
+            "mcpGateway.servers" => {
+                Some(state.mcp_gateway.rpc_gateway_servers(state, params).await)
+            }
             "mcpGateway.serverIcons" => {
                 Some(state.mcp_gateway.rpc_gateway_server_icons(state).await)
             }
@@ -10058,7 +10041,8 @@ mod native_tests {
             .unwrap();
         assert!(!state.mcp_gateway.holds_token("linear", &transport));
 
-        // Settings sign-out also resolves a project-only server by name.
+        // Project-only servers have no environment grant. A request without
+        // a project must not sign out a grant in a project of the same name.
         state
             .settings
             .update_mcp_server(Some("proj-signin"), "linear", Some(&entry))
@@ -10067,12 +10051,21 @@ mod native_tests {
             panic!("expected second project sign-in Success");
         };
         assert!(state.mcp_gateway.holds_token("linear", &transport));
-        let Reply::Success(_) =
+        assert!(matches!(
             dispatch_rpc(&state, "mcpGateway.signOut", &json!({ "server": "linear" }))
                 .await
-                .unwrap()
-        else {
-            panic!("project-only server must sign out");
+                .unwrap(),
+            Reply::Failure(_)
+        ));
+        assert!(state.mcp_gateway.holds_token("linear", &transport));
+        let Reply::Success(_) = dispatch_rpc(
+            &state,
+            "mcpGateway.signOut",
+            &json!({ "server": "linear", "projectId": "proj-signin" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("project-only server must sign out in its project");
         };
         assert!(!state.mcp_gateway.holds_token("linear", &transport));
 

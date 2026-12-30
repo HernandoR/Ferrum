@@ -24,6 +24,8 @@ const { McpProviderSessions } = await import(
 );
 
 const mocked = [
+  ["orchestration-v2/PullRequestSyncReactor.ts", "PullRequestSyncReactor"],
+  ["homeWidgets.ts", "HomeWidgetService"],
   ["assets/AssetSigner.ts", "AssetSigner"],
   ["device/DeviceService.ts", "DeviceService"],
   ["provider/DocumentText.ts", "DocumentText"],
@@ -72,6 +74,8 @@ const { ServerConfig } = await load("config.ts");
 layers.push(ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-tools-" }));
 
 const McpHttpServer = await load("mcp/McpHttpServer.ts");
+const { FeatureFlags } = await import(pathToFileURL(resolve(root, "packages/shared/src/FeatureFlags.ts")).href);
+layers.push(Layer.succeed(FeatureFlags, { homeWidgets: true }));
 const services = Layer.mergeAll(...layers).pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
@@ -91,7 +95,7 @@ const listing = await Effect.runPromise(
         const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
         return {
           tool: title === undefined ? wire : { ...wire, title },
-          listedTo: enabledWhen === undefined ? "everyone" : enabledWhen.name,
+          listedTo: tool.name.startsWith("t3_widget_") ? "hiddenWhileHomeWidgetsOff" : enabledWhen === undefined ? "everyone" : enabledWhen.name,
         };
       });
     }).pipe(Effect.provide(advertised)),

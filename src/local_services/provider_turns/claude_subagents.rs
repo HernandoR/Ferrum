@@ -196,7 +196,7 @@ impl ClaudeSubagents {
                 let result = if task.forked {
                     task.last_reply.as_ref().map(|(reply, _)| reply.clone())
                 } else {
-                    text(&message["summary"])
+                    text(&message["summary"]).filter(|summary| Some(summary) != task.title.as_ref())
                 };
                 if let Some(result) = &result {
                     task.result = Some(result.clone());
@@ -430,14 +430,14 @@ mod tests {
         );
         assert!(subagents.child_tool_result("toolu_2").is_none());
         let ended = subagents.frame(
-            &json!({"subtype": "task_notification", "task_id": "t1", "status": "completed", "summary": "Read it"}),
+            &json!({"subtype": "task_notification", "task_id": "t1", "status": "completed", "summary": "Read the document"}),
             None,
         );
         assert_eq!(ended[0].id, "task:t1:result");
         // The task's summary is its result until the Agent call reports the child's answer.
         assert_eq!(
             (ended[1].status.as_str(), ended[1].fields["result"].as_str()),
-            ("completed", Some("Read it"))
+            ("completed", Some("Read the document"))
         );
         // A background command's task is not a subagent.
         assert!(subagents

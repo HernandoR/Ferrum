@@ -31,7 +31,9 @@ def render(dump: dict) -> str:
         # the FTS5 table's shadow tables.
         if sql is None or name.startswith("sqlite_"):
             continue
-        if item["type"] == "table" and name.startswith("orchestration_v2_message_search_"):
+        if item["type"] == "table" and name.startswith((
+            "orchestration_v2_message_search_", "orchestration_v2_message_cjk_search_"
+        )):
             continue
         lines.append(sql + ";")
         lines.append("")

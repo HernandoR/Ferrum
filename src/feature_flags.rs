@@ -5,10 +5,13 @@
 /// The boolean flags a client is told (`ServerFeatureFlags`).
 pub(crate) fn server_feature_flags() -> serde_json::Value {
     let list = std::env::var("T3CODE_FEATURE_FLAGS").ok();
-    let (secret_providers, tanstack_source) = parse(list.as_deref()).unwrap_or((false, false));
-    serde_json::json!({"secretProviders": secret_providers, "tanstackSource": tanstack_source})
+    let (secret_providers, _) = parse(list.as_deref()).unwrap_or((false, false));
+    serde_json::json!({"secretProviders": secret_providers})
 }
 
+pub(crate) fn home_widgets() -> bool {
+    parse(std::env::var("T3CODE_FEATURE_FLAGS").ok().as_deref()).is_some_and(|flags| flags.1)
+}
 /// effect's `Config.Boolean`.
 fn boolean(value: &str) -> Option<bool> {
     match value {
@@ -27,7 +30,7 @@ fn parse(list: Option<&str>) -> Option<(bool, bool)> {
         };
         match name {
             "secret_providers" => flags.0 = boolean(value)?,
-            "tanstack_source" => flags.1 = boolean(value)?,
+            "home_widgets" => flags.1 = boolean(value)?,
             _ => {}
         }
     }
@@ -41,11 +44,11 @@ mod tests {
     #[test]
     fn flags_are_read_as_the_reference_reads_them() {
         assert_eq!(parse(None), Some((false, false)));
-        assert_eq!(parse(Some("tanstack_source")), Some((false, true)));
+        assert_eq!(parse(Some("home_widgets")), Some((false, true)));
         assert_eq!(
             parse(Some(" secret_providers=true , github_app_client_id=Iv23x")),
             Some((true, false))
         );
-        assert_eq!(parse(Some("tanstack_source=maybe")), None);
+        assert_eq!(parse(Some("home_widgets=maybe")), None);
     }
 }

@@ -42,6 +42,9 @@
   "claude plan mode": {
     "live": "Racy: matched in 7 of 8 pinned runs. After publishing the proposed plan, the reference sometimes skips the second running ExitPlanMode tool item before the failure arrives. Ferrum repeats it. Both agree on the plan and final tool state."
   },
+  "claude steer then stop": {
+    "live steer cancellation order": "Racy: in four consecutive pinned 60731df4 runs the reference placed provider-session.updated before the cancelled user_message once and after it three times. Rust placed it before in all four. Only this adjacent swap after the interrupt and provider-turn update is allowed."
+  },
   "claude steer": {
     "live": "Racy: seen both matching and differing (one of two full pinned local rounds under load, and on CI): the reference's provider commit batch (#39502) combines a tool call's start and end only when the end arrives while its worker is still committing the start, and this fixture's tools cannot be paced (toolGap 0: the steer must land while a tool runs), so whether the reference sends a tool's running update depends on timing.",
     "items": "Racy: seen both matching and differing (it differed in 1 of 5 runs on this branch, a full shard run, and matched the 4 reruns after it): the steer lands while Claude's Read tool call is in flight, and whether Rust records the steer's user_message before or after that dynamic_tool item depends on whether the steer's commit or the tool's start reaches the thread first; the reference records the tool first.",

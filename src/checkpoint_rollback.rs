@@ -488,6 +488,7 @@ async fn targets(
             None => {
                 if checkpoints.iter().any(|checkpoint| {
                     checkpoint.ordinal > effect.target
+                        && !checkpoint.stale
                         && (!checkpoint.missing || !checkpoint.baseline)
                 }) {
                     unrestorable.push(repository.label.clone());

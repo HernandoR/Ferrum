@@ -138,6 +138,17 @@ def paired(commands, root, initial=None):
         cfg = compare("remove-provider", UPDATE, {"patch": {"secretProviders": {"vault": None}}})
         assert cfg["cloudSpeechCredentials"]["openai"] == ""
         compare("array-errors", UPDATE, {"patch": {"hiddenThreadTags": [5]}}, expect="Failure")
+        for i, off in enumerate((True, True, False)):
+            cfg = compare(f"agent-server-{i}", UPDATE, {"patch": {
+                "setAgentMcpServerOff": {"name": "fixture", "off": off}}})
+            assert cfg["disabledAgentMcpServers"] == (["fixture"] if off else [])
+        for name in ["t3-code", "t3-code-direct"]:
+            compare("reserved-" + name, UPDATE, {"patch": {
+                "removeProjectMcpServer": {"projectId": "p", "name": name}}}, expect="Failure")
+        compare("provider-autoupdate", UPDATE, {"patch": {"autoUpdateProviders": True}})
+        compare("provider-autoupdate-reset", UPDATE, {"patch": {"autoUpdateProviders": False}})
+        compare("forbidden-client-approval", UPDATE, {"patch": {"rememberCodexMcpToolApproval": {
+            "projectId": "p", "server": "t3-code", "instanceId": "codex", "tool": "t3_theme_read"}}})
         compare("set-theme-through-client", UPDATE, {"patch": {"defaultTheme": "ignored", "unexpected": True}})
         if initial:
             assert all((s / "settings.json").is_symlink() for s in states)

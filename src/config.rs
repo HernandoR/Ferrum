@@ -308,7 +308,7 @@ pub fn default_base_dir() -> PathBuf {
         .unwrap_or_else(|| dirs_home().join(".t3"))
 }
 
-fn dirs_home() -> PathBuf {
+pub(crate) fn dirs_home() -> PathBuf {
     env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))

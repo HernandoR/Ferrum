@@ -411,9 +411,20 @@ def run_scenario(name, prefix, root, credentials, fake, ca_path, key_pair, publi
         wait_for(done, 60)
         if name != "publish-only-link":
             wait_for(lambda: (root / "userdata" / "secrets" / "cloud-endpoint-confirmed-origin.bin").exists(), 30)
+            # Confirmation is persisted before the connector is spawned. With twelve
+            # servers starting at once, sample both sides after the fake actually starts.
+            # Keep the separate immediate-start measurement above and the full grace
+            # period below so a connector that exits early still fails.
+            def connector_started():
+                with contextlib.suppress(ValueError):
+                    return any(e["event"] == "start" for e in read_jsonl(record))
+                return False
+
+            assert wait_for(connector_started, 15), f"{name}: connector never started"
         time.sleep(1)
         starts = [e for e in read_jsonl(record) if e["event"] == "start"]
         running = [e["pid"] for e in starts if alive(e["pid"])]
+        assert len(running) == (0 if name == "publish-only-link" else 1), f"{name}: unexpected live connectors"
         result["runningBeforeShutdown"] = len(running)
         result["secretsBeforeShutdown"] = snapshot_secrets(root, fake.url, port, spki_pem(fake.mint_key.public_key()), key_pair)
         if name == "update-restart":

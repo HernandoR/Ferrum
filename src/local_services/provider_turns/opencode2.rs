@@ -1255,6 +1255,7 @@ struct Text {
 
 /// A tool call as it runs: its name and input.
 struct Tool {
+    can_background: bool,
     id: String,
     name: String,
     input: Value,
@@ -2127,6 +2128,7 @@ impl Turn<'_> {
                 }
                 let id = data["id"].as_str()?;
                 self.tools.push(Tool {
+                    can_background: false,
                     id: id.to_owned(),
                     name: name.to_owned(),
                     input: json!({}),
@@ -2138,9 +2140,21 @@ impl Turn<'_> {
                     if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
                         if data["input"].is_object() {
                             tool.input = data["input"].clone();
+                            tool.can_background =
+                                tool.name == "shell" && tool.input["background"] != true;
                         }
                         self.emit_tool(id, "running", None, &Value::Null);
                     }
+                }
+            }
+            "session.tool.progress" => {
+                let id = data["id"].as_str()?;
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|tool| tool.id == id && tool.name == "execute")
+                {
+                    tool.can_background = data["metadata"]["background"] == true;
                 }
             }
             "session.tool.success" => {
@@ -2513,6 +2527,15 @@ impl Turn<'_> {
             if !error.clear_rejection() {
                 self.state.stranded.push(inbox);
             }
+        } else if self.tools.iter().any(|tool| tool.can_background) {
+            // The steer was accepted. A failed move must not resend or reject it.
+            let shared = Arc::clone(self.shared);
+            let path = self.sessions_path("/background");
+            tokio::spawn(async move {
+                let _ = shared
+                    .call(reqwest::Method::POST, &path, None, None, REQUEST_TIMEOUT)
+                    .await;
+            });
         }
     }
 

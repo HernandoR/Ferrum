@@ -101,7 +101,7 @@ fn credential<'a>(state: &impl AuthHost, h: &'a HeaderMap) -> Result<&'a str, &'
     let (scheme, value) = authorization.split_once(' ').ok_or("missing_credential")?;
     if scheme.eq_ignore_ascii_case("DPoP") {
         let t = value.trim();
-        let holder = state.auth().principal(t).ok_or("invalid_credential")?;
+        let holder = state.auth().verify_principal(t)?;
         let binding = holder.proof_key.as_deref().ok_or("invalid_proof")?;
         dpop::authenticate(state.auth(), header(h, "dpop").unwrap_or(""), binding, t)?;
         return Ok(t);
@@ -120,10 +120,7 @@ fn credential<'a>(state: &impl AuthHost, h: &'a HeaderMap) -> Result<&'a str, &'
     }
 }
 pub fn principal(state: &impl AuthHost, headers: &HeaderMap) -> Result<Session, &'static str> {
-    state
-        .auth()
-        .principal(credential(state, headers)?)
-        .ok_or("invalid_credential")
+    state.auth().verify_principal(credential(state, headers)?)
 }
 pub async fn authenticate(state: &impl AuthHost, headers: &HeaderMap) -> Result<(), &'static str> {
     principal(state, headers)?
@@ -146,7 +143,7 @@ fn auth_failure(h: &HeaderMap, e: &str) -> Response {
         return (StatusCode::FORBIDDEN,Json(json!({"_tag":"EnvironmentConnectApprovalPendingError","code":e,"traceId":trace_id(h)}))).into_response();
     }
     let (status, tag, code) = match e {
-        "invalid_scope" | "scope_not_granted" => (
+        "invalid_scope" | "scope_not_granted" | "session_key_required" => (
             StatusCode::BAD_REQUEST,
             "EnvironmentRequestInvalidError",
             "invalid_request",
@@ -434,7 +431,16 @@ pub fn trace_id(headers: &HeaderMap) -> String {
 }
 pub fn auth_error(headers: &HeaderMap, reason: &str) -> Response {
     let trace_id = trace_id(headers);
-    let mut body = serde_json::json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":if proof_failure(reason){"invalid_credential"}else{reason}});
+    let credential_failure = matches!(reason, "session_expired" | "session_revoked");
+    let wire_reason = if proof_failure(reason) || credential_failure {
+        "invalid_credential"
+    } else {
+        reason
+    };
+    let mut body = serde_json::json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":wire_reason});
+    if credential_failure {
+        body["credentialFailureReason"] = serde_json::json!(reason);
+    }
     if proof_failure(reason) {
         body["dpopFailureReason"] = serde_json::json!(reason);
     }

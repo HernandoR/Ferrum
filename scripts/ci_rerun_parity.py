@@ -112,7 +112,7 @@ def run(command, root, github):
         seed = seed_turn(url, cookie, root, scenario, remote=remote)
         rpc(url, cookie, "orchestration.dispatchCommand", seed["dispatch"])
         client = connect(url, log)
-        cases = [("branch default", {}), ("unsupported", {"number":7})]
+        cases = [("branch default", {}), ("external statuses", {"number":7}), ("pipeline", {"number":8})]
         if github:
             cases = [("branch default", {}), ("green", {}), ("all", {}), ("subset", {}), ("paged", {}),
                      ("named", {"check":" OtHeR "}), ("unknown", {"check":"absent"}),
@@ -154,6 +154,11 @@ def comparable(requests):
     return result + sorted(reads)
 
 
+def bitbucket_requests(requests):
+    # The PR and its statuses are read concurrently before looking up any pipeline.
+    return sorted(requests[:2], key=lambda r: r["path"]) + requests[2:]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original-command", required=True)
@@ -170,14 +175,22 @@ def main():
                 args.dump.mkdir(exist_ok=True, parents=True)
                 (args.dump / (forge + ".json")).write_text(json.dumps(rows, indent=2))
             for (label, a, ar, aw), (_, b, br, bw) in zip(*rows, strict=True):
-                requests_match = comparable(ar) == comparable(br) if github else ar == br == []
+                requests_match = comparable(ar) == comparable(br) if github else bitbucket_requests(ar) == bitbucket_requests(br)
                 ok = a == b and aw == bw and requests_match
+                if not github:
+                    if label == "branch default":
+                        ok = ok and not ar and not br
+                    else:
+                        ok = ok and [r["method"] for r in ar[:2]] == ["GET", "GET"]
+                if label == "pipeline":
+                    ok = ok and [r["method"] for r in ar].count("POST") == 1
+                    ok = ok and [c["rerun"] for c in a["text"]["checks"]] == [True, True, False, False]
                 if label in ("refusal", "watched"):
                     ok = ok and aw == (True if label == "refusal" else "reopened")
                 print("PASS" if ok else "FAIL", forge, label, flush=True)
                 if not ok:
                     print("  answers", a, b, "watch", aw, bw)
-                    print("  requests", [[r[:2] for r in side] for side in (ar, br)])
+                    print("  requests", [[r[:2] if github else r["path"] for r in side] for side in (ar, br)])
                 failed += not ok
     harness.assert_nothing_escaped()
     return int(bool(failed))

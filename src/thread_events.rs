@@ -108,6 +108,9 @@ fn thread_event(before: &Value, after: &Value) -> &'static str {
         } else {
             "thread.unarchived"
         }
+    } else if changed("pinnedAt") && set("pinnedAt") {
+        // A pin can also wake a snoozed thread or return a settled thread to active.
+        "thread.pinned"
     } else if changed("settledAt") || changed("settledOverride") {
         if set("settledAt") {
             "thread.settled"
@@ -121,11 +124,7 @@ fn thread_event(before: &Value, after: &Value) -> &'static str {
             "thread.unsnoozed"
         }
     } else if changed("pinnedAt") {
-        if set("pinnedAt") {
-            "thread.pinned"
-        } else {
-            "thread.unpinned"
-        }
+        "thread.unpinned"
     } else if changed("issues") {
         "thread.issue-synced"
     } else if changed("tags") {
@@ -894,6 +893,25 @@ fn diff_with_command(
         .chain(["nodes", "messages", "turnItems"])
         .map(|name| changed(name).map(|records| (name, records)))
         .collect::<Option<_>>()?;
+    // A lost Codex stream fails the attempt but leaves the native turn
+    // running. The reference reports that unchanged turn after the session error.
+    if order == Order::End && collections["providerTurns"].is_empty() {
+        let failed = &collections["attempts"];
+        let repeated = after["providerTurns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|turn| {
+                turn["nativeTurnRef"]["driver"] == "codex"
+                    && turn["status"] == "running"
+                    && failed.iter().any(|(_, attempt)| {
+                        attempt["status"] == "failed" && turn["runAttemptId"] == attempt["id"]
+                    })
+            })
+            .map(|turn| (false, turn.clone()))
+            .collect();
+        collections.insert("providerTurns", repeated);
+    }
     // A turn starting on a session already open reports that session again
     // with its running transition, as the reference's turn start does.
     if order == Order::Start && collections["providerSessions"].is_empty() {
@@ -1311,6 +1329,14 @@ pub fn sequence(thread_id: &str, events: Vec<Value>, last: u64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinning_a_snoozed_thread_emits_the_pin_event() {
+        let before = json!({"snoozedUntil": "9999-12-31T23:59:59.000Z"});
+        let after = json!({"pinnedAt": "now", "snoozedUntil": null});
+        assert_eq!(thread_event(&before, &after), "thread.pinned");
+        assert_eq!(thread_event(&before, &json!({})), "thread.unsnoozed");
+    }
 
     #[test]
     fn a_subagents_model_alone_changes_its_record_alone() {

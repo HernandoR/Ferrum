@@ -233,7 +233,18 @@ impl DriverInstall {
             );
         });
         let outcome = {
-            let install = installer(env, verifying);
+            // Keep vendor installs and in-place updates out of running turns.
+            // Cancellation must also interrupt the wait for a driver lease.
+            let install = async {
+                let gate = app
+                    .upgrade()
+                    .map(|state| state.local.installation_gate(self.driver));
+                let _exclusive = match gate {
+                    Some(gate) => Some(gate.write_owned().await),
+                    None => None,
+                };
+                installer(env, verifying).await
+            };
             tokio::pin!(install);
             tokio::select! {
                 biased;

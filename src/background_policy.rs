@@ -6,12 +6,8 @@
 //! scope (a foreground one, unless the `performance` profile is chosen) and
 //! the host is not constrained.
 //!
-//! Leases are keyed by the auth session and the client's own id, and end only
-//! when they expire: the reference's per-connection `removeRpcClient`
-//! finalizer runs as soon as the socket's handlers are built, not when the
-//! socket closes, and every socket's RPC client id is 0 (each socket has its
-//! own RPC protocol), so in effect a session holds at most 16 leases and a
-//! closed client's report lasts out its TTL.
+//! Reports belong to the RPC connection that supplied them. A socket
+//! closing releases its reports immediately, even before the TTL elapses.
 //!
 //! Host power comes from the desktop app's telemetry in the reference. This
 //! server has no desktop telemetry receiver, so its host power snapshot stays
@@ -50,8 +46,7 @@ impl Lease {
     }
 }
 
-/// `leaseKey`: the auth session and the client's own id (the RPC client id
-/// between them is always 0).
+/// A unique socket ID (scoped to one authenticated session) and the client's own ID.
 type LeaseKey = (String, String);
 
 /// `HostPowerSnapshot`'s fields the policy reads.
@@ -217,8 +212,15 @@ impl Default for BackgroundPolicy {
 }
 
 impl BackgroundPolicy {
+    pub(crate) fn remove_rpc_client(&self, socket_id: &str) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(socket, _), _| socket != socket_id);
+    }
+
     /// `reportClientActivity`. An input the contract would reject records nothing.
-    pub(crate) fn report_client_activity(&self, session_id: &str, input: &Value) {
+    pub(crate) fn report_client_activity(&self, socket_id: &str, input: &Value) {
         let Some(report) = decode_report(input) else {
             return;
         };
@@ -236,7 +238,7 @@ impl BackgroundPolicy {
             updated_at: now,
             expires_at: now + Duration::from_millis(ttl as u64),
         };
-        let key = (session_id.to_owned(), report.client_id);
+        let key = (socket_id.to_owned(), report.client_id);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         upsert(&mut leases, key, lease, now);
     }
@@ -281,7 +283,7 @@ impl BackgroundPolicy {
 }
 
 /// `upsertClientActivityLease`: drop expired leases, and make room for a new
-/// one by evicting the session's oldest lease past the cap.
+/// one by evicting the socket's oldest lease past the cap.
 fn upsert(leases: &mut HashMap<LeaseKey, Lease>, key: LeaseKey, lease: Lease, now: Instant) {
     leases.retain(|_, current| current.active(now));
     if !leases.contains_key(&key) {
@@ -334,6 +336,18 @@ mod tests {
     }
 
     #[test]
+    fn closing_one_socket_preserves_other_reports_for_the_same_client() {
+        let policy = BackgroundPolicy::default();
+        let input = report(json!([{"type":"provider-status"}]), true, true);
+        policy.report_client_activity("one", &input);
+        policy.report_client_activity("two", &input);
+        policy.remove_rpc_client("one");
+        assert!(policy.provider_status_demand("codex", &json!({})));
+        policy.remove_rpc_client("two");
+        assert!(!policy.provider_status_demand("codex", &json!({})));
+    }
+
+    #[test]
     fn expired_and_low_power_leases_do_not_count() {
         let policy = BackgroundPolicy::default();
         let mut input = report(json!([{"type": "provider-status"}]), true, true);
@@ -352,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_reports_record_nothing_and_sessions_are_capped() {
+    fn invalid_reports_record_nothing_and_sockets_are_capped() {
         let policy = BackgroundPolicy::default();
         policy.report_client_activity("s", &report(json!([{"type": "nope"}]), true, true));
         assert!(policy.leases.lock().unwrap().is_empty());

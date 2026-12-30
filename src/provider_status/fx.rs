@@ -36,8 +36,9 @@ fn capabilities() -> Value {
 
 /// fx's built-in backends, in the order its `provider` option lists them:
 /// id, name and the command that signs in to it.
-const BUILT_IN_BACKENDS: [(&str, &str, &str); 3] = [
+const BUILT_IN_BACKENDS: [(&str, &str, &str); 4] = [
     ("gateway", "Vercel AI Gateway", "fx login"),
+    ("google", "Google", "fx login google"),
     ("codex", "Codex subscription", "fx login codex"),
     ("grok", "Grok subscription", "fx login grok"),
 ];
@@ -341,10 +342,25 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv) -> Draft {
             env.insert("FX_PROVIDER".into(), id.clone());
             env.insert("FX_MODEL".into(), DEFAULT_MODEL_SLUG.into());
             let read = &read;
+            let binary = binary.clone();
             async move {
-                let status = read(&["status", "--json"], env.clone())
+                let status_output = run_cli(&binary, &["status", "--json"], &env, timeout)
                     .await
-                    .and_then(|stdout| decode_status(&stdout));
+                    .ok();
+                if let Some(output) = &status_output {
+                    if output.code != 0 {
+                        let combined =
+                            format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
+                        if combined.contains("unknown provider")
+                            || combined.contains("unknown configured provider")
+                        {
+                            return None;
+                        }
+                    }
+                }
+                let status = status_output
+                    .filter(|output| output.code == 0)
+                    .and_then(|output| decode_status(&output.stdout));
                 let signed_in = match auth_of(status.as_ref().and_then(|s| s.auth.as_deref()))
                     ["status"]
                     .as_str()
@@ -366,16 +382,19 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv) -> Draft {
                     None => non_empty(status.as_ref().and_then(|s| s.auth_help.as_deref()))
                         .unwrap_or_else(|| "fx has no credential for this backend.".into()),
                 };
-                Backend {
+                Some(Backend {
                     id,
                     name,
                     signed_in,
                     sign_in_hint,
                     models,
-                }
+                })
             }
         }))
-        .await;
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     let default_model = non_empty(status.model.as_deref());
     let default_backend_id = status_backend(status.model_source.as_deref());
     let default_backend = backends.iter().find(|b| b.id == default_backend_id);

@@ -44,7 +44,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// `turn/start` is retried this often when Muse admitted nothing.
 const TURN_START_ATTEMPTS: u32 = 3;
-const HARNESS: &str = "Muse Code";
 /// Tools whose rows the reference draws natively (not as tool items).
 const TOOLS_WITH_NATIVE_ROWS: [&str; 3] = ["write_todos", "request_user_input", "workflow"];
 /// Notifications whose unreadable params are only skipped.
@@ -857,10 +856,14 @@ impl<'a> Turn<'a> {
             }
         }
         let effort = Some(launch.reasoning_effort.clone()).filter(|effort| !effort.is_empty());
-        let mut input = vec![
-            json!({"type": "text", "text": crate::agent_instructions::runtime(
-            HARNESS, host.model.as_deref(), effort.as_deref())}),
-        ];
+        let mut input = vec![json!({
+            "type": "text",
+            "text": crate::agent_instructions::muse_runtime(
+                provider.mcp.is_some(),
+                host.model.as_deref(),
+                effort.as_deref(),
+            )
+        })];
         input.extend(prompt_parts(&spec.prompt, &provider.attachments));
         self.native = host.mint.next();
         self.sink.send(ProviderEvent::ProviderTurn {
@@ -871,7 +874,7 @@ impl<'a> Turn<'a> {
             native_turn_ref: Some(native_ref(&self.native)),
             conversation_head: None,
             status: TurnStatus::Running,
-            model: None,
+            model: host.model.clone(),
             session: Some(Box::new(SessionReport {
                 status: SessionStatus::Running,
                 model: host.model.clone(),
@@ -1756,6 +1759,7 @@ fn tool_presentation(identity: &str, item: &Value, status: &str) -> ProviderItem
             .or_else(|| raw_args.map(str::to_owned))
             .unwrap_or_default();
         let mut out = ProviderItem::new(identity, "command_execution", status)
+            .command_description(string_arg(&["description"]).as_deref())
             .titled(title)
             .with("input", input)
             .with("output", output);

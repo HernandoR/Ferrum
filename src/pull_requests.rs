@@ -16,6 +16,7 @@ mod diff_cache;
 mod discussion;
 mod files;
 mod listing;
+mod merge_rules;
 mod rerun;
 mod review;
 pub(crate) mod review_guide;
@@ -27,6 +28,7 @@ pub(crate) fn handles(method: &str) -> bool {
     matches!(
         op,
         "detail"
+            | "artifacts"
             | "runAction"
             | "filesViewed"
             | "setFilesViewed"
@@ -116,6 +118,7 @@ pub struct PullRequestService {
     cache_generation: std::sync::atomic::AtomicU64,
     diffs: diff_cache::DiffCache,
     activity: activity_cache::ActivityCache,
+    commit_reads: bitbucket_pr::CommitReads,
     node_ids: tokio::sync::Mutex<indexmap::IndexMap<(String, u64), String>>,
     reports: tokio::sync::Mutex<ReportedStates>,
     pub(crate) reported_syncs: crate::pull_request_links::ReportedSyncs,
@@ -545,10 +548,14 @@ async fn bitbucket_read(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error(op, "A pull request number is required."))?;
-    if op == "rerunChecks" {
-        return Err(error(op, "This host cannot re-run checks."));
+    if op == "artifacts" {
+        return Err(error(
+            op,
+            "This host does not support pull request artifacts.",
+        ));
     }
     let repository = bitbucket_pr::Repository {
+        service: &state.pull_requests,
         repository: named,
         host,
         project: p,
@@ -764,7 +771,15 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         candidates.sort_by_key(|p| (p.created_at, p.id.clone()));
         for p in candidates {
             if github_remote(&p).await.is_some() {
-                return identity(&Github::new(cli, &p.path)).await;
+                return identity(
+                    &Github::new(cli, &p.path)
+                        .routed(
+                            Some(&state.settings),
+                            input["repository"].as_str().unwrap_or_default(),
+                        )
+                        .await,
+                )
+                .await;
             }
         }
         return Err(unavailable());
@@ -811,7 +826,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
             },
         ));
     }
-    let mut gh = Github::new(cli, &p.path);
+    let mut gh = Github::new(cli, &p.path)
+        .routed(Some(&state.settings), named)
+        .await;
     if op == "routing" {
         let mut response = identity(&gh).await?;
         response["projectTitle"] = json!(p.name);
@@ -844,6 +861,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error(op, "A pull request number is required."))?;
+    if op == "artifacts" {
+        return artifacts(&gh, named, number, input).await;
+    }
     if op == "summary" && input["allowStale"] == false {
         return metadata(&gh, op, named, &p.id, number).await;
     }
@@ -904,6 +924,35 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
                 .await;
         }
         return Ok(result);
+    }
+    if op == "linkStack" {
+        let found = gh
+            .json(
+                "GET",
+                &format!("repos/{named}/stacks?pull_request={number}"),
+                None,
+            )
+            .await
+            .map_err(|f| failure(op, f))?;
+        let Some(stack) = found.as_array().and_then(|v| v.first()) else {
+            return Ok(Value::Null);
+        };
+        let n = stack["number"]
+            .as_u64()
+            .ok_or_else(|| failure(op, Failure::Invalid))?;
+        let numbers = stack["pull_requests"]
+            .as_array()
+            .ok_or_else(|| failure(op, Failure::Invalid))?
+            .iter()
+            .map(|r| {
+                r["number"]
+                    .as_u64()
+                    .ok_or_else(|| failure(op, Failure::Invalid))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(
+            json!({"number":n,"url":format!("https://github.com/{named}/stack/{n}"),"numbers":numbers}),
+        );
     }
     if op == "stack" {
         return discussion::stack(&gh, named, number).await;
@@ -1376,11 +1425,8 @@ async fn identity(gh: &Github<'_>) -> Reply {
 
 async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: u64) -> Reply {
     let (owner, name) = repo.split_once('/').unwrap();
-    let mut args = json!({"owner":owner,"name":name,"number":number});
+    let args = json!({"owner":owner,"name":name,"number":number});
     let summary = op == "summary";
-    if summary {
-        args["stacks"] = json!(true)
-    }
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1439,26 +1485,7 @@ async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: 
             json!({"projectId":project,"repository":repo,"number":number,"title":title,"url":url,"author":author,"state":state,"isDraft":draft,"createdAt":required("createdAt")?}),
         );
     }
-    let mut decision = match pr["reviewDecision"].as_str() {
-        Some("APPROVED") => Some("approved"),
-        Some("CHANGES_REQUESTED") => Some("changes-requested"),
-        Some("REVIEW_REQUIRED") => Some("review-required"),
-        _ => None,
-    };
-    if !matches!(decision, Some("approved" | "changes-requested")) {
-        let reviews = pr["latestReviews"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["isMinimized"] != true)
-            .filter_map(|r| r["state"].as_str())
-            .collect::<Vec<_>>();
-        if reviews.contains(&"CHANGES_REQUESTED") {
-            decision = Some("changes-requested")
-        } else if decision.is_none() && reviews.contains(&"APPROVED") {
-            decision = Some("approved")
-        }
-    }
+    let decision = review_decision(pr);
     let checks = match pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
         Some("SUCCESS") => Some("passing"),
         Some("FAILURE" | "ERROR") => Some("failing"),
@@ -1479,6 +1506,91 @@ async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: 
         }
     }
     Ok(result)
+}
+
+fn review_decision(pr: &Value) -> Option<&'static str> {
+    let mut decision = match pr["reviewDecision"].as_str() {
+        Some("APPROVED") => Some("approved"),
+        Some("CHANGES_REQUESTED") => Some("changes-requested"),
+        Some("REVIEW_REQUIRED") => Some("review-required"),
+        _ => None,
+    };
+    if !matches!(decision, Some("approved" | "changes-requested")) {
+        let reviews = pr["latestReviews"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["isMinimized"] != true)
+            .filter_map(|r| r["state"].as_str())
+            .collect::<Vec<_>>();
+        if reviews.contains(&"CHANGES_REQUESTED") {
+            decision = Some("changes-requested")
+        } else if decision.is_none() && reviews.contains(&"APPROVED") {
+            decision = Some("approved")
+        }
+    }
+    decision
+}
+
+// The list carries a revision, never the HTML itself. A later request must
+// still name the revision shown to the user before we send that document.
+async fn artifacts(gh: &Github<'_>, repo: &str, number: u64, input: &Value) -> Reply {
+    let page = input["page"]
+        .as_u64()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| error("artifacts", "A page number is required."))?;
+    let mut path = format!("repos/{repo}/pulls/{number}/artifacts?per_page=5&page={page}");
+    if let Some(sha) = input["headSha"].as_str() {
+        path.push_str("&commit_oid=");
+        path.extend(url::form_urlencoded::byte_serialize(sha.trim().as_bytes()));
+    }
+    let bytes = gh
+        .request_options("GET", &path, "application/vnd.github+json", None, true)
+        .await
+        .map_err(|e| failure("artifacts", e.kind))?;
+    let invalid = || failure("artifacts", Failure::Invalid);
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(invalid)?;
+    if body.len() > 64 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let next = headers.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("link") && v.contains("rel=\"next\""))
+    });
+    let rows: Vec<Value> = serde_json::from_str(body).map_err(|_| invalid())?;
+    let mut out = json!({"items":[],"hasNextPage":next});
+    if input.get("html").is_some() {
+        out["html"] = Value::Null;
+    }
+    let mut items = Vec::new();
+    for row in rows {
+        let body = row["body"].as_str().ok_or_else(invalid)?;
+        let number = row["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let updated = row["updated_at"].as_str().ok_or_else(invalid)?;
+        let name = row["name"].as_str().ok_or_else(invalid)?;
+        let kind = row["type"].as_str().ok_or_else(invalid)?;
+        let html = kind == "embedded_html" && body.len() <= 2 * 1024 * 1024;
+        if let Some(request) = input.get("html") {
+            if html && request["number"] == number && request["updatedAt"] == updated {
+                out["html"] = json!(body);
+            }
+        } else {
+            let markdown =
+                (kind == "generic" && body.encode_utf16().count() <= 65536).then_some(body);
+            let mut item = json!({"number":number,"name":name,"author":row["updated_by_actor"]["login"],"commitSha":row["commit_oid"],"markdown":markdown});
+            item["htmlUpdatedAt"] = json!(html.then_some(updated));
+            items.push(item);
+        }
+    }
+    out["items"] = Value::Array(items);
+    Ok(out)
 }
 
 #[cfg(test)]

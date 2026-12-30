@@ -366,7 +366,7 @@
     "tool": "task_status",
     "thread": "01a1fbcd-0a14-7073-bab3-5d40dfc2f65d",
     "arguments": {
-     "taskId": "$match:Delegated task (\\S+)"
+     "taskId": "$match:task_status .*?taskId[^a-zA-Z0-9]+(node:delegated-task:[A-Za-z0-9%:_.-]+)"
     }
    }
   },

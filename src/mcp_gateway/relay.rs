@@ -10,6 +10,9 @@
 //! the thread's provider instance, adds the upstream credential only on the
 //! last hop, and never follows a redirect.
 
+#[path = "relay/commands.rs"]
+mod commands;
+
 use crate::mcp_gateway::{
     apply_thread_tool_overrides, expand_server_environment_references, mcp_server_variable_record,
     merge_project_mcp_servers, parse_credential_destination,
@@ -345,6 +348,8 @@ struct Inner {
     server_epochs: Mutex<HashMap<String, watch::Sender<u64>>>,
     client: reqwest::Client,
     sign_in: Arc<GatewaySignIn>,
+    catalogs: commands::Catalogs,
+    agents: Arc<crate::host_resources::AgentRegistry>,
 }
 
 struct Binding {
@@ -352,6 +357,8 @@ struct Binding {
     provider_instance_id: String,
     candidates: BTreeMap<String, Value>,
     routed: BTreeSet<String>,
+    offer: commands::Offer,
+    commands: Mutex<HashMap<String, Arc<commands::Route>>>,
     shared: Arc<RouteShared>,
     revoked: watch::Sender<bool>,
 }
@@ -369,6 +376,7 @@ struct RouteState {
 /// One routed request's view of its provider session binding.
 #[derive(Clone)]
 pub(crate) struct UpstreamRoute {
+    command: Option<Arc<commands::Route>>,
     name: String,
     transport: Value,
     shared: Arc<RouteShared>,
@@ -397,7 +405,24 @@ impl Registry {
                     .build()
                     .expect("relay reqwest client"),
                 sign_in: Arc::new(GatewaySignIn::default()),
+                catalogs: Default::default(),
+                agents: Arc::default(),
             }),
+        }
+    }
+
+    pub(crate) fn command_pids(&self) -> crate::host_resources::ProviderPids {
+        self.inner.agents.live()
+    }
+
+    pub(crate) fn stop_commands(&self) {
+        let bindings = self
+            .inner
+            .bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for binding in bindings.values() {
+            binding.close_commands();
         }
     }
 
@@ -434,6 +459,7 @@ impl Registry {
         let mut servers = Vec::new();
         let mut candidates = BTreeMap::new();
         let mut routed = BTreeSet::new();
+        let mut commands = BTreeMap::new();
         for (name, config) in &effective_servers {
             if !config["enabled"].as_bool().unwrap_or(true) {
                 continue;
@@ -442,6 +468,12 @@ impl Registry {
                 continue;
             };
             if transport["type"] != "http" {
+                if input.enabled
+                    && transport["type"] == "stdio"
+                    && !crate::mcp_gateway::mcp_server_starts_eagerly(tools, input.project_id, name)
+                {
+                    commands.insert(name.clone(), transport.clone());
+                }
                 servers.push(RouteServer {
                     name: name.clone(),
                     transport: transport.clone(),
@@ -494,6 +526,7 @@ impl Registry {
             };
         }
 
+        let offer = commands::Offer::new(&input, commands);
         let previous = self
             .inner
             .bindings
@@ -504,6 +537,7 @@ impl Registry {
         let same = previous.as_ref().is_some_and(|binding| {
             binding.credential_id == input.credential_id
                 && binding.provider_instance_id == input.provider_instance_id
+                && binding.offer == offer
                 && binding.candidates == candidates
                 && binding.routed == routed
         });
@@ -515,6 +549,8 @@ impl Registry {
                 provider_instance_id: input.provider_instance_id.to_owned(),
                 candidates,
                 routed,
+                offer,
+                commands: Mutex::default(),
                 shared: Arc::new(RouteShared {
                     state: Mutex::new(RouteState::default()),
                 }),
@@ -545,16 +581,29 @@ impl Registry {
             .cloned()?;
         if binding.credential_id != scope.provider_session_id
             || binding.provider_instance_id != scope.provider_instance_id
-            || !binding.routed.contains(name)
+            || *binding.revoked.borrow()
         {
             return None;
         }
-        let transport = binding.candidates.get(name)?.clone();
+        let command = binding
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned();
+        let (name, transport) = if let Some(command) = &command {
+            (command.name.as_str(), command.transport.clone())
+        } else if binding.routed.contains(name) {
+            (name, binding.candidates.get(name)?.clone())
+        } else {
+            return None;
+        };
         let policy = self.inner.policy.subscribe();
         let policy_generation = *policy.borrow();
         let (server, server_generation) = self.server_subscription(name);
         Some(UpstreamRoute {
             name: name.to_owned(),
+            command,
             transport,
             shared: binding.shared.clone(),
             revoked: binding.revoked.subscribe(),
@@ -586,6 +635,7 @@ impl Registry {
     pub(crate) fn policy_changed(&self) {
         let next = *self.inner.policy.borrow() + 1;
         self.inner.policy.send_replace(next);
+        self.stop_commands();
     }
 
     /// Ends open relays to one server, such as after T3 signs out of it;
@@ -658,7 +708,21 @@ impl Registry {
         };
         for (thread_id, binding) in removed {
             binding.revoked.send_replace(true);
+            binding.close_commands();
             self.inner.sign_in.clear_thread(&thread_id);
+        }
+    }
+}
+
+impl Binding {
+    fn close_commands(&self) {
+        for (_, route) in self
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            route.close();
         }
     }
 }
@@ -850,14 +914,24 @@ mod native {
         StatusCode::NOT_FOUND.into_response()
     }
 
-    /// Settings changes end open relays; their next request rechecks the
-    /// current effective settings.
+    /// Changing unrelated UI preferences must not interrupt a running tool.
     pub(crate) async fn watch_settings(state: Arc<AppState>) {
         let mut changes = state.settings.subscribe();
+        let revision = || {
+            state.settings.mcp_tools_settings().ok().map(|tools| {
+                // Keep only a digest. Materialized variables can hold secrets.
+                <sha2::Sha256 as sha2::Digest>::digest(tools.to_string().as_bytes())
+            })
+        };
+        let mut previous = revision();
         loop {
             match changes.recv().await {
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    state.relay.policy_changed();
+                    let current = revision();
+                    if current.is_none() || previous != current {
+                        state.relay.policy_changed();
+                    }
+                    previous = current;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     return;
@@ -946,7 +1020,7 @@ mod native {
             &state,
             &scope.thread_id,
             &scope.provider_instance_id,
-            &name,
+            &route.name,
             &route.transport,
         )
         .await
@@ -967,9 +1041,10 @@ mod native {
             .get(SESSION_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        if session_id
-            .as_deref()
-            .is_some_and(|session_id| !route.owns_session(session_id))
+        if route.command.is_none()
+            && session_id
+                .as_deref()
+                .is_some_and(|session_id| !route.owns_session(session_id))
         {
             return StatusCode::NOT_FOUND.into_response();
         }
@@ -993,6 +1068,16 @@ mod native {
             None
         };
 
+        if let Some(command) = &route.command {
+            // An upload may outlive a route. Recheck after reading its body,
+            // before even an initialize can start a command.
+            if !authorized(&state, &bearer, &scope, &route, &route.name).await {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            return while_routed(&route, command.handle(method, session_id, body))
+                .await
+                .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
+        }
         let forwarded = Forwarded {
             name: name.clone(),
             method,
@@ -1262,6 +1347,11 @@ mod native {
         let Some(entry) = effective_servers.get(name) else {
             return false;
         };
+        if expected["type"] == "stdio" {
+            return entry["enabled"].as_bool().unwrap_or(true)
+                && &entry["transport"] == expected
+                && !crate::mcp_gateway::mcp_server_starts_eagerly(&tools, Some(&project_id), name);
+        }
         gateway_still_allows(true, entry, &process_env, Some(expected)).is_some()
     }
 
@@ -1450,6 +1540,10 @@ impl Registry {
 
 pub(crate) use native::{route_current_for, routes, watch_settings};
 
+#[cfg(all(test, unix))]
+#[path = "relay/commands/tests.rs"]
+mod command_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1470,7 +1564,7 @@ mod tests {
     use url::Url;
 
     #[derive(Clone)]
-    struct Fixture {
+    pub(super) struct Fixture {
         base: String,
         seen: Arc<AsyncMutex<Vec<Seen>>>,
         require_refresh: Arc<AtomicBool>,
@@ -1716,7 +1810,8 @@ mod tests {
 
     use axum::extract::State as AxumState;
 
-    async fn setup_fixture() -> (tempfile::TempDir, Arc<AppState>, Fixture, String, String) {
+    pub(super) async fn setup_fixture(
+    ) -> (tempfile::TempDir, Arc<AppState>, Fixture, String, String) {
         let (fixture, _fixture_task) = spawn_fixture().await;
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
@@ -2690,7 +2785,7 @@ mod tests {
         assert!(!without_sign_in.fields.contains_key("mcpSignIn"));
     }
 
-    fn notice_turn_spec(
+    pub(super) fn notice_turn_spec(
         driver: &str,
         scenario: &std::path::Path,
         log: &std::path::Path,
@@ -2729,7 +2824,7 @@ mod tests {
         collect_turn_events(events).await
     }
 
-    async fn collect_turn_events(
+    pub(super) async fn collect_turn_events(
         mut events: tokio::sync::mpsc::UnboundedReceiver<crate::workspace::TurnEvent>,
     ) -> Vec<ProviderEvent> {
         let mut provider = Vec::new();
@@ -3050,7 +3145,7 @@ mod tests {
         processes.shutdown(Duration::from_secs(1)).await;
     }
 
-    fn received(log: &std::path::Path) -> Vec<Value> {
+    pub(super) fn received(log: &std::path::Path) -> Vec<Value> {
         std::fs::read_to_string(log)
             .unwrap_or_default()
             .lines()

@@ -224,6 +224,7 @@ pub(crate) fn list_with(
                 row[key] = v.clone();
             }
         }
+        row["investigatesCheckout"] = matches!(driver, "codex" | "claudeAgent").into();
         row["enabled"] = enabled.into();
         row["installed"] = false.into();
         row["version"] = Value::Null;

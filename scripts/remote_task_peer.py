@@ -82,7 +82,7 @@ class RemoteTaskPeer:
     """The linked environment. `finish_after` waits answer that many times before its run ends
     (None: never, so a cancel lands while it runs); a stop ends the run interrupted."""
 
-    def __init__(self, finish_after=0, follow_up_after=0):
+    def __init__(self, finish_after=0, follow_up_after=0, question=False):
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self.log = []
@@ -152,6 +152,7 @@ class RemoteTaskPeer:
                 arguments = body["params"].get("arguments") or {}
                 with peer.lock:
                     peer.log.append(dict(tool=name, arguments=arguments,
+                                         questionCursor=self.headers.get("t3-question-cursor"),
                                          modeLimit=self.headers.get("t3-mode-limit"),
                                          sender=self.headers.get("t3-sender-thread")))
                     runs = peer.state["runs"]
@@ -176,6 +177,10 @@ class RemoteTaskPeer:
                     answer = answers(peer.state, arguments).get(name)
                     if name == "t3_thread_wait" and run["waits_left"] is not None \
                             and not run["finished"] and not run["stopped"]:
+                        if question:
+                            # One question appears and clears before the parent finishes.
+                            answer.update(timedOut=False, pendingQuestionRequestIds=(
+                                ["request:fixture"] if run["waits_left"] == 2 else []))
                         run["waits_left"] -= 1
                         if run["waits_left"] <= 0:
                             run["finished"] = True

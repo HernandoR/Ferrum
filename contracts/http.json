@@ -218,6 +218,15 @@
   },
   {
     "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "open",
+    "method": "POST",
+    "path": "/api/preview/open",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
     "name": "snapshot",
     "method": "GET",
     "path": "/api/projects",
@@ -623,6 +632,13 @@
   },
   {
     "source": "packages/contracts/src/relay.ts",
+    "name": "cloudMintKeys",
+    "method": "GET",
+    "path": "/v1/cloud-mint-keys",
+    "auth": []
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
     "name": "authorizationServer",
     "method": "GET",
     "path": "/.well-known/oauth-authorization-server",
@@ -854,6 +870,15 @@
     "name": "updateLiveActivityPreference",
     "method": "POST",
     "path": "/v1/environments/:environmentId/live-activity-preference",
+    "auth": [
+      "RelayEnvironmentAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/relay.ts",
+    "name": "mintKeyReadiness",
+    "method": "POST",
+    "path": "/v1/environments/:environmentId/mint-key-readiness",
     "auth": [
       "RelayEnvironmentAuth"
     ]

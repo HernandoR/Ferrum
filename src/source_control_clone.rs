@@ -721,12 +721,16 @@ pub(crate) async fn run_prepared(
 /// The clone URLs a host reports for `repository` (`lookupRepository`), looked
 /// up from the server's folder, or the `SourceControlRepositoryError` an RPC
 /// answers with.
-pub(crate) async fn lookup_repository(provider: &str, repository: &str) -> Result<Value, Value> {
+pub(crate) async fn lookup_repository(
+    settings: &crate::settings::Settings,
+    provider: &str,
+    repository: &str,
+) -> Result<Value, Value> {
     let cwd = std::env::current_dir()
         .unwrap_or_default()
         .display()
         .to_string();
-    crate::source_control_lookup::lookup(provider, repository, &cwd)
+    crate::source_control_lookup::lookup(Some(settings), provider, repository, &cwd)
         .await
         .map_err(|failure| failure.into_error(provider, "lookupRepository"))
 }
@@ -742,6 +746,7 @@ pub(crate) enum CloneRefusal {
 /// `sourceControl.cloneRepository` for an RPC or tool payload: the
 /// `SourceControlCloneRepositoryResult`, run with `timeout` (`None` for none).
 pub(crate) async fn clone_json(
+    settings: &crate::settings::Settings,
     params: &Value,
     timeout: Option<Duration>,
 ) -> Result<Value, CloneRefusal> {
@@ -751,8 +756,9 @@ pub(crate) async fn clone_json(
         .unwrap_or_default();
     let provider = input.provider.clone().unwrap_or_default();
     let repository = input.repository.clone().unwrap_or_default();
-    let lookup =
-        async |cwd: &str| crate::source_control_lookup::lookup(&provider, &repository, cwd).await;
+    let lookup = async |cwd: &str| {
+        crate::source_control_lookup::lookup(Some(settings), &provider, &repository, cwd).await
+    };
     let prepared = prepare_clone(&input, &home, lookup)
         .await
         .map_err(CloneRefusal::Failure)?;

@@ -254,10 +254,17 @@ pub async fn pull_request(
     let row = if let Some(host) = &host {
         host.read(cwd, reference).await?
     } else if let Some(repo) = repo {
-        lookup(&Github::new(&tools.gh, cwd), &repo, reference, false)
-            .await
-            .and_then(|v| v.ok_or(Failure::NotFound))
-            .map_err(|e| github_error(e, "getChangeRequest", cwd, reference))?
+        lookup(
+            &Github::new(&tools.gh, cwd)
+                .routed(crate::provider_rpc::host_settings(), &repo)
+                .await,
+            &repo,
+            reference,
+            false,
+        )
+        .await
+        .and_then(|v| v.ok_or(Failure::NotFound))
+        .map_err(|e| github_error(e, "getChangeRequest", cwd, reference))?
     } else {
         return Err(unknown());
     };

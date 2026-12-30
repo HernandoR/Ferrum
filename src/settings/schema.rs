@@ -326,6 +326,19 @@ impl Node {
                 if candidates.len() == 1 {
                     return candidates[0].decode_value(v, path);
                 }
+                if candidates.len() > 1 {
+                    let mut issues = Vec::new();
+                    for member in candidates {
+                        match member.decode(v, path) {
+                            Ok(Some(value)) => return Ok(value),
+                            Ok(None) => {}
+                            Err(e) => issues.push(e.display()),
+                        }
+                    }
+                    if !issues.is_empty() {
+                        return Err(Issue::new(issues.join("\n"), ""));
+                    }
+                }
                 let mut best = None;
                 for id in &self.members {
                     let member = &CONTRACT.nodes[*id];
@@ -455,6 +468,15 @@ impl Node {
                 "filter" if v.is_object() => {
                     message = "Idle minutes must be smaller than session minutes.".into();
                     v["idleMinutes"].as_i64() < v["maxSessionMinutes"].as_i64()
+                }
+                // McpServerName and DeviceHostId each add a separate reserved-name filter.
+                "filter"
+                    if self.checks.iter().any(|(c, p, _)| {
+                        c == "isPattern" && p["source"] == "^[a-z][a-z0-9_-]*$"
+                    }) =>
+                {
+                    message = format!("{v} is reserved for T3 Code.");
+                    !matches!(v.as_str(), Some("t3-code" | "t3-code-direct"))
                 }
                 "filter" if self.checks.iter().any(|(c, _, _)| c == "isPattern") => {
                     message = "The local host id is reserved.".into();

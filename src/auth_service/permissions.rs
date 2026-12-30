@@ -54,11 +54,34 @@ fn settings_scopes(p: &Value) -> Vec<&'static str> {
     for key in patch.as_object().into_iter().flat_map(|m| m.keys()) {
         match key.as_str() {
             "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
-            "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"
-            | "secretProviders" => providers = true,
+            "providers"
+            | "providerInstances"
+            | "usageLimitSources"
+            | "textGenerators"
+            | "secretProviders"
+            | "autoUpdateProviders"
+            | "mcpServers" => providers = true,
             _ => settings = true,
         }
     }
+    let mut projects = patch["projectSettingsOverrides"]
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.values());
+    providers |= patch.get("removeProjectMcpServer").is_some()
+        || patch.get("setProjectMcpServer").is_some()
+        || projects.clone().any(|row| {
+            row["mcpServers"].as_object().is_some_and(|servers| {
+                servers
+                    .values()
+                    .any(|server| server.get("transport").is_some())
+            })
+        });
+    let scripts = patch.get("defaultProjectScripts").is_some()
+        || patch["projectScriptOverrides"]
+            .as_object()
+            .is_some_and(|rows| rows.values().any(|s| !s.is_null()))
+        || projects.any(|row| row.get("defaultProjectScripts").is_some());
     let mut scopes = Vec::new();
     if settings || (!providers && !access) {
         scopes.push(SETTINGS)
@@ -69,11 +92,18 @@ fn settings_scopes(p: &Value) -> Vec<&'static str> {
     if access {
         scopes.push("access:write")
     }
+    if scripts {
+        scopes.push(OPERATE);
+    }
     scopes
 }
 pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Option<&'static str> {
     let scopes = match rpc.tag {
         "projects.mutate" => project_scopes(p),
+        // Reading a named host secret additionally requires provider management.
+        // Typed card fields may themselves be named "provider" or "reference".
+        "secrets.storePasted" if p.get("reference").is_some() => vec![OPERATE, PROVIDERS],
+        "secrets.answerRequest" if p["answer"]["type"] == "reference" => vec![OPERATE, PROVIDERS],
         "server.updateSettings" => settings_scopes(p),
         "server.retryResourceTelemetry" => vec!["environment:maintain", "diagnostics:read"],
         "assets.createUrl"
@@ -108,6 +138,7 @@ pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Op
 }
 pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
     match path {
+        "/api/preview/open" => vec!["preview:operate"],
         "/api/connect/link-state" | "/api/connect/reachability" => vec!["relay:read"],
         "/api/connect/link-proof" | "/api/connect/relay-config" => vec!["relay:configure"],
         p if p.starts_with("/api/connect/") => vec!["relay:write"],
@@ -132,5 +163,81 @@ pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
         "/api/pull-requests/diff" => vec![READ],
         _ if method == "GET" || method == "HEAD" => vec![READ],
         _ => vec![OPERATE],
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn typing_a_value_and_asking_the_host_to_read_a_vault_have_distinct_permissions() {
+        let mut session: Session = serde_json::from_value(json!({
+            "id":"test","method":"test","permissions":[OPERATE],"expires":100,"owner":false
+        }))
+        .unwrap();
+        let missing = |session: &Session, method, params| {
+            let rpc = crate::RPC_CONTRACTS
+                .iter()
+                .find(|rpc| rpc.tag == method)
+                .unwrap();
+            missing_rpc(session, rpc, &params)
+        };
+        assert_eq!(
+            missing(&session, "secrets.storePasted", json!({"value":"inline"})),
+            None
+        );
+        assert_eq!(
+            missing(
+                &session,
+                "secrets.answerRequest",
+                json!({"answer":{"type":"save","values":{"reference":"typed"}}})
+            ),
+            None
+        );
+        let paste =
+            json!({"reference":{"provider":"vault","reference":"op://Private/key/password"}});
+        let card = json!({"answer":{"type":"reference","reference":paste["reference"]}});
+        assert_eq!(
+            missing(&session, "secrets.storePasted", paste.clone()),
+            Some(PROVIDERS)
+        );
+        assert_eq!(
+            missing(&session, "secrets.answerRequest", card),
+            Some(PROVIDERS)
+        );
+        session.permissions.push(PROVIDERS.into());
+        assert_eq!(missing(&session, "secrets.storePasted", paste), None);
+    }
+
+    #[test]
+    fn host_commands_require_the_matching_scopes() {
+        for (patch, want) in [
+            (json!({"autoUpdateProviders":true}), vec![PROVIDERS]),
+            (
+                json!({"setAgentMcpServerOff":{"name":"local","off":true}}),
+                vec![SETTINGS],
+            ),
+            (json!({"defaultProjectScripts":[]}), vec![SETTINGS, OPERATE]),
+            (
+                json!({"setProjectMcpServer":{"projectId":"p","name":"fixture","server":{"enabled":true}}}),
+                vec![SETTINGS, PROVIDERS],
+            ),
+            (
+                json!({"removeProjectMcpServer":{"projectId":"p","name":"fixture"}}),
+                vec![SETTINGS, PROVIDERS],
+            ),
+            (
+                json!({"projectSettingsOverrides":{"p":{"mcpServers":{"fixture":{"transport":"stdio"}}}}}),
+                vec![SETTINGS, PROVIDERS],
+            ),
+        ] {
+            assert_eq!(settings_scopes(&json!({"patch":patch})), want);
+        }
+        assert_eq!(
+            http_scopes("/api/preview/open", "POST"),
+            vec!["preview:operate"]
+        );
     }
 }

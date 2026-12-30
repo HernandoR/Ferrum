@@ -186,6 +186,15 @@ def bitbucket_requests(label, requests):
                 and sorted(r["path"].rsplit("/", 1)[-1] for r in merge_reads)
                 == ["7", "conflicts", "diffstat", "diffstat", "repositories", "repositories", "statuses"]):
             size = 7
+        elif (label in ("merge", "merge moved head") and i == 0
+              and all(r["method"] == "GET" for r in requests[:4])
+              and sorted(r["path"].rsplit("/", 1)[-1] for r in requests[:4])
+              == ["7", "repositories", "repositories", "statuses"]):
+            size = 4
+        elif (len(group) >= 2 and all(r["method"] == "GET" for r in group[:2])
+              and sorted(r["path"].rsplit("/", 1)[-1] for r in group[:2]) == ["7", "statuses"]
+              and ends != ["7", "conflicts", "diffstat", "diffstat", "repositories", "statuses"]):
+            size = 2
         elif ends == ["7", "conflicts", "diffstat", "diffstat", "repositories", "statuses"]:
             size = 6
         elif ([r["method"] for r in requests[i:i + 3]] == ["GET", "GET", "GET"]

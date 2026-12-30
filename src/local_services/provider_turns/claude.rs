@@ -25,17 +25,6 @@ fn has_mcp(provider: &ProviderTurn) -> bool {
     provider.mcp.is_some() || !provider.mcp_servers.is_empty()
 }
 
-/// The PATH a Claude CLI starts with: the login-shell and instance
-/// environment, with Claude's vendor install directory appended so a CLI
-/// installed after the server started resolves without a shell restart.
-fn vendor_path(spec: &TurnSpec, extra_env: &[(String, String)]) -> Option<(String, String)> {
-    let mut env = crate::provider_status::base_env(&spec.env);
-    env.extend(extra_env.iter().cloned());
-    crate::provider_install::claude::with_vendor_path(&env)
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-}
-
 /// What the thread's kept CLI was launched with, as far as MCP servers go: a
 /// changed route must start a new CLI, since `setMcpServers` runs once per
 /// CLI.
@@ -123,6 +112,17 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// What Claude Code prints when `--resume` names a session it does not have.
 const CONVERSATION_NOT_FOUND: &str = "No conversation found with session ID:";
 
+/// The PATH a Claude CLI starts with: the login-shell and instance
+/// environment, with Claude's vendor install directory appended so a CLI
+/// installed after the server started resolves without a shell restart.
+fn vendor_path(spec: &TurnSpec, extra_env: &[(String, String)]) -> Option<(String, String)> {
+    let mut env = crate::provider_status::base_env(&spec.env);
+    env.extend(extra_env.iter().cloned());
+    crate::provider_install::claude::with_vendor_path(&env)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+}
+
 pub(super) async fn run(
     spec: TurnSpec,
     provider: ProviderTurn,
@@ -143,7 +143,11 @@ pub(super) async fn run(
         // CLI holds its session even before saving it.
         if !sessions.holds(&id)
             && (sessions.is_missing(&id)
-                || transcript_state(&spec, &provider, &id).await == Transcript::Empty)
+                || !sessions.take_retained_context(&id)
+                    && matches!(
+                        transcript_state(&spec, &provider, &id).await,
+                        Transcript::Empty | Transcript::Missing
+                    ))
         {
             resume = None;
             if let Some(prompt) = provider.recovery_prompt.clone() {
@@ -189,15 +193,6 @@ pub(super) async fn run(
             ))
         }
         Outcome::Ended(end) => sink.finish(end),
-        Outcome::SpawnFailed(end) => {
-            let exit = sink.terminate(end);
-            if provider.report_startup_phase {
-                sink.send(ProviderEvent::SessionStartup {
-                    phase: Some("launch".into()),
-                });
-            }
-            sink.exited(exit);
-        }
     }
 }
 
@@ -213,20 +208,21 @@ enum Transcript {
     /// Only transcripts holding no conversation (metadata), which can be
     /// neither resumed nor recreated.
     Empty,
-    /// No transcript, or one that could not be read: the CLI decides.
     Missing,
+    /// An I/O error leaves the resume decision to Claude.
+    Unreadable,
 }
 
 /// The transcript state of `session` under Claude Code's projects directory:
 /// `CLAUDE_CONFIG_DIR` (relative to the turn's folder) or `~/.claude`.
 async fn transcript_state(spec: &TurnSpec, provider: &ProviderTurn, session: &str) -> Transcript {
     let Some(projects) = projects_dir(spec, provider) else {
-        return Transcript::Missing;
+        return Transcript::Unreadable;
     };
     let file = format!("{session}.jsonl");
     tokio::task::spawn_blocking(move || transcript_in(&projects, &file))
         .await
-        .unwrap_or(Transcript::Missing)
+        .unwrap_or(Transcript::Unreadable)
 }
 
 /// Claude Code's projects directory: under `CLAUDE_CONFIG_DIR` (relative to the turn's folder)
@@ -249,14 +245,25 @@ fn projects_dir(spec: &TurnSpec, provider: &ProviderTurn) -> Option<std::path::P
 
 fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
     use std::io::BufRead;
-    let Ok(entries) = std::fs::read_dir(projects) else {
-        return Transcript::Missing;
+    let entries = match std::fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Transcript::Missing,
+        Err(_) => return Transcript::Unreadable,
     };
     let (mut found, mut unreadable) = (false, false);
-    for entry in entries.flatten() {
-        let path = entry.path().join(file);
-        if !path.is_file() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable = true;
             continue;
+        };
+        let path = entry.path().join(file);
+        match path.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                unreadable = true;
+                continue;
+            }
+            Ok(true) => {}
         }
         let Ok(handle) = std::fs::File::open(&path) else {
             unreadable = true;
@@ -281,7 +288,9 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
         }
         found = true;
     }
-    if found && !unreadable {
+    if unreadable {
+        Transcript::Unreadable
+    } else if found {
         Transcript::Empty
     } else {
         Transcript::Missing
@@ -290,8 +299,6 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
 
 enum Outcome {
     Ended(TurnEnd),
-    /// The CLI could not be spawned (missing binary): `reportStartupPhase("launch")` follows turn end.
-    SpawnFailed(TurnEnd),
     /// The CLI refused `--resume` before it started the turn.
     ConversationMissing,
 }
@@ -394,8 +401,9 @@ struct Attempt<'a> {
     /// Lines read while holding the result for `mcp_status`, kept in order
     /// for the CLI's handover to its next turn or idle reader.
     deferred_lines: Vec<String>,
-    /// Whether the CLI was given the SubagentStart hook that adds the device
-    /// text (the thread may use devices), which also numbers its Stop hook.
+    /// Whether the CLI was given the SubagentStart hook that adds browser/device
+    /// text, which also numbers its Stop hook.
+    browser_hook: bool,
     device_hook: bool,
     runtime_mode: String,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
@@ -703,18 +711,26 @@ impl<'a> Attempt<'a> {
                 // The reference's SDK starts Claude Code through a shell, which
                 // reports a missing one as exit 127 (upstream #39299).
                 tracing::warn!(%binary, "Claude Code could not be started");
-                // The SDK still enters and leaves MCP registration after a rejected initialization.
-                if provider.report_startup_phase && has_mcp(provider) {
-                    sink.send(ProviderEvent::SessionStartup {
-                        phase: Some("mcp".into()),
-                    });
-                    sink.send(ProviderEvent::SessionStartup { phase: None });
+                // ClaudeAdapter reports the open phase around MCP registration even
+                // when initialization fails. Restore it before ending the turn.
+                if provider.report_startup_phase {
+                    let open = if resume.is_some() { "resume" } else { "launch" };
+                    let report = |phase: &str| {
+                        sink.send(ProviderEvent::SessionStartup {
+                            phase: Some(phase.into()),
+                        });
+                    };
+                    report(open);
+                    if has_mcp(provider) {
+                        report("mcp");
+                        report(open);
+                    }
                 }
                 let failure = ProviderFailure::new(
                     "transport_error",
                     "Claude Code process exited with code 127 before it started. Check the server logs for the provider's output, then retry the turn.",
                 );
-                return Outcome::SpawnFailed(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+                return Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable));
             }
         };
         cli.subagents.begin_turn();
@@ -760,6 +776,7 @@ impl<'a> Attempt<'a> {
             open_phase: if resume.is_some() { "resume" } else { "launch" },
             startup_phase: None,
             mcp_registration: None,
+            browser_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.browser_tools),
             device_hook: provider.mcp.as_ref().is_some_and(|mcp| mcp.device_tools),
             runtime_mode: provider.runtime_mode().to_owned(),
             responses,
@@ -809,6 +826,11 @@ impl<'a> Attempt<'a> {
         // thread's next turn; Stop closes it, as the reference's interrupt
         // does, and a CLI that stopped (or was stopped) is gone.
         let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
+        if !keep {
+            if let Some(id) = &attempt.session {
+                sessions.retain_context(id);
+            }
+        }
         let cli_gone = attempt.session.is_none() || !keep || !attempt.cli.alive();
         if cli_gone && attempt.report_startup {
             attempt.sink.send(ProviderEvent::SessionStartup {
@@ -866,6 +888,7 @@ impl<'a> Attempt<'a> {
         // prompt as the reference's query initializes it, once per CLI.
         if !self.reused {
             let mcp = spec.provider.as_ref().and_then(|p| p.mcp.as_ref());
+            let browser = mcp.is_some_and(|mcp| mcp.browser_tools);
             let device = mcp.is_some_and(|mcp| mcp.device_tools);
             let request_id = format!("t3-initialize-{}", self.next_control);
             self.next_control += 1;
@@ -873,9 +896,9 @@ impl<'a> Attempt<'a> {
             if spec.provider.as_ref().is_some_and(|p| p.prompt_suggestions) {
                 init["promptSuggestions"] = json!(true);
             }
-            let (subagent, stop) = hook_ids(device);
+            let (subagent, stop) = hook_ids(browser || device);
             // Native subagents start from their task, not this session's
-            // system prompt, so a SubagentStart hook gives them the device text.
+            // system prompt, so a SubagentStart hook gives them browser/device text.
             if let Some(subagent) = subagent {
                 init["hooks"]["SubagentStart"] = json!([{"hookCallbackIds": [subagent]}]);
             }
@@ -883,6 +906,7 @@ impl<'a> Attempt<'a> {
             init["hooks"]["Stop"] = json!([{"hookCallbackIds": [stop]}]);
             init["appendSystemPrompt"] = json!(crate::agent_instructions::claude_append(
                 mcp.is_some(),
+                browser,
                 device
             ));
             let request = json!({"type": "control_request", "request_id": request_id,
@@ -1830,21 +1854,25 @@ impl<'a> Attempt<'a> {
     async fn answer(&mut self, message: &Value) {
         let request = &message["request"];
         let request_id = message["request_id"].clone();
+        let has_subagent_hook = self.browser_hook || self.device_hook;
         let response = match request["subtype"].as_str() {
             Some("hook_callback")
-                if hook_ids(self.device_hook).0 == request["callback_id"].as_str() =>
+                if hook_ids(has_subagent_hook).0 == request["callback_id"].as_str() =>
             {
                 json!({"subtype": "success", "request_id": request_id, "response": {
                     "hookSpecificOutput": {
                         "hookEventName": "SubagentStart",
-                        "additionalContext": crate::agent_instructions::claude_subagent_device_context(),
+                        "additionalContext": crate::agent_instructions::claude_subagent_context(
+                            self.browser_hook,
+                            self.device_hook,
+                        ),
                     },
                 }})
             }
             // The reference's Stop hook keeps a Claude goal from re-prompting while T3
             // work that will wake the thread runs; Rust runs no Claude goals, so it
             // answers as the reference does without an active goal.
-            Some("hook_callback") if request["callback_id"] == hook_ids(self.device_hook).1 => {
+            Some("hook_callback") if request["callback_id"] == hook_ids(has_subagent_hook).1 => {
                 json!({"subtype": "success", "request_id": request_id, "response": {}})
             }
             Some("can_use_tool") => match self.can_use_tool(&request_id, request) {
@@ -2265,6 +2293,13 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
                     .insert("outputIndicatesFailure".into(), true.into());
             }
         }
+        "file_change" if !item.fields.contains_key("operation") => {
+            match message["tool_use_result"]["type"].as_str() {
+                Some("create") => item = item.with("operation", "create"),
+                Some("update") => item = item.with("operation", "edit"),
+                _ => {}
+            }
+        }
         "file_change" => {}
         _ => {
             // The reference keeps a lone result's structured
@@ -2298,14 +2333,17 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
 fn tool_item(id: &str, name: &str, input: &Value) -> ProviderItem {
     match name {
         "Bash" => ProviderItem::new(id, "command_execution", "running")
-            .with("input", input["command"].as_str().unwrap_or_default()),
+            .with("input", input["command"].as_str().unwrap_or_default())
+            .command_description(input["description"].as_str()),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"]
                 .as_str()
                 .or(input["notebook_path"].as_str())
                 .unwrap_or_default();
-            // The reference's Claude file changes name the file only.
             let mut item = ProviderItem::new(id, "file_change", "running").with("fileName", path);
+            if name != "Write" {
+                item = item.with("operation", "edit");
+            }
             if let Some(old) = input["old_string"].as_str() {
                 item = item.with("oldStr", old);
             }
@@ -2673,6 +2711,7 @@ mod mcp_config_tests {
             mcp: Some(McpServer {
                 url: "https://t3.example/mcp".into(),
                 authorization: "Bearer t3-session".into(),
+                browser_tools: false,
                 device_tools: false,
             }),
             mcp_servers: vec![

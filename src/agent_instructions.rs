@@ -129,11 +129,21 @@ pub(crate) fn runtime_info(harness: &str, model: Option<&str>, effort: Option<&s
     info
 }
 
+/// Claude's browser instructions (`CLAUDE_BROWSER_INSTRUCTIONS`): browser tool
+/// text plus the anti-install note.
+fn claude_browser_instructions() -> String {
+    format!(
+        "{} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.",
+        text("browserTools").trim()
+    )
+}
+
 /// Claude Code's system prompt append: the runtime text, then, for a thread
 /// with T3's MCP server, the orchestration text and Claude's own text about
-/// background waits and `send_to_user`, then the device tool text (with its
-/// ToolSearch line) for a thread that may use devices.
-pub(crate) fn claude_append(has_mcp: bool, device: bool) -> String {
+/// background waits and `send_to_user`, then browser instructions (when preview
+/// tools are available) and device tool text (with its ToolSearch line) for a
+/// thread that may use devices.
+pub(crate) fn claude_append(has_mcp: bool, browser: bool, device: bool) -> String {
     let mut append = runtime("Claude Code", None, None);
     if has_mcp {
         let mut tools = format!(
@@ -142,6 +152,9 @@ pub(crate) fn claude_append(has_mcp: bool, device: bool) -> String {
             text("claudeBackgroundWait"),
             text("claudeSendToUser")
         );
+        if browser {
+            tools.push_str(&format!("\n{}\n", claude_browser_instructions()));
+        }
         if device {
             tools.push_str(&format!("\n{}\n", text("deviceToolsWithToolSearch")));
         }
@@ -158,11 +171,11 @@ pub(crate) fn claude_append(has_mcp: bool, device: bool) -> String {
 pub(crate) fn opencode_system(has_mcp: bool, device: bool, model: &str) -> String {
     let mut parts = Vec::new();
     if has_mcp {
-        let orchestration = if device {
-            format!("{}\n{}\n", text("orchestration"), text("deviceTools"))
-        } else {
-            text("orchestration").to_owned()
-        };
+        let mut orchestration = text("orchestration").to_owned();
+        orchestration.push_str(&format!("\n{}\n", text("browserTools").trim()));
+        if device {
+            orchestration.push_str(&format!("\n{}\n", text("deviceTools")));
+        }
         parts.push(without_unserved(&orchestration, &unserved()));
     }
     parts.push(runtime("OpenCode", Some(model), None));
@@ -176,16 +189,15 @@ pub(crate) fn opencode_system(has_mcp: bool, device: bool, model: &str) -> Strin
 /// An OpenCode 2 session's T3 instructions entry (`prepareTurn`): the
 /// runtime text naming the model's slug, then for a thread whose MCP server
 /// OpenCode took the orchestration text (`t3OrchestrationSystemPrompt`, with
-/// the device tool text for a thread that may use devices) and the line
-/// about waiting for background shells.
+/// the browser and device tool text) and the line about waiting for background shells.
 pub(crate) fn opencode2_instructions(mcp: bool, device: bool, model: &str) -> String {
     let mut parts = vec![runtime("OpenCode", Some(model), None)];
     if mcp {
-        let orchestration = if device {
-            format!("{}\n{}\n", text("orchestration"), text("deviceTools"))
-        } else {
-            text("orchestration").to_owned()
-        };
+        let mut orchestration = text("orchestration").to_owned();
+        orchestration.push_str(&format!("\n{}\n", text("browserTools").trim()));
+        if device {
+            orchestration.push_str(&format!("\n{}\n", text("deviceTools")));
+        }
         parts.push(without_unserved(&orchestration, &unserved()));
         parts.push(without_unserved(OPENCODE2_BACKGROUND_WAIT, &unserved()));
     }
@@ -197,16 +209,38 @@ pub(crate) fn opencode2_instructions(mcp: bool, device: bool, model: &str) -> St
 }
 
 /// The OpenCode 2 adapter's own line about background shells.
-const OPENCODE2_BACKGROUND_WAIT: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. Do not mark work you leave running, or PRs.";
+const OPENCODE2_BACKGROUND_WAIT: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.";
+
+/// Muse Code's runtime text block, appending browser tool instructions when
+/// T3's MCP server is attached (`hasBrowserTools`).
+pub(crate) fn muse_runtime(has_mcp: bool, model: Option<&str>, effort: Option<&str>) -> String {
+    let mut text_out = runtime("Muse Code", model, effort);
+    if has_mcp {
+        let browser = without_unserved(text("browserTools").trim(), &unserved());
+        if !browser.trim().is_empty() {
+            text_out.push('\n');
+            text_out.push_str(browser.trim());
+            text_out.push('\n');
+        }
+    }
+    text_out
+}
 
 /// Guidance for ACP agents whose T3 MCP tools run behind `tool_search`/`tool_call`
 /// (`T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS`).
 const ACP_DEFERRED_PROXY_INSTRUCTIONS: &str = "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
-/// The device tool text a Claude subagent starts with, as the reference's
-/// `SubagentStart` hook adds it.
-pub(crate) fn claude_subagent_device_context() -> String {
-    without_unserved(text("deviceToolsWithToolSearch"), &unserved())
+/// The browser and/or device tool text a Claude subagent starts with, as the
+/// reference's `SubagentStart` hook adds it.
+pub(crate) fn claude_subagent_context(browser: bool, device: bool) -> String {
+    let mut parts = Vec::new();
+    if browser {
+        parts.push(claude_browser_instructions());
+    }
+    if device {
+        parts.push(text("deviceToolsWithToolSearch").to_owned());
+    }
+    without_unserved(&parts.join("\n\n"), &unserved())
 }
 
 /// An ACP prompt's text with T3's instructions (`t3AcpPromptWithInstructions`):
@@ -326,10 +360,10 @@ mod tests {
     #[test]
     fn device_text_goes_only_to_threads_that_may_use_devices() {
         let devices = "## T3 Code devices";
-        assert!(!claude_append(true, false).contains(devices));
-        assert!(claude_append(true, true)
+        assert!(!claude_append(true, true, false).contains(devices));
+        assert!(claude_append(true, true, true)
             .ends_with(&format!("\n{}\n", text("deviceToolsWithToolSearch"))));
-        assert!(!claude_append(false, true).contains(devices));
+        assert!(!claude_append(false, false, true).contains(devices));
         let tools =
             |device| codex_additional_context("m", None, device)["t3_code_tools"]["value"].clone();
         assert!(!tools(false).as_str().unwrap().contains(devices));
@@ -342,7 +376,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            claude_subagent_device_context(),
+            claude_subagent_context(false, true),
             text("deviceToolsWithToolSearch")
         );
     }
@@ -351,7 +385,7 @@ mod tests {
     fn served_instructions_name_only_served_tools() {
         let unserved = unserved();
         for text in [
-            claude_append(true, true),
+            claude_append(true, true, true),
             codex_additional_context("m", None, true).to_string(),
         ] {
             for line in text.split('\n') {

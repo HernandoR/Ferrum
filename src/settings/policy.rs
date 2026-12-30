@@ -207,6 +207,9 @@ fn encode_document(raw: &Value) -> Value {
                 ("telemetry", same),
                 ("browserCookieImport", same),
                 ("previewTunnel", same),
+                ("worktreeLayoutCommands", same),
+                ("linkedEnvironments", same),
+                ("mcpGateway", same),
                 ("providers", providers),
                 ("updates", updates),
             ],
@@ -272,7 +275,18 @@ impl Policy {
         for key in ["settings", "limits", "supportUrl"] {
             ensure!(raw.get(key) != Some(&Value::Null), "{key} cannot be null");
         }
-        let doc: Document = serde_json::from_value(raw)?;
+        let mut doc: Document = serde_json::from_value(raw)?;
+        // Links were once a setting; a policy that locked it off still switches them off.
+        if let Some(retired) = doc.settings.remove("linkedEnvironmentsEnabled") {
+            let retired: Setting = serde_json::from_value(retired)?;
+            if retired.locked && retired.value == false {
+                let limits = doc.limits.get_or_insert_with(|| json!({}));
+                if let Some(map) = limits.as_object_mut() {
+                    map.entry("linkedEnvironments".to_owned())
+                        .or_insert_with(|| json!(false));
+                }
+            }
+        }
         ensure!(
             doc.schema_version == 1 && !doc.organization.trim().is_empty(),
             "invalid schemaVersion or organization"
@@ -370,6 +384,9 @@ impl Policy {
                     "telemetry",
                     "browserCookieImport",
                     "previewTunnel",
+                    "worktreeLayoutCommands",
+                    "linkedEnvironments",
+                    "mcpGateway",
                     "providers",
                     "updates",
                 ],
@@ -404,6 +421,9 @@ impl Policy {
                 "telemetry",
                 "browserCookieImport",
                 "previewTunnel",
+                "worktreeLayoutCommands",
+                "linkedEnvironments",
+                "mcpGateway",
             ] {
                 if let Some(flag) = limits.get(key) {
                     ensure!(flag.is_boolean(), "invalid {key}");
@@ -477,6 +497,23 @@ impl Policy {
     pub(crate) fn allows_preview_tunnel(&self) -> bool {
         self.summary()
             .is_none_or(|v| v["limits"]["previewTunnel"] != false)
+    }
+    /// `limits.linkedEnvironments`: only an explicit `false` switches links off.
+    pub(crate) fn allows_linked_environments(&self) -> bool {
+        self.summary()
+            .is_none_or(|v| v["limits"]["linkedEnvironments"] != false)
+    }
+    fn allows_mcp_gateway(&self) -> bool {
+        self.summary()
+            .is_none_or(|v| v["limits"]["mcpGateway"] != false)
+    }
+    pub(crate) fn linked_environments_denial(&self) -> Option<String> {
+        (!self.allows_linked_environments()).then(|| {
+            format!(
+                "{}'s policy does not allow linked environments.",
+                self.org()
+            )
+        })
     }
     pub(crate) fn allows_client(&self, kind: &str) -> bool {
         self.summary()
@@ -556,6 +593,11 @@ impl Policy {
                 }
             }
         }
+        // Not3 keeps the opt-in setting (including a legacy policy lock).
+        // A capability limit overrides either an opt-in or a policy default.
+        if !self.allows_mcp_gateway() {
+            next["mcpGatewayEnabled"] = json!(false);
+        }
         self.providers.overlay(&mut next);
         next
     }
@@ -563,6 +605,17 @@ impl Policy {
         json!({"operation":"write-managed-setting","managedSetting":path,"managedBy":self.org()})
     }
     pub(crate) fn check_update(&self, _current: &Value, input: &Value) -> Result<(), String> {
+        if !self.allows_mcp_gateway() && input["mcpGatewayEnabled"] == true {
+            return Err("mcpGatewayEnabled".to_owned());
+        }
+        if (input.get("setMcpServerEager").is_some()
+            || input["setProjectMcpServer"]["server"]
+                .get("eager")
+                .is_some())
+            && self.locks.iter().any(|e| e.path == "eagerMcpServers")
+        {
+            return Err("eagerMcpServers".to_owned());
+        }
         for e in &self.locks {
             if paths(input, e)
                 .iter()

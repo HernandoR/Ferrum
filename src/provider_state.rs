@@ -120,6 +120,8 @@ pub struct NativeThread {
 #[derive(Clone, Debug)]
 pub struct ThreadRecord {
     pub driver: String,
+    /// A database record keeps its original id across upgrades and driver switches.
+    pub stored_id: Option<String>,
     pub first_run: Uuid,
     pub created_at: u64,
     pub updated_at: u64,
@@ -474,6 +476,7 @@ impl ProviderState {
                 });
                 let thread = self.thread.get_or_insert_with(|| ThreadRecord {
                     driver: driver.clone(),
+                    stored_id: None,
                     first_run: run,
                     created_at: at,
                     updated_at: at,
@@ -717,6 +720,7 @@ impl ProviderState {
                 // run, not loaded.
                 let thread = self.thread.get_or_insert_with(|| ThreadRecord {
                     driver: record.driver.clone(),
+                    stored_id: None,
                     first_run: run,
                     created_at: at,
                     updated_at: at,
@@ -853,6 +857,27 @@ impl ProviderState {
         if let Some(thread) = self.thread.as_mut().filter(|t| t.status == "active") {
             thread.status = "idle";
             thread.updated_at = at;
+        }
+    }
+
+    /// Clears pending background work tasks (matching `thread.background-work.settle`),
+    /// optionally scoped to runs in `through_run_ids`.
+    pub(crate) fn settle_background_work(
+        &mut self,
+        at: u64,
+        through_run_ids: Option<&std::collections::HashSet<Uuid>>,
+    ) {
+        if let Some(thread) = self.thread.as_mut() {
+            let before = thread.background_tasks.len();
+            match through_run_ids {
+                Some(allowed) => thread
+                    .background_tasks
+                    .retain(|(_, run_id)| !allowed.contains(run_id)),
+                None => thread.background_tasks.clear(),
+            }
+            if thread.background_tasks.len() != before {
+                thread.updated_at = at;
+            }
         }
     }
 
@@ -1037,6 +1062,7 @@ pub(crate) fn thread_provider_turn_with_mcp(
             url: endpoint.to_owned(),
             authorization: format!("Bearer {token}"),
             device_tools: device,
+            browser_tools: browser,
         });
         #[cfg(feature = "native")]
         if let Some(route) = mcp {
@@ -1138,10 +1164,13 @@ pub(crate) fn provider_turn(
     };
     let turn = ProviderTurn {
         driver: driver.to_owned(),
-        report_startup_phase: driver == provider::CLAUDE_AGENT,
+        report_startup_phase: matches!(driver, provider::CLAUDE_AGENT | provider::ANTIGRAVITY),
         prompt_suggestions: settings["promptSuggestionsEnabled"] == true
             && row["delegatedFrom"].is_null()
             && matches!(driver, provider::CLAUDE_AGENT | provider::CODEX),
+        restart_continuation: false,
+        turn_trigger: None,
+        supports_audio_input: false,
         instance_id: instance_id.to_owned(),
         binary_path: text("binaryPath"),
         launch_args: split_args(&text("launchArgs")),
@@ -1269,8 +1298,38 @@ pub(crate) fn split_args(text: &str) -> Vec<String> {
     args
 }
 
+/// Codex distinguishes agent requests and automated notifications from user input.
+pub(crate) fn codex_turn_trigger(message: &Value) -> Option<String> {
+    let trigger = match (
+        message["createdBy"].as_str(),
+        message["creationSource"].as_str(),
+    ) {
+        _ if message["scheduledTaskId"].is_string() => "automation",
+        (Some("agent"), source)
+            if source == Some("mcp") || message["senderThreadId"].is_string() =>
+        {
+            "agent"
+        }
+        (Some("agent"), Some("server")) => "automation",
+        (Some("user"), Some("web" | "mobile")) => "user",
+        _ => return None,
+    };
+    Some(trigger.into())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_trigger_uses_the_persisted_author_and_prioritizes_schedules() {
+        let mut message = json!({"createdBy":"agent","creationSource":"mcp"});
+        assert_eq!(codex_turn_trigger(&message).as_deref(), Some("agent"));
+        message["scheduledTaskId"] = json!("task:1");
+        assert_eq!(codex_turn_trigger(&message).as_deref(), Some("automation"));
+        message["scheduledTaskId"] = Value::Null;
+        message["createdBy"] = json!("user");
+        assert_eq!(codex_turn_trigger(&message), None);
+    }
+
     #[test]
     fn a_fresh_session_opens_its_own_provider_thread_and_leaves_the_last_idle() {
         use uuid::Uuid;

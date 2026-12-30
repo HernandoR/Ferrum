@@ -5,27 +5,16 @@ pub(crate) const APP_FIELDS: &[&str] =
     include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
 const SHELL_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2ThreadShell.rs"));
 
-/// Orders `OrchestrationV2AppThread` fields, inserting `toolOverrides` right
-/// after `tags` ONLY when present as an object (Phase-1 CI compatibility:
-/// threads without overrides serialize identically to `2e830d77`).
+/// Orders `OrchestrationV2AppThread` fields, omitting optional object fields
+/// (`group`, `toolOverrides`) when null or absent.
 fn ordered_app_thread(row: &Value) -> Value {
     let mut out = Map::new();
-    let mut inserted_overrides = false;
-    let overrides = row.get("toolOverrides").filter(|v| v.is_object());
     for &k in APP_FIELDS {
         if let Some(v) = row.get(k) {
-            out.insert(k.to_string(), v.clone());
-        }
-        if k == "tags" {
-            if let Some(ov) = overrides {
-                out.insert("toolOverrides".to_string(), ov.clone());
-                inserted_overrides = true;
+            if matches!(k, "group" | "toolOverrides") && !v.is_object() {
+                continue;
             }
-        }
-    }
-    if !inserted_overrides {
-        if let Some(ov) = overrides {
-            out.insert("toolOverrides".to_string(), ov.clone());
+            out.insert(k.to_string(), v.clone());
         }
     }
     Value::Object(out)
@@ -33,13 +22,15 @@ fn ordered_app_thread(row: &Value) -> Value {
 
 /// `withMessageSenderNote`: `text` as the provider reads it, after a line
 /// saying who sent `message` (a projected message row) when a person did not
-/// type it. Text starting with a slash command or a skill mention such as
+/// type it. Only this provider copy expands the composer references.
+/// Text starting with a slash command or a skill mention such as
 /// `$deploy` stays as sent, since providers parse those from the start.
 pub(crate) fn with_message_sender_note(message: &Value, text: &str) -> String {
     use std::sync::LazyLock;
     static LEADING_COMMAND: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^\s*(?:/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])").expect("pattern")
     });
+    let text = crate::composer_context::project(text, &message["context"]);
     let quoted = |value: &Value| serde_json::to_string(value).unwrap_or_default();
     let agent = message["createdBy"] == "agent";
     let linked = &message["linkedSender"];
@@ -65,14 +56,14 @@ pub(crate) fn with_message_sender_note(message: &Value, text: &str) -> String {
         None
     };
     match note {
-        Some(note) if !LEADING_COMMAND.is_match(text) => {
+        Some(note) if !LEADING_COMMAND.is_match(&text) => {
             if text.is_empty() {
                 note
             } else {
                 format!("{note}\n\n{text}")
             }
         }
-        _ => text.to_owned(),
+        _ => text.into_owned(),
     }
 }
 
@@ -407,7 +398,12 @@ fn sent_by(fields: &mut Value, message: &crate::ConversationMessage) {
     if wire["createdBy"].is_string() {
         fields["createdBy"] = wire["createdBy"].clone();
     }
-    for key in ["senderThreadId", "linkedSender", "idleCompaction"] {
+    for key in [
+        "senderThreadId",
+        "linkedSender",
+        "idleCompaction",
+        "context",
+    ] {
         if !wire[key].is_null() {
             fields[key] = wire[key].clone();
         }
@@ -471,7 +467,7 @@ impl Thread {
                     "status": status,
                     "queuePosition": null,
                     "requestedAt": iso(requested_at),
-                    "startedAt": if waiting || self.cancelled_before_start(run) {
+                    "startedAt": if waiting || self.cancelled_before_start(run) || self.failed_before_turn(run.id) {
                         Value::Null
                     } else {
                         iso(run.started_at).into()
@@ -519,7 +515,13 @@ impl Thread {
                     out["activeAttemptId"] = json!(ids.attempt);
                 }
                 if let Some(source) = run.restart_continuation_of {
-                    out["restartContinuationOfRunId"] = json!(source.to_string());
+                    let source_wire_id = self
+                        .runs
+                        .iter()
+                        .find(|r| r.id == source)
+                        .map(|r| r.wire_id())
+                        .unwrap_or_else(|| source.to_string());
+                    out["restartContinuationOfRunId"] = json!(source_wire_id);
                     out["workStartedAt"] = json!(iso(self.work_started_at(run)));
                 }
                 if let Some(schema) = &run.output_schema {
@@ -714,16 +716,23 @@ impl Thread {
                     "completedAt": completed_at,
                     "updatedAt": changed,
                     "type": "user_message",
-                    "createdBy": "user",
+                    "createdBy": message
+                        .wire
+                        .as_deref()
+                        .and_then(|w| w["createdBy"].as_str())
+                        .unwrap_or("user"),
                     "creationSource": message.creation_source.as_deref().unwrap_or("web"),
                     "messageId": message.id,
-                    "inputIntent": "steer",
+                    "inputIntent": steer["inputIntent"].as_str().unwrap_or("steer"),
                     "text": message.content,
                     "attachments": message_attachments(message)
                 });
                 // A steered notification, such as a delegated task's delivery,
                 // shows as its card (`notificationTurnItem`).
                 let mut item = item;
+                if let Some(task) = &message.scheduled_task_id {
+                    item["scheduledTaskId"] = json!(task);
+                }
                 if message.role == NOTIFICATION_ROLE {
                     if let (Some(fields), Some(notification)) =
                         (item.as_object_mut(), message.notification.as_ref())
@@ -744,6 +753,8 @@ impl Thread {
                             fields.insert(key.clone(), value.clone());
                         }
                     }
+                } else {
+                    sent_by(&mut item, message);
                 }
                 let after = steer[LINK_CARD_POSITION].as_u64().unwrap_or(0);
                 steers.push((index, after, item));
@@ -874,7 +885,7 @@ impl Thread {
                 {
                     // On its first attempt's, after a steering restart.
                     let root = if started.steering_restarts > 0 {
-                        crate::provider_projection::attempt_ids(&started.wire_id(), 1).1
+                        self.saved_or_new_attempt_ids(&started.wire_id(), 1).1
                     } else {
                         ids.root_node
                     };
@@ -1578,19 +1589,37 @@ impl Thread {
             .max();
         // Only the newest window of the timeline, with a cursor to the turns before it, as the
         // reference's getThreadSnapshotWindow and buildBoundedThreadProjection give it.
-        let (bounded, history_cursor, has_more_history) = if windowed {
-            crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+        let defer = options["acceptDeferredWork"] == true;
+        let (bounded, history_cursor, has_more_history, gap) = if options["acceptHistoryGap"]
+            == true
+        {
+            if windowed {
+                crate::thread_history::snapshot_with_gap(&projection, true, sequence, &[], defer)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::snapshot_with_gap(
+                        &projection,
+                        false,
+                        sequence,
+                        items,
+                        defer,
+                    )
+                })
+            }
         } else {
-            self.with_stored_turn_items(|items| {
-                crate::thread_history::bounded_snapshot(
-                    &projection,
-                    sequence,
-                    items,
-                    options["acceptDeferredWork"] == true,
-                )
-            })
+            let (bounded, cursor, more) = if windowed {
+                crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::bounded_snapshot(&projection, sequence, items, defer)
+                })
+            };
+            (bounded, cursor, more, None)
         };
         projection = bounded;
+        if options["acceptCompactItemBodies"] == true {
+            crate::thread_wire::compact_projection(&mut projection);
+        }
         if options["acceptDedupedBodies"] == true {
             dedupe_bodies(&mut projection);
         }
@@ -1609,6 +1638,9 @@ impl Thread {
         // The reference's field order (ThreadStream.boundedSnapshotResponseFields).
         let mut item = json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection,
             "historyCursor":history_cursor,"hasMoreHistory":has_more_history,"latestLocalTurnOrdinal":latest_local_turn_ordinal});
+        if let Some(cursor) = gap {
+            item["historyGapCursor"] = json!(cursor);
+        }
         if omitted {
             item["turnItemsOmitLocalVisible"] = json!(true);
         }
@@ -1631,6 +1663,38 @@ impl Thread {
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default().trim()
+}
+
+/// The snapshot fields a summary read gives a link.
+pub(crate) const SNAPSHOT_FIELDS: [&str; 16] = [
+    "state",
+    "title",
+    "headBranch",
+    "baseBranch",
+    "isDraft",
+    "updatedAt",
+    "closedAt",
+    "mergedAt",
+    "author",
+    "additions",
+    "deletions",
+    "changedFiles",
+    "reviewDecision",
+    "checksState",
+    "mergeability",
+    "rebaseRequired",
+];
+
+pub(crate) fn pull_request_snapshot(summary: &Value) -> Value {
+    let mut snapshot: Map<String, Value> = SNAPSHOT_FIELDS
+        .iter()
+        .filter_map(|&k| summary.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    snapshot.insert(
+        "syncedAt".into(),
+        json!(auth_service::iso(auth_service::now())),
+    );
+    Value::Object(snapshot)
 }
 
 pub(crate) fn same_link(a: &Value, b: &Value, issue: bool) -> bool {
@@ -1859,6 +1923,10 @@ pub(crate) fn wire_window_of(
         items.extend(records.cards.iter().map(crate::wire_items::wire_item));
     }
     projection[crate::thread_history::KEPT_FIELD] = records.kept.to_value();
+    if let Some((prompt, earlier)) = records.prompt {
+        projection[crate::thread_history::KEPT_FIELD]["prompt"] =
+            json!({"item":crate::wire_items::wire_item(&prompt),"earlier":earlier});
+    }
     projection
 }
 
@@ -1898,6 +1966,14 @@ fn stored_projection_owned(
         }
     }
     if wire {
+        // The session schema supplies an empty list when compact storage omits it.
+        if let Some(sessions) = projection["providerSessions"].as_array_mut() {
+            for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
+                session
+                    .entry("extensionStatuses")
+                    .or_insert_with(|| json!([]));
+            }
+        }
         // As the reference's snapshot window reads them: without a rolled
         // back run's items or input still waiting in the queue. (Only when
         // serving: the full projection is what the database holds.)
@@ -2148,7 +2224,9 @@ impl Thread {
                 follows_thread_selection: message["followsThreadSelection"] == true,
                 notification: None,
                 steer: None,
-                wire: None,
+                wire: message
+                    .get("context")
+                    .map(|context| Box::new(json!({"context":context}))),
             })
             .collect();
         let thread_id = text("id").unwrap_or_default();
@@ -2399,7 +2477,7 @@ fn stored_provider(
             id,
         });
     }
-    // `provider-thread:provider:<driver>:native-thread:pending:<run id>`.
+    // Older ids embed the opening run. Compact ids use the persisted ordinal.
     let first_run = record["id"]
         .as_str()
         .and_then(|id| id.split_once(":native-thread:"))
@@ -2408,7 +2486,16 @@ fn stored_provider(
                 .decode_utf8_lossy()
                 .into_owned()
         })
-        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned));
+        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned))
+        .or_else(|| {
+            let ordinal = record["firstRunOrdinal"].as_u64()?;
+            projection["runs"]
+                .as_array()?
+                .iter()
+                .find(|run| run["ordinal"] == ordinal)?["id"]
+                .as_str()
+                .map(str::to_owned)
+        });
     let turns = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -2491,6 +2578,7 @@ fn stored_provider(
                 })
                 .flatten(),
             driver,
+            stored_id: record["id"].as_str().map(str::to_owned),
             first_run: crate::Run::uuid_for(&first_run),
             created_at: iso_millis(&record["createdAt"]),
             updated_at: iso_millis(&record["updatedAt"]),
@@ -2726,6 +2814,19 @@ mod stored_tests {
                 "updatedAt": "2026-01-01T00:00:05.000Z"}],
             "checkpoints": [], "checkpointScopes": [], "turnItems": []
         });
+        assert_eq!(
+            wire_projection("t", &projection)["providerSessions"][0]["extensionStatuses"],
+            json!([])
+        );
+        let mut compact = projection.clone();
+        let saved = "provider-thread:WhVBxFxPhFGF0RT1qjsZtU";
+        compact["runs"][0]["ordinal"] = json!(1);
+        compact["thread"]["activeProviderThreadId"] = json!(saved);
+        compact["providerThreads"][0]["id"] = json!(saved);
+        compact["providerTurns"][0]["providerThreadId"] = json!(saved);
+        let resumed = Thread::from_stored(compact, Some("/work"));
+        assert_eq!(resumed.provider_thread_id().as_deref(), Some(saved));
+        assert_eq!(resumed.provider.prior_turns, Some((1, 1)));
         let thread = Thread::from_stored(projection, Some("/work"));
         assert_eq!(thread.runs.len(), 1);
         assert_eq!(thread.runs[0].wire_id(), "run:thread:t:ordinal:1");
@@ -3053,5 +3154,61 @@ mod sender_note_tests {
             .map(crate::Run::uuid_for)
             .collect();
         assert_eq!(started, expected);
+    }
+    #[test]
+    fn restart_continuation_projects_source_wire_id_matching_run_id() {
+        let mut thread = Thread::from_stored(
+            json!({"thread": {"id": "thread:cont", "projectId": "project:1", "title": "Cont"}}),
+            Some("/tmp"),
+        );
+        let run1_id = uuid::Uuid::new_v4();
+        let run2_id = uuid::Uuid::new_v4();
+        let run1_wire = "run:thread:thread%3Acont:ordinal:1";
+        let run2_wire = "run:thread:thread%3Acont:ordinal:2";
+        let mk_run = |id: uuid::Uuid,
+                      wire: &str,
+                      status: &str,
+                      ordinal: u64,
+                      cont_of: Option<uuid::Uuid>| crate::Run {
+            id,
+            thread_id: "thread:cont".into(),
+            provider: "codex".into(),
+            status: status.into(),
+            started_at: ordinal * 1_000,
+            finished_at: Some(ordinal * 1_000 + 500),
+            error: None,
+            user_message_id: Some(format!("m{ordinal}")),
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: cont_of,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some(wire.into()),
+            driver: Some("codex".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(ordinal as u32),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        thread
+            .runs
+            .push(mk_run(run1_id, run1_wire, "cancelled", 1, None));
+        thread
+            .runs
+            .push(mk_run(run2_id, run2_wire, "completed", 2, Some(run1_id)));
+
+        let projection = thread.computed_full_projection();
+        let runs = projection["runs"].as_array().unwrap();
+        assert_eq!(runs[0]["id"], run1_wire);
+        assert_eq!(runs[1]["id"], run2_wire);
+        assert_eq!(
+            runs[1]["restartContinuationOfRunId"], run1_wire,
+            "restartContinuationOfRunId must use the source run's wire_id, not its internal UUID"
+        );
     }
 }

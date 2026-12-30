@@ -1,8 +1,8 @@
 query ViewerPermissions($owner: String!, $name: String!, $number: Int!) {
+  rateLimit {
+    cost
+  }
   repository(owner: $owner, name: $name) {
-    mergeCommitAllowed
-    squashMergeAllowed
-    rebaseMergeAllowed
     autoMergeAllowed
     viewerPermission
     pullRequest(number: $number) {

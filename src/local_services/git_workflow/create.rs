@@ -81,7 +81,7 @@ impl Forge<'_> {
         } else if let Some(bb) = &self.bb {
             let filter = format!("source.branch.name = {} AND state = \"OPEN\"", json!(head));
             let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("pagelen", "1")
+                .append_pair("pagelen", "20")
                 .append_pair("sort", "-updated_on")
                 .append_pair("q", &filter)
                 .append_pair("state", "OPEN")
@@ -165,13 +165,21 @@ pub(super) async fn run(tools: &GitTools, cwd: &str, input: &Value) -> Reply {
     } else {
         None
     };
-    let gh = gh_target.as_ref().map(|_| Github::new(&tools.gh, cwd));
     let repo = gh_target
         .as_deref()
         .and_then(|s| s.split_once('/'))
         .map(|(_, repo)| repo.to_owned())
         .or_else(|| bb.as_ref().map(|b| b.repo.clone()))
         .unwrap_or_default();
+    let gh = if let Some((host, _)) = gh_target.as_deref().and_then(|s| s.split_once('/')) {
+        Some(
+            Github::at_host(&tools.gh, cwd, host)
+                .routed(crate::provider_rpc::host_settings(), &repo)
+                .await,
+        )
+    } else {
+        None
+    };
     let forge = Forge { cwd, repo, gh, bb };
     if input["private"] == true {
         let (name, terms) = if forge.gh.is_some() {

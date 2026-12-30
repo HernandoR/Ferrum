@@ -28,7 +28,10 @@
 {"remoteUrl":"example.com:owner/repo.git","canonicalKey":"example.com/owner/repo","provider":"unknown","displayName":"owner/repo"}
 {"remoteUrl":"https://example.com:8443/owner/repo.git","canonicalKey":"example.com/owner/repo","provider":"unknown","displayName":"owner/repo"}
 {"remoteUrl":"ssh://git@[::1]:2222/owner/repo.git","canonicalKey":"[::1]/owner/repo","provider":"unknown","displayName":"owner/repo"}
-{"remoteUrl":"git@[::1]:owner/repo.git","canonicalKey":"[::1]/owner/repo","provider":"unknown","displayName":"owner/repo"}
+{"remoteUrl":"git@[::1]:owner/repo.git","canonicalKey":"[::1]/owner/repo","provider":null,"displayName":"owner/repo"}
+{"remoteUrl":"name@team@github.com:owner/repo.git","canonicalKey":"github.com/owner/repo","provider":"github","displayName":"owner/repo"}
+{"remoteUrl":"git@github.com:-option/repo.git","canonicalKey":"github.com/-option/repo","provider":null,"displayName":"-option/repo"}
+{"remoteUrl":"-user@github.com:owner/repo.git","canonicalKey":"-user@github.com:owner/repo","provider":null,"displayName":"repo"}
 {"remoteUrl":"https://github.com/owner/My%20Repo.git","canonicalKey":"github.com/owner/my%20repo","provider":"github","displayName":"owner/My%20Repo"}
 {"remoteUrl":"https://github.com/owner/Ä-repo.git","canonicalKey":"github.com/owner/%c3%a4-repo","provider":"github","displayName":"owner/Ä-repo"}
 {"remoteUrl":"https://github.com/owner/repo%zz.git","canonicalKey":"github.com/owner/repo%zz","provider":"github","displayName":"owner/repo%zz"}

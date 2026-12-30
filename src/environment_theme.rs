@@ -302,6 +302,7 @@ pub(crate) fn apply(
     id: Option<&str>,
     file: Option<&Value>,
     appearance: Option<&str>,
+    layout: Option<&Value>,
     select: impl FnOnce(Value) -> Result<(), ()>,
 ) -> Result<(), ThemeRefusal> {
     if let Some(id) = id.filter(|id| !themes::valid_id(id)) {
@@ -322,6 +323,10 @@ pub(crate) fn apply(
         };
         patch["defaultTheme"] = json!(default);
         patch["defaultThemeSetAt"] = json!(at);
+    }
+    if let Some(layout) = layout {
+        patch["defaultSidebarRowLayout"] = layout.clone();
+        patch["defaultSidebarRowLayoutSetAt"] = json!(at);
     }
     if let Some(appearance) = appearance {
         patch["defaultAppearance"] = json!(appearance);

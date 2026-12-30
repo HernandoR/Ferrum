@@ -259,13 +259,13 @@ impl ProviderStatus {
     }
 
     /// `resolveMaintenance({fresh: true})`: how the instance's CLI is
-    /// installed now. OpenCode's depends on its probed generation, so it is
-    /// what the instance's last check found.
+    /// installed now, including a fresh probe of the local OpenCode binary.
     async fn resolve_maintenance(&self, instance: &Instance) -> Option<maintenance::Capabilities> {
         let env = base_env(&instance.environment);
         Some(match instance.driver.as_str() {
             "codex" => codex_maintenance(&instance.config, &env).await,
             "claudeAgent" => claude_maintenance(&instance.config, &env).await,
+            "opencode" => opencode::local_maintenance(&instance.config, &env).await?,
             "pi" => pi::maintenance(&pi::binary(&instance.config), &env).await,
             "fx" => fx::maintenance(&cli_binary(&instance.config, "fx"), &env).await,
             "muse" => {
@@ -1162,6 +1162,11 @@ async fn futures_join_all(checks: Vec<impl std::future::Future<Output = ()> + Se
 /// recurring checks.
 fn refresh_on_interval(driver: &str, row: Option<&Value>) -> bool {
     match (driver, row) {
+        ("codex", Some(row)) => {
+            row["auth"]["status"] != "unauthenticated"
+                && (row["status"] != "ready"
+                    || row["usageLimits"]["unavailable"]["reason"] == "probeFailed")
+        }
         ("opencode", Some(row)) => {
             row["enabled"] == true
                 && row["installed"] == true
@@ -2159,6 +2164,35 @@ fn command(
     #[cfg(unix)]
     command.process_group(0);
     command
+}
+
+/// Stop a child that leads its own process group (see [`command`]) the way
+/// the reference's spawner releases one with `forceKillAfter`: SIGTERM to the
+/// group, then SIGKILL to the group if the leader still runs after `grace`.
+/// A child already reaped is left alone, since its group id may belong to an
+/// unrelated process by now.
+pub(crate) async fn terminate_group(child: &mut tokio::process::Child, grace: Duration) {
+    // `id` is `None` once the child has been waited for (reaped).
+    let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) with a negative pid signals that process group;
+        // the leader is unreaped, so the group id is still its own.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
+        // SAFETY: as above; the leader still has not been reaped.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, grace);
+        let _ = child.start_kill();
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
 }
 
 fn spawn_error(error: &std::io::Error) -> RunError {

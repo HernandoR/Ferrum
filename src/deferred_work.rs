@@ -22,6 +22,12 @@ pub(crate) fn inline_work_output(item: &Value, payload: &str) -> bool {
     if item["type"] != "dynamic_tool" {
         return false;
     }
+    if item["toolName"] == "execute"
+        && crate::wire_items::compact_output(&item["output"])
+            .is_some_and(|out| out["isError"] != true && out["homeWidgetId"].is_string())
+    {
+        return true;
+    }
     let lower = payload.to_lowercase();
     if [
         "htmlrender",
@@ -40,7 +46,7 @@ pub(crate) fn inline_work_output(item: &Value, payload: &str) -> bool {
     let rest = &lower[start + "\"toolname\":\"".len()..];
     static TOOL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     TOOL.get_or_init(|| {
-        regex::Regex::new(r#"(?s)(?:delegate.task|send.to.user)""#).expect("pattern")
+        regex::Regex::new(r#"(?s)(?:delegate.task|send.to.user|t3.widget.set)""#).expect("pattern")
     })
     .is_match(rest)
 }

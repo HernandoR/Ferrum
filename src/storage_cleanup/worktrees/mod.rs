@@ -195,6 +195,14 @@ fn worktree_candidates(
         else {
             continue;
         };
+        if rules.worktree_after_days.is_none()
+            && rules.worktree_settled_after_days.is_none()
+            && !rules.worktree_on_merge
+            && !rules.worktree_on_delete
+            && !rules.worktree_unchanged
+        {
+            continue;
+        }
         let reason = if deleted && !rules.worktree_on_delete {
             "No rules apply"
         } else if !roots.iter().any(|root| inside(root, &canonical)) {

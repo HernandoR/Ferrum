@@ -3,8 +3,8 @@
 //!
 //! The project folder's repositories are found as `WorkspaceFolders.discoverFolders` finds
 //! them: direct children whose `.git` is a directory, and the children of a plain child that
-//! are, skipping hidden names, `node_modules`, a child with a `.git` file (a linked worktree or a
-//! submodule), the root's `.gitmodules` paths and `t3.json` `ignoreRepositories`. A worktree
+//! are, skipping hidden wrappers, Mix dependencies, `node_modules`, a linked worktree or a
+//! submodule, the root's `.gitmodules` paths and `t3.json` `ignoreRepositories`. A worktree
 //! launch of such a project makes `<worktrees>/<project folder>/<branch>-<hash>`: the project
 //! folder's other entries as links to the originals, and each selected repository as a worktree
 //! at the same place, on the launch's branch, started at that repository's own branch.
@@ -62,9 +62,33 @@ fn hidden_or_skipped(name: &str) -> bool {
     name.starts_with('.') || name == "node_modules"
 }
 
-/// Whether `path` holds its own history (`.git` is a directory).
+/// A separate Git directory can own history. A linked worktree shares its common directory.
 fn owns_history(path: &Path) -> bool {
-    path.join(".git").is_dir()
+    let entry = path.join(".git");
+    let Ok(meta) = entry.metadata() else {
+        return false;
+    };
+    if meta.is_dir() {
+        return true;
+    }
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(file) = std::fs::read_to_string(entry) else {
+        return false;
+    };
+    let Some(target) = file
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir: ")
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let dir = real_path(path).join(target);
+    !dir.join("commondir").exists()
+        && dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
 }
 
 fn sorted_children(dir: &Path) -> Vec<PathBuf> {
@@ -433,19 +457,21 @@ pub(crate) async fn scan(workspace_root: &str, limit: usize) -> Result<Scan, Str
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    let code_workspace_file = names
+    let (code_workspace_file, listed) = names
         .iter()
-        .find(|name| name.ends_with(".code-workspace"))
-        .cloned();
-    let listed = code_workspace_file
-        .as_deref()
-        .and_then(|file| code_workspace_folders(&root, file));
+        .filter(|name| name.ends_with(".code-workspace"))
+        .find_map(|file| code_workspace_folders(&root, file).map(|folders| (file, folders)))
+        .unzip();
+    let mix = names.iter().any(|name| name == "mix.exs");
     let mut children: Vec<(PathBuf, String)> = Vec::new();
-    for name in names.iter().filter(|name| !hidden_or_skipped(name)) {
+    for name in &names {
+        if name == ".git" || name == "node_modules" || (mix && name == "deps") {
+            continue;
+        }
         let folder = root.join(name);
         if owns_history(&folder) {
             children.push((folder, bounded_name(name)));
-        } else if !folder.join(".git").exists() {
+        } else if !name.starts_with('.') && !folder.join(".git").exists() {
             for nested in sorted_children(&folder) {
                 let nested_name = base_name(&nested);
                 if !hidden_or_skipped(&nested_name) && owns_history(&nested) {
@@ -492,9 +518,7 @@ pub(crate) async fn scan(workspace_root: &str, limit: usize) -> Result<Scan, Str
     Ok(Scan {
         workspace_root: root.display().to_string(),
         is_git_repository: root.join(".git").exists(),
-        code_workspace_file: listed
-            .and(code_workspace_file)
-            .map(|file| root.join(file).display().to_string()),
+        code_workspace_file: code_workspace_file.map(|file| root.join(file).display().to_string()),
         folders,
     })
 }
@@ -1443,7 +1467,7 @@ mod tests {
             .iter()
             .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
             .collect();
-        assert_eq!(found, ["a", "b", "services/api"]);
+        assert_eq!(found, [".hidden", "a", "b", "services/api"]);
         std::fs::remove_dir_all(&root).ok();
     }
 

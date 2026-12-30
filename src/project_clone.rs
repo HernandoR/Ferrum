@@ -396,7 +396,7 @@ impl Tracker {
         params: &Value,
     ) -> Result<Value, Value> {
         let _action = self.actions.lock().await;
-        let claim = self.claim(params).await?;
+        let claim = self.claim(Some(&state.settings), params).await?;
         let project_id = claim["projectId"].as_str().unwrap_or_default().to_owned();
         let destination = claim["cwd"].as_str().unwrap_or_default().to_owned();
         let title = params["title"]
@@ -456,7 +456,11 @@ impl Tracker {
     /// and tracks the clone as running, not yet started. Answers
     /// `{projectId, cwd, remoteUrl, repository}`; `cwd` is where the
     /// project goes. A malformed input is `{"defect": message}`.
-    async fn claim(self: &Arc<Self>, params: &Value) -> Result<Value, Value> {
+    async fn claim(
+        self: &Arc<Self>,
+        settings: Option<&crate::settings::Settings>,
+        params: &Value,
+    ) -> Result<Value, Value> {
         let input = CloneInput::from_json(params).map_err(|e| json!({"defect": e}))?;
         let project_id = params["projectId"].as_str().unwrap_or_default().to_owned();
         let home = std::env::var_os("HOME")
@@ -465,7 +469,7 @@ impl Tracker {
         let provider = input.provider.clone().unwrap_or_default();
         let repository = input.repository.clone().unwrap_or_default();
         let lookup = async |cwd: &str| {
-            crate::source_control_lookup::lookup(&provider, &repository, cwd).await
+            crate::source_control_lookup::lookup(settings, &provider, &repository, cwd).await
         };
         let prepared = clone::prepare_clone(&input, &home, lookup).await?;
         let destination = prepared.destination.display().to_string();
@@ -530,7 +534,7 @@ impl Tracker {
         Some(match method {
             "claim" => {
                 let _action = self.actions.lock().await;
-                self.claim(input).await.map(|mut claim| {
+                self.claim(None, input).await.map(|mut claim| {
                     if let Some(claim) = claim.as_object_mut() {
                         claim.remove("provider");
                     }

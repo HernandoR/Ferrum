@@ -138,6 +138,47 @@ fn start_error_message(state_dir: &Path, exit_code: Option<i32>, reason: &str) -
     format!("Agent tools failed to start{exit}. {detail} {recovery}")
 }
 
+/// The daemon requires private directories all the way up to device/. Check
+/// each component before descending, including when reusing an existing tree.
+pub(super) async fn ensure_directory(root: &Path, path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidInput, "Invalid device state path");
+    let relative = path
+        .strip_prefix(root.join("device"))
+        .map_err(|_| invalid())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let mut current = root.to_owned();
+    for part in path.strip_prefix(root).map_err(|_| invalid())? {
+        current.push(part);
+        let mut builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&current).await {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let info = tokio::fs::symlink_metadata(&current).await?;
+        if !info.is_dir() {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if info.permissions().mode() & 0o777 != 0o700 {
+                tokio::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `startAgentDeviceDaemon`: the recorded daemon when it answers `/health`,
 /// else one started with `agent-device devices --json`, which starts and awaits it.
 pub(super) async fn start_daemon(
@@ -147,7 +188,9 @@ pub(super) async fn start_daemon(
     host_env: &[(OsString, OsString)],
 ) -> Result<AgentEndpoint, StartError> {
     let state = state_dir(dir);
-    let _ = tokio::fs::create_dir_all(&state).await;
+    ensure_directory(dir, &state)
+        .await
+        .map_err(|_| StartError::Host("preparing the device state directory"))?;
     if let Some(existing) = read_daemon_file(dir) {
         let health = format!("http://127.0.0.1:{}/health", existing["httpPort"]);
         let alive = match loopback_client(Duration::from_secs(2))
@@ -312,9 +355,13 @@ pub(super) fn session_name(thread_id: &str, host_id: &str, device_id: &str) -> S
 }
 
 /// `writeAgentDeviceConfig`: the endpoint, written atomically and only when it changed.
-pub(super) async fn write_config(file: &Path, endpoint: &AgentEndpoint) -> std::io::Result<()> {
+pub(super) async fn write_config(
+    root: &Path,
+    file: &Path,
+    endpoint: &AgentEndpoint,
+) -> std::io::Result<()> {
     let parent = file.parent().unwrap_or(Path::new("."));
-    tokio::fs::create_dir_all(parent).await?;
+    ensure_directory(root, parent).await?;
     let mut content = json!({
         "daemonBaseUrl": endpoint.base_url,
         "daemonAuthToken": endpoint.token,
@@ -387,23 +434,26 @@ fn quote_shell(value: &str) -> String {
 
 fn launcher_source(node: &Path, entry: &Path, bound: &[String]) -> String {
     let flags: Vec<&str> = VALUE_FLAGS.lines().filter(|l| !l.is_empty()).collect();
-    let text = |value: &str| Value::from(value).to_string();
-    LAUNCHER_TEMPLATE
-        .replace("{{ENTRY}}", &text(&entry.to_string_lossy()))
-        .replace("{{BOUND}}", &json!(bound).to_string())
-        .replace("{{VALUED}}", &json!(flags).to_string())
-        .replace("{{STALE}}", &text(STALE_RUNTIME))
-        .replace("{{NODE}}", &text(&node.to_string_lossy()))
+    let options = json!({
+        "entry": entry.to_string_lossy(),
+        "bound": bound,
+        "valueFlags": flags,
+        "staleRuntime": STALE_RUNTIME,
+        "node": node.to_string_lossy(),
+        "platform": crate::relay_client::node_platform(),
+    });
+    LAUNCHER_TEMPLATE.replacen("__options__", &options.to_string(), 1)
 }
 
 /// `writeLauncher`: a launcher in `dir`, and the executable agents run.
 async fn write_launcher(
+    root: &Path,
     dir: &Path,
     node: &Path,
     entry: &Path,
     bound: &[String],
 ) -> std::io::Result<PathBuf> {
-    tokio::fs::create_dir_all(dir).await?;
+    ensure_directory(root, dir).await?;
     let launcher = dir.join("agent-device-launcher.mjs");
     tokio::fs::write(&launcher, launcher_source(node, entry, bound)).await?;
     let node = node.to_string_lossy();
@@ -442,8 +492,9 @@ pub(super) async fn bind_launcher(
     session: &str,
     target_args: &[String],
 ) -> std::io::Result<PathBuf> {
-    write_launcher(&under(dir, SHIM_DIR), node, entry, &[]).await?;
+    write_launcher(dir, &under(dir, SHIM_DIR), node, entry, &[]).await?;
     write_launcher(
+        dir,
         &under(dir, TARGETS_DIR).join(session),
         node,
         entry,
@@ -635,6 +686,27 @@ pub(super) fn quick_start_on(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn device_tree_repairs_modes_and_refuses_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let device = root.join("device");
+        std::fs::create_dir(&device).unwrap();
+        std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_directory(root, &device.join("bin")).await.unwrap();
+        assert_eq!(
+            device.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        symlink(root, device.join("link")).unwrap();
+        for path in ["device/link/out", "device/../out", "out"] {
+            assert!(ensure_directory(root, &root.join(path)).await.is_err());
+        }
+        assert!(!root.join("out").exists());
+    }
+
     #[test]
     fn hashes_sessions_and_config_paths_as_the_reference() {
         // The reference hashes JSON.stringify([threadId, hostId, deviceId]).
@@ -663,9 +735,13 @@ mod tests {
             Path::new("/t/agent-device.mjs"),
             &["--session".into(), "t3-x".into()],
         );
-        assert!(!source.contains("{{"));
-        assert!(source.contains(r#"const bound = ["--session","t3-x"];"#));
-        assert!(source.contains(r#"const entry = "/t/agent-device.mjs";"#));
-        assert!(source.contains(r#""--wait"]);"#));
+        assert!(!source.contains("__options__"));
+        assert!(source.contains(r#""bound":["--session","t3-x"]"#));
+        assert!(source.contains(r#""entry":"/t/agent-device.mjs""#));
+        assert!(source.contains(r#""--wait"]"#));
+        assert!(source.contains(&format!(
+            r#""platform":"{}""#,
+            crate::relay_client::node_platform()
+        )));
     }
 }

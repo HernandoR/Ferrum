@@ -145,11 +145,15 @@ def exercise(command, home):
         (logs / "fresh.log.12").write_bytes(b"fresh")
         (logs / "linked-directory").symlink_to(home / "outside", target_is_directory=True)
         (artifacts / "link").symlink_to(retained[-1])
+        # The last log has another link, so removing its name frees no blocks.
+        retained_link = home / "kept-link"
+        os.link(old[-1], retained_link)
+        expected = sum(p.stat().st_blocks * 512 for p in old[:-1])
         request(2)
         request(3)
         reports = sorted([response(), response()], key=lambda r: -r["bytesFreed"])
         bytes_freed = [r["bytesFreed"] for r in reports]
-        assert bytes_freed == [28, 0], f"eligible files must be removed exactly once, got {bytes_freed}"
+        assert bytes_freed == [expected, 0], f"eligible files must be removed exactly once, got {bytes_freed}"
         assert reports[0]["counts"] == {"removed": 2, "kept": 0, "failed": 0}
         assert [e["kind"] for e in reports[0]["entries"]] == ["browser-artifacts", "logs"]
         assert all(not p.exists() for p in old)
@@ -166,10 +170,12 @@ def exercise(command, home):
         with closing(sqlite3.connect(state / "statev2.sqlite")) as db, db:
             db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id='archived'", (TIME,))
             db.execute("UPDATE orchestration_v2_effect_outbox SET status='succeeded' WHERE effect_id IN ('pending','running')")
+        assert retained_link.read_bytes() == b"fixture"
+        partial_bytes = old_file.stat().st_blocks * 512
         request(4)
         failed = response()
         assert failed["counts"] == {"removed": 1, "kept": 1, "failed": 0}
-        assert failed["bytesFreed"] == 7 and failed["entries"][0]["files"] == 1
+        assert failed["bytesFreed"] == partial_bytes and failed["entries"][0]["files"] == 1
         failed["entries"][0]["reason"] = failed["entries"][0]["reason"].replace(str(home), "$HOME")
         assert not old_file.exists()
         retained_refs = {ref for ref in kept if ref.startswith("refs/t3/orchestration-v2/")}

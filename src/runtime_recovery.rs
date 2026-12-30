@@ -611,6 +611,61 @@ pub(crate) struct Continuation {
     pub due: u64,
 }
 
+/// Whether any run in `candidate_wire_ids` on `thread` is still owed a restart
+/// continuation (matching `Orchestrator.restartContinuationPending`), building
+/// `View::new(thread)` once in O(N).
+pub(crate) fn any_run_continuation_pending(
+    thread: &Thread,
+    candidate_wire_ids: &std::collections::HashSet<&str>,
+    settings: &Value,
+    now_iso: &str,
+) -> bool {
+    if candidate_wire_ids.is_empty()
+        || !continues_after_restart(settings, &thread.project_id)
+        || put_away(thread, now_iso)
+    {
+        return false;
+    }
+    let view = View::new(thread);
+    for (index, source) in thread.runs.iter().enumerate() {
+        let wire_id = source.wire_id();
+        if !candidate_wire_ids.contains(wire_id.as_str()) {
+            continue;
+        }
+        let losses = if let Some(losses) = source.owed_continuation() {
+            Some(losses)
+        } else if retry_delay(thread, source).is_some() {
+            source
+                .restart_continuation_of
+                .and_then(|id| effect_losses(thread, id))
+        } else {
+            continue;
+        };
+        let message_id = format!("message:restart-continuation:{wire_id}");
+        if thread
+            .messages
+            .iter()
+            .any(|message| message.id == message_id)
+            || !(continuation_source_run(thread, source) || failed_before_prompt(thread, source))
+        {
+            continue;
+        }
+        if thread.runs[index + 1..].iter().any(|later| {
+            later.status != "queued" && !(later.status == "cancelled" && view.never_started(later))
+        }) {
+            continue;
+        }
+        let too_many = match losses {
+            Some(losses) => losses > MAX_PROCESS_LOSSES,
+            None => chain_length(thread, source) >= MAX_PROCESS_LOSSES,
+        };
+        if !too_many {
+            return true;
+        }
+    }
+    false
+}
+
 /// The `message.dispatch` commands that continue the runs a restart cut off
 /// or woke, and retry those that failed to start, each with the run it
 /// continues and when to send it, as the reference's `continueRestartedRun`
@@ -748,6 +803,16 @@ fn note(thread: &Thread, source: &Run) -> (Vec<Value>, bool) {
     }
     let settled = note_source(thread, current);
     (work, settled)
+}
+
+/// A note about cancelled background work starts a prompted turn. Other
+/// restart continuations resume the interrupted turn without a new trigger.
+pub(crate) fn is_note_continuation(thread: &Thread, source_id: Uuid) -> bool {
+    thread
+        .runs
+        .iter()
+        .find(|run| run.id == source_id)
+        .is_some_and(|source| note(thread, source).1)
 }
 
 fn command(thread: &Thread, source: &Run, message_id: &str) -> Value {
@@ -1243,6 +1308,7 @@ mod tests {
         let commands = continuations(&store, &json!({}), "2026-01-01T00:00:00Z");
         assert_eq!(commands.len(), 1);
         let text = commands[0].command["text"].as_str().unwrap();
+        assert!(is_note_continuation(thread, commands[0].source));
         assert_eq!(text, format!("{NOTE_HEADING}\n- shell: sleep 60"));
         assert_eq!(
             commands[0].command["notification"]["summary"],

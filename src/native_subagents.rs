@@ -626,7 +626,6 @@ fn child_thread(
         for key in [
             "delegatedFrom",
             "historyOrigin",
-            "issues",
             "linkedPullRequest",
             "branchPullRequest",
             "nodes",
@@ -638,6 +637,7 @@ fn child_thread(
         }
     }
     for (key, value) in [
+        ("issues", json!([])),
         ("id", json!(subagent.child_id)),
         ("title", json!(title)),
         ("createdBy", json!("agent")),
