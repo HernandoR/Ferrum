@@ -380,6 +380,12 @@ pub(crate) async fn scheduled_tasks_snapshot(control: &ControlState) -> Result<V
     Ok(json!({"tasks":tasks,"timeZone":scheduled_task_time_zone()}))
 }
 
+#[cfg(feature = "native")]
+pub(crate) fn scheduled_task_time_zone() -> String {
+    crate::scheduled_tasks::server_time_zone().name().to_owned()
+}
+
+#[cfg(not(feature = "native"))]
 pub(crate) fn scheduled_task_time_zone() -> String {
     std::env::var("TZ")
         .ok()

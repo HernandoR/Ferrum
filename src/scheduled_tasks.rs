@@ -5,9 +5,11 @@
 //! orchestration commands, and records the dispatch result.
 
 use crate::{auth_service, orchestration, platform, AppState};
+use chrono::{DateTime, Datelike, TimeZone};
+use chrono_tz::{GapInfo, Tz};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use time::{Duration, OffsetDateTime, PrimitiveDateTime, Time, Weekday};
+use time::OffsetDateTime;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const MISSED_FIXED_TIME_GRACE_MS: i64 = 10 * 60 * 1_000;
@@ -29,46 +31,80 @@ pub(crate) fn next_run_at(schedule: &Value, from_ms: i64) -> Option<String> {
         "once" => schedule["runAt"].as_str().and_then(|run_at| {
             (parse_iso(run_at).is_some_and(|at| at > from_ms)).then(|| run_at.to_owned())
         }),
-        "fixed_time" => fixed_time_next(schedule, from_ms),
+        "fixed_time" => fixed_time_next(schedule, from_ms, server_time_zone()),
         _ => None,
     }
 }
 
-fn fixed_time_next(schedule: &Value, from_ms: i64) -> Option<String> {
-    let time = schedule["timeOfDay"].as_str()?.trim();
-    let (hour, minute) = time.split_once(':')?;
-    let hour: u8 = hour.parse().ok()?;
-    let minute: u8 = minute.parse().ok()?;
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    let now = OffsetDateTime::from_unix_timestamp_nanos(from_ms as i128 * 1_000_000).ok()?;
-    let weekdays = schedule["weekdays"].as_array();
-    for offset in 0..=7 {
-        let date = now.date().checked_add(Duration::days(offset))?;
-        let candidate =
-            PrimitiveDateTime::new(date, Time::from_hms(hour, minute, 0).ok()?).assume_utc();
-        if candidate.unix_timestamp_nanos() <= now.unix_timestamp_nanos() {
+/// Share one zone resolution rule with the task list. A server may override
+/// the machine zone with TZ (for example when launched in a container).
+pub(crate) fn server_time_zone() -> Tz {
+    std::env::var("TZ")
+        .ok()
+        .and_then(|name| name.trim().trim_start_matches(':').parse().ok())
+        .or_else(|| iana_time_zone::get_timezone().ok()?.parse().ok())
+        .unwrap_or(chrono_tz::UTC)
+}
+
+fn fixed_time_next(schedule: &Value, from_ms: i64, zone: Tz) -> Option<String> {
+    let (hour, minute) = schedule["timeOfDay"].as_str()?.trim().split_once(':')?;
+    let time = chrono::NaiveTime::from_hms_opt(hour.parse().ok()?, minute.parse().ok()?, 0)?;
+    let today = DateTime::from_timestamp_millis(from_ms)?
+        .with_timezone(&zone)
+        .date_naive();
+    let weekdays = schedule["weekdays"]
+        .as_array()
+        .filter(|days| !days.is_empty());
+    // A gap crossing midnight can move yesterday's slot into today. Choose
+    // the weekday on the intended date, then resolve the wall time once.
+    for offset in -1..=7 {
+        let date = today.checked_add_signed(chrono::Duration::days(offset))?;
+        let weekday = u64::from(date.weekday().num_days_from_sunday());
+        if weekdays.is_some_and(|days| !days.iter().any(|day| day.as_u64() == Some(weekday))) {
             continue;
         }
-        let weekday = match candidate.weekday() {
-            Weekday::Sunday => 0,
-            Weekday::Monday => 1,
-            Weekday::Tuesday => 2,
-            Weekday::Wednesday => 3,
-            Weekday::Thursday => 4,
-            Weekday::Friday => 5,
-            Weekday::Saturday => 6,
-        };
-        if weekdays.is_some_and(|days| !days.iter().any(|day| day.as_i64() == Some(weekday as i64)))
-        {
-            continue;
+        let local = date.and_time(time);
+        // Match the reference's compatible disambiguation. Fire only on the
+        // first occurrence of a repeated hour and advance by the size of a
+        // spring gap (which is not necessarily an hour).
+        let candidate = zone.from_local_datetime(&local).earliest().or_else(|| {
+            let gap = GapInfo::new(&local, &zone)?;
+            gap.end?.checked_add_signed(local - gap.begin?.0)
+        })?;
+        if candidate.timestamp_millis() > from_ms {
+            return Some(auth_service::iso(candidate.timestamp_millis()));
         }
-        return Some(auth_service::iso(
-            candidate.unix_timestamp_nanos() as i64 / 1_000_000,
-        ));
     }
     None
+}
+
+/// Reinterpret an already saved occurrence after a zone change (including
+/// slots written as UTC by older servers). Pick the nearest local slot as in
+/// the reference. Never move it into the past or onto next week's weekday.
+fn rezoned_slot(task: &Value, now_ms: i64, zone: Tz) -> Option<String> {
+    if task["enabled"] != true
+        || task["lastRunStatus"] == "running"
+        || task["schedule"]["type"] != "fixed_time"
+    {
+        return None;
+    }
+    let saved = parse_iso(task["nextRunAt"].as_str()?)?;
+    let next = fixed_time_next(&task["schedule"], saved - 12 * 3_600_000, zone)?;
+    let next_ms = parse_iso(&next)?;
+    // The widest possible transition between two zones is UTC-12 to UTC+14.
+    (next_ms != saved && next_ms > now_ms && next_ms - saved <= 26 * 3_600_000).then_some(next)
+}
+
+async fn adjust_saved_slots(state: &AppState, now_ms: i64, zone: Tz) -> anyhow::Result<bool> {
+    let database = state.scheduled_database.lock().await;
+    let now = auth_service::iso(now_ms);
+    let mut changed = false;
+    for task in database.list()? {
+        if let Some(next) = rezoned_slot(&task, now_ms, zone) {
+            changed |= database.move_fixed_slot(&task, &now, &next)?;
+        }
+    }
+    Ok(changed)
 }
 
 fn task_command_id(task_id: &str, started_at: &str) -> String {
@@ -513,11 +549,27 @@ pub(crate) fn spawn(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                 message_id,
             ));
         }
+        let mut previous_zone = None;
         loop {
             if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            run_due_at(state.clone(), platform::now_ms()).await;
+            let zone = server_time_zone();
+            let now_ms = platform::now_ms();
+            if previous_zone != Some(zone) {
+                match adjust_saved_slots(&state, now_ms, zone).await {
+                    Ok(changed) => {
+                        if changed || previous_zone.is_some() {
+                            let _ = state.scheduled_task_events.send(());
+                        }
+                        previous_zone = Some(zone);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not adjust scheduled task time zone")
+                    }
+                }
+            }
+            run_due_at(state.clone(), now_ms).await;
             tokio::select! {
                 _ = tokio::time::sleep(POLL_INTERVAL) => {},
                 _ = changes.recv() => {},
@@ -545,12 +597,100 @@ mod tests {
             None
         );
         assert_eq!(
-            next_run_at(
+            fixed_time_next(
                 &json!({"type":"fixed_time","timeOfDay":"10:30","weekdays":[0,1,2,3,4,5,6]}),
                 now,
+                chrono_tz::UTC,
             ),
             Some("2026-11-22T10:30:00.000Z".into())
         );
+    }
+
+    #[test]
+    fn fixed_times_follow_local_weekdays_and_dst_transitions() {
+        for (zone, time, days, from, expected) in [
+            // Monday in Tokyo begins while it is still Sunday in UTC.
+            (
+                "Asia/Tokyo",
+                "07:30",
+                vec![1],
+                "2026-12-13T22:00:00Z",
+                "2026-12-13T22:30:00.000Z",
+            ),
+            // A missing 23:30 on Saturday must not hide the Saturday morning run.
+            (
+                "America/Nuuk",
+                "09:00",
+                vec![6],
+                "2026-03-28T01:30:00Z",
+                "2026-03-28T11:00:00.000Z",
+            ),
+            // The missing 02:30 advances to 03:30. Empty weekdays mean daily.
+            (
+                "America/New_York",
+                "02:30",
+                vec![],
+                "2026-03-08T06:55:00Z",
+                "2026-03-08T07:30:00.000Z",
+            ),
+            // The gap on Lord Howe is only half an hour.
+            (
+                "Australia/Lord_Howe",
+                "02:15",
+                vec![0],
+                "2026-10-03T15:20:00Z",
+                "2026-10-03T15:45:00.000Z",
+            ),
+            (
+                "America/New_York",
+                "01:30",
+                vec![0],
+                "2026-11-01T05:00:00Z",
+                "2026-11-01T05:30:00.000Z",
+            ),
+            (
+                "America/New_York",
+                "01:30",
+                vec![0],
+                "2026-11-01T05:30:00Z",
+                "2026-11-08T06:30:00.000Z",
+            ),
+            (
+                "America/New_York",
+                "01:30",
+                vec![0],
+                "2026-11-01T06:00:00Z",
+                "2026-11-08T06:30:00.000Z",
+            ),
+        ] {
+            let schedule = json!({"type":"fixed_time","timeOfDay":time,"weekdays":days});
+            assert_eq!(
+                fixed_time_next(&schedule, parse_iso(from).unwrap(), zone.parse().unwrap())
+                    .as_deref(),
+                Some(expected),
+                "{zone} at {time} after {from}",
+            );
+        }
+    }
+
+    #[test]
+    fn rezone_only_the_nearest_still_future_fixed_slot() {
+        let mut task = json!({
+            "enabled":true, "schedule":{"type":"fixed_time","timeOfDay":"07:30","weekdays":[1]},
+            "nextRunAt":"2026-12-14T07:30:00.000Z"
+        });
+        let zone = chrono_tz::Asia::Tokyo;
+        let before = parse_iso("2026-12-13T21:00:00Z").unwrap();
+        assert_eq!(
+            rezoned_slot(&task, before, zone).as_deref(),
+            Some("2026-12-13T22:30:00.000Z")
+        );
+        let after = parse_iso("2026-12-13T23:00:00Z").unwrap();
+        assert_eq!(rezoned_slot(&task, after, zone), None);
+        task["nextRunAt"] = json!("2026-12-14T15:30:00.000Z");
+        assert_eq!(rezoned_slot(&task, before, zone), None);
+        task["nextRunAt"] = json!("2026-12-13T22:30:00.000Z");
+        assert_eq!(rezoned_slot(&task, before, zone), None);
     }
 
     #[test]

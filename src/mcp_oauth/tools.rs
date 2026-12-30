@@ -1259,6 +1259,10 @@ fn scheduled_task_summary(task: &Value) -> Value {
     summary
 }
 
+#[cfg(feature = "native")]
+use crate::scheduled_tasks::next_run_at as scheduled_task_next_run;
+
+#[cfg(not(feature = "native"))]
 fn scheduled_task_next_run(schedule: &Value, now_ms: i64) -> Option<String> {
     match schedule["type"].as_str() {
         Some("interval") => schedule["everyMs"]

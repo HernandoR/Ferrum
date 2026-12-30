@@ -110,6 +110,22 @@ impl Database {
         Ok(())
     }
 
+    /// A concurrent pause, edit, or dispatch takes priority over zone correction.
+    pub fn move_fixed_slot(&self, task: &Value, now: &str, next: &str) -> anyhow::Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE scheduled_tasks SET next_run_at=?4, updated_at=?5
+             WHERE task_id=?1 AND next_run_at=?2 AND updated_at=?3
+               AND enabled=1 AND last_run_status <> 'running'",
+            params![
+                task["id"].as_str(),
+                task["nextRunAt"].as_str(),
+                task["updatedAt"].as_str(),
+                next,
+                now
+            ],
+        )? != 0)
+    }
+
     /// Claims one scheduled occurrence. The conditional update is important
     /// because both the control-plane and a restarted server can observe the
     /// same due row before either has dispatched it.
