@@ -1,10 +1,11 @@
 //! Antigravity's status check, as the reference's `checkAntigravityProvider`
-//! with the driver's health probe. The probe never starts the runtime (a
+//! with the driver's health probe. The installation check avoids starting the runtime (a
 //! PyInstaller bundle that unpacks about 1 GB per launch): it checks the
 //! sign-in settings and resolves the installed runtime from disk
 //! (`AntigravityInstallation.resolve`), a custom executable, the managed
 //! install under `<home>/tools/antigravity-acp/<platform>-<arch>`, or
 //! the managed Antigravity CLI or `agy` on PATH.
+mod usage;
 use super::{maintenance, now_iso, Draft, ProcessEnv};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1018,17 +1019,18 @@ pub(super) async fn check(
             path_compatible,
         }) => {
             let supports_text = text_generation_available(&profile);
-            let checked_usage = || {
-                if auth.uses_credentials() {
-                    super::unavailable_usage(&checked_at, "unsupported", None)
-                } else if !usage_access {
-                    super::needs_usage_access(&checked_at)
-                } else {
-                    super::unavailable_usage(&checked_at, "unsupported", None)
-                }
+            // Session metadata is memory-only. After a restart the profile can
+            // still have a valid login before the first model refresh.
+            let usage = if session.is_some_and(|s| !s.signed_in) {
+                Value::Null
+            } else if !matches!(auth.method.as_str(), "oauth-personal" | "oauth-business") {
+                super::unavailable_usage(&checked_at, "unsupported", None)
+            } else if !usage_access {
+                super::needs_usage_access(&checked_at)
+            } else {
+                usage::read(&executable.path, &profile, env, &checked_at).await
             };
             let Some((session, auth_value, models)) = account else {
-                let usage = checked_usage();
                 return Draft {
                     installed: true,
                     version: executable.version,
@@ -1048,11 +1050,6 @@ pub(super) async fn check(
             // A runtime found on PATH has no version until a session's
             // `initialize` names it.
             let version = executable.version.or_else(|| session.version.clone());
-            let usage = if session.signed_in {
-                checked_usage()
-            } else {
-                Value::Null
-            };
             Draft {
                 installed: true,
                 version,
