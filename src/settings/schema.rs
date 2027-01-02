@@ -56,9 +56,45 @@ struct Node {
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
+impl Contract {
+    // Extend the branch naming union in settings, patches and project overrides
+    // without depending on node numbers in the generated reference schema.
+    fn add_branch_modes(&mut self) {
+        let modes: Vec<_> = self
+            .nodes
+            .iter()
+            .flat_map(|node| &node.fields)
+            .filter(|(key, _)| key == "branchNamingMode")
+            .map(|(_, id)| *id)
+            .collect();
+        let mut unions = HashSet::new();
+        let mut pending = modes;
+        while let Some(id) = pending.pop() {
+            let node = &self.nodes[id];
+            if node.kind == "Union" && unions.insert(id) {
+                pending.extend(node.source);
+                pending.extend(&node.members);
+            }
+        }
+        for name in ["prefixedSemantic", "prefixedSemanticDash"] {
+            let literal = self.nodes.len();
+            self.nodes.push(
+                serde_json::from_value(json!({"kind":"Literal","value":name}))
+                    .expect("branch mode"),
+            );
+            for &id in &unions {
+                self.nodes[id].members.push(literal);
+            }
+        }
+    }
+}
+
 static CONTRACT: LazyLock<Contract> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../contracts/settings.json"))
-        .expect("generated settings schema")
+    let mut contract: Contract =
+        serde_json::from_str(include_str!("../../contracts/settings.json"))
+            .expect("generated settings schema");
+    contract.add_branch_modes();
+    contract
 });
 static PATTERNS: LazyLock<std::collections::HashMap<String, Regex>> = LazyLock::new(|| {
     CONTRACT
@@ -578,6 +614,20 @@ pub(crate) fn request(v: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixed_semantic_modes_round_trip() {
+        for mode in ["prefixedSemantic", "prefixedSemanticDash"] {
+            let input = json!({"branchNamingMode":mode});
+            assert_eq!(normalize(&input).unwrap()["branchNamingMode"], mode);
+            assert_eq!(request(&json!({"patch":input})).unwrap()["patch"], input);
+            let project = json!({"projectSettingsOverrides":{"demo":input}});
+            assert_eq!(
+                normalize(&project).unwrap()["projectSettingsOverrides"]["demo"],
+                input
+            );
+        }
+    }
 
     #[test]
     fn the_fork_refresh_interval_override_decodes_as_a_duration() {

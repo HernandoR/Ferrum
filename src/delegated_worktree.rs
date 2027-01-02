@@ -573,7 +573,7 @@ async fn run(
     let name_wanted = task_plan.is_none()
         && preparation.branch.is_none()
         && !preparation.message.is_empty()
-        && branch::is_temporary_branch(&branch_name);
+        && (naming.mode == "static" || branch::is_temporary_branch(&branch_name));
     let name_generation = async {
         if name_wanted {
             Some(
