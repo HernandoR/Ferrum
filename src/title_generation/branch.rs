@@ -11,7 +11,7 @@ pub const WORKTREE_BRANCH_PREFIX: &str = "t3";
 /// The `branchNamingMode`, `branchNamePrefix` and `branchNameInstructions` settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Naming {
-    /// `static`, `semantic` or `custom`.
+    /// Static, semantic, prefixed semantic (slash or dash), or custom.
     pub mode: String,
     pub prefix: String,
     pub instructions: String,
@@ -112,9 +112,19 @@ pub fn format_generated_branch_name(raw: &str, naming: &Naming) -> String {
         return raw.trim().to_owned();
     }
     let branch = sanitize_branch_fragment(raw);
-    if naming.mode != "static" {
-        return branch;
-    }
+    let branch = match naming.mode.as_str() {
+        "static" => branch,
+        "prefixedSemantic" | "prefixedSemanticDash" => {
+            let separator = if naming.mode == "prefixedSemanticDash" {
+                "-"
+            } else {
+                "/"
+            };
+            let (kind, description) = branch.split_once('/').unwrap_or(("chore", &branch));
+            format!("{kind}{separator}{}", description.replace('/', "-"))
+        }
+        _ => return branch,
+    };
     let prefix = naming
         .prefix
         .split('/')
@@ -158,7 +168,7 @@ pub fn build_branch_name_prompt(message: &str, attachments: &[Value], naming: &N
         rules.push(
             "Keep it short and specific (2-6 words), in lowercase with hyphen-separated words.",
         );
-        rules.push(if naming.mode == "semantic" {
+        rules.push(if matches!(naming.mode.as_str(), "semantic" | "prefixedSemantic" | "prefixedSemanticDash") {
             "Include a semantic prefix and a slash in the branch name, for example feat/add-search, fix/login-error, refactor/auth, docs/setup, or chore/update-deps. Choose the prefix that best describes the work."
         } else {
             "Return only the descriptive branch fragment, without a prefix or namespace. The application adds the configured prefix."
@@ -269,6 +279,28 @@ mod tests {
         let mut odd = naming("static");
         odd.prefix = " my team / x y ".into();
         assert_eq!(format_generated_branch_name("a", &odd), "my-team/x-y/a");
+    }
+
+    #[test]
+    fn semantic_names_can_include_a_fixed_namespace() {
+        for (mode, expected) in [
+            ("prefixedSemantic", "fix/login-error"),
+            ("prefixedSemanticDash", "fix-login-error"),
+        ] {
+            let mut options = naming(mode);
+            options.prefix = "hernando/".into();
+            assert!(build_branch_name_prompt("fix login", &[], &options)
+                .contains("Include a semantic prefix"));
+            assert_eq!(
+                format_generated_branch_name("fix/Login Error", &options),
+                format!("hernando/{expected}")
+            );
+            options.prefix.clear();
+            assert_eq!(
+                format_generated_branch_name("fix/Login Error", &options),
+                expected
+            );
+        }
     }
 
     #[test]
