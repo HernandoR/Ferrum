@@ -12,7 +12,7 @@ named branch). All data is fake: temporary homes, local repositories and a fake 
 Flows:
 - single repository: the project folder is a Git repository on `main`; the launch names
   `baseRef: "main"` and `branch: "feature"`.
-- generated branch: the same, naming no branch: the worktree gets a temporary `t3/<hex>` one.
+- generated branch: the same, naming no branch: the worktree gets a temporary branch under the respective brand.
 - missing base: `baseRef` names no branch, tag or commit: refused, and no thread is made.
 - existing branch: the named branch already exists in the project: refused the same way.
 - task folder: the project folder is no repository but holds three (`a`, `b`, `services/api`),
@@ -348,9 +348,9 @@ def mask(value, tmp):
     for side in ("original", "rust"):
         text = text.replace(f"{tmp}/{side}", "<home>")
     # The worktree folder's own name carries a hash of the project and branch; a branch the
-    # launch did not name is a random `t3/<hex>` (its folder `t3-<hex>`).
+    # launch did not name is random, under not3 in the fork and t3 in the reference.
     text = re.sub(r"-[0-9a-f]{16}(-\d+)?", "-<hash>", text)
-    text = re.sub(r"t3([/-])[0-9a-f]{8}", r"t3\1<hex>", text)
+    text = re.sub(r"(?:not3|t3)([/-])[0-9a-f]{8}", r"t3\1<hex>", text)
     return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 

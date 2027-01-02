@@ -56,9 +56,59 @@ struct Node {
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
+impl Contract {
+    // Extend the branch naming union in settings, patches and project overrides
+    // without depending on node numbers in the generated reference schema.
+    fn add_branch_modes(&mut self) {
+        let modes: Vec<_> = self
+            .nodes
+            .iter()
+            .flat_map(|node| &node.fields)
+            .filter(|(key, _)| key == "branchNamingMode")
+            .map(|(_, id)| *id)
+            .collect();
+        let mut unions = HashSet::new();
+        let mut pending = modes;
+        while let Some(id) = pending.pop() {
+            let node = &self.nodes[id];
+            if node.kind == "Union" && unions.insert(id) {
+                pending.extend(node.source);
+                pending.extend(&node.members);
+            }
+        }
+        for name in ["prefixedSemantic", "prefixedSemanticDash"] {
+            let literal = self.nodes.len();
+            self.nodes.push(
+                serde_json::from_value(json!({"kind":"Literal","value":name}))
+                    .expect("branch mode"),
+            );
+            for &id in &unions {
+                self.nodes[id].members.push(literal);
+            }
+        }
+    }
+}
+
 static CONTRACT: LazyLock<Contract> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../contracts/settings.json"))
-        .expect("generated settings schema")
+    let mut contract: Contract =
+        serde_json::from_str(include_str!("../../contracts/settings.json"))
+            .expect("generated settings schema");
+    contract.add_branch_modes();
+    // Keep the reference contract intact and change only omitted settings.
+    for (key, value) in [
+        ("branchNamePrefix", super::WORKTREE_BRANCH_PREFIX),
+        ("branchNamingMode", super::BRANCH_NAMING_MODE),
+    ] {
+        let id = contract.nodes[contract.settings]
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .expect("branch setting")
+            .1;
+        contract.defaults[key] = json!(value);
+        contract.nodes[id].default = Some(json!(value));
+    }
+    contract
 });
 static PATTERNS: LazyLock<std::collections::HashMap<String, Regex>> = LazyLock::new(|| {
     CONTRACT
@@ -580,6 +630,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefixed_semantic_modes_round_trip() {
+        for mode in ["prefixedSemantic", "prefixedSemanticDash"] {
+            let input = json!({"branchNamingMode":mode});
+            assert_eq!(normalize(&input).unwrap()["branchNamingMode"], mode);
+            assert_eq!(request(&json!({"patch":input})).unwrap()["patch"], input);
+            let project = json!({"projectSettingsOverrides":{"demo":input}});
+            assert_eq!(
+                normalize(&project).unwrap()["projectSettingsOverrides"]["demo"],
+                input
+            );
+        }
+    }
+
+    #[test]
     fn the_fork_refresh_interval_override_decodes_as_a_duration() {
         let with = |ms: Value| {
             json!({"backgroundActivity": {"profile": "custom", "baseProfile": "balanced",
@@ -600,6 +664,20 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn branch_prefix_defaults_to_the_brand_and_respects_explicit_values() {
+        assert_eq!(defaults()["branchNamePrefix"], "not3");
+        assert_eq!(
+            normalize(&json!({})).unwrap()["branchNamingMode"],
+            "prefixedSemantic"
+        );
+        assert_eq!(normalize(&json!({})).unwrap()["branchNamePrefix"], "not3");
+        for prefix in ["", "t3", "hernando"] {
+            let settings = normalize(&json!({"branchNamePrefix": prefix})).unwrap();
+            assert_eq!(settings["branchNamePrefix"], prefix);
+        }
+    }
+
     #[test]
     fn the_fork_jujutsu_switch_decodes_as_a_boolean_that_defaults_on() {
         assert_eq!(normalize(&json!({})).unwrap()["enableJujutsu"], true);
