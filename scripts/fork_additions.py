@@ -100,6 +100,14 @@ def apply(contracts=ROOT / "contracts"):
     path.write_text(schema.text(), encoding="utf-8")
 
 
+def _normalize_branch_default(value):
+    # Only full settings carry the brand default. Leave patches and project overrides alone.
+    if "projectSettingsOverrides" in value and value.get("branchNamePrefix") == "not3":
+        value["branchNamePrefix"] = "t3"
+    if "projectSettingsOverrides" in value and value.get("branchNamingMode") == "prefixedSemantic":
+        value["branchNamingMode"] = "static"
+
+
 def without_fork_settings(value):
     """`value` with every fork settings path removed, wherever a settings object holds one."""
     if isinstance(value, list):
@@ -107,6 +115,7 @@ def without_fork_settings(value):
     if not isinstance(value, dict):
         return value
     value = {key: without_fork_settings(item) for key, item in value.items()}
+    _normalize_branch_default(value)
     for path in SETTINGS_PATHS:
         parent = value
         for key in path[:-1]:
@@ -124,6 +133,7 @@ def without_fork_divergences(value):
     if not isinstance(value, dict):
         return value
     value = {key: without_fork_divergences(item) for key, item in value.items()}
+    _normalize_branch_default(value)
     if value.get("kind") == "jj" and "installHint" in value:
         value.pop("implemented", None)
     return value

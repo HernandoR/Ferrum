@@ -1,12 +1,11 @@
-//! Branch names for new worktrees, as the reference names them: its temporary
-//! `t3/<hex>` branches (`buildTemporaryWorktreeBranchName` in `@t3tools/shared/git`), the
+//! Branch names for new worktrees: temporary
+//! `not3/<hex>` branches (`buildTemporaryWorktreeBranchName` in `@t3tools/shared/git`), the
 //! branch name prompt (`buildBranchNamePrompt`) and the clean-up of a generated name
 //! (`formatGeneratedBranchName`).
 use super::prompt::limit_section;
 use serde_json::Value;
 
-/// `WORKTREE_BRANCH_PREFIX`.
-pub const WORKTREE_BRANCH_PREFIX: &str = "t3";
+use crate::settings::WORKTREE_BRANCH_PREFIX;
 
 /// The `branchNamingMode`, `branchNamePrefix` and `branchNameInstructions` settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +17,7 @@ pub struct Naming {
 }
 
 impl Naming {
-    /// The naming settings, with the reference's defaults (`static`, prefix `t3`).
+    /// The naming settings, with the fork's defaults (`prefixedSemantic`, prefix `not3`).
     pub fn from_settings(settings: &Value) -> Self {
         let text = |key: &str, default: &str| {
             settings[key]
@@ -28,14 +27,14 @@ impl Naming {
                 .to_owned()
         };
         Naming {
-            mode: text("branchNamingMode", "static"),
+            mode: text("branchNamingMode", crate::settings::BRANCH_NAMING_MODE),
             prefix: text("branchNamePrefix", WORKTREE_BRANCH_PREFIX),
             instructions: text("branchNameInstructions", ""),
         }
     }
 }
 
-/// `buildTemporaryWorktreeBranchName`: `t3/` and the first eight hex digits of `hex`.
+/// `buildTemporaryWorktreeBranchName`: `not3/` and the first eight hex digits of `hex`.
 pub fn temporary_branch(hex: &str) -> String {
     let token: String = hex
         .to_lowercase()
@@ -52,7 +51,7 @@ pub fn is_temporary_branch(name: &str) -> bool {
     PATTERN
         .get_or_init(|| {
             regex::Regex::new(
-                r"^(?:t3[-/][0-9a-f]{8}|t3code(?:[-/][0-9a-f]{8}|/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))$",
+                r"^(?:(?:not3|t3)[-/][0-9a-f]{8}|t3code(?:[-/][0-9a-f]{8}|/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))$",
             )
             .expect("pattern")
         })
@@ -253,8 +252,11 @@ mod tests {
     }
 
     #[test]
-    fn temporary_branches_are_named_and_recognized_as_the_reference_does() {
-        assert_eq!(temporary_branch("ABCDEF0123456789"), "t3/abcdef01");
+    fn temporary_branches_use_the_brand_and_recognize_legacy_names() {
+        assert_eq!(temporary_branch("ABCDEF0123456789"), "not3/abcdef01");
+        assert!(is_temporary_branch("not3/abcdef01"));
+        assert!(is_temporary_branch("not3-abcdef01"));
+        assert_eq!(Naming::from_settings(&json!({})).prefix, "not3");
         assert!(is_temporary_branch("t3/abcdef01"));
         assert!(is_temporary_branch("t3-abcdef01"));
         assert!(!is_temporary_branch("t3/fix-login"));

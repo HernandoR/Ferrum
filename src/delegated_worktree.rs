@@ -1,6 +1,6 @@
 //! The worktree of a delegated child with `isolation: "worktree"`, prepared as the reference's
 //! `ThreadLaunchService.prepareRun` prepares a run that waits for its workspace
-//! (`workspacePreparation`): a checkout of the parent's commit on a temporary `t3/<hex>` branch,
+//! (`workspacePreparation`): a checkout of the parent's commit on a temporary `not3/<hex>` branch,
 //! recorded on the child thread, renamed to a generated name, then the project's setup script and
 //! the run's release. The progress shows in the thread's worktree setup
 //! (`subscribeWorktreeSetup`). A failure fails the run (`prepared-run.fail`) and removes a

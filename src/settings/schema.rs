@@ -94,6 +94,20 @@ static CONTRACT: LazyLock<Contract> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../contracts/settings.json"))
             .expect("generated settings schema");
     contract.add_branch_modes();
+    // Keep the reference contract intact and change only omitted settings.
+    for (key, value) in [
+        ("branchNamePrefix", super::WORKTREE_BRANCH_PREFIX),
+        ("branchNamingMode", super::BRANCH_NAMING_MODE),
+    ] {
+        let id = contract.nodes[contract.settings]
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .expect("branch setting")
+            .1;
+        contract.defaults[key] = json!(value);
+        contract.nodes[id].default = Some(json!(value));
+    }
     contract
 });
 static PATTERNS: LazyLock<std::collections::HashMap<String, Regex>> = LazyLock::new(|| {
@@ -650,6 +664,20 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn branch_prefix_defaults_to_the_brand_and_respects_explicit_values() {
+        assert_eq!(defaults()["branchNamePrefix"], "not3");
+        assert_eq!(
+            normalize(&json!({})).unwrap()["branchNamingMode"],
+            "prefixedSemantic"
+        );
+        assert_eq!(normalize(&json!({})).unwrap()["branchNamePrefix"], "not3");
+        for prefix in ["", "t3", "hernando"] {
+            let settings = normalize(&json!({"branchNamePrefix": prefix})).unwrap();
+            assert_eq!(settings["branchNamePrefix"], prefix);
+        }
+    }
+
     #[test]
     fn the_fork_jujutsu_switch_decodes_as_a_boolean_that_defaults_on() {
         assert_eq!(normalize(&json!({})).unwrap()["enableJujutsu"], true);
